@@ -3,7 +3,24 @@ import type { Bot, Friend, Message } from "@3pace/shared";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
-import type { IrohP2pEngine } from "./iroh.ts";
+import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
+
+function normalizeRawNodeId(nodeId?: string | null): string {
+  if (!nodeId) return "";
+  return parsePeerCard(nodeId).rawNodeId;
+}
+
+function mergeRelayIntoNodeId(nodeId: string, relayUrl?: string | null): string {
+  const parsed = parsePeerCard(nodeId);
+  if (!parsed.rawNodeId) return nodeId.trim();
+  const effectiveRelay = parsed.relayUrl || relayUrl?.trim() || null;
+  const parts: string[] = [];
+  if (effectiveRelay) parts.push(`relay=${encodeURIComponent(effectiveRelay)}`);
+  if (parsed.name) parts.push(`name=${encodeURIComponent(parsed.name)}`);
+  if (parsed.directAddrs.length > 0) parts.push(`addrs=${encodeURIComponent(parsed.directAddrs.join(","))}`);
+  const base = `iroh://${parsed.rawNodeId}`;
+  return parts.length > 0 ? `${base}?${parts.join("&")}` : base;
+}
 
 export interface P2pBotProfile {
   id: string;
@@ -201,6 +218,9 @@ export class P2pSyncCoordinator {
   private attachIrohHandler(): void {
     if (!this.p2p) return;
     this.p2p.setSyncHandler(async (reqPath, body, remoteNodeId) => {
+      if (reqPath === "/api/p2p/friend-request") {
+        return this.handleIncomingFriendRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
       if (reqPath === "/api/p2p/sync/envelope") {
         const envelope = (body.envelope ?? body) as P2pMessageEnvelope;
         return this.handleIncomingEnvelope({
@@ -227,6 +247,176 @@ export class P2pSyncCoordinator {
     });
   }
 
+  public handleIncomingFriendRequest(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; accepted?: boolean; nodeId?: string; name?: string; relayUrl?: string | null; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const parsedInput = parsePeerCard(rawFromInput);
+    const rawId = parsedInput.rawNodeId || normalizeRawNodeId(remoteNodeId);
+    if (!rawId) {
+      return { ok: false, error: "Invalid friend-request: missing fromNodeId" };
+    }
+
+    const fromRelayUrl =
+      typeof body.fromRelayUrl === "string" && body.fromRelayUrl.trim()
+        ? body.fromRelayUrl.trim()
+        : parsedInput.relayUrl;
+    const fromName =
+      typeof body.fromName === "string" && body.fromName.trim()
+        ? body.fromName.trim()
+        : (parsedInput.name || "P2P 好友");
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+    const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, fromRelayUrl);
+
+    this.p2p?.registerPeer(`iroh://${rawId}`);
+
+    return this.store.mutate("p2p_friend_request_received", (snap, helpers) => {
+      const now = Date.now();
+      let friend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
+      if (!friend) {
+        const id = makeId("fr");
+        const dmThreadId = `thr_dm_${id}`;
+        friend = {
+          id,
+          name: fromName,
+          note,
+          avatarUrl: null,
+          irohNodeId: storedNodeId,
+          status: "online",
+          dmThreadId,
+          addedAt: now,
+        };
+        snap.friends.push(friend);
+      } else {
+        friend.status = "online";
+        friend.irohNodeId = mergeRelayIntoNodeId(friend.irohNodeId || `iroh://${rawId}`, fromRelayUrl);
+        if (fromName && (!friend.name || friend.name === "新联系人" || friend.name === "P2P 好友")) {
+          friend.name = fromName;
+        }
+        if (note && !friend.note) {
+          friend.note = note;
+        }
+      }
+
+      let thread = snap.threads.find((t) => t.id === friend.dmThreadId);
+      if (!thread) {
+        thread = {
+          id: friend.dmThreadId,
+          kind: "friend_dm",
+          targetId: friend.id,
+          title: friend.name,
+          subtitle: friend.note,
+          pinned: false,
+          hidden: false,
+          unreadCount: 0,
+          lastMessagePreview: "已添加好友",
+          lastMessageAt: now,
+        };
+        snap.threads.push(thread);
+      } else {
+        thread.title = friend.name;
+      }
+
+      const threadMsgs = (snap.messagesByThread[friend.dmThreadId] ??= []);
+      const welcomeText = `${fromName} 添加了你为好友，现在可以开始发消息了`;
+      const dedupMsgId = `msg_fr_req_${rawId.slice(0, 24)}`;
+      const alreadyHasWelcome = threadMsgs.some(
+        (m) => m.id === dedupMsgId || (m.senderUserId === friend.id && m.text === welcomeText),
+      );
+      if (!alreadyHasWelcome) {
+        const msg: Message = {
+          id: dedupMsgId,
+          threadId: friend.dmThreadId,
+          role: "user",
+          senderUserId: friend.id,
+          senderName: fromName,
+          kind: "text",
+          text: welcomeText,
+          createdAt: now,
+        };
+        threadMsgs.push(msg);
+        this.seenMessageIds.add(msg.id);
+        thread.hidden = false;
+        thread.unreadCount += 1;
+        thread.lastMessagePreview = welcomeText;
+        thread.lastMessageAt = now;
+        helpers.emitMessage(msg);
+      }
+
+      return {
+        ok: true,
+        accepted: true,
+        nodeId: snap.me.irohNodeId,
+        name: snap.me.name,
+        relayUrl: this.p2p?.getStatus().relayUrl ?? null,
+      };
+    });
+  }
+
+  public async sendFriendRequest(
+    friend: Friend,
+    opts?: { timeoutMs?: number },
+  ): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> {
+    if (!this.p2p) {
+      return { ok: false, error: "Iroh P2P engine is not attached" };
+    }
+    const parsed = parsePeerCard(friend.irohNodeId);
+    if (!parsed.rawNodeId) {
+      return { ok: false, error: `Invalid friend nodeId: ${friend.irohNodeId}` };
+    }
+    const snap = this.store.getSnapshot();
+    const status = this.p2p.getStatus();
+    const res = await this.p2p.sendJsonToPeer(
+      friend.irohNodeId,
+      "/api/p2p/friend-request",
+      {
+        fromNodeId: snap.me.irohNodeId,
+        fromName: snap.me.name,
+        fromRelayUrl: status.relayUrl,
+        note: friend.note,
+      },
+      {
+        relayUrl: parsed.relayUrl,
+        directAddrs: parsed.directAddrs,
+        timeoutMs: opts?.timeoutMs ?? 4_000,
+      },
+    );
+
+    if (res.ok && res.response?.ok) {
+      const remoteName =
+        typeof res.response.name === "string" && res.response.name.trim()
+          ? res.response.name.trim()
+          : null;
+      const remoteRelayUrl =
+        typeof res.response.relayUrl === "string" && res.response.relayUrl.trim()
+          ? res.response.relayUrl.trim()
+          : null;
+      this.store.mutate("p2p_friend_request_ack", (s) => {
+        const target = s.friends.find((f) => f.id === friend.id);
+        if (!target) return;
+        target.status = "online";
+        if (remoteRelayUrl) {
+          target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl);
+        }
+        if (remoteName && (!target.name || target.name === "新联系人")) {
+          target.name = remoteName;
+          const dm = s.threads.find((t) => t.id === target.dmThreadId);
+          if (dm) dm.title = remoteName;
+        }
+      });
+    }
+
+    return {
+      ok: Boolean(res.ok && res.response?.ok !== false),
+      response: res.response,
+      error: res.error,
+    };
+  }
+
   private ensureCursor(peerNodeId: string, peerUrl?: string | null): PeerSyncCursor {
     let cursor = this.cursors.get(peerNodeId);
     if (!cursor) {
@@ -250,7 +440,10 @@ export class P2pSyncCoordinator {
   private resolvePeerHttpUrl(peerNodeId: string, explicitUrl?: string | null): string | null {
     const direct = extractHttpUrl(explicitUrl) ?? extractHttpUrl(peerNodeId) ?? this.peerUrls.get(peerNodeId);
     if (direct) return direct;
-    const friend = this.store.getSnapshot().friends.find((f) => f.irohNodeId === peerNodeId || f.id === peerNodeId);
+    const rawId = normalizeRawNodeId(peerNodeId);
+    const friend = this.store
+      .getSnapshot()
+      .friends.find((f) => f.irohNodeId === peerNodeId || (rawId && normalizeRawNodeId(f.irohNodeId) === rawId) || f.id === peerNodeId);
     return extractHttpUrl(friend?.note);
   }
 
@@ -265,7 +458,12 @@ export class P2pSyncCoordinator {
     let irohError: string | undefined;
 
     if (this.p2p && peerNodeId.startsWith("iroh://")) {
-      const quicRes = await this.p2p.sendJsonToPeer(peerNodeId, reqPath, body, { timeoutMs });
+      const parsed = parsePeerCard(peerNodeId);
+      const quicRes = await this.p2p.sendJsonToPeer(peerNodeId, reqPath, body, {
+        relayUrl: parsed.relayUrl,
+        directAddrs: parsed.directAddrs,
+        timeoutMs,
+      });
       if (quicRes.ok) {
         return { ok: true, transport: "iroh", data: quicRes.response };
       }
@@ -356,12 +554,15 @@ export class P2pSyncCoordinator {
       }
     }
 
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const seen = new Set<string>();
     const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
     for (const f of friends) {
       const nodeId = f.irohNodeId?.trim();
-      if (!nodeId || nodeId === snap.me.irohNodeId || seen.has(nodeId)) continue;
-      seen.add(nodeId);
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
       targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, f.note) });
     }
     return targets;
@@ -444,21 +645,82 @@ export class P2pSyncCoordinator {
       return { ok: true, deduplicated: true, threadId: msg.threadId, message: msg };
     }
 
-    const result = this.store.mutate("p2p_sync_envelope", (snap, helpers) => {
-      const friend = snap.friends.find((f) => f.irohNodeId === fromNodeId);
-      let targetThreadId =
-        envelope.threadId && snap.threads.some((t) => t.id === envelope.threadId)
-          ? envelope.threadId
-          : undefined;
+    const parsedFrom = parsePeerCard(fromNodeId);
+    const fromRawId = parsedFrom.rawNodeId;
 
-      if (!targetThreadId && envelope.groupId) {
+    const result = this.store.mutate("p2p_sync_envelope", (snap, helpers) => {
+      let friend = fromRawId
+        ? snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === fromRawId)
+        : snap.friends.find((f) => f.irohNodeId === fromNodeId);
+
+      let targetThreadId: string | undefined;
+
+      if (envelope.groupId) {
         const grp = snap.groups.find((g) => g.id === envelope.groupId);
         if (grp && snap.threads.some((t) => t.id === grp.threadId)) {
           targetThreadId = grp.threadId;
         }
       }
-      if (!targetThreadId && friend && snap.threads.some((t) => t.id === friend.dmThreadId)) {
-        targetThreadId = friend.dmThreadId;
+
+      if (!targetThreadId && envelope.threadId) {
+        const existingThread = snap.threads.find((t) => t.id === envelope.threadId);
+        if (existingThread && existingThread.kind !== "friend_dm") {
+          targetThreadId = existingThread.id;
+        }
+      }
+
+      const isFriendDmEnvelope =
+        !targetThreadId &&
+        !envelope.groupId &&
+        (!envelope.threadId || envelope.threadId.startsWith("thr_dm_") || Boolean(friend));
+
+      if (isFriendDmEnvelope) {
+        const now = Date.now();
+        if (!friend && fromRawId) {
+          const newId = makeId("fr");
+          const dmThreadId = `thr_dm_${newId}`;
+          const friendName = envelope.fromName || msg.senderName || parsedFrom.name || "P2P 好友";
+          friend = {
+            id: newId,
+            name: friendName,
+            note: "",
+            avatarUrl: null,
+            irohNodeId: mergeRelayIntoNodeId(`iroh://${fromRawId}`, parsedFrom.relayUrl),
+            status: "online",
+            dmThreadId,
+            addedAt: now,
+          };
+          snap.friends.push(friend);
+        } else if (friend) {
+          friend.status = "online";
+          if (parsedFrom.relayUrl) {
+            friend.irohNodeId = mergeRelayIntoNodeId(friend.irohNodeId || `iroh://${fromRawId}`, parsedFrom.relayUrl);
+          }
+        }
+
+        if (friend) {
+          let dmThread = snap.threads.find((t) => t.id === friend!.dmThreadId);
+          if (!dmThread) {
+            dmThread = {
+              id: friend.dmThreadId,
+              kind: "friend_dm",
+              targetId: friend.id,
+              title: friend.name,
+              subtitle: friend.note,
+              pinned: false,
+              hidden: false,
+              unreadCount: 0,
+              lastMessagePreview: "",
+              lastMessageAt: now,
+            };
+            snap.threads.push(dmThread);
+          }
+          targetThreadId = dmThread.id;
+        }
+      }
+
+      if (!targetThreadId && envelope.threadId && snap.threads.some((t) => t.id === envelope.threadId)) {
+        targetThreadId = envelope.threadId;
       }
       if (!targetThreadId) {
         targetThreadId = snap.threads[0]?.id ?? "thr_grp_3pace_dev";
@@ -745,17 +1007,25 @@ export class P2pSyncCoordinator {
 
   public async pullAllKnownPeers(): Promise<PullResult[]> {
     const snap = this.store.getSnapshot();
-    const peerIds = new Set<string>();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const peerByRaw = new Map<string, string>();
     for (const f of snap.friends) {
-      if (f.irohNodeId && f.irohNodeId !== snap.me.irohNodeId) {
-        peerIds.add(f.irohNodeId);
+      const nodeId = f.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const key = rawId || nodeId;
+      if (nodeId && (!myRawId || rawId !== myRawId) && nodeId !== snap.me.irohNodeId) {
+        peerByRaw.set(key, nodeId);
       }
     }
     for (const key of this.cursors.keys()) {
-      if (key !== snap.me.irohNodeId) peerIds.add(key);
+      const rawId = normalizeRawNodeId(key);
+      const dedupKey = rawId || key;
+      if ((!myRawId || rawId !== myRawId) && key !== snap.me.irohNodeId && !peerByRaw.has(dedupKey)) {
+        peerByRaw.set(dedupKey, key);
+      }
     }
     const results: PullResult[] = [];
-    for (const peerNodeId of peerIds) {
+    for (const peerNodeId of peerByRaw.values()) {
       results.push(await this.pullMissedMessages(peerNodeId));
     }
     return results;

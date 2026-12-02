@@ -16,10 +16,32 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
   const [irohNodeId, setIrohNodeId] = useState("");
   const [copied, setCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [myShareCard, setMyShareCard] = useState("");
 
   const trimmedNode = irohNodeId.trim();
   const hasInvalidPrefix = trimmedNode.length > 0 && !trimmedNode.startsWith("iroh://");
   const canSubmit = friendName.trim().length > 0 && !submitting;
+
+  useEffect(() => {
+    let cancelled = false;
+    const apiOrigin =
+      typeof window !== "undefined" && window.location.protocol === "file:"
+        ? "http://127.0.0.1:19300"
+        : "";
+    void fetch(`${apiOrigin}/api/p2p/status`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { shareCard?: string; nodeId?: string } | null) => {
+        if (!cancelled && data) {
+          setMyShareCard(data.shareCard || data.nodeId || "");
+        }
+      })
+      .catch(() => {
+        // ignore status fetch error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     onValidityChange(canSubmit);
@@ -29,8 +51,45 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
     onSubmittingChange(submitting);
   }, [submitting, onSubmittingChange]);
 
+  const handleNodeCardChange = (rawValue: string) => {
+    setIrohNodeId(rawValue);
+    if (!friendName.trim()) {
+      const qIdx = rawValue.indexOf("?");
+      if (qIdx >= 0) {
+        try {
+          const params = new URLSearchParams(rawValue.slice(qIdx + 1));
+          const extractedName = params.get("name")?.trim();
+          if (extractedName) {
+            setFriendName(extractedName);
+          }
+        } catch {
+          // ignore malformed query string
+        }
+      }
+    }
+  };
+
   const handleCopyMyNode = async () => {
-    const myNode = snapshot.me.irohNodeId || "";
+    let myNode = myShareCard || snapshot.me.irohNodeId || "";
+    if (!myShareCard) {
+      try {
+        const apiOrigin =
+          typeof window !== "undefined" && window.location.protocol === "file:"
+            ? "http://127.0.0.1:19300"
+            : "";
+        const res = await fetch(`${apiOrigin}/api/p2p/status`);
+        if (res.ok) {
+          const data = (await res.json()) as { shareCard?: string; nodeId?: string };
+          const fresh = data.shareCard || data.nodeId || "";
+          if (fresh) {
+            setMyShareCard(fresh);
+            myNode = fresh;
+          }
+        }
+      } catch {
+        // ignore fetch errors
+      }
+    }
     if (!myNode) return;
     try {
       await navigator.clipboard.writeText(myNode);
@@ -82,7 +141,7 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
         <input
           type="text"
           value={irohNodeId}
-          onChange={(e) => setIrohNodeId(e.target.value)}
+          onChange={(e) => handleNodeCardChange(e.target.value)}
           placeholder="iroh://node_..."
           className="tp-input font-mono-code w-full"
           style={{ fontSize: 12.5 }}
@@ -110,9 +169,9 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
           <div
             className="font-mono-code truncate"
             style={{ fontSize: 12, color: "var(--ink-primary)", marginTop: 1 }}
-            title={snapshot.me.irohNodeId}
+            title={myShareCard || snapshot.me.irohNodeId}
           >
-            {truncateNodeId(snapshot.me.irohNodeId || "iroh://local")}
+            {truncateNodeId(myShareCard || snapshot.me.irohNodeId || "iroh://local")}
           </div>
         </div>
         <button

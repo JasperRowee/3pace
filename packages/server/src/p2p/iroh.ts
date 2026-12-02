@@ -73,9 +73,54 @@ export interface P2pSendOptions {
   timeoutMs?: number;
 }
 
+export interface ParsedPeerCard {
+  rawNodeId: string;
+  relayUrl: string | null;
+  directAddrs: string[];
+  name: string | null;
+}
+
+export function parsePeerCard(card: string): ParsedPeerCard {
+  const trimmed = (card || "").trim();
+  if (!trimmed) {
+    return { rawNodeId: "", relayUrl: null, directAddrs: [], name: null };
+  }
+  const qIdx = trimmed.indexOf("?");
+  const head = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+  const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : "";
+
+  const rawNodeId = head.replace(/^iroh:\/\//i, "").split("/")[0]?.trim() || "";
+
+  let relayUrl: string | null = null;
+  let directAddrs: string[] = [];
+  let name: string | null = null;
+
+  if (query) {
+    try {
+      const params = new URLSearchParams(query);
+      const relay = params.get("relay")?.trim();
+      if (relay) relayUrl = relay;
+      const parsedName = params.get("name")?.trim();
+      if (parsedName) name = parsedName;
+      const addrs = params.get("addrs")?.trim();
+      if (addrs) {
+        directAddrs = addrs
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      // ignore malformed query params
+    }
+  }
+
+  return { rawNodeId, relayUrl, directAddrs, name };
+}
+
 export interface P2pStatus {
   online: boolean;
   nodeId: string;
+  shareCard?: string;
   relayUrl: string | null;
   directAddrs: string[];
   peerCount: number;
@@ -101,7 +146,8 @@ export class IrohP2pEngine {
   }
 
   public registerPeer(nodeId: string): void {
-    if (nodeId) this.peers.add(nodeId);
+    const { rawNodeId } = parsePeerCard(nodeId);
+    if (rawNodeId) this.peers.add(`iroh://${rawNodeId}`);
   }
 
   public signPayload(payload: string): string {
@@ -112,13 +158,18 @@ export class IrohP2pEngine {
   public async start(): Promise<void> {
     if (process.env.THREE_PACE_TEST_MODE === "1") return;
     try {
-      const irohPath = path.resolve(import.meta.dirname, "../../../../dist-native/p2p/node_modules/@number0/iroh/index.js");
-      if (!fs.existsSync(irohPath)) {
-        this.lastError = `Iroh native module not found at ${irohPath}`;
-        return;
-      }
       const req = createRequire(import.meta.url);
-      const iroh = req(irohPath) as IrohModuleLike;
+      let iroh: IrohModuleLike;
+      try {
+        iroh = req("@number0/iroh") as IrohModuleLike;
+      } catch {
+        const irohPath = path.resolve(import.meta.dirname, "../../../../dist-native/p2p/node_modules/@number0/iroh/index.js");
+        if (!fs.existsSync(irohPath)) {
+          this.lastError = `Iroh native module not found (@number0/iroh and ${irohPath})`;
+          return;
+        }
+        iroh = req(irohPath) as IrohModuleLike;
+      }
       this.irohMod = iroh;
       const keyBytes = this.loadOrCreateSecretKey(iroh);
       this.secretKeyBytes = Buffer.from(keyBytes);
@@ -127,6 +178,7 @@ export class IrohP2pEngine {
         alpns: [ALPN_BYTES],
       });
       this.endpoint = ep;
+      this.lastError = null;
       const nodeId = `iroh://${ep.id().toString()}`;
       this.store.mutate("p2p_online", (snap) => {
         snap.me.irohNodeId = nodeId;
@@ -148,18 +200,35 @@ export class IrohP2pEngine {
     if (!this.endpoint || this.endpoint.isClosed() || !this.endpoint.connect || !this.irohMod?.EndpointId || !this.irohMod?.EndpointAddr) {
       return { ok: false, error: "Iroh QUIC endpoint is offline" };
     }
-    const rawId = peerNodeId.replace(/^iroh:\/\//i, "").split("?")[0]?.split("/")[0]?.trim() || "";
+    const parsedCard = parsePeerCard(peerNodeId);
+    const rawId = parsedCard.rawNodeId;
     if (!rawId) return { ok: false, error: `Invalid peer nodeId: ${peerNodeId}` };
+
+    const normalizedPeerId = `iroh://${rawId}`;
+    let effectiveRelayUrl = opts.relayUrl ?? parsedCard.relayUrl ?? null;
+    if (!effectiveRelayUrl) {
+      try {
+        effectiveRelayUrl = this.endpoint.addr().relayUrl() ?? null;
+      } catch {
+        effectiveRelayUrl = null;
+      }
+    }
+    const effectiveDirectAddrs =
+      opts.directAddrs && opts.directAddrs.length > 0
+        ? opts.directAddrs
+        : parsedCard.directAddrs.length > 0
+          ? parsedCard.directAddrs
+          : null;
 
     const timeoutMs = opts.timeoutMs ?? 8_000;
     const exec = async (): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> => {
       const epId = this.irohMod!.EndpointId!.fromString(rawId);
-      const addr = new this.irohMod!.EndpointAddr!(epId, opts.relayUrl ?? null, opts.directAddrs ?? null);
+      const addr = new this.irohMod!.EndpointAddr!(epId, effectiveRelayUrl, effectiveDirectAddrs);
       const conn = await this.endpoint!.connect!(addr, ALPN_BYTES);
       if (!conn.openBi) {
         return { ok: false, error: "Iroh connection does not expose openBi()" };
       }
-      this.peers.add(`iroh://${rawId}`);
+      this.peers.add(normalizedPeerId);
       const bi = await conn.openBi();
       const payload = JSON.stringify({ path: reqPath, body });
       await bi.send.writeAll(Array.from(Buffer.from(payload, "utf8")));
@@ -244,9 +313,13 @@ export class IrohP2pEngine {
       const senderName = String(body.senderName ?? "P2P Peer");
       const text = String(body.text ?? "").trim();
       if (!text) return { ok: false, error: "Empty P2P message text" };
-      this.peers.add(fromNodeId);
+      const fromRawId = parsePeerCard(fromNodeId).rawNodeId;
+      this.registerPeer(fromNodeId);
       const result = this.store.mutate("p2p_message_received", (snap, helpers) => {
-        const friend = snap.friends.find((f) => f.irohNodeId === fromNodeId) ?? snap.friends[0];
+        const friend =
+          snap.friends.find((f) => parsePeerCard(f.irohNodeId).rawNodeId === fromRawId && fromRawId !== "") ??
+          snap.friends.find((f) => f.irohNodeId === fromNodeId) ??
+          snap.friends[0];
         const threadId = typeof body.threadId === "string" && snap.threads.some((t) => t.id === body.threadId)
           ? body.threadId
           : (friend?.dmThreadId ?? snap.threads[0]?.id ?? "thr_grp_3pace_dev");
@@ -291,9 +364,16 @@ export class IrohP2pEngine {
       relayUrl = addr.relayUrl();
       directAddrs = addr.directAddresses();
     } catch { /* ignore */ }
+    const rawId = this.endpoint.id().toString();
+    const nodeId = `iroh://${rawId}`;
+    const shareParts: string[] = [];
+    if (relayUrl) shareParts.push(`relay=${encodeURIComponent(relayUrl)}`);
+    if (snap.me.name?.trim()) shareParts.push(`name=${encodeURIComponent(snap.me.name.trim())}`);
+    const shareCard = shareParts.length > 0 ? `${nodeId}?${shareParts.join("&")}` : nodeId;
     return {
       online: true,
-      nodeId: `iroh://${this.endpoint.id().toString()}`,
+      nodeId,
+      shareCard,
       relayUrl,
       directAddrs,
       peerCount: this.peers.size,

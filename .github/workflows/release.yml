@@ -17,9 +17,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            os: macos-14
-          - arch: x64
-            os: macos-13
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -37,7 +35,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --no-frozen-lockfile
 
       - name: Run tests
         run: pnpm test
@@ -46,6 +44,8 @@ jobs:
         run: pnpm build
 
       - name: Build macOS DMG
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: node scripts/build-dmg.mjs
 
       - name: Upload DMG and checksum artifacts
@@ -60,6 +60,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts

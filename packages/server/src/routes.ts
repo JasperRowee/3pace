@@ -275,7 +275,13 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       if (method === "POST" && pathname === "/api/projects") return sendJson(res, 200, crud.createProject(body));
       if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.patchProject(params.projectId!, body));
 
-      if (method === "POST" && pathname === "/api/friends") return sendJson(res, 200, crud.createFriend(body));
+      if (method === "POST" && pathname === "/api/friends") {
+        const created = crud.createFriend(body);
+        const p2pDelivery = await p2pMiniApp.sync
+          .sendFriendRequest(created.friend, { timeoutMs: 3_500 })
+          .catch((e) => ({ ok: false, error: String(e) }));
+        return sendJson(res, 200, { ...created, p2pDelivery });
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/friends/:friendId"))) return sendJson(res, 200, crud.patchFriend(params.friendId!, body));
       if (method === "DELETE" && (params = matchPath(pathname, "/api/friends/:friendId"))) return sendJson(res, 200, crud.deleteFriend(params.friendId!));
 

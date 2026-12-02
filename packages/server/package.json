@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@3pace/shared": "workspace:*",
+    "@number0/iroh": "^1.2.0",
     "grok-bot-avatar-engine": "workspace:*",
     "qrcode": "^1.5.4",
     "zod": "^3.24.4"

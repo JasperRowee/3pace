@@ -1,7 +1,0 @@
-{
-  "name": "harness3-p2p-native",
-  "private": true,
-  "dependencies": {
-    "@number0/iroh": "^1.2.0"
-  }
-}

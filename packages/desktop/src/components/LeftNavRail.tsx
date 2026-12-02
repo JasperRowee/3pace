@@ -148,13 +148,30 @@ export function LeftNavRail() {
   const [loadingQuota, setLoadingQuota] = useState(false);
   const [copiedNode, setCopiedNode] = useState(false);
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
+  const [p2pStatus, setP2pStatus] = useState<{ online?: boolean; nodeId?: string; shareCard?: string } | null>(null);
 
   const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const p2pOnline = snapshot.me.p2pOnline && serverConnected;
+  const p2pOnline = (snapshot.me.p2pOnline || Boolean(p2pStatus?.online)) && serverConnected;
   const waitingCount = snapshot.needsYou.length;
   const menuOpen = Boolean(popoverPos);
+
+  const fetchP2pStatus = useCallback(async () => {
+    try {
+      const apiOrigin =
+        typeof window !== "undefined" && window.location.protocol === "file:"
+          ? "http://127.0.0.1:19300"
+          : "";
+      const res = await fetch(`${apiOrigin}/api/p2p/status`);
+      if (!res.ok) return null;
+      const data = (await res.json()) as { online?: boolean; nodeId?: string; shareCard?: string };
+      setP2pStatus(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, []);
 
   const refreshQuotas = useCallback(async () => {
     setLoadingQuota(true);
@@ -196,7 +213,8 @@ export function LeftNavRail() {
     if (!menuOpen) return;
     setHoveredTip(null);
     void refreshQuotas();
-  }, [menuOpen, refreshQuotas]);
+    void fetchP2pStatus();
+  }, [menuOpen, refreshQuotas, fetchP2pStatus]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -694,9 +712,15 @@ export function LeftNavRail() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    if (snapshot.me.irohNodeId) {
-                      void navigator.clipboard.writeText(snapshot.me.irohNodeId);
+                  onClick={async () => {
+                    let card = p2pStatus?.shareCard || "";
+                    if (!card) {
+                      const fresh = await fetchP2pStatus();
+                      card = fresh?.shareCard || fresh?.nodeId || "";
+                    }
+                    const toCopy = card || snapshot.me.irohNodeId;
+                    if (toCopy) {
+                      void navigator.clipboard.writeText(toCopy);
                       setCopiedNode(true);
                       window.setTimeout(() => {
                         setCopiedNode(false);

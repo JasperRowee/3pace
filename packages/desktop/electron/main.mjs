@@ -40,15 +40,38 @@ const FULL_PATH = [
 async function ensureLocalServer() {
   if (await isPortListening(SERVER_PORT)) return;
 
-  const tsxBin = path.join(REPO_ROOT, "node_modules/.bin/tsx");
-  const cliEntry = path.join(REPO_ROOT, "packages/server/src/cli.ts");
-  const cmd = fs.existsSync(tsxBin) ? tsxBin : "pnpm";
-  const args = fs.existsSync(tsxBin) ? [cliEntry] : ["--filter", "@3pace/server", "start"];
+  const bundledServerCandidates = [
+    path.join(REPO_ROOT, "packages/server/dist/server-bundle.mjs"),
+    path.join(REPO_ROOT, "server-bundle.mjs"),
+  ];
+  const bundledServer = bundledServerCandidates.find((candidate) => fs.existsSync(candidate));
 
-  spawnedServer = spawn(cmd, args, {
-    cwd: REPO_ROOT,
-    stdio: "inherit",
-    env: { ...process.env, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
+  if (bundledServer) {
+    spawnedServer = spawn(process.execPath, [bundledServer], {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        PATH: FULL_PATH,
+        PORT: String(SERVER_PORT),
+      },
+    });
+  } else {
+    const tsxBin = path.join(REPO_ROOT, "node_modules/.bin/tsx");
+    const cliEntry = path.join(REPO_ROOT, "packages/server/src/cli.ts");
+    const cmd = fs.existsSync(tsxBin) ? tsxBin : "pnpm";
+    const args = fs.existsSync(tsxBin) ? [cliEntry] : ["--filter", "@3pace/server", "start"];
+
+    spawnedServer = spawn(cmd, args, {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      env: { ...process.env, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
+    });
+  }
+
+  spawnedServer.on("error", (err) => {
+    console.error("[3pace] failed to spawn embedded server:", err);
   });
 
   const deadline = Date.now() + 10000;

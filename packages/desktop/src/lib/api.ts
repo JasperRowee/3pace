@@ -1,0 +1,906 @@
+import type {
+  AboutMeMemoryItem,
+  ActionCardPayload,
+  AiEngineId,
+  AppBootstrapSnapshot,
+  Bot,
+  ChatAttachment,
+  CoreWorkflowRhythm,
+  DiscussionChannelState,
+  DocItem,
+  EngineAccountProfile,
+  EngineAccountStatus,
+  FileContextCapsule,
+  Group,
+  GroupRecipientRouting,
+  LocalFileNode,
+  McpServerItem,
+  MacPermissionId,
+  MacPermissionItem,
+  MiniAppItem,
+  ModelBenchmarkEntry,
+  ModelDomainPreferences,
+  ModuleRoutingRule,
+  Project,
+  RoutineItem,
+  RuntimeEnvironmentStatus,
+  ScoreboardDomainId,
+  ServerEvent,
+  SkillItem,
+  SkillSharePayload,
+  ThinkingModulePreset,
+  WorkflowDefinition,
+} from "@3pace/shared";
+
+export interface ModelLabJudgeScoreItem {
+  candidateId: string;
+  score: number;
+  comment?: string;
+}
+
+export interface ModelLabJudgeResult {
+  judgeId: string;
+  judgeLabel: string;
+  engine: AiEngineId;
+  model: string;
+  ok: boolean;
+  scores: ModelLabJudgeScoreItem[];
+  error?: string;
+}
+
+export interface ModelLabCandidateInput {
+  id: string;
+  engine: AiEngineId;
+  model: string;
+  label: string;
+  accountProfileId?: string | null;
+}
+
+export interface ModelLabCandidateResult {
+  id: string;
+  engine: AiEngineId;
+  model: string;
+  label: string;
+  compiledSkillPreview?: string;
+  output: string;
+  durationMs: number;
+  charCount: number;
+  ok: boolean;
+  error?: string;
+}
+
+export interface EnginesStatusResponse {
+  engines: EngineAccountStatus[];
+  defaultEngine?: AiEngineId;
+  telegram?: {
+    botTokenConfigured?: boolean;
+    chatId?: string;
+    enabled?: boolean;
+  };
+}
+
+export interface SaveEngineConfigPayload {
+  engine?: AiEngineId;
+  apiKey?: string;
+  baseUrl?: string;
+  defaultModel?: string;
+  defaultEngine?: AiEngineId;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+}
+
+export interface VoiceStatusResponse {
+  ok?: boolean;
+  ready: boolean;
+  engine: string;
+  pythonPath?: string;
+  cliPath?: string;
+  hasOpenAiFallback: boolean;
+}
+
+export interface VoiceTranscribeResponse {
+  ok: boolean;
+  text: string;
+  engine: string;
+  durationMs: number;
+  error?: string;
+}
+
+export interface ReleaseManifest {
+  version: string;
+  downloadUrl: string;
+  assetName?: string;
+  assetSize?: number;
+  htmlUrl?: string;
+  sha256?: string;
+  notes?: string;
+  publishedAt?: string;
+}
+
+export type UpdaterDownloadPhase = "idle" | "downloading" | "verifying" | "ready" | "error";
+
+export interface UpdaterDownloadState {
+  ok?: boolean;
+  phase: UpdaterDownloadPhase;
+  version?: string;
+  assetName?: string;
+  filePath?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  sha256Verified?: boolean;
+  sha256?: string;
+  error?: string;
+}
+
+export interface UpdaterStatusResponse {
+  ok: boolean;
+  currentVersion: string;
+  channel: string;
+  githubRepo: string;
+  updateUrl: string | null;
+  activeBundle: {
+    version: string;
+    bundleDir: string;
+    appliedAt: number;
+    sourceUrl?: string;
+    sha256?: string;
+  } | null;
+  installedVersions: string[];
+  lastCheckedAt: number | null;
+  latestRelease: ReleaseManifest | null;
+  updateAvailable: boolean;
+  downloadState?: UpdaterDownloadState;
+}
+
+export type UpdaterStatus = UpdaterStatusResponse;
+
+export interface UpdaterCheckResponse {
+  ok: boolean;
+  currentVersion: string;
+  githubRepo?: string;
+  updateAvailable: boolean;
+  latestRelease: ReleaseManifest | null;
+  checkedAt: number;
+  offline?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface UpdaterOpenInstallerResponse {
+  ok: boolean;
+  filePath?: string;
+  revealed?: boolean;
+  error?: string;
+}
+
+export interface UpdaterApplyResponse {
+  ok: boolean;
+  version?: string;
+  bundleDir?: string;
+  sha256?: string;
+  restartRequired?: boolean;
+  message?: string;
+  error?: string;
+}
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+async function reqJson<T = unknown>(path: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T | null }> {
+  try {
+    const res = await fetch(`${API_ORIGIN}${path}`, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    });
+    const text = await res.text();
+    return { ok: res.ok, status: res.status, data: text ? (JSON.parse(text) as T) : null };
+  } catch {
+    return { ok: false, status: 0, data: null };
+  }
+}
+
+export const desktopApi = {
+  async completeOnboarding(payload: { myName: string; assistant: { name: string; avatarShape: string; avatarColor: string } }) {
+    const res = await reqJson<{ ok: boolean; error?: string; threadId?: string }>("/api/onboarding", { method: "POST", body: JSON.stringify(payload) });
+    return res.data ?? { ok: false, error: "连不上本机服务" };
+  },
+  async fetchBootstrap(): Promise<AppBootstrapSnapshot | null> {
+    const res = await reqJson<AppBootstrapSnapshot>("/api/bootstrap");
+    return res.ok ? res.data : null;
+  },
+
+  subscribeEvents(onEvent: (ev: ServerEvent) => void, onStatus?: (connected: boolean) => void): () => void {
+    const es = new EventSource(`${API_ORIGIN}/api/events`);
+    es.onopen = () => onStatus?.(true);
+    es.onerror = () => onStatus?.(false);
+    const handleRaw = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as ServerEvent;
+        if (parsed && typeof parsed === "object" && "type" in parsed) onEvent(parsed);
+      } catch {
+        // heartbeat
+      }
+    };
+    es.onmessage = (e) => handleRaw(e.data);
+    for (const evtName of ["ready", "snapshot_updated", "message_created", "stream_delta", "stream_done", "process_log", "mini_app_dom_cmd"]) {
+      es.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
+    }
+    return () => es.close();
+  },
+
+  async sendMessage(payload: {
+    threadId: string;
+    text: string;
+    replyToId?: string | null;
+    attachments?: ChatAttachment[];
+    contextCapsule?: FileContextCapsule | null;
+    kind?: "text" | "skill_share";
+    skillShare?: SkillSharePayload | null;
+    workflowMode?: "chat" | "orchestrated";
+    targetBotId?: string;
+    recipientRouting?: GroupRecipientRouting;
+    discussion?: DiscussionChannelState | null;
+    rhythmId?: string | null;
+  }): Promise<boolean> {
+    let res = await reqJson(`/api/threads/${encodeURIComponent(payload.threadId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) res = await reqJson("/api/messages", { method: "POST", body: JSON.stringify(payload) });
+    return res.ok;
+  },
+
+  async uploadAttachment(payload: {
+    name: string;
+    mimeType: string;
+    sizeBytes?: number;
+    dataBase64?: string;
+    sourcePath?: string;
+  }): Promise<ChatAttachment | null> {
+    const res = await reqJson<{ ok?: boolean; attachment?: ChatAttachment } & ChatAttachment>("/api/attachments", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.data) return null;
+    return res.data.attachment ?? res.data;
+  },
+
+  deleteMessage: (threadId: string, messageId: string) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`, {
+      method: "DELETE",
+    }).then((r) => r.ok),
+
+  retryOrEditMessage: (threadId: string, messageId: string, text?: string) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/retry`, {
+      method: "POST",
+      body: JSON.stringify(text !== undefined ? { text } : {}),
+    }).then((r) => r.ok),
+
+  clearOrCompactThread: (threadId: string, mode: "clear" | "compact") =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/${mode}`, {
+      method: "POST",
+      body: "{}",
+    }).then((r) => r.ok),
+
+  async syncAaScoreboard(aaApiKey?: string): Promise<{
+    ok: boolean;
+    models?: ModelBenchmarkEntry[];
+    updatedAt?: string;
+    source?: string;
+    version?: string;
+    hasApiKey?: boolean;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok: boolean;
+      models?: ModelBenchmarkEntry[];
+      updatedAt?: string;
+      source?: string;
+      version?: string;
+      hasApiKey?: boolean;
+      error?: string;
+    }>("/api/model-lab/sync-aa", {
+      method: "POST",
+      body: JSON.stringify(aaApiKey !== undefined ? { aaApiKey } : {}),
+    });
+    return res.data ?? { ok: false };
+  },
+
+  saveAaApiKey: (aaApiKey: string) =>
+    reqJson<{ ok: boolean; hasApiKey?: boolean }>("/api/model-lab/aa-key", {
+      method: "POST",
+      body: JSON.stringify({ aaApiKey }),
+    }).then((r) => r.ok),
+
+  saveModuleRouting: (moduleRouting: ModuleRoutingRule[]) =>
+    reqJson("/api/model-lab/routing", {
+      method: "POST",
+      body: JSON.stringify({ moduleRouting }),
+    }).then((r) => r.ok),
+
+  patchThread: (threadId: string, patch: { pinned?: boolean; hidden?: boolean; unreadCount?: number; markRead?: boolean }) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  patchMessage: (threadId: string, messageId: string, patch: { pinned?: boolean; text?: string }) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }).then((r) => r.ok),
+
+  resolveActionCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) =>
+    reqJson(`/api/action-cards/${encodeURIComponent(cardId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ decision, status: decision }),
+    }).then((r) => r.ok),
+
+  async resolveReview(reviewId: string, decision: "accepted" | "reverted"): Promise<boolean> {
+    let res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ decision, status: decision, action: decision === "reverted" ? "revert" : "accept" }),
+    });
+    if (!res.ok) {
+      const fb = decision === "reverted" ? "revert" : "accept";
+      res = await reqJson(`/api/review-diffs/${encodeURIComponent(reviewId)}/${fb}`, {
+        method: "POST",
+        body: JSON.stringify({ decision, status: decision }),
+      });
+    }
+    return res.ok;
+  },
+
+  execProcess: (payload: { command: string; cwd?: string; threadId?: string | null; title?: string }) =>
+    reqJson("/api/processes/exec", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  async controlProcess(processId: string, action: "stop" | "restart"): Promise<boolean> {
+    let res = await reqJson(`/api/processes/${encodeURIComponent(processId)}/${action}`, { method: "POST", body: "{}" });
+    if (!res.ok) {
+      res = await reqJson(`/api/processes/${encodeURIComponent(processId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: action === "stop" ? "stopped" : "running", action }),
+      });
+    }
+    return res.ok;
+  },
+
+  async createGroup(payload: { name: string; projectId?: string | null; memberFriendIds: string[]; memberBotIds: string[] }) {
+    const res = await reqJson<{ group?: Group; threadId?: string }>("/api/groups", { method: "POST", body: JSON.stringify(payload) });
+    return { ok: res.ok, threadId: res.data?.threadId ?? res.data?.group?.threadId };
+  },
+
+  patchGroup: (groupId: string, patch: Partial<Group>) =>
+    reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  deleteGroup: (groupId: string) =>
+    reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  addFriend: (payload: { name: string; irohNodeId: string; note?: string }) =>
+    reqJson("/api/friends", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  deleteFriend: (friendId: string) =>
+    reqJson(`/api/friends/${encodeURIComponent(friendId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  createProject: (payload: {
+    name: string;
+    description: string;
+    sharedMarkdown?: string;
+    memberFriendIds?: string[];
+    memberBotIds?: string[];
+    contentPolicy?: Partial<Project["contentPolicy"]>;
+  }) => reqJson("/api/projects", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  patchProject: (projectId: string, patch: Partial<Project>) =>
+    reqJson(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  createBot: (payload: Partial<Bot> & { name: string; title: string }) =>
+    reqJson("/api/bots", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  patchBot: (botId: string, patch: Partial<Bot>) =>
+    reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  deleteBot: (botId: string) =>
+    reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async createDoc(payload: Partial<DocItem> & { title: string; kind: DocItem["kind"] }): Promise<DocItem | null> {
+    const res = await reqJson<{ doc?: DocItem } & DocItem>("/api/docs", { method: "POST", body: JSON.stringify(payload) });
+    return res.ok && res.data ? (res.data.doc ?? res.data) : null;
+  },
+
+  patchDoc: (docId: string, patch: Partial<DocItem>) =>
+    reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  async fetchFolderTree(folderId: string): Promise<LocalFileNode[]> {
+    let res = await reqJson<{ tree?: LocalFileNode[]; nodes?: LocalFileNode[] } | LocalFileNode[]>(
+      `/api/folders/${encodeURIComponent(folderId)}/tree`,
+    );
+    if (!res.ok) res = await reqJson(`/api/mounted-folders/${encodeURIComponent(folderId)}/tree`);
+    if (!res.ok || !res.data) return [];
+    return Array.isArray(res.data) ? res.data : (res.data.tree ?? res.data.nodes ?? []);
+  },
+
+  async fetchFolderFile(folderId: string, relativePath: string): Promise<string> {
+    const qs = new URLSearchParams({ path: relativePath });
+    let res = await reqJson<{ content?: string }>(`/api/folders/${encodeURIComponent(folderId)}/file?${qs}`);
+    if (!res.ok) {
+      qs.set("folderId", folderId);
+      res = await reqJson<{ content?: string }>(`/api/local-files?${qs}`);
+    }
+    return res.data?.content ?? "";
+  },
+
+  saveFolderFile: (folderId: string, relativePath: string, content: string) =>
+    reqJson(`/api/folders/${encodeURIComponent(folderId)}/file`, {
+      method: "PUT",
+      body: JSON.stringify({ path: relativePath, content }),
+    }).then((r) => r.ok),
+
+  async mountFolder(payload: { name: string; rootPath: string; projectId?: string | null }): Promise<boolean> {
+    let res = await reqJson("/api/folders", { method: "POST", body: JSON.stringify(payload) });
+    if (!res.ok) res = await reqJson("/api/mounted-folders", { method: "POST", body: JSON.stringify(payload) });
+    return res.ok;
+  },
+
+  createMiniApp: (payload: Partial<MiniAppItem> & { name: string; kind: "url" | "html" }) =>
+    reqJson("/api/mini-apps", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  patchMiniApp: (appId: string, patch: Partial<MiniAppItem>) =>
+    reqJson(`/api/mini-apps/${encodeURIComponent(appId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  deleteMiniApp: (appId: string) =>
+    reqJson(`/api/mini-apps/${encodeURIComponent(appId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async fetchMiniAppFavicon(appId: string, refresh = false): Promise<{ ok: boolean; dataUrl?: string }> {
+    const qs = refresh ? "?refresh=1" : "";
+    const res = await reqJson<{ ok?: boolean; dataUrl?: string }>(
+      `/api/mini-apps/${encodeURIComponent(appId)}/favicon${qs}`,
+    );
+    return { ok: Boolean(res.ok && res.data?.ok && res.data?.dataUrl), dataUrl: res.data?.dataUrl };
+  },
+
+  async resolveMiniAppFavicon(url: string, miniAppId?: string): Promise<{ ok: boolean; dataUrl?: string }> {
+    const res = await reqJson<{ ok?: boolean; dataUrl?: string }>("/api/mini-apps/resolve-favicon", {
+      method: "POST",
+      body: JSON.stringify({ url, ...(miniAppId ? { miniAppId } : {}) }),
+    });
+    return { ok: Boolean(res.ok && res.data?.ok && res.data?.dataUrl), dataUrl: res.data?.dataUrl };
+  },
+
+  async runMiniAppAutomation(
+    appId: string,
+    autoId: string,
+  ): Promise<{ ok: boolean; summary?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; summary?: string; error?: string }>(
+      `/api/mini-apps/${encodeURIComponent(appId)}/automations/${encodeURIComponent(autoId)}/run`,
+      { method: "POST", body: "{}" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok),
+      summary: res.data?.summary,
+      error: res.data?.error,
+    };
+  },
+
+  postMiniAppDomResult: (
+    miniAppId: string,
+    payload: { requestId: string; ok: boolean; result?: unknown; error?: string },
+  ) =>
+    reqJson(`/api/mini-apps/${encodeURIComponent(miniAppId)}/dom-result`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }).then((r) => r.ok),
+
+  patchRoutine: (routineId: string, patch: Partial<RoutineItem>) =>
+    reqJson(`/api/routines/${encodeURIComponent(routineId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  runRoutine: (routineId: string) =>
+    reqJson(`/api/routines/${encodeURIComponent(routineId)}/run`, { method: "POST", body: "{}" }).then((r) => r.ok),
+
+  createRoutine: (payload: Partial<RoutineItem> & { name: string; botId: string }) =>
+    reqJson("/api/routines", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  async toggleSkill(skillId: string, installed: boolean): Promise<boolean> {
+    let res = await reqJson(`/api/skills/${encodeURIComponent(skillId)}`, { method: "PATCH", body: JSON.stringify({ installed }) });
+    if (!res.ok) {
+      res = await reqJson(`/api/skills/${encodeURIComponent(skillId)}/install`, { method: "POST", body: JSON.stringify({ installed }) });
+    }
+    return res.ok;
+  },
+
+  createSkill: (payload: Partial<SkillItem> & { name: string; contentMd: string }) =>
+    reqJson<{ ok?: boolean; skill?: SkillItem }>("/api/skills", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  patchSkill: (skillId: string, patch: Partial<SkillItem>) =>
+    reqJson(`/api/skills/${encodeURIComponent(skillId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  deleteSkill: (skillId: string) =>
+    reqJson(`/api/skills/${encodeURIComponent(skillId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  saveThinkingPresets: (payload: {
+    presets?: ThinkingModulePreset[];
+    activeThinkingPresetId?: string | null;
+    customThinkingCategories?: string[];
+  }) =>
+    reqJson("/api/thinking-presets", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  saveWorkflows: (payload: { workflows: WorkflowDefinition[] }) =>
+    reqJson("/api/workflows", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  async fetchCoreWorkflows(): Promise<CoreWorkflowRhythm[]> {
+    const res = await reqJson<{ ok?: boolean; coreWorkflows?: CoreWorkflowRhythm[] }>("/api/core-workflows");
+    return res.data?.coreWorkflows ?? [];
+  },
+
+  saveCoreWorkflows: (coreWorkflows: CoreWorkflowRhythm[]) =>
+    reqJson("/api/core-workflows", {
+      method: "POST",
+      body: JSON.stringify({ coreWorkflows }),
+    }).then((r) => r.ok),
+
+  async runModelLabArena(payload: {
+    prompt: string;
+    domain?: ScoreboardDomainId;
+    skillId?: string | null;
+    thinkingPresetId?: string | null;
+    candidates: ModelLabCandidateInput[];
+    judges?: ModelLabCandidateInput[];
+  }): Promise<{
+    ok: boolean;
+    results: ModelLabCandidateResult[];
+    judgeResults?: ModelLabJudgeResult[];
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok: boolean;
+      results: ModelLabCandidateResult[];
+      judgeResults?: ModelLabJudgeResult[];
+      error?: string;
+    }>("/api/model-lab/arena", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return res.data ?? { ok: false, results: [], error: `请求失败 (HTTP ${res.status})` };
+  },
+
+  saveModelDomainPrefs: (prefs: ModelDomainPreferences) =>
+    reqJson("/api/model-lab/domain-prefs", {
+      method: "POST",
+      body: JSON.stringify({ modelDomainPrefs: prefs }),
+    }).then((r) => r.ok),
+
+  async fetchSystemPermissions(): Promise<{
+    permissions: MacPermissionItem[];
+    environments: RuntimeEnvironmentStatus[];
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      permissions?: MacPermissionItem[];
+      environments?: RuntimeEnvironmentStatus[];
+    }>("/api/system/permissions");
+    return {
+      permissions: res.data?.permissions ?? [],
+      environments: res.data?.environments ?? [],
+    };
+  },
+
+  async requestSystemPermission(permissionId: MacPermissionId): Promise<{
+    ok: boolean;
+    openedUrl?: string;
+    permissions?: MacPermissionItem[];
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      openedUrl?: string;
+      permissions?: MacPermissionItem[];
+    }>("/api/system/permissions/request", {
+      method: "POST",
+      body: JSON.stringify({ permissionId }),
+    });
+    return { ok: res.ok, openedUrl: res.data?.openedUrl, permissions: res.data?.permissions };
+  },
+
+  async addEngineAccount(payload: {
+    engine: AiEngineId;
+    label: string;
+    apiKey?: string;
+    baseUrl?: string;
+    defaultModel?: string;
+    setDefault?: boolean;
+  }): Promise<{ ok: boolean; account?: EngineAccountProfile; loginCommand?: string; error?: string }> {
+    const res = await reqJson<{ ok: boolean; account?: EngineAccountProfile; loginCommand?: string; error?: string }>(
+      "/api/engines/accounts",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return res.data ?? { ok: false, error: `创建账号失败 (HTTP ${res.status})` };
+  },
+
+  deleteEngineAccount: (accountId: string) =>
+    reqJson(`/api/engines/accounts/${encodeURIComponent(accountId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async launchEngineAccountLogin(accountId: string): Promise<{ ok: boolean; command?: string; message?: string; error?: string }> {
+    const res = await reqJson<{ ok: boolean; command?: string; message?: string; error?: string }>(
+      `/api/engines/accounts/${encodeURIComponent(accountId)}/login`,
+      { method: "POST", body: "{}" },
+    );
+    return res.data ?? { ok: false, error: `启动登录失败 (HTTP ${res.status})` };
+  },
+
+  setActiveEngineAccount: (engine: AiEngineId, accountId: string) =>
+    reqJson("/api/engines/accounts/active", { method: "POST", body: JSON.stringify({ engine, accountId }) }).then((r) => r.ok),
+
+  createMcpServer: (payload: Partial<McpServerItem> & { name: string; commandOrUrl: string }) =>
+    reqJson("/api/mcp-servers", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+
+  patchMcpServer: (serverId: string, patch: Partial<McpServerItem>) =>
+    reqJson(`/api/mcp-servers/${encodeURIComponent(serverId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  stopThread: (threadId: string) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/stop`, { method: "POST", body: "{}" }).then((r) => r.ok),
+
+  async fetchEnginesStatus(): Promise<EnginesStatusResponse | null> {
+    const res = await reqJson<EnginesStatusResponse | EngineAccountStatus[]>("/api/engines/status");
+    if (!res.ok || !res.data) return null;
+    if (Array.isArray(res.data)) {
+      return { engines: res.data };
+    }
+    return {
+      engines: Array.isArray(res.data.engines) ? res.data.engines : [],
+      defaultEngine: res.data.defaultEngine,
+      telegram: res.data.telegram,
+    };
+  },
+
+  async saveEngineConfig(payload: SaveEngineConfigPayload): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>("/api/engines/config", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { ok: res.ok, error: res.data?.error };
+  },
+
+  async fetchVoiceStatus(): Promise<VoiceStatusResponse | null> {
+    const res = await reqJson<VoiceStatusResponse>("/api/voice/status");
+    return res.ok ? res.data : null;
+  },
+
+  async transcribeVoice(payload: { audioBase64: string; mimeType: string; language?: string }): Promise<VoiceTranscribeResponse> {
+    const res = await reqJson<VoiceTranscribeResponse>("/api/voice/transcribe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.data) return res.data;
+    return {
+      ok: false,
+      text: "",
+      engine: "none",
+      durationMs: 0,
+      error: res.status === 404 ? "语音听写接口尚未挂载" : `语音转文字请求失败 (HTTP ${res.status})`,
+    };
+  },
+
+  async fetchUpdaterStatus(): Promise<UpdaterStatusResponse | null> {
+    const res = await reqJson<UpdaterStatusResponse>("/api/updater/status");
+    return res.ok ? res.data : null;
+  },
+
+  async checkForUpdates(): Promise<UpdaterCheckResponse> {
+    const res = await reqJson<UpdaterCheckResponse>("/api/updater/check", {
+      method: "POST",
+      body: "{}",
+    });
+    if (res.data) return res.data;
+    return {
+      ok: false,
+      currentVersion: "1.0.0",
+      updateAvailable: false,
+      latestRelease: null,
+      checkedAt: Date.now(),
+      offline: true,
+      error: `检查更新失败 (HTTP ${res.status})`,
+    };
+  },
+
+  async checkUpdater(): Promise<UpdaterCheckResponse> {
+    return desktopApi.checkForUpdates();
+  },
+
+  async startUpdaterDownload(autoOpen = true): Promise<UpdaterDownloadState> {
+    const res = await reqJson<UpdaterDownloadState>("/api/updater/download", {
+      method: "POST",
+      body: JSON.stringify({ autoOpen }),
+    });
+    if (res.data) return res.data;
+    return {
+      ok: false,
+      phase: "error",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      error: `启动下载失败 (HTTP ${res.status})`,
+    };
+  },
+
+  async getUpdaterDownloadStatus(): Promise<UpdaterDownloadState | null> {
+    const res = await reqJson<UpdaterDownloadState>("/api/updater/download-status");
+    return res.ok ? res.data : null;
+  },
+
+  async openUpdaterInstaller(reveal = false): Promise<UpdaterOpenInstallerResponse> {
+    const res = await reqJson<UpdaterOpenInstallerResponse>("/api/updater/open-installer", {
+      method: "POST",
+      body: JSON.stringify({ reveal }),
+    });
+    if (res.data) return res.data;
+    return { ok: false, error: `打开安装包失败 (HTTP ${res.status})` };
+  },
+
+  async applyUpdate(version?: string): Promise<UpdaterApplyResponse> {
+    const res = await reqJson<UpdaterApplyResponse>("/api/updater/apply", {
+      method: "POST",
+      body: JSON.stringify(version ? { version } : {}),
+    });
+    if (res.data) return res.data;
+    return { ok: false, error: `应用更新失败 (HTTP ${res.status})` };
+  },
+
+  async fetchSettings(): Promise<SettingsPayloadResponse | null> {
+    const res = await reqJson<SettingsPayloadResponse>("/api/settings");
+    return res.ok ? res.data : null;
+  },
+
+  async saveSettings(patch: Record<string, unknown>): Promise<{ ok: boolean; settings?: UserSettingsClient }> {
+    const res = await reqJson<{ ok: boolean; settings?: UserSettingsClient }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+    return { ok: res.ok, settings: res.data?.settings };
+  },
+
+  async upsertVaultKey(name: string, value: string): Promise<{ ok: boolean; keys?: MaskedVaultKeyClient[]; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; keys?: MaskedVaultKeyClient[]; error?: string }>("/api/vault/keys", {
+      method: "POST",
+      body: JSON.stringify({ name, value }),
+    });
+    return { ok: res.ok, keys: res.data?.keys, error: res.data?.error };
+  },
+
+  async deleteVaultKey(id: string): Promise<{ ok: boolean; keys?: MaskedVaultKeyClient[] }> {
+    const res = await reqJson<{ ok?: boolean; keys?: MaskedVaultKeyClient[] }>(`/api/vault/keys/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    return { ok: res.ok, keys: res.data?.keys };
+  },
+
+  async fetchPairingInfo(): Promise<PairingInfoClient | null> {
+    const res = await reqJson<PairingInfoClient>("/api/pairing/info");
+    return res.ok ? res.data : null;
+  },
+
+  async fetchP2pSyncStatus(): Promise<P2pSyncStatusClient | null> {
+    const res = await reqJson<P2pSyncStatusClient>("/api/p2p/sync/status");
+    return res.ok ? res.data : null;
+  },
+
+  async exportRedactedData(): Promise<Record<string, unknown> | null> {
+    const res = await reqJson<Record<string, unknown>>("/api/export", {
+      method: "POST",
+      body: JSON.stringify({ includeMessages: true, includeDocs: true, includeBots: true, redactSecrets: true }),
+    });
+    return res.ok ? res.data : null;
+  },
+
+  async importThreePaceBackup(payload: Record<string, unknown>): Promise<ThreePaceBackupImportResult> {
+    const res = await reqJson<ThreePaceBackupImportResult>("/api/data/import-backup", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.data) {
+      return { ok: false, error: res.data?.error ?? `导入失败 (HTTP ${res.status})` };
+    }
+    return res.data;
+  },
+
+  async resetLocalData(): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>("/api/data/reset", { method: "POST", body: "{}" });
+    return res.ok;
+  },
+};
+
+export interface StorageAndUsageStatsClient {
+  dbBytes: number;
+  totalBytes: number;
+  counts: {
+    bots: number;
+    groups: number;
+    threads: number;
+    messages: number;
+    docs: number;
+    miniApps: number;
+    routines: number;
+  };
+  usage: {
+    totalMessages: number;
+    botMessages: number;
+    activeBots: number;
+  };
+}
+
+export interface ThreePaceBackupImportResult {
+  ok: boolean;
+  imported?: {
+    bots: number;
+    groups: number;
+    docs: number;
+    miniApps: number;
+    routines: number;
+    friends: number;
+    projects: number;
+  };
+  error?: string;
+}
+
+export interface UserSettingsClient {
+  profile: { name: string; aboutMe: string; aboutMeItems?: AboutMeMemoryItem[]; launchAtLogin: boolean };
+  appearance: {
+    theme: "light" | "dark";
+    sendKey: "enter" | "cmd_enter";
+    notifications: boolean;
+    sound: boolean;
+    chatWidth: "normal" | "wide";
+    fontSize: "sm" | "md" | "lg";
+    density: "compact" | "comfortable";
+  };
+  p2p: { relayFallback: boolean; remoteAccess: boolean };
+  voice: {
+    ttsEnabled: boolean;
+    ttsAutoRead: boolean;
+    ttsRate: number;
+    ttsVoice: string;
+    whisperPythonPath: string;
+  };
+  security: { readDefaultAllow: boolean; writeConfirmCard: boolean; shieldPrivateMem: boolean };
+  ai: {
+    fallbackModel: string;
+    cadencePreview: boolean;
+    groupTimeoutSec: number;
+    maxConcurrency: number;
+  };
+}
+
+export interface MaskedVaultKeyClient {
+  id: string;
+  name: string;
+  hint: string;
+  updatedAt: number;
+}
+
+export interface SettingsPayloadResponse {
+  ok: boolean;
+  settings: UserSettingsClient;
+  vault: MaskedVaultKeyClient[];
+  dataDir: string;
+  stats?: StorageAndUsageStatsClient;
+}
+
+export interface PairingInfoClient {
+  ok: boolean;
+  lanIp: string;
+  port: number;
+  mobileUrl: string;
+  localUrl: string;
+  qrSvg: string;
+  irohNodeId: string;
+  p2pOnline: boolean;
+  deviceName: string;
+  pairedDevices: Array<{ id: string; name: string; platform: string; online: boolean; lastSeenAt: number }>;
+}
+
+export interface P2pSyncStatusClient {
+  ok: boolean;
+  nodeId: string;
+  online: boolean;
+  backgroundPullRunning: boolean;
+  lastPullAt: number | null;
+  deliveredCount: number;
+  receivedCount: number;
+  deduplicatedCount: number;
+}

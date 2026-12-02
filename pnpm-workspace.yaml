@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "third_party/grok-avatar-engine"
+
+allowBuilds:
+  electron: true
+  esbuild: true

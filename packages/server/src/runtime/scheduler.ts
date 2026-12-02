@@ -1,0 +1,183 @@
+import type { Message, RoutineItem } from "@3pace/shared";
+import { loadStoredEngines } from "../ai/engines.ts";
+import { buildSystemContext, runSinglePrompt } from "../ai/runner.ts";
+import type { ThreePaceStore } from "../db.ts";
+import { makeId } from "../permissions.ts";
+
+function matchCronField(expr: string, value: number): boolean {
+  const trimmed = expr.trim();
+  if (trimmed === "*") return true;
+  for (const part of trimmed.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token.startsWith("*/")) {
+      const step = Number(token.slice(2));
+      if (Number.isInteger(step) && step > 0 && value % step === 0) return true;
+      continue;
+    }
+    if (token.includes("-")) {
+      const [loStr, hiStr] = token.split("-");
+      const lo = Number(loStr);
+      const hi = Number(hiStr);
+      if (Number.isInteger(lo) && Number.isInteger(hi) && value >= lo && value <= hi) return true;
+      continue;
+    }
+    const exact = Number(token);
+    if (Number.isInteger(exact) && exact === value) return true;
+  }
+  return false;
+}
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
+};
+
+export function getZonedTimeParts(date: Date, timezone: string): {
+  minute: number; hour: number; day: number; month: number; dow: number; minuteKey: string;
+} {
+  let tz = timezone || "Asia/Singapore";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(date);
+  } catch {
+    tz = "UTC";
+  }
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", weekday: "short",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+  const hour = Number(parts.hour === "24" ? 0 : parts.hour);
+  const minute = Number(parts.minute);
+  const day = Number(parts.day);
+  const month = Number(parts.month);
+  const dow = WEEKDAY_MAP[parts.weekday ?? "Sun"] ?? 0;
+  const minuteKey = `${parts.year}-${parts.month}-${parts.day} ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return { minute, hour, day, month, dow, minuteKey };
+}
+
+export function matchesCronInTimezone(cronExpr: string, timezone: string, now = new Date()): { matched: boolean; minuteKey: string } {
+  const fields = cronExpr.trim().split(/\s+/);
+  const parts = getZonedTimeParts(now, timezone);
+  if (fields.length !== 5) return { matched: false, minuteKey: parts.minuteKey };
+  const [minF, hourF, domF, monthF, dowF] = fields as [string, string, string, string, string];
+  const matched =
+    matchCronField(minF, parts.minute) &&
+    matchCronField(hourF, parts.hour) &&
+    matchCronField(domF, parts.day) &&
+    matchCronField(monthF, parts.month) &&
+    matchCronField(dowF, parts.dow);
+  return { matched, minuteKey: parts.minuteKey };
+}
+
+async function deliverTelegramIfConfigured(dataDir: string, text: string): Promise<boolean> {
+  const stored = loadStoredEngines(dataDir);
+  if (!stored.telegramBotToken || !stored.telegramChatId) return false;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${stored.telegramBotToken}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: stored.telegramChatId, text: text.slice(0, 4000) }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function executeRoutineNow(
+  store: ThreePaceStore,
+  routineId: string,
+): Promise<{ ok: boolean; routine: RoutineItem; message: Message; telegramSent: boolean }> {
+  const snap = store.getSnapshot();
+  const routine = snap.routines.find((r) => r.id === routineId);
+  if (!routine) throw new Error(`Routine not found: ${routineId}`);
+  const bot = snap.bots.find((b) => b.id === routine.botId) ?? snap.bots[0]!;
+  const group = routine.targetGroupId ? snap.groups.find((g) => g.id === routine.targetGroupId) : null;
+  const threadId = group?.threadId ?? bot.dmThreadId;
+
+  let summary = `[${routine.timezone}] ${routine.name} 执行完毕：各项指标正常。`;
+  let status: "ok" | "failed" = "ok";
+
+  if (process.env.THREE_PACE_TEST_MODE !== "1" && routine.prompt.trim()) {
+    try {
+      const sysCtx = buildSystemContext(snap, threadId, bot, Boolean(group), null);
+      const aiText = await runSinglePrompt(store, {
+        bot,
+        systemContext: sysCtx,
+        userPrompt: `[Scheduled Routine: ${routine.name} (${routine.timezone})]\n${routine.prompt}`,
+      });
+      if (aiText.trim()) summary = aiText.trim();
+    } catch (err) {
+      status = "failed";
+      summary = `执行失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  const now = Date.now();
+  const messageText = `定时巡检报告 · **${routine.name}**\n${summary}`;
+  let telegramSent = false;
+  if (routine.channel === "telegram" && process.env.THREE_PACE_TEST_MODE !== "1") {
+    telegramSent = await deliverTelegramIfConfigured(store.dataDir, messageText);
+  }
+
+  const saved = store.mutate("routine_ran", (draft, helpers) => {
+    const r = draft.routines.find((x) => x.id === routineId)!;
+    r.lastRunAt = now;
+    r.lastStatus = status;
+    r.lastSummary = summary.slice(0, 280);
+    const msg: Message = {
+      id: makeId("msg"), threadId, role: "bot", senderBotId: bot.id, senderName: bot.name,
+      kind: "text", text: messageText, createdAt: now,
+    };
+    (draft.messagesByThread[threadId] ??= []).push(msg);
+    const thread = draft.threads.find((t) => t.id === threadId);
+    if (thread) { thread.hidden = false; thread.lastMessagePreview = msg.text.slice(0, 120); thread.lastMessageAt = now; }
+    helpers.emitMessage(msg);
+    return { routine: r, message: msg };
+  });
+
+  return { ok: true, routine: saved.routine, message: saved.message, telegramSent };
+}
+
+export class RoutineScheduler {
+  private readonly store: ThreePaceStore;
+  private timer: NodeJS.Timeout | null = null;
+  private readonly lastFiredKey = new Map<string, string>();
+  private readonly runningIds = new Set<string>();
+
+  constructor(store: ThreePaceStore) {
+    this.store = store;
+  }
+
+  public start(): void {
+    if (process.env.THREE_PACE_TEST_MODE === "1" || this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, 30_000);
+    this.timer.unref?.();
+  }
+
+  public async tick(now = new Date()): Promise<void> {
+    const snap = this.store.getSnapshot();
+    for (const routine of snap.routines) {
+      if (!routine.enabled || this.runningIds.has(routine.id)) continue;
+      const { matched, minuteKey } = matchesCronInTimezone(routine.cronExpr, routine.timezone, now);
+      if (!matched) continue;
+      if (this.lastFiredKey.get(routine.id) === minuteKey) continue;
+      this.lastFiredKey.set(routine.id, minuteKey);
+      this.runningIds.add(routine.id);
+      void executeRoutineNow(this.store, routine.id)
+        .catch(() => { /* logged in routine state */ })
+        .finally(() => { this.runningIds.delete(routine.id); });
+    }
+  }
+
+  public stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}

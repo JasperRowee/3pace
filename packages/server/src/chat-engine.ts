@@ -1,0 +1,1036 @@
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  ActionCardPayload,
+  AppBootstrapSnapshot,
+  Bot,
+  BotSlashCommand,
+  CoreWorkflowRhythm,
+  DiscussionChannelState,
+  FileContextCapsule,
+  Group,
+  GroupRecipientRouting,
+  Message,
+  ReviewDiffItem,
+  TaskLineItem,
+} from "@3pace/shared";
+import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
+import { isThreadAiRunActive, startThreadAiRun } from "./ai/runner.ts";
+import type { ThreePaceStore } from "./db.ts";
+import {
+  checkBotCallPermission,
+  checkFileAccess,
+  checkProjectContentPolicy,
+  createActionCardAndNeedsYou,
+  getUserProjectIds,
+  makeId,
+} from "./permissions.ts";
+import { loadUserSettings } from "./runtime/settings-store.ts";
+import { applySheetCenterAndOps } from "./tool-doc-ops.ts";
+
+interface ParsedSlashInvocation {
+  bot: Bot | null;
+  matchedCommand: BotSlashCommand | null;
+  expandedPrompt: string;
+}
+
+function findBotByName(snap: AppBootstrapSnapshot, threadId: string, rawName: string): Bot | null {
+  const target = rawName.trim().toLowerCase();
+  if (!target) return null;
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (thread?.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId);
+    if (group) {
+      const groupBot = snap.bots.find(
+        (b) => group.memberBotIds.includes(b.id) && b.name.trim().toLowerCase() === target,
+      );
+      if (groupBot) return groupBot;
+    }
+  }
+  return snap.bots.find((b) => b.name.trim().toLowerCase() === target) ?? null;
+}
+
+function matchBotSlashCommand(bot: Bot, rawCmd: string): BotSlashCommand | null {
+  const normalized = rawCmd.trim().replace(/^\/+/, "").toLowerCase();
+  if (!normalized || !bot.slashCommands?.length) return null;
+  return bot.slashCommands.find((c) => c.command.trim().replace(/^\/+/, "").toLowerCase() === normalized) ?? null;
+}
+
+function expandSlashPrompt(cmd: BotSlashCommand, rest: string, fallbackText: string): string {
+  const tpl = cmd.promptTemplate.trim();
+  const tail = rest.trim();
+  if (tpl && tail) return `${tpl}\n\n${tail}`;
+  if (tpl) return tpl;
+  return tail || fallbackText;
+}
+
+function parseSlashCommandInvocation(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  text: string,
+): ParsedSlashInvocation | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Case 1: /@BotName cmd [rest] (group or DM)
+  const slashAtMatch = trimmed.match(/^\/@([^\s/]+)(?:\s+\/?([^\s]+)(?:\s+([\s\S]*))?)?$/);
+  if (slashAtMatch) {
+    const bot = findBotByName(snap, threadId, slashAtMatch[1] ?? "");
+    if (bot) {
+      const cmdToken = slashAtMatch[2] ?? "";
+      const rest = slashAtMatch[3] ?? "";
+      const matched = cmdToken ? matchBotSlashCommand(bot, cmdToken) : null;
+      return {
+        bot,
+        matchedCommand: matched,
+        expandedPrompt: matched ? expandSlashPrompt(matched, rest, text) : text,
+      };
+    }
+  }
+
+  // Case 2: @BotName /cmd [rest] (group or DM)
+  const atSlashMatch = trimmed.match(/^@([^\s/]+)\s+\/([^\s]+)(?:\s+([\s\S]*))?$/);
+  if (atSlashMatch) {
+    const bot = findBotByName(snap, threadId, atSlashMatch[1] ?? "");
+    if (bot) {
+      const cmdToken = atSlashMatch[2] ?? "";
+      const rest = atSlashMatch[3] ?? "";
+      const matched = matchBotSlashCommand(bot, cmdToken);
+      return {
+        bot,
+        matchedCommand: matched,
+        expandedPrompt: matched ? expandSlashPrompt(matched, rest, text) : text,
+      };
+    }
+  }
+
+  // Case 3: /cmd [rest] in a bot_dm thread
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (thread?.kind === "bot_dm") {
+    const dmSlashMatch = trimmed.match(/^\/([^\s/@][^\s]*)(?:\s+([\s\S]*))?$/);
+    if (dmSlashMatch) {
+      const dmBot = snap.bots.find((b) => b.id === thread.targetId) ?? null;
+      if (dmBot) {
+        const matched = matchBotSlashCommand(dmBot, dmSlashMatch[1] ?? "");
+        if (matched) {
+          return {
+            bot: dmBot,
+            matchedCommand: matched,
+            expandedPrompt: expandSlashPrompt(matched, dmSlashMatch[2] ?? "", text),
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function findExplicitMentionedBot(snap: AppBootstrapSnapshot, threadId: string, text: string): Bot | null {
+  const lower = text.toLowerCase();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (thread?.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    if (group) {
+      const groupBots = snap.bots
+        .filter((b) => group.memberBotIds.includes(b.id))
+        .sort((a, b) => b.name.length - a.name.length);
+      const inGroup = groupBots.find((b) => lower.includes(`@${b.name.toLowerCase()}`));
+      if (inGroup) return inGroup;
+    }
+  }
+  const sortedAll = [...snap.bots].sort((a, b) => b.name.length - a.name.length);
+  return sortedAll.find((b) => lower.includes(`@${b.name.toLowerCase()}`)) ?? null;
+}
+
+function pickBotForGroupRouting(
+  snap: AppBootstrapSnapshot,
+  group: Group,
+  threadId: string,
+  text: string,
+  opts?: {
+    replyToId?: string | null;
+    recipientRouting?: GroupRecipientRouting;
+  },
+): Bot | null {
+  const effectiveRouting: GroupRecipientRouting =
+    opts?.recipientRouting ??
+    group.recipientRouting ??
+    (group.defaultResponder.kind === "auto" ? "auto" : "by_member");
+
+  const groupBots = snap.bots.filter((b) => group.memberBotIds.includes(b.id));
+  const idleGroupBots = groupBots.filter((b) => !b.busy);
+
+  if (effectiveRouting.startsWith("model:")) {
+    const rawSlug = effectiveRouting.slice("model:".length).trim();
+    const targetStem = normalizeModelStem(rawSlug);
+    const matchesSlug = (bot: Bot) => {
+      const botStem = normalizeModelStem(bot.model);
+      if (!targetStem) return false;
+      return (
+        botStem === targetStem ||
+        bot.model.trim().toLowerCase() === rawSlug.toLowerCase() ||
+        botStem.includes(targetStem) ||
+        targetStem.includes(botStem)
+      );
+    };
+    const exactIdle = idleGroupBots.find(matchesSlug);
+    if (exactIdle) return exactIdle;
+    const exactAny = groupBots.find(matchesSlug);
+    if (exactAny) return exactAny;
+
+    // Fallback to compatible engine family inside group if exact model slug isn't bound yet
+    const slugLower = rawSlug.toLowerCase();
+    const compatMatch = (bot: Bot) => {
+      if (/(claude|fable|opus|sonnet|haiku)/.test(slugLower)) return bot.engine === "claude";
+      if (/(gemini)/.test(slugLower)) {
+        return bot.engine === "gemini" || bot.engine === "antigravity" || bot.engine === "antigravity-acp";
+      }
+      if (/(gpt|codex|o3|o4)/.test(slugLower)) return bot.engine === "codex" || bot.engine === "openai";
+      return false;
+    };
+    return idleGroupBots.find(compatMatch) ?? groupBots.find(compatMatch) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
+  }
+
+  if (effectiveRouting === "by_member") {
+    if (opts?.replyToId) {
+      const replied = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === opts.replyToId);
+      if (replied?.role === "bot" && replied.senderBotId) {
+        const repliedBot =
+          groupBots.find((b) => b.id === replied.senderBotId) ??
+          snap.bots.find((b) => b.id === replied.senderBotId);
+        if (repliedBot) return repliedBot;
+      }
+    }
+    const responder = group.defaultResponder;
+    if (responder.kind === "bot") {
+      return snap.bots.find((b) => b.id === responder.botId) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
+    }
+    if (responder.kind === "mention_only") {
+      return null;
+    }
+    return idleGroupBots[0] ?? groupBots[0] ?? null;
+  }
+
+  // "auto": consult user's domain capability preferences first, then module routing
+  const domainPreferred = pickBotByDomainPrefs(snap, group, text);
+  if (domainPreferred) return domainPreferred;
+  const routed = pickBotByModuleRouting(snap, group, text);
+  if (routed) return routed;
+  return idleGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
+}
+
+function pickRespondingBot(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  text: string,
+  opts?: {
+    explicitBotId?: string;
+    replyToId?: string | null;
+    recipientRouting?: GroupRecipientRouting;
+  },
+): Bot | null {
+  if (opts?.explicitBotId) return snap.bots.find((b) => b.id === opts.explicitBotId) ?? null;
+  const slashInv = parseSlashCommandInvocation(snap, threadId, text);
+  if (slashInv?.bot) return slashInv.bot;
+  const mentioned = findExplicitMentionedBot(snap, threadId, text);
+  if (mentioned) return mentioned;
+
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return null;
+  if (thread.kind === "bot_dm") return snap.bots.find((b) => b.id === thread.targetId) ?? snap.bots[0] ?? null;
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    if (!group) return null;
+    return pickBotForGroupRouting(snap, group, threadId, text, {
+      replyToId: opts?.replyToId,
+      recipientRouting: opts?.recipientRouting,
+    });
+  }
+  return null;
+}
+
+const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> = {
+  auto: "自动选择最匹配的讨论推进方式，给出清晰结论与方案权衡。",
+  free: "自由讨论：围绕议题敞开分析可行方案、边界条件与风险取舍。",
+  listen: "倾听收敛：聚焦归纳核心共识、关键分歧与待决事项，保持克制精炼。",
+  research_first: "先调研后发言：先基于现有代码、文档与事实上下文核实依据，再输出分析结论。",
+  parallel: "多视角并行评审：独立给出你的专业判断、潜在盲点与建议，不迎合或重复他人观点。",
+  interview: "访谈对齐：每次提出 1–3 个决定架构或业务走向的关键问题，协助用户收敛决策。",
+};
+
+function buildDiscussionDirective(discussion: DiscussionChannelState): string {
+  const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.auto;
+  const effortLine =
+    discussion.thinking && discussion.thinking !== "none"
+      ? `\n思考深度要求：${discussion.thinking}`
+      : "";
+  return [
+    `[Read-Only Discussion Mode · 只读讨论模式 (${discussion.style})]`,
+    "【严格只读约束】当前处于只读讨论频道：严禁修改任何代码文件、严禁编辑或写入文档/表格、严禁执行具有写副作用的终端命令或后台写操作。请仅进行只读分析与观点讨论。",
+    `讨论风格：${styleGuide}${effortLine}`,
+  ].join("\n");
+}
+
+function buildCoreRhythmDirective(rhythm: CoreWorkflowRhythm): string {
+  const directives: string[] = [];
+  if (rhythm.workMode === "solo") directives.push("工作模式：独立闭环完成当前任务（自己做）。");
+  else if (rhythm.workMode === "dispatch") directives.push("工作模式：主责统筹拆解并组织任务派发协同（派单）。");
+
+  if (rhythm.execution === "direct") directives.push("执行策略：直接高效交付结果，避免冗余铺垫（直出）。");
+  else if (rhythm.execution === "confirm_first") directives.push("执行策略：动手修改前先列出简明变更方案等待用户确认。");
+  else if (rhythm.execution === "verify_on_edit") directives.push("执行策略：每次修改后立即验证局部编译与行为正确性。");
+  else if (rhythm.execution === "tdd") directives.push("执行策略：严格执行测试先行，先写失败断言再最小实现转绿。");
+  else if (rhythm.execution === "sdd") directives.push("执行策略：规格先行，先对齐接口契约与规范文档再实施编码。");
+
+  if (rhythm.defaultEffort !== "auto") directives.push(`思考投入度：${rhythm.defaultEffort}。`);
+  if (rhythm.dispatchStrategy === "parallel") directives.push("派单策略：拆分为互不阻塞的独立子任务并行推进。");
+  else if (rhythm.dispatchStrategy === "pool") directives.push("派单策略：汇总进入任务池按成员专长自领推进。");
+  else if (rhythm.dispatchStrategy === "arena") directives.push("派单策略：多候选独立作答供用户盲选对比。");
+
+  if (rhythm.modelTier !== "auto") directives.push(`模型档位偏好：${rhythm.modelTier}。`);
+  if (rhythm.verification === "none") directives.push("验收要求：快速交付，免额外独立审查环节。");
+  else if (rhythm.verification === "auto_check") directives.push("验收要求：交付前必须自动运行类型检查与相关测试自检闭环。");
+  else if (rhythm.verification === "independent_review") directives.push("验收要求：交付前进行独立规格与代码边界审查。");
+
+  if (directives.length === 0) {
+    directives.push("按任务复杂度全自动匹配最合适的执行与验证策略。");
+  }
+  return `[Core Workflow Rhythm · 工作流节奏：${rhythm.name}]\n${directives.map((d) => `- ${d}`).join("\n")}`;
+}
+
+function makeFallbackCardBot(snap: AppBootstrapSnapshot, card: ActionCardPayload): Bot {
+  return {
+    id: card.botId || "bot_system",
+    name: card.botName || "系统助手",
+    title: "工作区助手",
+    ownerId: snap.me.id,
+    ownerName: snap.me.name || "Owner",
+    ownerDeviceName: snap.me.deviceName || "Mac",
+    engine: "claude",
+    model: "claude-opus-4-6",
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt: "",
+    callPolicy: {
+      allowedCallers: ["*"],
+      allowChatAndRead: true,
+      allowDocAndSheetWrite: true,
+      allowShellExecution: false,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    skillIds: [],
+    busy: false,
+    currentActivity: null,
+    dmThreadId: `thr_${card.botId || "bot_system"}`,
+    createdAt: Date.now(),
+  };
+}
+
+export function postThreadMessage(
+  store: ThreePaceStore,
+  threadId: string,
+  body: {
+    text: string;
+    replyToId?: string | null;
+    attachments?: Message["attachments"];
+    contextCapsule?: FileContextCapsule | null;
+    kind?: "text" | "skill_share";
+    skillShare?: Message["skillShare"];
+    senderUserId?: string;
+    senderName?: string;
+    targetBotId?: string;
+    workflowMode?: "chat" | "orchestrated";
+    recipientRouting?: GroupRecipientRouting;
+    discussion?: DiscussionChannelState | null;
+    rhythmId?: string | null;
+  },
+) {
+  const settings = loadUserSettings(store);
+
+  const tx = store.mutate("message_posted", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) throw new Error(`Thread not found: ${threadId}`);
+
+    const now = Date.now();
+    const senderUserId = body.senderUserId || snap.me.id;
+    const senderName =
+      body.senderName || (senderUserId === snap.me.id ? snap.me.name : snap.friends.find((f) => f.id === senderUserId)?.name || senderUserId);
+
+    const group =
+      thread.kind === "group"
+        ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+        : undefined;
+
+    if (group) {
+      if (body.recipientRouting) group.recipientRouting = body.recipientRouting;
+      if (body.discussion !== undefined) group.discussionState = body.discussion;
+      if (body.rhythmId !== undefined) group.activeRhythmId = body.rhythmId;
+    }
+
+    const effectiveDiscussion: DiscussionChannelState | null =
+      body.discussion !== undefined ? body.discussion : (group?.discussionState ?? null);
+    const isReadOnlyDiscussion = Boolean(effectiveDiscussion?.enabled);
+
+    const effectiveRhythmId =
+      body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
+    const activeRhythm = effectiveRhythmId
+      ? (snap.coreWorkflows ?? []).find((r) => r.id === effectiveRhythmId)
+      : undefined;
+
+    const slashInv = parseSlashCommandInvocation(snap, threadId, body.text);
+    const explicitMentionedBot = slashInv?.bot ?? findExplicitMentionedBot(snap, threadId, body.text);
+
+    const effectiveWorkflowMode = body.workflowMode ?? group?.workflowMode ?? "chat";
+    const activeWorkflow =
+      !isReadOnlyDiscussion &&
+      thread.kind === "group" &&
+      group &&
+      effectiveWorkflowMode === "orchestrated" &&
+      group.activeWorkflowId &&
+      !(body.recipientRouting && body.recipientRouting.startsWith("model:"))
+        ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId && w.steps.length > 0)
+        : undefined;
+    const workflowFirstBot = activeWorkflow
+      ? snap.bots.find((b) => b.id === activeWorkflow.steps[0]!.botId) ?? null
+      : null;
+
+    // Resolve responding bot BEFORE pushing userMsg so replyToId check sees clean prior history
+    const bot = body.targetBotId
+      ? pickRespondingBot(snap, threadId, body.text, { explicitBotId: body.targetBotId })
+      : explicitMentionedBot
+        ? explicitMentionedBot
+        : workflowFirstBot ??
+          pickRespondingBot(snap, threadId, body.text, {
+            replyToId: body.replyToId,
+            recipientRouting: body.recipientRouting,
+          });
+
+    const safeAttachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+    thread.hidden = false;
+    thread.lastMessagePreview = body.text || (safeAttachments?.length ? `[附件] ${safeAttachments[0]!.name}` : "");
+    thread.lastMessageAt = now;
+
+    const userMsg: Message = {
+      id: makeId("msg"), threadId, role: "user", senderUserId, senderName,
+      kind: body.kind === "skill_share" && body.skillShare ? "skill_share" : "text",
+      text: body.text, replyToId: body.replyToId ?? null,
+      ...(safeAttachments?.length ? { attachments: safeAttachments } : {}),
+      contextCapsule: body.contextCapsule ?? null,
+      skillShare: body.skillShare ?? null,
+      createdAt: now,
+    };
+    (snap.messagesByThread[threadId] ??= []).push(userMsg);
+    helpers.emitMessage(userMsg);
+
+    const matchedSlash = slashInv && bot && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
+    let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : body.text;
+    const botMessages: Message[] = [];
+    let createdReview: ReviewDiffItem | null = null;
+    if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
+
+    const isGroup = thread.kind === "group";
+    const project = thread.projectId ? snap.projects.find((p) => p.id === thread.projectId) : undefined;
+    const botPerm = checkBotCallPermission({
+      bot,
+      callerUserId: senderUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: isGroup,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+
+    if (!botPerm.allowed) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId,
+        bot,
+        kind: "permission_confirm",
+        surface: botPerm.surface,
+        targetName: bot.name,
+        actionSummary: botPerm.reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId: senderUserId,
+          projectId: thread.projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: "chat",
+          summary: botPerm.reason,
+        },
+      });
+      botMessages.push(cardRes.message);
+      return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
+    }
+
+    const capsuleDoc = body.contextCapsule ? snap.docs.find((d) => d.id === body.contextCapsule?.targetId) : undefined;
+
+    if (!isReadOnlyDiscussion && (body.text.includes("居中") || body.text.toLowerCase().includes("center")) && capsuleDoc?.kind === "sheet") {
+      const docProj = capsuleDoc.projectId ? snap.projects.find((p) => p.id === capsuleDoc.projectId) : project;
+      if (docProj) {
+        const pp = checkProjectContentPolicy({ project: docProj, actorUserId: senderUserId, bot, action: "sheet_write" });
+        if (!pp.allowed) {
+          const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+            threadId,
+            bot,
+            kind: "permission_confirm",
+            surface: "file_share",
+            targetName: capsuleDoc.title,
+            actionSummary: pp.reason,
+            pendingOp: {
+              kind: "project_policy_override",
+              docId: capsuleDoc.id,
+              projectId: docProj.id,
+              botId: bot.id,
+              callerUserId: senderUserId,
+              blockedCode: "PROJECT_CONTENT_POLICY",
+              blockedProjectAction: "sheet_write",
+              resumeSheetCenter: true,
+              selectionLabel: body.contextCapsule?.selectionLabel,
+              summary: pp.reason,
+            },
+          });
+          botMessages.push(cardRes.message);
+          return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
+        }
+      }
+      const fa = checkFileAccess({ doc: capsuleDoc, userId: senderUserId, userProjectIds: getUserProjectIds(snap, senderUserId), requiredAccess: "write" });
+      if (!fa.allowed) {
+        const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+          threadId,
+          bot,
+          kind: "permission_confirm",
+          surface: "file_share",
+          targetName: capsuleDoc.title,
+          actionSummary: fa.reason,
+          pendingOp: {
+            kind: "file_share_grant",
+            docId: capsuleDoc.id,
+            targetKind: "friend",
+            targetId: senderUserId,
+            callerUserId: senderUserId,
+            projectId: capsuleDoc.projectId ?? thread.projectId ?? null,
+            botId: bot.id,
+            blockedCode: "FILE_ACCESS_REQUIRED",
+            requiredAccess: "write",
+            access: "write",
+            resumeSheetCenter: true,
+            selectionLabel: body.contextCapsule?.selectionLabel,
+            summary: fa.reason,
+          },
+        });
+        botMessages.push(cardRes.message);
+        return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
+      }
+
+      createdReview = applySheetCenterAndOps(snap, helpers, {
+        doc: capsuleDoc, bot, threadId, align: "center",
+        summary: `根据对话指令将《${capsuleDoc.title}》全部单元格居中对齐`,
+      });
+      const replyText = `已将《${capsuleDoc.title}》${body.contextCapsule?.selectionLabel ? `（含选区 ${body.contextCapsule.selectionLabel}）` : ""}所有单元格调整为居中对齐，并已在右侧生成可随时回滚的 Review Diff。`;
+      const replyMsg: Message = { id: makeId("msg"), threadId, role: "bot", senderBotId: bot.id, senderName: bot.name, kind: "text", text: replyText, reviewDiffIds: [createdReview.id], contextCapsule: body.contextCapsule, createdAt: Date.now() };
+      (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+      thread.lastMessagePreview = replyText;
+      thread.lastMessageAt = replyMsg.createdAt;
+      helpers.emitMessage(replyMsg);
+      botMessages.push(replyMsg);
+      return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: createdReview }, deferredAiList: [] };
+    }
+
+    const targetApp = snap.miniApps[0];
+    if (!isReadOnlyDiscussion && targetApp && (body.text.includes("高危") || body.text.includes("写后台") || body.text.includes("结算写入"))) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId, bot, kind: "permission_confirm", surface: "mini_app", targetName: targetApp.name,
+        actionSummary: `${bot.name} 请求在「${targetApp.name}」执行后台写入：${body.text.slice(0, 60)}`,
+        pendingOp: {
+          kind: "mini_app_write",
+          appId: targetApp.id,
+          botId: bot.id,
+          callerUserId: senderUserId,
+          projectId: thread.projectId ?? null,
+          summary: body.text.slice(0, 80),
+        },
+      });
+      botMessages.push(cardRes.message);
+      return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
+    }
+
+    let createdTaskLine: TaskLineItem | null = null;
+    if (activeWorkflow) {
+      const firstStep = activeWorkflow.steps[0]!;
+      createdTaskLine = {
+        id: makeId("tl"),
+        threadId,
+        title: `${activeWorkflow.name} · ${body.text.slice(0, 32)}`,
+        status: firstStep.requireApproval ? "waiting_user" : "running",
+        leadBotId: bot.id,
+        steps: activeWorkflow.steps.map((st, idx) => {
+          const stBot = snap.bots.find((b) => b.id === st.botId);
+          return {
+            id: st.id || makeId("st"),
+            title: st.title,
+            status: idx === 0 ? (st.requireApproval ? "blocked" : "running") : "pending",
+            assigneeName: stBot?.name ?? st.botId,
+          };
+        }),
+        subagents: activeWorkflow.steps.slice(1).map((st) => ({
+          id: makeId("sub"),
+          role: st.title,
+          botId: st.botId,
+          status: "running" as const,
+          summary: st.instruction.slice(0, 80) || "等待前序步骤交接",
+          startedAt: now,
+        })),
+        updatedAt: now,
+      };
+      snap.taskLines.unshift(createdTaskLine);
+
+      const stepLines = activeWorkflow.steps
+        .map((st, idx) => {
+          const stBotName = snap.bots.find((b) => b.id === st.botId)?.name ?? st.botId;
+          return `${idx + 1}. [${stBotName}] ${st.title}${st.instruction ? `：${st.instruction}` : ""}${st.requireApproval ? "（需人工审批）" : ""}`;
+        })
+        .join("\n");
+      const secondStep = activeWorkflow.steps[1];
+      const nextBotName = secondStep
+        ? (snap.bots.find((b) => b.id === secondStep.botId)?.name ?? secondStep.botId)
+        : null;
+      const handoffNote = secondStep
+        ? `请在完成第 1 步（${firstStep.title}）后输出结构化交接结论给 @${nextBotName} 执行第 2 步（${secondStep.title}）。`
+        : "你是该工作流的最终执行步骤，请输出完整结论。";
+      effectivePrompt = `[Orchestrated Workflow: ${activeWorkflow.name}]\n${stepLines}\n\n当前步骤指令（第 1 步 · ${firstStep.title}）：${firstStep.instruction}\n${handoffNote}\n\n[用户请求]\n${effectivePrompt}`;
+    }
+
+    const promptPrefixes: string[] = [];
+    if (isReadOnlyDiscussion && effectiveDiscussion) {
+      promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion));
+    } else if (activeRhythm) {
+      promptPrefixes.push(buildCoreRhythmDirective(activeRhythm));
+    }
+    if (promptPrefixes.length > 0) {
+      effectivePrompt = `${promptPrefixes.join("\n\n")}\n\n[用户消息]\n${effectivePrompt}`;
+    }
+
+    // Parallel read-only discussion in groups with >=2 member bots
+    let respondingBots: Bot[] = [bot];
+    if (
+      isReadOnlyDiscussion &&
+      effectiveDiscussion?.style === "parallel" &&
+      isGroup &&
+      group &&
+      !body.targetBotId &&
+      !explicitMentionedBot
+    ) {
+      const candidateGroupBots = snap.bots.filter(
+        (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
+      );
+      const sortedPeers = [
+        ...candidateGroupBots.filter((b) => !b.busy),
+        ...candidateGroupBots.filter((b) => b.busy),
+      ];
+      for (const peer of sortedPeers) {
+        if (respondingBots.length >= 3) break;
+        const peerPerm = checkBotCallPermission({
+          bot: peer,
+          callerUserId: senderUserId,
+          projectId: thread.projectId,
+          surface: "chat",
+          isMultiPersonGroup: isGroup,
+          shieldPrivateMem: settings.security.shieldPrivateMem,
+        });
+        if (peerPerm.allowed) {
+          respondingBots.push(peer);
+        }
+      }
+    }
+
+    if (process.env.THREE_PACE_TEST_MODE !== "1") {
+      return {
+        response: {
+          ok: true,
+          message: userMsg,
+          botMessages,
+          thread,
+          reviewDiff: null,
+          ...(createdTaskLine ? { taskLine: createdTaskLine } : {}),
+        },
+        deferredAiList: respondingBots.map((rb) => ({
+          bot: structuredClone(rb),
+          userMsg,
+          effectivePrompt,
+          isGroup,
+          allowConcurrentInThread: respondingBots.length > 1,
+        })),
+      };
+    }
+
+    const projHint = project ? `（遵循《${project.name}》共享规范）` : "";
+    const capsuleHint = capsuleDoc ? `已读取关联资产《${capsuleDoc.title}》。` : "";
+    const privHint = !isGroup && botPerm.effectiveMemory?.ownerPrivate ? "（私聊上下文已就绪）" : "";
+    const cmdHint = matchedSlash ? `已触发指令 /${matchedSlash.command}（${effectivePrompt.slice(0, 80)}）。` : "";
+    const wfHint = activeWorkflow
+      ? `已按编排工作流《${activeWorkflow.name}》启动第 1 步「${activeWorkflow.steps[0]!.title}」。`
+      : "";
+    const rhythmHint = !isReadOnlyDiscussion && activeRhythm ? `【工作流节奏：${activeRhythm.name}】` : "";
+    const discHint =
+      isReadOnlyDiscussion && effectiveDiscussion
+        ? `【只读讨论模式 · ${effectiveDiscussion.style}】严禁修改任何文件、文档或后台数据，仅输出独立分析观点：`
+        : "";
+
+    for (let idx = 0; idx < respondingBots.length; idx++) {
+      const rBot = respondingBots[idx]!;
+      const replyText = isReadOnlyDiscussion
+        ? `${rBot.name} ${projHint}${discHint}${capsuleHint}基于当前上下文给出只读分析结论（不执行任何写入或文件变更）。`
+        : `${rBot.name} 收到${projHint}：${rhythmHint}${wfHint}${cmdHint}${capsuleHint}${privHint}我已结合当前上下文完成核对，如需修改表格对齐或写入后台可随时直接指示。`;
+      const replyMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "bot",
+        senderBotId: rBot.id,
+        senderName: rBot.name,
+        kind: "text",
+        text: replyText,
+        replyToId: userMsg.id,
+        contextCapsule: body.contextCapsule ?? null,
+        createdAt: Date.now() + idx,
+      };
+      (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+      thread.lastMessagePreview = replyText;
+      thread.lastMessageAt = replyMsg.createdAt;
+      helpers.emitMessage(replyMsg);
+      botMessages.push(replyMsg);
+    }
+
+    return {
+      response: {
+        ok: true,
+        message: userMsg,
+        botMessages,
+        thread,
+        reviewDiff: null,
+        ...(createdTaskLine ? { taskLine: createdTaskLine } : {}),
+      },
+      deferredAiList: [],
+    };
+  });
+
+  for (const deferred of tx.deferredAiList) {
+    const aiUserMsg: Message =
+      deferred.effectivePrompt !== deferred.userMsg.text
+        ? { ...deferred.userMsg, text: deferred.effectivePrompt }
+        : deferred.userMsg;
+    const placeholder = startThreadAiRun(store, {
+      threadId,
+      bot: deferred.bot,
+      userMsg: aiUserMsg,
+      isGroup: deferred.isGroup,
+      contextCapsule: body.contextCapsule ?? null,
+      allowConcurrentInThread: deferred.allowConcurrentInThread,
+    });
+    tx.response.botMessages.push(placeholder);
+  }
+  return tx.response;
+}
+
+export function resolveActionCard(store: ThreePaceStore, cardId: string, resolution: Exclude<ActionCardPayload["status"], "pending">) {
+  return store.mutate("action_card_resolved", (snap, helpers) => {
+    let targetMsg: Message | undefined;
+    for (const msgs of Object.values(snap.messagesByThread)) {
+      const found = msgs.find((m) => m.actionCard?.id === cardId);
+      if (found) { targetMsg = found; break; }
+    }
+    if (!targetMsg || !targetMsg.actionCard) throw new Error(`ActionCard not found: ${cardId}`);
+
+    const now = Date.now();
+    const card = targetMsg.actionCard;
+    card.status = resolution;
+    card.resolvedAt = now;
+    snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+    const pendingOp = helpers.popCardOp(cardId);
+
+    const cardThread = snap.threads.find((t) => t.id === targetMsg.threadId);
+    const bot = snap.bots.find((b) => b.id === (pendingOp?.botId ?? card.botId));
+    const doc = pendingOp?.docId
+      ? snap.docs.find((d) => d.id === pendingOp.docId)
+      : snap.docs.find((d) => d.title === card.targetName);
+    const projectId = pendingOp?.projectId ?? doc?.projectId ?? cardThread?.projectId ?? null;
+    const project = projectId
+      ? snap.projects.find((p) => p.id === projectId)
+      : snap.projects.find((p) => p.name === card.targetName);
+    const callerUserId = pendingOp?.callerUserId ?? pendingOp?.targetId;
+    const blockedCode = pendingOp?.blockedCode;
+
+    if (resolution === "approved_always") {
+      if (
+        blockedCode === "BOT_CALL_POLICY" ||
+        pendingOp?.kind === "bot_call_override" ||
+        (!blockedCode && bot && card.targetName === bot.name)
+      ) {
+        if (bot) {
+          if (callerUserId && callerUserId !== bot.ownerId && !bot.callPolicy.allowedCallers.includes(callerUserId)) {
+            bot.callPolicy.allowedCallers.push(callerUserId);
+          }
+          if (projectId && !bot.callPolicy.allowedCallers.includes(projectId)) {
+            bot.callPolicy.allowedCallers.push(projectId);
+          }
+          const surf = pendingOp?.blockedSurface;
+          if (!surf || surf === "chat" || surf === "read" || surf === "mini_app_read") {
+            bot.callPolicy.allowChatAndRead = true;
+          }
+          if (surf === "doc_write" || surf === "sheet_write") {
+            bot.callPolicy.allowChatAndRead = true;
+            bot.callPolicy.allowDocAndSheetWrite = true;
+          }
+          if (surf === "shell" || card.surface === "shell") {
+            bot.callPolicy.allowShellExecution = true;
+          }
+          if (surf === "mini_app_write" || card.surface === "mini_app") {
+            bot.callPolicy.allowMiniAppWrite = true;
+          }
+          if (surf === "browser" || card.surface === "browser") {
+            bot.callPolicy.allowBrowserControl = true;
+          }
+          if (surf === "os_control" || card.surface === "os_control") {
+            bot.callPolicy.allowOsControl = true;
+          }
+        }
+      }
+      if (card.surface === "os_control" && bot) {
+        bot.callPolicy.allowOsControl = true;
+      }
+
+      if (blockedCode === "PROJECT_CONTENT_POLICY" || pendingOp?.kind === "project_policy_override") {
+        if (project) {
+          const act = pendingOp?.blockedProjectAction;
+          if (act === "doc_edit") project.contentPolicy.allowMemberDocEdit = true;
+          else if (act === "sheet_write") project.contentPolicy.allowMemberSheetWrite = true;
+          else if (act === "mini_app_write") project.contentPolicy.allowMemberMiniAppWrite = true;
+          else if (act === "export") project.contentPolicy.allowMemberExport = true;
+          else if (act === "external_share") project.contentPolicy.allowExternalShare = true;
+          else if (card.surface === "mini_app") project.contentPolicy.allowMemberMiniAppWrite = true;
+          else if (doc?.kind === "sheet") project.contentPolicy.allowMemberSheetWrite = true;
+          else project.contentPolicy.allowMemberDocEdit = true;
+          project.updatedAt = now;
+        }
+      }
+
+      if (card.surface === "mini_app") {
+        const app = snap.miniApps.find((a) => a.id === pendingOp?.appId || a.name === card.targetName);
+        if (app) {
+          app.writeRequiresConfirmCard = false;
+          if (app.permissions) app.permissions.writeRequiresConfirm = false;
+        }
+        if (bot) bot.callPolicy.allowMiniAppWrite = true;
+      }
+    }
+
+    if (resolution === "signed_in" && card.surface === "mini_app") {
+      const app = snap.miniApps.find((a) => a.name === card.targetName || a.id === pendingOp?.appId);
+      if (app) app.sessionSignedIn = true;
+    }
+
+    let createdReview: ReviewDiffItem | null = null;
+    if (resolution === "approved_once" || resolution === "approved_always") {
+      if ((blockedCode === "FILE_ACCESS_REQUIRED" || pendingOp?.kind === "file_share_grant") && doc) {
+        const targetKind: "friend" | "project" =
+          pendingOp?.targetKind ?? (callerUserId ? "friend" : projectId ? "project" : "friend");
+        const targetId = targetKind === "project"
+          ? (pendingOp?.targetId ?? projectId ?? "")
+          : (pendingOp?.targetId ?? callerUserId ?? "");
+        if (targetId) {
+          const friendObj = snap.friends.find((f) => f.id === targetId);
+          const projObj = snap.projects.find((p) => p.id === targetId);
+          const targetName = pendingOp?.targetName ?? friendObj?.name ?? projObj?.name ?? targetId;
+          const requestedAccess = pendingOp?.requiredAccess ?? pendingOp?.access ?? (resolution === "approved_always" ? "write" : "read");
+          const prevGrant = doc.grants.find((g) => g.targetKind === targetKind && g.targetId === targetId);
+          const finalAccess = prevGrant?.access === "write" || requestedAccess === "write" ? "write" : "read";
+          doc.grants = doc.grants.filter((g) => !(g.targetKind === targetKind && g.targetId === targetId));
+          doc.grants.push({ id: makeId("grant"), targetKind, targetId, targetName, access: finalAccess });
+          doc.visibility = "shared";
+          doc.updatedAt = now;
+        }
+      }
+
+      if (pendingOp?.resumeSheetCenter && pendingOp.docId) {
+        const sheetDoc = snap.docs.find((d) => d.id === pendingOp.docId);
+        if (sheetDoc && sheetDoc.kind === "sheet") {
+          const execBot = bot ?? makeFallbackCardBot(snap, card);
+          createdReview = applySheetCenterAndOps(snap, helpers, {
+            doc: sheetDoc,
+            bot: execBot,
+            threadId: targetMsg.threadId,
+            align: "center",
+            summary: `授权通过后自动将《${sheetDoc.title}》全部单元格居中对齐`,
+          });
+        }
+      }
+    }
+
+    const activeStream = isThreadAiRunActive(targetMsg.threadId);
+    for (const tl of snap.taskLines) {
+      if (tl.threadId === targetMsg.threadId) {
+        for (const st of tl.steps) {
+          if (st.status === "blocked") {
+            st.status = resolution === "denied" ? "pending" : "done";
+          } else if (!activeStream && resolution !== "denied" && (st.status === "running" || st.status === "pending")) {
+            st.status = "done";
+          }
+        }
+        if (!activeStream) {
+          for (const sub of tl.subagents) {
+            if (sub.status === "running") sub.status = "done";
+          }
+          tl.status = "done";
+        } else {
+          tl.status = "running";
+        }
+        tl.updatedAt = now;
+      }
+    }
+
+    if (bot && !isThreadAiRunActive(targetMsg.threadId, bot.id)) {
+      bot.busy = false;
+      bot.currentActivity = null;
+    }
+
+    const sheetSuffix = createdReview ? "（已自动完成表格居中对齐并生成 Review Diff）" : "";
+    const labels: Record<typeof resolution, string> = {
+      approved_once: `已获「允许本次」授权，已完成对 ${card.targetName} 的操作并归档回执。${sheetSuffix}`,
+      approved_always: `已获「始终允许」授权，已完成 ${card.targetName} 操作并记录信任策略。${sheetSuffix}`,
+      denied: `已收到拒绝指令，已取消对 ${card.targetName} 的操作。`,
+      signed_in: `已确认 ${card.targetName} 登录态恢复，正在继续同步数据。`,
+    };
+    const contMsg: Message = { id: makeId("msg"), threadId: targetMsg.threadId, role: "bot", senderBotId: card.botId, senderName: card.botName, kind: "text", text: labels[resolution], replyToId: targetMsg.id, createdAt: now };
+    (snap.messagesByThread[targetMsg.threadId] ??= []).push(contMsg);
+    if (cardThread) { cardThread.lastMessagePreview = contMsg.text; cardThread.lastMessageAt = now; cardThread.unreadCount = 0; }
+    helpers.emitMessage(contMsg);
+    return { ok: true, actionCard: card, continuationMessage: contMsg, reviewDiff: createdReview };
+  });
+}
+
+export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, action: "accept" | "revert") {
+  return store.mutate(`review_${action}`, (snap, helpers) => {
+    const review = snap.reviewDiffs.find((r) => r.id === reviewId);
+    if (!review) throw new Error(`ReviewDiff not found: ${reviewId}`);
+
+    review.status = action === "accept" ? "accepted" : "reverted";
+    const updatedDoc = review.docId ? snap.docs.find((d) => d.id === review.docId) ?? null : null;
+
+    if (action === "revert") {
+      if (review.kind === "sheet" && updatedDoc) {
+        const savedSheets = helpers.getReviewSheets(review.id);
+        if (savedSheets) updatedDoc.sheets = savedSheets;
+        updatedDoc.content = review.beforeText;
+        updatedDoc.updatedAt = Date.now();
+      } else if (review.kind === "doc" && updatedDoc) {
+        updatedDoc.content = review.beforeText;
+        updatedDoc.updatedAt = Date.now();
+      } else if (review.kind === "code") {
+        if (updatedDoc) { updatedDoc.content = review.beforeText; updatedDoc.updatedAt = Date.now(); }
+        if (review.localFilePath) {
+          const resolved = path.resolve(review.localFilePath);
+          const allowedRoots = [path.resolve(store.dataDir), ...snap.mountedFolders.map((f) => path.resolve(f.rootPath))];
+          if (allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep))) {
+            fs.mkdirSync(path.dirname(resolved), { recursive: true });
+            fs.writeFileSync(resolved, review.beforeText, "utf8");
+          }
+        }
+      }
+    }
+    return { ok: true, review, doc: updatedDoc };
+  });
+}
+
+export function deleteThreadMessage(store: ThreePaceStore, threadId: string, messageId: string) {
+  return store.mutate("message_deleted", (snap) => {
+    const list = snap.messagesByThread[threadId] ?? [];
+    snap.messagesByThread[threadId] = list.filter((m) => m.id !== messageId);
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (thread) {
+      const last = snap.messagesByThread[threadId]![snap.messagesByThread[threadId]!.length - 1];
+      thread.lastMessagePreview = last ? last.text.slice(0, 120) : "";
+    }
+    return { ok: true, deletedId: messageId };
+  });
+}
+
+export function retryOrEditThreadMessage(
+  store: ThreePaceStore,
+  threadId: string,
+  messageId: string,
+  newText?: string,
+) {
+  let targetUserPrompt = "";
+  let targetCapsule: FileContextCapsule | null = null;
+  let targetBotId: string | undefined;
+
+  store.mutate("message_retry_prepared", (snap) => {
+    const list = snap.messagesByThread[threadId] ?? [];
+    const idx = list.findIndex((m) => m.id === messageId);
+    if (idx < 0) throw new Error(`Message not found: ${messageId}`);
+    const target = list[idx]!;
+
+    if (target.role === "user") {
+      targetUserPrompt = typeof newText === "string" && newText.trim() ? newText.trim() : target.text;
+      targetCapsule = target.contextCapsule ?? null;
+      // Remove this user message and any immediately trailing bot replies so postThreadMessage cleanly appends & re-runs
+      let cutEnd = idx + 1;
+      while (cutEnd < list.length && list[cutEnd]!.role === "bot") cutEnd += 1;
+      list.splice(idx, cutEnd - idx);
+    } else {
+      targetBotId = target.senderBotId;
+      let userIdx = idx - 1;
+      while (userIdx >= 0 && list[userIdx]!.role !== "user") userIdx -= 1;
+      if (userIdx < 0) throw new Error("No preceding user message to retry");
+      const userM = list[userIdx]!;
+      targetUserPrompt = userM.text;
+      targetCapsule = userM.contextCapsule ?? null;
+      list.splice(userIdx, idx - userIdx + 1);
+    }
+    snap.messagesByThread[threadId] = list;
+  });
+
+  return postThreadMessage(store, threadId, {
+    text: targetUserPrompt,
+    contextCapsule: targetCapsule,
+    ...(targetBotId ? { targetBotId } : {}),
+  });
+}
+
+export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mode: "clear" | "compact") {
+  return store.mutate(`thread_${mode}`, (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) throw new Error(`Thread not found: ${threadId}`);
+    const list = snap.messagesByThread[threadId] ?? [];
+
+    if (mode === "clear") {
+      snap.messagesByThread[threadId] = [];
+      thread.lastMessagePreview = "对话记录已清空";
+      thread.unreadCount = 0;
+      return { ok: true, mode, remaining: 0 };
+    }
+
+    if (list.length <= 6) {
+      return { ok: true, mode, remaining: list.length };
+    }
+
+    const head = list.slice(0, -6);
+    const tail = list.slice(-6);
+    const highlights = head
+      .filter((m) => m.role !== "system" && m.text.trim())
+      .slice(-8)
+      .map((m) => `${m.senderName || m.role}: ${m.text.replace(/\s+/g, " ").slice(0, 90)}`);
+    const summaryMsg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: "system",
+      kind: "text",
+      text: `上下文已压缩（归档前序 ${head.length} 条消息） · 要点：${highlights.join(" ｜ ").slice(0, 320)}`,
+      createdAt: tail[0]?.createdAt ? tail[0].createdAt - 1 : Date.now(),
+    };
+    snap.messagesByThread[threadId] = [summaryMsg, ...tail];
+    helpers.emitMessage(summaryMsg);
+    return { ok: true, mode, remaining: snap.messagesByThread[threadId]!.length };
+  });
+}

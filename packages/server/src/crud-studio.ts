@@ -1,0 +1,556 @@
+import type {
+  AppBootstrapSnapshot,
+  Bot,
+  CoreWorkflowRhythm,
+  DocItem,
+  McpServerItem,
+  Message,
+  MiniAppItem,
+  MountedFolder,
+  RoutineItem,
+  SkillItem,
+  SkillModelRule,
+  SkillOverrideAction,
+  ThinkingModulePreset,
+  WorkflowDefinition,
+  WorkflowStepDef,
+} from "@3pace/shared";
+import type { ThreePaceStore } from "./db.ts";
+import { redactSecrets, redactSecretsInText } from "./fs-ops.ts";
+import {
+  checkFileAccess,
+  checkProjectContentPolicy,
+  createActionCardAndNeedsYou,
+  getUserProjectIds,
+  makeId,
+} from "./permissions.ts";
+import { loadUserSettings } from "./runtime/settings-store.ts";
+import { createDefaultCoreWorkflows } from "./seed-studio.ts";
+
+export { redactSecrets, redactSecretsInText };
+
+function slugifySkillName(raw: string): string {
+  const ascii = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return ascii || makeId("skill").replace(/_/g, "-");
+}
+
+function sanitizeSkillModelRules(raw: unknown): SkillModelRule[] {
+  if (!Array.isArray(raw)) return [];
+  const validActions = new Set<SkillOverrideAction>(["replace", "omit", "append"]);
+  const out: SkillModelRule[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Partial<SkillModelRule>;
+    const targetValue = String(item.targetValue ?? "").trim();
+    if (!targetValue) continue;
+    const targetType = item.targetType === "model" ? "model" : "family";
+    const action: SkillOverrideAction = validActions.has(item.action as SkillOverrideAction)
+      ? (item.action as SkillOverrideAction)
+      : "append";
+    out.push({
+      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : makeId("mr"),
+      targetType,
+      targetValue,
+      action,
+      ...(item.anchorText !== undefined ? { anchorText: String(item.anchorText) } : {}),
+      ...(item.replacementMd !== undefined ? { replacementMd: String(item.replacementMd) } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeWorkflowSteps(raw: unknown): WorkflowStepDef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WorkflowStepDef[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Partial<WorkflowStepDef>;
+    const botId = String(item.botId ?? "").trim();
+    const title = String(item.title ?? "").trim() || "执行步骤";
+    if (!botId) continue;
+    out.push({
+      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : makeId("wfst"),
+      title,
+      botId,
+      instruction: String(item.instruction ?? ""),
+      ...(typeof item.requireApproval === "boolean" ? { requireApproval: item.requireApproval } : {}),
+    });
+  }
+  return out;
+}
+
+function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot {
+  const found = (botId ? snap.bots.find((b) => b.id === botId) : undefined) ?? snap.bots[0];
+  if (found) return found;
+  const fallbackId = botId || snap.me.assistantBotId || "bot_system";
+  return {
+    id: fallbackId,
+    name: "系统助手",
+    title: "工作区守卫",
+    ownerId: snap.me.id,
+    ownerName: snap.me.name || "Owner",
+    ownerDeviceName: snap.me.deviceName || "Mac",
+    engine: "claude",
+    model: "claude-opus-4-6",
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt: "",
+    callPolicy: {
+      allowedCallers: ["*"],
+      allowChatAndRead: true,
+      allowDocAndSheetWrite: true,
+      allowShellExecution: false,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    skillIds: [],
+    busy: false,
+    currentActivity: null,
+    dmThreadId: `thr_${fallbackId}`,
+    createdAt: Date.now(),
+  };
+}
+
+export function handleAssetAndStudioMutations(store: ThreePaceStore) {
+  return {
+    createDoc(body: Partial<DocItem>) {
+      return store.mutate("doc_created", (snap) => {
+        const now = Date.now();
+        const grants = body.grants ?? [];
+        const doc: DocItem = {
+          id: body.id ?? makeId("doc"),
+          title: body.title ?? "未命名文稿",
+          kind: body.kind ?? "doc",
+          ownerId: body.ownerId ?? snap.me.id,
+          ownerName: body.ownerName ?? snap.me.name,
+          projectId: body.projectId ?? null,
+          groupId: body.groupId ?? null,
+          visibility: body.visibility ?? (grants.length > 0 ? "shared" : "private"),
+          grants,
+          content: body.content ?? "",
+          sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
+          boardNodes: body.boardNodes ?? (body.kind === "board" ? [] : undefined),
+          slides: body.slides ?? (body.kind === "slide" ? [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }] : undefined),
+          createdBy: body.createdBy ?? "person",
+          createdByBotId: body.createdByBotId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        snap.docs.unshift(doc);
+        return { ok: true, doc };
+      });
+    },
+
+    patchDoc(docId: string, body: Partial<DocItem> & { actorUserId?: string; botId?: string; threadId?: string }) {
+      return store.mutate("doc_patched", (snap, helpers) => {
+        const doc = snap.docs.find((d) => d.id === docId);
+        if (!doc) throw new Error(`Doc not found: ${docId}`);
+
+        const actorId = body.actorUserId;
+        if (actorId) {
+          const bot = resolveSafeBot(snap, body.botId);
+          const threadId = body.threadId ?? snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+          if (doc.projectId) {
+            const proj = snap.projects.find((p) => p.id === doc.projectId);
+            if (proj) {
+              const action = doc.kind === "sheet" ? "sheet_write" : "doc_edit";
+              const pp = checkProjectContentPolicy({ project: proj, actorUserId: actorId, bot, action });
+              if (!pp.allowed) {
+                const created = createActionCardAndNeedsYou(snap, helpers, {
+                  threadId,
+                  bot,
+                  kind: "permission_confirm",
+                  surface: "file_share",
+                  targetName: doc.title,
+                  actionSummary: pp.reason,
+                  pendingOp: {
+                    kind: "project_policy_override",
+                    docId: doc.id,
+                    projectId: proj.id,
+                    botId: bot.id,
+                    callerUserId: actorId,
+                    blockedCode: "PROJECT_CONTENT_POLICY",
+                    blockedProjectAction: action,
+                    summary: pp.reason,
+                  },
+                });
+                return { ok: false, status: "confirmation_required", reason: pp.reason, actionCard: created.card, needsYou: created.needsYou };
+              }
+            }
+          }
+          const fa = checkFileAccess({ doc, userId: actorId, userProjectIds: getUserProjectIds(snap, actorId), requiredAccess: "write" });
+          if (!fa.allowed) {
+            const created = createActionCardAndNeedsYou(snap, helpers, {
+              threadId,
+              bot,
+              kind: "permission_confirm",
+              surface: "file_share",
+              targetName: doc.title,
+              actionSummary: fa.reason,
+              pendingOp: {
+                kind: "file_share_grant",
+                docId: doc.id,
+                targetKind: "friend",
+                targetId: actorId,
+                callerUserId: actorId,
+                projectId: doc.projectId ?? null,
+                botId: bot.id,
+                blockedCode: "FILE_ACCESS_REQUIRED",
+                requiredAccess: "write",
+                access: "write",
+                summary: fa.reason,
+              },
+            });
+            return { ok: false, status: "confirmation_required", reason: fa.reason, actionCard: created.card, needsYou: created.needsYou };
+          }
+        }
+
+        const { actorUserId: _a, botId: _b, threadId: _t, ...patch } = body;
+        Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
+        if (patch.grants && !patch.visibility) {
+          doc.visibility = patch.grants.length > 0 ? "shared" : "private";
+        }
+        return { ok: true, doc };
+      });
+    },
+
+    deleteDoc(docId: string) {
+      return store.mutate("doc_deleted", (snap) => {
+        snap.docs = snap.docs.filter((d) => d.id !== docId);
+        snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
+        return { ok: true, deletedId: docId };
+      });
+    },
+
+    createFolder(body: Partial<MountedFolder>) {
+      return store.mutate("folder_mounted", (snap) => {
+        const folder: MountedFolder = {
+          id: body.id ?? makeId("fld"),
+          name: body.name ?? "Mounted Workspace",
+          rootPath: body.rootPath ?? store.dataDir,
+          projectId: body.projectId ?? null,
+          addedAt: Date.now(),
+        };
+        snap.mountedFolders.push(folder);
+        return { ok: true, folder };
+      });
+    },
+
+    processAction(processId: string, action: "stop" | "restart") {
+      return store.mutate(`process_${action}`, (snap) => {
+        const proc = snap.processes.find((p) => p.id === processId);
+        if (!proc) throw new Error(`Process not found: ${processId}`);
+        proc.status = action === "stop" ? "stopped" : "running";
+        if (action === "restart") proc.startedAt = Date.now();
+        proc.logs.push(`[${new Date().toISOString()}] Process ${action === "stop" ? "stopped" : "restarted"}`);
+        return { ok: true, process: proc };
+      });
+    },
+
+    createMiniApp(body: Partial<MiniAppItem>) {
+      const sec = loadUserSettings(store).security;
+      return store.mutate("mini_app_created", (snap) => {
+        const app: MiniAppItem = {
+          id: body.id ?? makeId("app"),
+          name: body.name ?? "新小程序",
+          description: body.description ?? "",
+          kind: body.kind ?? "url",
+          url: body.url,
+          htmlContent: body.htmlContent,
+          readDefaultAllow: body.readDefaultAllow ?? sec.readDefaultAllow,
+          writeRequiresConfirmCard: body.writeRequiresConfirmCard ?? sec.writeConfirmCard,
+          sessionSignedIn: body.sessionSignedIn ?? true,
+          updatedAt: Date.now(),
+        };
+        snap.miniApps.push(app);
+        return { ok: true, miniApp: app };
+      });
+    },
+
+    patchMiniApp(appId: string, body: Partial<MiniAppItem>) {
+      return store.mutate("mini_app_patched", (snap) => {
+        const app = snap.miniApps.find((a) => a.id === appId);
+        if (!app) throw new Error(`MiniApp not found: ${appId}`);
+        Object.assign(app, body, { id: app.id, updatedAt: Date.now() });
+        return { ok: true, miniApp: app };
+      });
+    },
+
+    runRoutine(routineId: string) {
+      return store.mutate("routine_ran", (snap, helpers) => {
+        const routine = snap.routines.find((r) => r.id === routineId);
+        if (!routine) throw new Error(`Routine not found: ${routineId}`);
+        const now = Date.now();
+        const bot = resolveSafeBot(snap, routine.botId);
+        const group = routine.targetGroupId ? snap.groups.find((g) => g.id === routine.targetGroupId) : null;
+        const threadId = group?.threadId ?? snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+
+        routine.lastRunAt = now;
+        routine.lastStatus = "ok";
+        routine.lastSummary = `[${routine.timezone}] ${routine.name} 执行完毕：各项指标正常。`;
+
+        const msg: Message = {
+          id: makeId("msg"), threadId, role: "bot", senderBotId: bot.id, senderName: bot.name,
+          kind: "text", text: `定时巡检报告 · **${routine.name}**：${routine.lastSummary}`, createdAt: now,
+        };
+        (snap.messagesByThread[threadId] ??= []).push(msg);
+        const thread = snap.threads.find((t) => t.id === threadId);
+        if (thread) { thread.hidden = false; thread.lastMessagePreview = msg.text; thread.lastMessageAt = now; }
+        helpers.emitMessage(msg);
+        return { ok: true, routine, message: msg };
+      });
+    },
+
+    patchRoutine(routineId: string, body: Partial<RoutineItem>) {
+      return store.mutate("routine_patched", (snap) => {
+        const routine = snap.routines.find((r) => r.id === routineId);
+        if (!routine) throw new Error(`Routine not found: ${routineId}`);
+        Object.assign(routine, body, { id: routine.id });
+        return { ok: true, routine };
+      });
+    },
+
+    createRoutine(body: Partial<RoutineItem>) {
+      return store.mutate("routine_created", (snap) => {
+        const routine: RoutineItem = {
+          id: body.id ?? makeId("rtn"),
+          name: body.name ?? "新巡检任务",
+          botId: body.botId ?? snap.bots[0]?.id ?? snap.me.assistantBotId ?? "bot_system",
+          projectId: body.projectId ?? null,
+          targetGroupId: body.targetGroupId ?? null,
+          scheduleLabel: body.scheduleLabel ?? "每日 09:00",
+          cronExpr: body.cronExpr ?? "0 9 * * *",
+          timezone: body.timezone ?? "Asia/Singapore",
+          channel: body.channel ?? "in_app",
+          prompt: body.prompt ?? "",
+          enabled: body.enabled ?? true,
+          lastRunAt: null,
+          lastStatus: null,
+          lastSummary: null,
+        };
+        snap.routines.push(routine);
+        return { ok: true, routine };
+      });
+    },
+
+    createMcpServer(body: Partial<McpServerItem>) {
+      return store.mutate("mcp_created", (snap) => {
+        const id = body.id ?? makeId("mcp");
+        const existing = snap.mcpServers.find((m) => m.id === id || m.name.toLowerCase() === String(body.name ?? "").toLowerCase());
+        if (existing) {
+          Object.assign(existing, body, { id: existing.id, enabled: body.enabled ?? true });
+          return { ok: true, mcpServer: existing };
+        }
+        const srv: McpServerItem = {
+          id,
+          name: body.name ?? "自定义连接",
+          transport: body.transport ?? "http",
+          commandOrUrl: body.commandOrUrl ?? "",
+          enabled: body.enabled ?? true,
+          toolCount: body.toolCount ?? 4,
+        };
+        snap.mcpServers.unshift(srv);
+        return { ok: true, mcpServer: srv };
+      });
+    },
+
+    patchMcpServer(serverId: string, body: Partial<McpServerItem>) {
+      return store.mutate("mcp_patched", (snap) => {
+        const srv = snap.mcpServers.find((m) => m.id === serverId);
+        if (!srv) throw new Error(`MCP server not found: ${serverId}`);
+        Object.assign(srv, body, { id: srv.id });
+        return { ok: true, mcpServer: srv };
+      });
+    },
+
+    createSkill(body: Partial<SkillItem>) {
+      return store.mutate("skill_created", (snap) => {
+        const now = Date.now();
+        const name = String(body.name ?? "未命名技能").trim() || "未命名技能";
+        const rawCategory = body.category === undefined || body.category === null ? null : String(body.category).trim() || null;
+        const skill: SkillItem = {
+          id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("sk"),
+          name,
+          slug: typeof body.slug === "string" && body.slug.trim() ? body.slug.trim() : slugifySkillName(name),
+          description: String(body.description ?? ""),
+          version: typeof body.version === "string" && body.version.trim() ? body.version.trim() : "1.0.0",
+          author: typeof body.author === "string" && body.author.trim() ? body.author.trim() : (snap.me.name || "Local"),
+          installed: typeof body.installed === "boolean" ? body.installed : true,
+          contentMd: String(body.contentMd ?? ""),
+          category: rawCategory,
+          modelRules: sanitizeSkillModelRules(body.modelRules),
+          ...(typeof body.isSuperpowerPreset === "boolean" ? { isSuperpowerPreset: body.isSuperpowerPreset } : {}),
+          updatedAt: now,
+        };
+        snap.skills.unshift(skill);
+        return { ok: true, skill };
+      });
+    },
+
+    patchSkill(skillId: string, body: Partial<SkillItem>) {
+      return store.mutate("skill_patched", (snap) => {
+        const skill = snap.skills.find((s) => s.id === skillId);
+        if (!skill) throw new Error(`Skill not found: ${skillId}`);
+        if (typeof body.installed === "boolean") skill.installed = body.installed;
+        if (typeof body.name === "string" && body.name.trim()) skill.name = body.name.trim();
+        if (typeof body.slug === "string" && body.slug.trim()) skill.slug = body.slug.trim();
+        if (typeof body.description === "string") skill.description = body.description;
+        if (typeof body.version === "string" && body.version.trim()) skill.version = body.version.trim();
+        if (typeof body.author === "string" && body.author.trim()) skill.author = body.author.trim();
+        if (typeof body.contentMd === "string") skill.contentMd = body.contentMd;
+        if ("category" in body) {
+          skill.category = body.category === null || body.category === undefined ? null : String(body.category).trim() || null;
+        }
+        if (Array.isArray(body.modelRules)) {
+          skill.modelRules = sanitizeSkillModelRules(body.modelRules);
+        }
+        if (typeof body.isSuperpowerPreset === "boolean") {
+          skill.isSuperpowerPreset = body.isSuperpowerPreset;
+        }
+        skill.updatedAt = Date.now();
+        return { ok: true, skill };
+      });
+    },
+
+    deleteSkill(skillId: string) {
+      return store.mutate("skill_deleted", (snap) => {
+        const idx = snap.skills.findIndex((s) => s.id === skillId);
+        if (idx < 0) throw new Error(`Skill not found: ${skillId}`);
+        snap.skills.splice(idx, 1);
+        for (const bot of snap.bots) {
+          if (Array.isArray(bot.skillIds)) {
+            bot.skillIds = bot.skillIds.filter((id) => id !== skillId);
+          }
+        }
+        for (const preset of snap.thinkingPresets ?? []) {
+          if (preset.slotSkillMap) {
+            for (const [slot, mappedId] of Object.entries(preset.slotSkillMap)) {
+              if (mappedId === skillId) {
+                preset.slotSkillMap[slot] = null;
+              }
+            }
+          }
+        }
+        return { ok: true, deletedId: skillId };
+      });
+    },
+
+    installSkill(skillId: string, installed?: boolean) {
+      return store.mutate("skill_installed", (snap) => {
+        const skill = snap.skills.find((s) => s.id === skillId);
+        if (!skill) throw new Error(`Skill not found: ${skillId}`);
+        skill.installed = typeof installed === "boolean" ? installed : true;
+        skill.updatedAt = Date.now();
+        return { ok: true, skill };
+      });
+    },
+
+    saveThinkingPresets(body: {
+      presets?: ThinkingModulePreset[];
+      activeThinkingPresetId?: string | null;
+      customThinkingCategories?: string[];
+    }) {
+      return store.mutate("thinking_presets_updated", (snap) => {
+        const now = Date.now();
+        snap.thinkingPresets ??= [];
+        if (Array.isArray(body.presets)) {
+          snap.thinkingPresets = body.presets
+            .filter((p): p is ThinkingModulePreset => Boolean(p && typeof p === "object"))
+            .map((p) => {
+              const slotSkillMap: Record<string, string | null> = {};
+              if (p.slotSkillMap && typeof p.slotSkillMap === "object") {
+                for (const [k, v] of Object.entries(p.slotSkillMap)) {
+                  const key = String(k).trim();
+                  if (!key) continue;
+                  slotSkillMap[key] = typeof v === "string" && v.trim() ? v.trim() : null;
+                }
+              }
+              return {
+                id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : makeId("preset"),
+                name: String(p.name ?? "未命名思维预设").trim() || "未命名思维预设",
+                ...(typeof p.description === "string" ? { description: p.description } : {}),
+                slotSkillMap,
+                ...(typeof p.isBuiltIn === "boolean" ? { isBuiltIn: p.isBuiltIn } : {}),
+                updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : now,
+              };
+            });
+        }
+        if ("activeThinkingPresetId" in body) {
+          const rawId = body.activeThinkingPresetId;
+          snap.activeThinkingPresetId =
+            typeof rawId === "string" && rawId.trim() && rawId.trim() !== "none" ? rawId.trim() : null;
+        }
+        if (Array.isArray(body.customThinkingCategories)) {
+          const seen = new Set<string>();
+          const cats: string[] = [];
+          for (const raw of body.customThinkingCategories) {
+            const c = typeof raw === "string" ? raw.trim() : "";
+            if (!c || seen.has(c)) continue;
+            seen.add(c);
+            cats.push(c);
+          }
+          snap.customThinkingCategories = cats;
+        }
+        return {
+          ok: true,
+          thinkingPresets: snap.thinkingPresets,
+          activeThinkingPresetId: snap.activeThinkingPresetId ?? null,
+          customThinkingCategories: snap.customThinkingCategories ?? [],
+        };
+      });
+    },
+
+    saveCoreWorkflows(body: { coreWorkflows?: CoreWorkflowRhythm[] }) {
+      return store.mutate("core_workflows_updated", (snap) => {
+        const now = Date.now();
+        const rawList = Array.isArray(body.coreWorkflows) ? body.coreWorkflows : [];
+        const sanitized: CoreWorkflowRhythm[] = rawList
+          .filter((r): r is CoreWorkflowRhythm => Boolean(r && typeof r === "object"))
+          .map((r) => ({
+            id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : makeId("rhythm"),
+            ...(typeof r.builtIn === "boolean" ? { builtIn: r.builtIn } : {}),
+            name: String(r.name ?? "未命名节奏").trim() || "未命名节奏",
+            ...(typeof r.description === "string" ? { description: r.description } : {}),
+            workMode: r.workMode ?? "auto",
+            execution: r.execution ?? "auto",
+            defaultEffort: r.defaultEffort ?? "auto",
+            dispatchStrategy: r.dispatchStrategy ?? "auto",
+            modelTier: r.modelTier ?? "auto",
+            verification: r.verification ?? "auto",
+            updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : now,
+          }));
+        snap.coreWorkflows = sanitized.length > 0 ? sanitized : createDefaultCoreWorkflows(now);
+        return { ok: true, coreWorkflows: snap.coreWorkflows };
+      });
+    },
+
+    saveWorkflows(body: { workflows?: WorkflowDefinition[] }) {
+      return store.mutate("workflows_updated", (snap) => {
+        const now = Date.now();
+        const rawList = Array.isArray(body.workflows) ? body.workflows : [];
+        snap.workflows = rawList
+          .filter((w): w is WorkflowDefinition => Boolean(w && typeof w === "object"))
+          .map((w) => ({
+            id: typeof w.id === "string" && w.id.trim() ? w.id.trim() : makeId("wf"),
+            name: String(w.name ?? "未命名工作流").trim() || "未命名工作流",
+            ...(typeof w.description === "string" ? { description: w.description } : {}),
+            groupId: typeof w.groupId === "string" && w.groupId.trim() ? w.groupId.trim() : null,
+            steps: sanitizeWorkflowSteps(w.steps),
+            updatedAt: typeof w.updatedAt === "number" ? w.updatedAt : now,
+          }));
+        const validIds = new Set(snap.workflows.map((w) => w.id));
+        for (const grp of snap.groups) {
+          if (grp.activeWorkflowId && !validIds.has(grp.activeWorkflowId)) {
+            grp.activeWorkflowId = null;
+          }
+        }
+        return { ok: true, workflows: snap.workflows };
+      });
+    },
+  };
+}

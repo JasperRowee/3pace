@@ -1,0 +1,310 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import type { Message } from "@3pace/shared";
+import type { ThreePaceStore } from "../db.ts";
+import { makeId } from "../permissions.ts";
+
+const ALPN_STR = "3pace/http/1";
+const ALPN_BYTES = Array.from(Buffer.from(ALPN_STR, "utf8"));
+
+interface IrohEndpointIdLike {
+  toString(): string;
+}
+
+interface IrohEndpointAddrLike {
+  relayUrl(): string | null;
+  directAddresses(): string[];
+}
+
+interface IrohBiStreamLike {
+  recv: { readToEnd(limit: number): Promise<number[]> };
+  send: { writeAll(buf: number[]): Promise<void>; finish(): Promise<void> };
+}
+
+interface IrohEndpointLike {
+  id(): IrohEndpointIdLike;
+  addr(): IrohEndpointAddrLike;
+  online(): Promise<void>;
+  connect?(addr: IrohEndpointAddrLike, alpn: number[]): Promise<IrohConnLike>;
+  acceptNext(): Promise<IrohIncomingLike | null>;
+  close(): Promise<void>;
+  isClosed(): boolean;
+}
+
+interface IrohIncomingLike {
+  accept(): Promise<{ connect(): Promise<IrohConnLike> }>;
+}
+
+interface IrohConnLike {
+  remoteId(): IrohEndpointIdLike;
+  acceptBi(): Promise<IrohBiStreamLike>;
+  openBi?(): Promise<IrohBiStreamLike>;
+  close?(errorCode: bigint, reason: number[]): void;
+}
+
+interface IrohModuleLike {
+  Endpoint: {
+    bind(opts?: { secretKey?: number[]; alpns?: number[][] }): Promise<IrohEndpointLike>;
+  };
+  EndpointId?: {
+    fromString(s: string): IrohEndpointIdLike;
+  };
+  EndpointAddr?: new (
+    id: IrohEndpointIdLike,
+    relayUrl?: string | null,
+    addresses?: string[] | null,
+  ) => IrohEndpointAddrLike;
+  SecretKey?: {
+    generate(): { toBytes(): number[] };
+  };
+}
+
+export type P2pSyncStreamHandler = (
+  reqPath: string,
+  body: Record<string, unknown>,
+  remoteNodeId: string,
+) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
+
+export interface P2pSendOptions {
+  relayUrl?: string | null;
+  directAddrs?: string[];
+  timeoutMs?: number;
+}
+
+export interface P2pStatus {
+  online: boolean;
+  nodeId: string;
+  relayUrl: string | null;
+  directAddrs: string[];
+  peerCount: number;
+  error?: string | null;
+}
+
+export class IrohP2pEngine {
+  private readonly store: ThreePaceStore;
+  private endpoint: IrohEndpointLike | null = null;
+  private irohMod: IrohModuleLike | null = null;
+  private secretKeyBytes: Buffer | null = null;
+  private syncHandler: P2pSyncStreamHandler | null = null;
+  private stopped = false;
+  private peers = new Set<string>();
+  private lastError: string | null = null;
+
+  constructor(store: ThreePaceStore) {
+    this.store = store;
+  }
+
+  public setSyncHandler(handler: P2pSyncStreamHandler | null): void {
+    this.syncHandler = handler;
+  }
+
+  public registerPeer(nodeId: string): void {
+    if (nodeId) this.peers.add(nodeId);
+  }
+
+  public signPayload(payload: string): string {
+    const key = this.secretKeyBytes ?? Buffer.from(this.store.getSnapshot().me.irohNodeId || "3pace-node", "utf8");
+    return crypto.createHmac("sha256", key).update(payload, "utf8").digest("hex");
+  }
+
+  public async start(): Promise<void> {
+    if (process.env.THREE_PACE_TEST_MODE === "1") return;
+    try {
+      const irohPath = path.resolve(import.meta.dirname, "../../../../dist-native/p2p/node_modules/@number0/iroh/index.js");
+      if (!fs.existsSync(irohPath)) {
+        this.lastError = `Iroh native module not found at ${irohPath}`;
+        return;
+      }
+      const req = createRequire(import.meta.url);
+      const iroh = req(irohPath) as IrohModuleLike;
+      this.irohMod = iroh;
+      const keyBytes = this.loadOrCreateSecretKey(iroh);
+      this.secretKeyBytes = Buffer.from(keyBytes);
+      const ep = await iroh.Endpoint.bind({
+        secretKey: keyBytes,
+        alpns: [ALPN_BYTES],
+      });
+      this.endpoint = ep;
+      const nodeId = `iroh://${ep.id().toString()}`;
+      this.store.mutate("p2p_online", (snap) => {
+        snap.me.irohNodeId = nodeId;
+        snap.me.p2pOnline = true;
+      });
+      void ep.online().catch(() => { /* relay may connect asynchronously */ });
+      void this.acceptLoop(ep);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  public async sendJsonToPeer(
+    peerNodeId: string,
+    reqPath: string,
+    body: Record<string, unknown>,
+    opts: P2pSendOptions = {},
+  ): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> {
+    if (!this.endpoint || this.endpoint.isClosed() || !this.endpoint.connect || !this.irohMod?.EndpointId || !this.irohMod?.EndpointAddr) {
+      return { ok: false, error: "Iroh QUIC endpoint is offline" };
+    }
+    const rawId = peerNodeId.replace(/^iroh:\/\//i, "").split("?")[0]?.split("/")[0]?.trim() || "";
+    if (!rawId) return { ok: false, error: `Invalid peer nodeId: ${peerNodeId}` };
+
+    const timeoutMs = opts.timeoutMs ?? 8_000;
+    const exec = async (): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> => {
+      const epId = this.irohMod!.EndpointId!.fromString(rawId);
+      const addr = new this.irohMod!.EndpointAddr!(epId, opts.relayUrl ?? null, opts.directAddrs ?? null);
+      const conn = await this.endpoint!.connect!(addr, ALPN_BYTES);
+      if (!conn.openBi) {
+        return { ok: false, error: "Iroh connection does not expose openBi()" };
+      }
+      this.peers.add(`iroh://${rawId}`);
+      const bi = await conn.openBi();
+      const payload = JSON.stringify({ path: reqPath, body });
+      await bi.send.writeAll(Array.from(Buffer.from(payload, "utf8")));
+      await bi.send.finish();
+      const respBytes = await bi.recv.readToEnd(4 * 1024 * 1024);
+      const respText = Buffer.from(respBytes).toString("utf8").trim();
+      const parsed = respText ? (JSON.parse(respText) as Record<string, unknown>) : { ok: true };
+      return { ok: true, response: parsed };
+    };
+
+    try {
+      return await Promise.race([
+        exec(),
+        new Promise<{ ok: false; error: string }>((resolve) => {
+          const t = setTimeout(() => resolve({ ok: false, error: `Iroh QUIC request timed out after ${timeoutMs}ms` }), timeoutMs);
+          t.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private loadOrCreateSecretKey(iroh: IrohModuleLike): number[] {
+    const keyPath = path.join(this.store.dataDir, "p2p-secret.key");
+    if (fs.existsSync(keyPath)) {
+      const raw = fs.readFileSync(keyPath);
+      if (raw.length === 32) return Array.from(raw);
+    }
+    const bytes = iroh.SecretKey?.generate ? iroh.SecretKey.generate().toBytes() : Array.from(crypto.randomBytes(32));
+    fs.mkdirSync(this.store.dataDir, { recursive: true });
+    fs.writeFileSync(keyPath, Buffer.from(bytes), { mode: 0o600 });
+    try { fs.chmodSync(keyPath, 0o600); } catch { /* ignore */ }
+    return bytes;
+  }
+
+  private async acceptLoop(ep: IrohEndpointLike): Promise<void> {
+    while (!this.stopped && !ep.isClosed()) {
+      try {
+        const incoming = await ep.acceptNext();
+        if (!incoming) break;
+        void this.handleIncoming(incoming);
+      } catch {
+        if (this.stopped) break;
+      }
+    }
+  }
+
+  private async handleIncoming(incoming: IrohIncomingLike): Promise<void> {
+    try {
+      const accepting = await incoming.accept();
+      const conn = await accepting.connect();
+      const remoteNodeId = `iroh://${conn.remoteId().toString()}`;
+      this.peers.add(remoteNodeId);
+      const bi = await conn.acceptBi();
+      const bytes = await bi.recv.readToEnd(1024 * 1024);
+      const text = Buffer.from(bytes).toString("utf8").trim();
+      const req = text ? (JSON.parse(text) as { path?: string; body?: Record<string, unknown> }) : {};
+      const reqPath = req.path || "/api/p2p/ping";
+      const reqBody: Record<string, unknown> = {
+        ...(req.body ?? {}),
+        fromNodeId: req.body?.fromNodeId ?? remoteNodeId,
+      };
+      const syncResponse = this.syncHandler ? await this.syncHandler(reqPath, reqBody, remoteNodeId) : null;
+      const response = syncResponse ?? this.dispatchP2pJson(reqPath, reqBody);
+      await bi.send.writeAll(Array.from(Buffer.from(JSON.stringify(response), "utf8")));
+      await bi.send.finish();
+    } catch {
+      // ignore individual malformed peer stream
+    }
+  }
+
+  public dispatchP2pJson(reqPath: string, body: Record<string, unknown>): Record<string, unknown> {
+    if (reqPath === "/api/p2p/ping") {
+      const fromNodeId = typeof body.fromNodeId === "string" ? body.fromNodeId : null;
+      if (fromNodeId) this.peers.add(fromNodeId);
+      const snap = this.store.getSnapshot();
+      return { ok: true, pong: true, nodeId: snap.me.irohNodeId, name: snap.me.name, at: Date.now() };
+    }
+    if (reqPath === "/api/p2p/message") {
+      const fromNodeId = String(body.fromNodeId ?? "iroh://peer");
+      const senderName = String(body.senderName ?? "P2P Peer");
+      const text = String(body.text ?? "").trim();
+      if (!text) return { ok: false, error: "Empty P2P message text" };
+      this.peers.add(fromNodeId);
+      const result = this.store.mutate("p2p_message_received", (snap, helpers) => {
+        const friend = snap.friends.find((f) => f.irohNodeId === fromNodeId) ?? snap.friends[0];
+        const threadId = typeof body.threadId === "string" && snap.threads.some((t) => t.id === body.threadId)
+          ? body.threadId
+          : (friend?.dmThreadId ?? snap.threads[0]?.id ?? "thr_grp_3pace_dev");
+        const now = Date.now();
+        const msg: Message = {
+          id: makeId("msg"), threadId, role: "user",
+          senderUserId: friend?.id ?? fromNodeId, senderName: friend?.name ?? senderName,
+          kind: "text", text, createdAt: now,
+        };
+        (snap.messagesByThread[threadId] ??= []).push(msg);
+        const thread = snap.threads.find((t) => t.id === threadId);
+        if (thread) {
+          thread.hidden = false;
+          thread.unreadCount += 1;
+          thread.lastMessagePreview = text;
+          thread.lastMessageAt = now;
+        }
+        helpers.emitMessage(msg);
+        return { ok: true, received: true, message: msg };
+      });
+      return result;
+    }
+    return { ok: false, error: `Unknown P2P path: ${reqPath}` };
+  }
+
+  public getStatus(): P2pStatus {
+    const snap = this.store.getSnapshot();
+    if (!this.endpoint || this.endpoint.isClosed()) {
+      return {
+        online: false,
+        nodeId: snap.me.irohNodeId,
+        relayUrl: null,
+        directAddrs: [],
+        peerCount: this.peers.size,
+        error: this.lastError,
+      };
+    }
+    let relayUrl: string | null = null;
+    let directAddrs: string[] = [];
+    try {
+      const addr = this.endpoint.addr();
+      relayUrl = addr.relayUrl();
+      directAddrs = addr.directAddresses();
+    } catch { /* ignore */ }
+    return {
+      online: true,
+      nodeId: `iroh://${this.endpoint.id().toString()}`,
+      relayUrl,
+      directAddrs,
+      peerCount: this.peers.size,
+    };
+  }
+
+  public async close(): Promise<void> {
+    this.stopped = true;
+    if (this.endpoint && !this.endpoint.isClosed()) {
+      try { await this.endpoint.close(); } catch { /* ignore */ }
+    }
+    this.endpoint = null;
+  }
+}

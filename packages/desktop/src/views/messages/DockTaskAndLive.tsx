@@ -1,0 +1,2042 @@
+import type { ActionCardPayload, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell } from "@3pace/shared";
+import { Badge, BotAvatar, Button, IconButton } from "@3pace/ui";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  CornerDownLeft,
+  ExternalLink,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  Folder,
+  Globe,
+  Maximize2,
+  Pencil,
+  Pin,
+  Play,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  Save,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ElectronWebviewElement } from "../../env.d.ts";
+import { desktopApi } from "../../lib/api.ts";
+import { Markdown } from "../../lib/markdown.tsx";
+import { useAppState } from "../../state/AppStateContext.tsx";
+
+export { DockTasksTab } from "./DockTasksTab.tsx";
+
+/* -------------------------------------------------------------------------- */
+/* Unified Line-by-Line Diff Engine (GitHub / Cursor style)                   */
+/* -------------------------------------------------------------------------- */
+
+interface DiffLine {
+  kind: "context" | "remove" | "add";
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+function splitNormalizedLines(raw: string): string[] {
+  if (!raw) return [];
+  return raw.replace(/\r\n/g, "\n").split("\n");
+}
+
+function computeUnifiedDiff(beforeText: string, afterText: string): {
+  lines: DiffLine[];
+  addedCount: number;
+  removedCount: number;
+} {
+  const a = splitNormalizedLines(beforeText);
+  const b = splitNormalizedLines(afterText);
+
+  // Fast fallback if combined matrix exceeds safe interactive budget
+  if (a.length * b.length > 90_000) {
+    const out: DiffLine[] = [];
+    a.forEach((line, idx) => {
+      out.push({ kind: "remove", oldLine: idx + 1, newLine: null, text: line });
+    });
+    b.forEach((line, idx) => {
+      out.push({ kind: "add", oldLine: null, newLine: idx + 1, text: line });
+    });
+    return { lines: out, addedCount: b.length, removedCount: a.length };
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+
+  for (let i = m - 1; i >= 0; i--) {
+    const row = dp[i]!;
+    const nextRow = dp[i + 1]!;
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        row[j] = (nextRow[j + 1] ?? 0) + 1;
+      } else {
+        const down = nextRow[j] ?? 0;
+        const right = row[j + 1] ?? 0;
+        row[j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const lines: DiffLine[] = [];
+  let addedCount = 0;
+  let removedCount = 0;
+  let i = 0;
+  let j = 0;
+
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      lines.push({ kind: "context", oldLine: i + 1, newLine: j + 1, text: a[i]! });
+      i++;
+      j++;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      lines.push({ kind: "remove", oldLine: i + 1, newLine: null, text: a[i]! });
+      removedCount++;
+      i++;
+    } else {
+      lines.push({ kind: "add", oldLine: null, newLine: j + 1, text: b[j]! });
+      addedCount++;
+      j++;
+    }
+  }
+
+  while (i < m) {
+    lines.push({ kind: "remove", oldLine: i + 1, newLine: null, text: a[i]! });
+    removedCount++;
+    i++;
+  }
+
+  while (j < n) {
+    lines.push({ kind: "add", oldLine: null, newLine: j + 1, text: b[j]! });
+    addedCount++;
+    j++;
+  }
+
+  return { lines, addedCount, removedCount };
+}
+
+function colIndexToLetters(index: number): string {
+  let n = index + 1;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Upper Zone 1: File (Real In-Place Document & Unified Diff Previewer)       */
+/* -------------------------------------------------------------------------- */
+
+export interface DockFilesTabProps {
+  threadId: string;
+  groupId?: string;
+  projectId?: string | null;
+  focusedDocId?: string | null;
+  focusedReviewId?: string | null;
+  onSelectFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
+}
+
+type SelectedFileTarget =
+  | { kind: "diff"; id: string }
+  | { kind: "doc"; id: string };
+
+export function DockFilesTab({
+  threadId,
+  groupId,
+  projectId,
+  focusedDocId,
+  focusedReviewId,
+  onSelectFocus,
+}: DockFilesTabProps) {
+  const {
+    snapshot,
+    openDocInWorkspace,
+    openLocalFileInWorkspace,
+    resolveReview,
+    updateDocOptimistic,
+  } = useAppState();
+
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [selected, setSelected] = useState<SelectedFileTarget | null>(null);
+  const [viewMode, setViewMode] = useState<"preview" | "diff">("preview");
+  const [inlineEditing, setInlineEditing] = useState(false);
+  const [docDraft, setDocDraft] = useState("");
+  const [savingDoc, setSavingDoc] = useState(false);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
+  const [editingCell, setEditingCell] = useState<{ r: number; c: number; val: string } | null>(null);
+
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const prevThreadIdRef = useRef<string>(threadId);
+  const prevPendingDiffIdsRef = useRef<Set<string>>(new Set());
+
+  const project = useMemo(
+    () => (projectId ? snapshot.projects.find((p) => p.id === projectId) : undefined),
+    [projectId, snapshot.projects],
+  );
+
+  const artifacts = useMemo(
+    () => snapshot.artifacts.filter((a) => a.threadId === threadId),
+    [snapshot.artifacts, threadId],
+  );
+
+  const syncedDocs = useMemo(() => {
+    const map = new Map<string, DocItem>();
+    if (project) {
+      for (const d of snapshot.docs) {
+        if (d.projectId === project.id) map.set(d.id, d);
+      }
+    }
+    const artDocIds = new Set(artifacts.map((a) => a.docId).filter((id): id is string => Boolean(id)));
+    for (const d of snapshot.docs) {
+      if ((groupId && d.groupId === groupId) || artDocIds.has(d.id)) {
+        map.set(d.id, d);
+      }
+    }
+    if (focusedDocId) {
+      const explicit = snapshot.docs.find((d) => d.id === focusedDocId);
+      if (explicit) map.set(explicit.id, explicit);
+    }
+    return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [project, snapshot.docs, groupId, artifacts, focusedDocId]);
+
+  const threadDiffs = useMemo(() => {
+    const syncedDocIdSet = new Set(syncedDocs.map((d) => d.id));
+    const map = new Map<string, ReviewDiffItem>();
+
+    for (const d of snapshot.reviewDiffs) {
+      if (d.threadId === threadId || (d.docId && syncedDocIdSet.has(d.docId))) {
+        map.set(d.id, d);
+      }
+    }
+    if (map.size === 0) {
+      for (const d of snapshot.reviewDiffs) {
+        if (d.status === "pending") map.set(d.id, d);
+      }
+    }
+    if (focusedReviewId) {
+      const explicit = snapshot.reviewDiffs.find((d) => d.id === focusedReviewId);
+      if (explicit) map.set(explicit.id, explicit);
+    }
+
+    return [...map.values()].sort((a, b) => {
+      const aPend = a.status === "pending" ? 1 : 0;
+      const bPend = b.status === "pending" ? 1 : 0;
+      if (aPend !== bPend) return bPend - aPend;
+      return b.createdAt - a.createdAt;
+    });
+  }, [snapshot.reviewDiffs, threadId, syncedDocs, focusedReviewId]);
+
+  const syncedFolders = useMemo(
+    () => (project ? snapshot.mountedFolders.filter((f) => f.projectId === project.id) : []),
+    [project, snapshot.mountedFolders],
+  );
+
+  // Close dropdown on outside click
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setPickerOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [pickerOpen]);
+
+  // Honor explicit external focus requests (from ChatStream / RoomDetailSidebar)
+  useEffect(() => {
+    if (focusedReviewId) {
+      const match = snapshot.reviewDiffs.find((d) => d.id === focusedReviewId);
+      if (match) {
+        setSelected({ kind: "diff", id: match.id });
+        setViewMode("diff");
+        setInlineEditing(false);
+      }
+    }
+  }, [focusedReviewId, snapshot.reviewDiffs]);
+
+  useEffect(() => {
+    if (focusedDocId) {
+      const match = snapshot.docs.find((d) => d.id === focusedDocId);
+      if (match) {
+        setSelected({ kind: "doc", id: match.id });
+        setViewMode("preview");
+        setInlineEditing(false);
+      }
+    }
+  }, [focusedDocId, snapshot.docs]);
+
+  // Auto-select when switching threads, when selection is empty/stale, or when a new pending diff lands
+  useEffect(() => {
+    const pendingNow = threadDiffs.filter((d) => d.status === "pending");
+    const currPendingIds = new Set(pendingNow.map((d) => d.id));
+    let newestArrivedDiff: ReviewDiffItem | undefined;
+    if (prevThreadIdRef.current === threadId) {
+      for (const d of pendingNow) {
+        if (!prevPendingDiffIdsRef.current.has(d.id)) {
+          newestArrivedDiff = d;
+          break;
+        }
+      }
+    }
+    prevPendingDiffIdsRef.current = currPendingIds;
+
+    const threadChanged = prevThreadIdRef.current !== threadId;
+    prevThreadIdRef.current = threadId;
+
+    if (newestArrivedDiff) {
+      setSelected({ kind: "diff", id: newestArrivedDiff.id });
+      setViewMode("diff");
+      setInlineEditing(false);
+      return;
+    }
+
+    const selectionValid =
+      selected !== null &&
+      (selected.kind === "diff"
+        ? threadDiffs.some((d) => d.id === selected.id)
+        : syncedDocs.some((d) => d.id === selected.id));
+
+    if (!threadChanged && selectionValid) return;
+
+    setInlineEditing(false);
+    setEditingCell(null);
+
+    if (pendingNow.length > 0) {
+      setSelected({ kind: "diff", id: pendingNow[0]!.id });
+      setViewMode("diff");
+    } else if (focusedReviewId && threadDiffs.some((d) => d.id === focusedReviewId)) {
+      setSelected({ kind: "diff", id: focusedReviewId });
+      setViewMode("diff");
+    } else if (focusedDocId && syncedDocs.some((d) => d.id === focusedDocId)) {
+      setSelected({ kind: "doc", id: focusedDocId });
+      setViewMode("preview");
+    } else if (syncedDocs.length > 0) {
+      setSelected({ kind: "doc", id: syncedDocs[0]!.id });
+      setViewMode("preview");
+    } else if (threadDiffs.length > 0) {
+      setSelected({ kind: "diff", id: threadDiffs[0]!.id });
+      setViewMode("diff");
+    } else {
+      setSelected(null);
+    }
+  }, [threadId, threadDiffs, syncedDocs, selected, focusedDocId, focusedReviewId]);
+
+  const activeDiff = useMemo<ReviewDiffItem | undefined>(() => {
+    if (!selected) return undefined;
+    if (selected.kind === "diff") {
+      return threadDiffs.find((d) => d.id === selected.id) ?? snapshot.reviewDiffs.find((d) => d.id === selected.id);
+    }
+    return threadDiffs.find((d) => d.docId === selected.id);
+  }, [selected, threadDiffs, snapshot.reviewDiffs]);
+
+  const activeDoc = useMemo<DocItem | undefined>(() => {
+    if (!selected) return undefined;
+    if (selected.kind === "doc") {
+      return syncedDocs.find((d) => d.id === selected.id) ?? snapshot.docs.find((d) => d.id === selected.id);
+    }
+    if (activeDiff?.docId) {
+      return snapshot.docs.find((d) => d.id === activeDiff.docId);
+    }
+    return undefined;
+  }, [selected, syncedDocs, snapshot.docs, activeDiff]);
+
+  useEffect(() => {
+    setActiveSheetIdx(0);
+    setEditingCell(null);
+    if (activeDoc) {
+      setDocDraft(activeDoc.content ?? "");
+    }
+  }, [activeDoc?.id]);
+
+  const diffComputation = useMemo(() => {
+    if (!activeDiff) return null;
+    return computeUnifiedDiff(activeDiff.beforeText, activeDiff.afterText);
+  }, [activeDiff]);
+
+  const diffBot = useMemo(
+    () => (activeDiff ? snapshot.bots.find((b) => b.id === activeDiff.botId) : undefined),
+    [activeDiff, snapshot.bots],
+  );
+
+  const selectorTitle = useMemo(() => {
+    if (selected?.kind === "diff" && activeDiff) return activeDiff.targetTitle;
+    if (selected?.kind === "doc" && activeDoc) return activeDoc.title;
+    if (activeDoc) return activeDoc.title;
+    if (activeDiff) return activeDiff.targetTitle;
+    return "选择预览文件";
+  }, [selected, activeDiff, activeDoc]);
+
+  const selectorPendingDot = Boolean(
+    selected?.kind === "diff" && activeDiff?.status === "pending",
+  );
+
+  const handleOpenFullscreen = () => {
+    if (activeDoc) {
+      openDocInWorkspace(activeDoc.id, { summonThreadId: threadId });
+      return;
+    }
+    if (activeDiff?.docId) {
+      openDocInWorkspace(activeDiff.docId, { summonThreadId: threadId });
+      return;
+    }
+    if (activeDiff?.localFilePath) {
+      const folder = snapshot.mountedFolders.find((f) =>
+        activeDiff.localFilePath!.startsWith(f.rootPath),
+      );
+      if (folder) {
+        const rel = activeDiff.localFilePath.slice(folder.rootPath.length).replace(/^\/+/, "");
+        openLocalFileInWorkspace({
+          folderId: folder.id,
+          folderName: folder.name,
+          node: {
+            name: activeDiff.targetTitle,
+            relativePath: rel || activeDiff.targetTitle,
+            absolutePath: activeDiff.localFilePath,
+            kind: "file",
+          },
+        });
+      }
+    }
+  };
+
+  const handleSaveInlineDoc = async () => {
+    if (!activeDoc || savingDoc) return;
+    setSavingDoc(true);
+    try {
+      await updateDocOptimistic(activeDoc.id, { content: docDraft });
+      setInlineEditing(false);
+    } finally {
+      setSavingDoc(false);
+    }
+  };
+
+  const commitCellEdit = async (sheetIdx: number, r: number, c: number, rawVal: string) => {
+    setEditingCell(null);
+    if (!activeDoc || !activeDoc.sheets?.length) return;
+    const targetSheet = activeDoc.sheets[sheetIdx];
+    if (!targetSheet) return;
+    const prevRaw = targetSheet.rows[r]?.[c]?.raw ?? "";
+    if (prevRaw === rawVal) return;
+
+    const nextSheets = activeDoc.sheets.map((sh, idx) => {
+      if (idx !== sheetIdx) return sh;
+      const maxCols = Math.max(c + 1, ...sh.rows.map((row) => row.length));
+      const nextRows = Array.from({ length: Math.max(r + 1, sh.rows.length) }, (_, rowIdx) => {
+        const existingRow = sh.rows[rowIdx] ?? [];
+        return Array.from({ length: maxCols }, (__, colIdx): SheetCell => {
+          const cell = existingRow[colIdx] ?? { raw: "" };
+          if (rowIdx === r && colIdx === c) {
+            return { ...cell, raw: rawVal };
+          }
+          return cell;
+        });
+      });
+      return { ...sh, rows: nextRows };
+    });
+
+    await updateDocOptimistic(activeDoc.id, { sheets: nextSheets });
+  };
+
+  if (threadDiffs.length === 0 && syncedDocs.length === 0 && syncedFolders.length === 0) {
+    return (
+      <div
+        className="flex h-full min-h-[160px] flex-col items-center justify-center gap-2 rounded-[13px] px-4 py-8 text-center"
+        style={{
+          background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
+          border: "0.5px dashed var(--edge-hairline)",
+        }}
+      >
+        <FileText size={20} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
+        <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-secondary)" }}>
+          {project ? `项目「${project.name}」暂无同步文档或修改` : "当前对话暂无关联文档或待审阅 Diff"}
+        </div>
+        <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
+          当 AI 修改文档、表格或代码时，将在此直接展示红绿对比与实时预览，无需跳出聊天。
+        </div>
+      </div>
+    );
+  }
+
+  const sheets = activeDoc?.kind === "sheet" && activeDoc.sheets?.length ? activeDoc.sheets : [];
+  const currentSheet = sheets[activeSheetIdx] ?? sheets[0];
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2.5">
+      {/* Compact Top Control Bar: File Selector Pill ▾ + [实时预览 | 修改对比 Diff] */}
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <div ref={pickerRef} className="relative min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={() => setPickerOpen((o) => !o)}
+            className="tp-press flex h-[28px] max-w-full items-center gap-1.5 rounded-full px-2.5 text-left"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-strong)",
+              fontSize: 12,
+              color: "var(--ink-primary)",
+            }}
+            title="选择预览文件或待审阅修改"
+          >
+            {selectorPendingDot ? (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ background: "var(--status-warning)" }}
+              />
+            ) : activeDoc?.kind === "sheet" ? (
+              <FileSpreadsheet size={12.5} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
+            ) : activeDiff?.kind === "code" || activeDoc?.kind === "code" ? (
+              <FileCode2 size={12.5} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
+            ) : (
+              <FileText size={12.5} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
+            )}
+            <span className="truncate" style={{ fontWeight: 550 }}>
+              {selectorTitle}
+            </span>
+            <ChevronDown size={12} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />
+          </button>
+
+          {pickerOpen ? (
+            <div
+              className="tp-popover absolute top-[32px] left-0 z-40 max-h-[280px] w-[288px] overflow-y-auto"
+            >
+              {threadDiffs.length > 0 ? (
+                <div className="mb-1">
+                  <div
+                    className="px-2.5 py-1"
+                    style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-tertiary)" }}
+                  >
+                    修改对比 Diff ({threadDiffs.length})
+                  </div>
+                  {threadDiffs.map((rv) => {
+                    const isCurrent = selected?.kind === "diff" && selected.id === rv.id;
+                    return (
+                      <button
+                        key={rv.id}
+                        type="button"
+                        onClick={() => {
+                          setSelected({ kind: "diff", id: rv.id });
+                          setViewMode("diff");
+                          setInlineEditing(false);
+                          setPickerOpen(false);
+                          onSelectFocus?.({ reviewId: rv.id, docId: rv.docId ?? null });
+                        }}
+                        className="tp-menu-item"
+                        data-highlighted={isCurrent ? "true" : undefined}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              background:
+                                rv.status === "pending"
+                                  ? "var(--status-warning)"
+                                  : rv.status === "accepted"
+                                    ? "var(--status-online)"
+                                    : "var(--ink-muted)",
+                            }}
+                          />
+                          <span className="truncate" style={{ fontSize: 12 }}>
+                            {rv.targetTitle}
+                          </span>
+                        </span>
+                        <span
+                          className="font-mono-code flex shrink-0 items-center gap-1"
+                          style={{ fontSize: 10.5 }}
+                        >
+                          {rv.status === "pending" ? (
+                            <span style={{ color: "var(--status-warning)", fontFamily: "var(--font-sans)" }}>
+                              待审阅
+                            </span>
+                          ) : null}
+                          <span style={{ color: "var(--status-online)" }}>+{rv.additions}</span>
+                          <span style={{ color: "var(--status-danger)" }}>-{rv.deletions}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {syncedDocs.length > 0 ? (
+                <div>
+                  <div
+                    className="px-2.5 py-1"
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--ink-tertiary)",
+                      borderTop: threadDiffs.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                    }}
+                  >
+                    {project ? `项目同步文档 · ${project.name}` : "关联文档与表格"} ({syncedDocs.length})
+                  </div>
+                  {syncedDocs.map((doc) => {
+                    const isCurrent = selected?.kind === "doc" && selected.id === doc.id;
+                    const hasPendingDiff = threadDiffs.some(
+                      (d) => d.docId === doc.id && d.status === "pending",
+                    );
+                    return (
+                      <button
+                        key={doc.id}
+                        type="button"
+                        onClick={() => {
+                          setSelected({ kind: "doc", id: doc.id });
+                          setViewMode("preview");
+                          setInlineEditing(false);
+                          setPickerOpen(false);
+                          onSelectFocus?.({ docId: doc.id, reviewId: null });
+                        }}
+                        className="tp-menu-item"
+                        data-highlighted={isCurrent ? "true" : undefined}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          {doc.kind === "sheet" ? (
+                            <FileSpreadsheet size={12.5} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
+                          ) : (
+                            <FileText size={12.5} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
+                          )}
+                          <span className="truncate" style={{ fontSize: 12 }}>
+                            {doc.title}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                          {hasPendingDiff ? (
+                            <span style={{ color: "var(--status-warning)" }}>● 待审阅</span>
+                          ) : (
+                            <span>{doc.kind.toUpperCase()}</span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {syncedFolders.length > 0 ? (
+                <div>
+                  <div
+                    className="px-2.5 py-1"
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--ink-tertiary)",
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    挂载代码目录 ({syncedFolders.length})
+                  </div>
+                  {syncedFolders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                      style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5 truncate">
+                        <Folder size={12} className="shrink-0" />
+                        <span className="truncate">{folder.name}</span>
+                      </span>
+                      <span className="font-mono-code truncate" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                        本地
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Toggle: [实时预览 | 修改对比 Diff] */}
+        <div
+          className="flex shrink-0 items-center rounded-full p-0.5"
+          style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("preview");
+              setInlineEditing(false);
+            }}
+            className="tp-press rounded-full px-2 py-0.5"
+            style={{
+              fontSize: 11,
+              fontWeight: viewMode === "preview" ? 600 : 450,
+              background: viewMode === "preview" ? "var(--bg-elevated)" : "transparent",
+              color: viewMode === "preview" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+              boxShadow: viewMode === "preview" ? "var(--shadow-xs)" : "none",
+            }}
+          >
+            实时预览
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("diff");
+              setInlineEditing(false);
+            }}
+            className="tp-press flex items-center gap-1 rounded-full px-2 py-0.5"
+            style={{
+              fontSize: 11,
+              fontWeight: viewMode === "diff" ? 600 : 450,
+              background: viewMode === "diff" ? "var(--bg-elevated)" : "transparent",
+              color: viewMode === "diff" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+              boxShadow: viewMode === "diff" ? "var(--shadow-xs)" : "none",
+            }}
+          >
+            <span>修改对比</span>
+            {activeDiff?.status === "pending" ? (
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ background: "var(--status-warning)" }}
+              />
+            ) : null}
+          </button>
+        </div>
+      </div>
+
+      {/* MODE 1: UNIFIED DIFF VIEW */}
+      {viewMode === "diff" ? (
+        activeDiff && diffComputation ? (
+          <div
+            className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[13px]"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            {/* Diff Metadata Header */}
+            <div
+              className="flex shrink-0 flex-col gap-1 px-3 py-2.5"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <BotAvatar
+                    bot={diffBot ?? { id: activeDiff.botId, name: activeDiff.botName }}
+                    size={18}
+                  />
+                  <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+                    由 {activeDiff.botName} 修改
+                  </span>
+                  <span className="font-mono-code flex shrink-0 items-center gap-1" style={{ fontSize: 11 }}>
+                    <span style={{ color: "var(--status-online)" }}>
+                      +{activeDiff.additions || diffComputation.addedCount}
+                    </span>
+                    <span style={{ color: "var(--status-danger)" }}>
+                      -{activeDiff.deletions || diffComputation.removedCount}
+                    </span>
+                  </span>
+                </div>
+
+                <Badge
+                  tone={
+                    activeDiff.status === "accepted"
+                      ? "online"
+                      : activeDiff.status === "reverted"
+                        ? "danger"
+                        : "warning"
+                  }
+                >
+                  {activeDiff.status === "accepted"
+                    ? "已接受"
+                    : activeDiff.status === "reverted"
+                      ? "已撤回"
+                      : "待审阅"}
+                </Badge>
+              </div>
+
+              {activeDiff.summary ? (
+                <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.45 }}>
+                  {activeDiff.summary}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Unified Line-by-Line Red/Green Diff Body */}
+            <div
+              className="font-mono-code min-h-0 flex-1 overflow-auto py-1.5"
+              style={{ background: "var(--bg-canvas)", fontSize: 11, lineHeight: 1.55 }}
+            >
+              {diffComputation.lines.length === 0 ? (
+                <div className="px-3 py-6 text-center" style={{ color: "var(--ink-tertiary)" }}>
+                  内容无差异
+                </div>
+              ) : (
+                diffComputation.lines.map((ln, idx) => {
+                  const rowBg =
+                    ln.kind === "add"
+                      ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                      : ln.kind === "remove"
+                        ? "color-mix(in srgb, var(--status-danger) 12%, transparent)"
+                        : "transparent";
+                  const rowInk =
+                    ln.kind === "add"
+                      ? "var(--status-online)"
+                      : ln.kind === "remove"
+                        ? "var(--status-danger)"
+                        : "var(--ink-secondary)";
+                  const marker = ln.kind === "add" ? "+" : ln.kind === "remove" ? "-" : " ";
+
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-stretch px-2"
+                      style={{
+                        background: rowBg,
+                        borderLeft:
+                          ln.kind === "add"
+                            ? "2px solid var(--status-online)"
+                            : ln.kind === "remove"
+                              ? "2px solid var(--status-danger)"
+                              : "2px solid transparent",
+                      }}
+                    >
+                      <span
+                        className="w-[24px] shrink-0 select-none pr-1.5 text-right"
+                        style={{ color: "var(--ink-muted)", fontSize: 10 }}
+                      >
+                        {ln.oldLine ?? ""}
+                      </span>
+                      <span
+                        className="w-[24px] shrink-0 select-none pr-1.5 text-right"
+                        style={{ color: "var(--ink-muted)", fontSize: 10 }}
+                      >
+                        {ln.newLine ?? ""}
+                      </span>
+                      <span
+                        className="w-[14px] shrink-0 select-none"
+                        style={{ color: rowInk, fontWeight: ln.kind === "context" ? 400 : 600 }}
+                      >
+                        {marker}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 whitespace-pre-wrap break-words"
+                        style={{ color: ln.kind === "context" ? "var(--ink-secondary)" : "var(--ink-primary)" }}
+                      >
+                        {ln.text || " "}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Diff Decision Footer: 接受修改 / 撤回修改 / 全屏编辑 */}
+            <div
+              className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 px-2.5 py-2"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+            >
+              <div className="flex items-center gap-1">
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={activeDiff.status === "accepted"}
+                  onClick={() => void resolveReview(activeDiff.id, "accepted")}
+                >
+                  <Check size={11} /> 接受修改
+                </Button>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={activeDiff.status === "reverted"}
+                  onClick={() => void resolveReview(activeDiff.id, "reverted")}
+                >
+                  <RotateCcw size={11} /> 撤回修改
+                </Button>
+              </div>
+
+              {(activeDoc || activeDiff.docId || activeDiff.localFilePath) ? (
+                <Button size="xs" variant="ghost" onClick={handleOpenFullscreen}>
+                  <Maximize2 size={11} /> 全屏编辑
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div
+            className="flex min-h-[140px] flex-1 flex-col items-center justify-center gap-2 rounded-[13px] px-4 py-6 text-center"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div style={{ fontSize: 12, color: "var(--ink-secondary)", fontWeight: 550 }}>
+              该文档当前没有待审阅的修改记录
+            </div>
+            <Button size="xs" variant="secondary" onClick={() => setViewMode("preview")}>
+              返回实时预览
+            </Button>
+          </div>
+        )
+      ) : (
+        /* MODE 2: LIVE IN-PLACE PREVIEW & INLINE QUICK-EDIT */
+        <div
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[13px]"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          {/* Preview Header Strip */}
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-3 py-2"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+                {activeDoc?.title ?? activeDiff?.targetTitle ?? "实时预览"}
+              </span>
+              {activeDoc ? <Badge>{activeDoc.kind.toUpperCase()}</Badge> : null}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {activeDoc && activeDoc.kind !== "sheet" ? (
+                inlineEditing ? (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setDocDraft(activeDoc.content ?? "");
+                        setInlineEditing(false);
+                      }}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={savingDoc}
+                      onClick={() => void handleSaveInlineDoc()}
+                    >
+                      <Save size={11} /> {savingDoc ? "保存中" : "保存"}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setDocDraft(activeDoc.content ?? "");
+                      setInlineEditing(true);
+                    }}
+                  >
+                    <Pencil size={11} /> 编辑
+                  </Button>
+                )
+              ) : null}
+
+              {(activeDoc || activeDiff?.docId || activeDiff?.localFilePath) ? (
+                <Button size="xs" variant="ghost" onClick={handleOpenFullscreen}>
+                  <Maximize2 size={11} /> 全屏编辑
+                </Button>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Preview Content Body */}
+          {activeDoc?.kind === "sheet" ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {sheets.length > 1 ? (
+                <div
+                  className="flex shrink-0 items-center gap-1 overflow-x-auto px-2.5 py-1.5"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)", background: "var(--bg-panel)" }}
+                >
+                  {sheets.map((sh, idx) => (
+                    <button
+                      key={sh.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveSheetIdx(idx);
+                        setEditingCell(null);
+                      }}
+                      className={`tp-chip${idx === activeSheetIdx ? " tp-is-active" : ""}`}
+                      style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                    >
+                      {sh.title}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {currentSheet ? (
+                <div className="min-h-0 flex-1 overflow-auto" style={{ background: "var(--bg-canvas)" }}>
+                  <table className="w-full border-collapse text-left" style={{ fontSize: 11.5 }}>
+                    <thead>
+                      <tr>
+                        <th
+                          className="sticky top-0 left-0 z-10 w-[28px] px-1.5 py-1 text-center"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            borderRight: "0.5px solid var(--edge-hairline)",
+                            borderBottom: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-muted)",
+                            fontSize: 10,
+                          }}
+                        >
+                          #
+                        </th>
+                        {Array.from(
+                          { length: Math.max(4, ...currentSheet.rows.map((r) => r.length)) },
+                          (_, colIdx) => (
+                            <th
+                              key={colIdx}
+                              className="sticky top-0 z-[5] min-w-[84px] px-2 py-1"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                borderRight: "0.5px solid var(--edge-hairline)",
+                                borderBottom: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-tertiary)",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                              }}
+                            >
+                              {colIndexToLetters(colIdx)}
+                            </th>
+                          ),
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {currentSheet.rows.slice(0, 40).map((row, rowIdx) => {
+                        const colCount = Math.max(4, ...currentSheet.rows.map((r) => r.length));
+                        const isHeaderRow = rowIdx < (currentSheet.frozenRows || 0);
+                        return (
+                          <tr key={rowIdx}>
+                            <td
+                              className="tp-tabular sticky left-0 z-[4] px-1.5 py-1 text-center"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                borderRight: "0.5px solid var(--edge-hairline)",
+                                borderBottom: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-muted)",
+                                fontSize: 10,
+                              }}
+                            >
+                              {rowIdx + 1}
+                            </td>
+                            {Array.from({ length: colCount }, (_, colIdx) => {
+                              const cell = row[colIdx] ?? { raw: "" };
+                              const isEditingThis =
+                                editingCell?.r === rowIdx && editingCell?.c === colIdx;
+                              return (
+                                <td
+                                  key={colIdx}
+                                  onDoubleClick={() =>
+                                    setEditingCell({ r: rowIdx, c: colIdx, val: cell.raw })
+                                  }
+                                  title="双击单元格可直接微调"
+                                  className="max-w-[160px] truncate px-2 py-1"
+                                  style={{
+                                    background: isHeaderRow ? "var(--bg-panel)" : "var(--bg-canvas)",
+                                    borderRight: "0.5px solid var(--edge-hairline)",
+                                    borderBottom: "0.5px solid var(--edge-hairline)",
+                                    fontWeight: cell.bold || isHeaderRow ? 600 : 400,
+                                    textAlign: cell.align ?? "left",
+                                    color: "var(--ink-primary)",
+                                    cursor: "text",
+                                  }}
+                                >
+                                  {isEditingThis ? (
+                                    <input
+                                      autoFocus
+                                      value={editingCell.val}
+                                      onChange={(e) =>
+                                        setEditingCell((prev) =>
+                                          prev ? { ...prev, val: e.target.value } : null,
+                                        )
+                                      }
+                                      onBlur={() =>
+                                        void commitCellEdit(
+                                          activeSheetIdx,
+                                          rowIdx,
+                                          colIdx,
+                                          editingCell.val,
+                                        )
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                          void commitCellEdit(
+                                            activeSheetIdx,
+                                            rowIdx,
+                                            colIdx,
+                                            editingCell.val,
+                                          );
+                                        } else if (e.key === "Escape") {
+                                          setEditingCell(null);
+                                        }
+                                      }}
+                                      className="w-full bg-transparent outline-none"
+                                      style={{ fontSize: 11.5, color: "var(--ink-primary)" }}
+                                    />
+                                  ) : (
+                                    cell.raw
+                                  )}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="p-4 text-center" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  空数据表
+                </div>
+              )}
+            </div>
+          ) : inlineEditing && activeDoc ? (
+            <textarea
+              autoFocus
+              value={docDraft}
+              onChange={(e) => setDocDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  void handleSaveInlineDoc();
+                }
+              }}
+              placeholder="在此输入 Markdown 内容（⌘S 快速保存）…"
+              className="font-mono-code min-h-0 flex-1 w-full resize-none border-0 p-3 outline-none"
+              style={{
+                background: "var(--bg-canvas)",
+                color: "var(--ink-primary)",
+                fontSize: 12,
+                lineHeight: 1.6,
+              }}
+            />
+          ) : activeDoc ? (
+            <div
+              className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3"
+              style={{ background: "var(--bg-canvas)", fontSize: 12.5, lineHeight: 1.62 }}
+            >
+              {activeDoc.kind === "code" ? (
+                <pre
+                  className="font-mono-code m-0 whitespace-pre-wrap break-words"
+                  style={{ fontSize: 11.5, lineHeight: 1.55, color: "var(--ink-primary)" }}
+                >
+                  {activeDoc.content || "// 空代码文件"}
+                </pre>
+              ) : activeDoc.content?.trim() ? (
+                <Markdown text={activeDoc.content} />
+              ) : (
+                <div style={{ color: "var(--ink-tertiary)", fontSize: 12 }}>
+                  文档尚无内容，点击右上角「编辑」可边聊边写。
+                </div>
+              )}
+            </div>
+          ) : activeDiff ? (
+            <div
+              className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3"
+              style={{ background: "var(--bg-canvas)", fontSize: 12.5, lineHeight: 1.6 }}
+            >
+              {activeDiff.kind === "code" ? (
+                <pre
+                  className="font-mono-code m-0 whitespace-pre-wrap break-words"
+                  style={{ fontSize: 11.5, lineHeight: 1.55, color: "var(--ink-primary)" }}
+                >
+                  {activeDiff.afterText}
+                </pre>
+              ) : (
+                <Markdown text={activeDiff.afterText} />
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Upper Zone 2: Terminal (Command Runner + Active Process Selector + Logs)   */
+/* -------------------------------------------------------------------------- */
+
+export function DockTerminalTab({ threadId }: { threadId: string }) {
+  const { snapshot, refreshSnapshot } = useAppState();
+  const [cmdInput, setCmdInput] = useState("");
+  const [runningCmd, setRunningCmd] = useState(false);
+  const [selectedProcId, setSelectedProcId] = useState<string>("");
+
+  const logViewportRef = useRef<HTMLPreElement | null>(null);
+  const seenProcIdsRef = useRef<Set<string>>(new Set());
+
+  const orderedProcesses = useMemo(() => {
+    return [...snapshot.processes].sort((a, b) => {
+      const aMatch = a.threadId === threadId ? 1 : 0;
+      const bMatch = b.threadId === threadId ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      const aRun = a.status === "running" ? 1 : 0;
+      const bRun = b.status === "running" ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      return b.startedAt - a.startedAt;
+    });
+  }, [snapshot.processes, threadId]);
+
+  useEffect(() => {
+    for (const proc of orderedProcesses) {
+      if (!seenProcIdsRef.current.has(proc.id) && proc.status === "running") {
+        setSelectedProcId(proc.id);
+        break;
+      }
+    }
+    seenProcIdsRef.current = new Set(orderedProcesses.map((p) => p.id));
+
+    if (!selectedProcId || !orderedProcesses.some((p) => p.id === selectedProcId)) {
+      setSelectedProcId(orderedProcesses[0]?.id ?? "");
+    }
+  }, [orderedProcesses, selectedProcId]);
+
+  const activeProc = useMemo(
+    () => orderedProcesses.find((p) => p.id === selectedProcId) ?? orderedProcesses[0],
+    [orderedProcesses, selectedProcId],
+  );
+
+  useEffect(() => {
+    const el = logViewportRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeProc?.id, activeProc?.logs.length]);
+
+  const handleExec = async () => {
+    const cmd = cmdInput.trim();
+    if (!cmd || runningCmd) return;
+    setCmdInput("");
+    setRunningCmd(true);
+    try {
+      await desktopApi.execProcess({ command: cmd, threadId, title: cmd });
+      await refreshSnapshot();
+    } finally {
+      setRunningCmd(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2.5">
+      {/* Command Input Bar */}
+      <div
+        className="flex shrink-0 items-center gap-1.5 rounded-[11px] px-2.5 py-1.5"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
+      >
+        <span className="font-mono-code shrink-0" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+          $
+        </span>
+        <input
+          type="text"
+          value={cmdInput}
+          onChange={(e) => setCmdInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void handleExec();
+          }}
+          placeholder="输入本机命令并回车运行…"
+          className="font-mono-code min-w-0 flex-1 bg-transparent outline-none"
+          style={{ fontSize: 12, color: "var(--ink-primary)" }}
+        />
+        <Button
+          size="xs"
+          variant="primary"
+          disabled={!cmdInput.trim() || runningCmd}
+          onClick={() => void handleExec()}
+        >
+          <Play size={10.5} /> 运行
+        </Button>
+      </div>
+
+      {orderedProcesses.length === 0 ? (
+        <div
+          className="flex min-h-[140px] flex-1 flex-col items-center justify-center gap-1.5 rounded-[13px] px-4 py-7 text-center"
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
+            border: "0.5px dashed var(--edge-hairline)",
+            color: "var(--ink-tertiary)",
+            fontSize: 12,
+          }}
+        >
+          <Terminal size={18} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
+          <span>当前无活跃终端进程 · 输入命令或由 Bot 启动服务后实时流式输出</span>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          {/* Active Process Selector Pills */}
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto pb-0.5">
+            {orderedProcesses.map((proc) => {
+              const isSelected = proc.id === activeProc?.id;
+              return (
+                <button
+                  key={proc.id}
+                  type="button"
+                  onClick={() => setSelectedProcId(proc.id)}
+                  className={`tp-chip shrink-0${isSelected ? " tp-is-active" : ""}`}
+                  style={{
+                    height: 25,
+                    fontSize: 11.5,
+                    padding: "0 9px",
+                    border: isSelected ? "0.5px solid var(--edge-strong)" : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{
+                      background:
+                        proc.status === "running"
+                          ? "var(--status-online)"
+                          : proc.status === "failed"
+                            ? "var(--status-danger)"
+                            : "var(--ink-muted)",
+                    }}
+                  />
+                  <span className="max-w-[132px] truncate">{proc.title}</span>
+                  {proc.port ? (
+                    <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                      :{proc.port}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Monochrome / Dark Console Log Viewer */}
+          {activeProc ? (
+            <div
+              className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px]"
+              style={{ background: "#141416", border: "0.5px solid var(--edge-strong)", color: "#e8e8ea" }}
+            >
+              <div
+                className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5"
+                style={{ borderBottom: "0.5px solid rgba(255,255,255,0.09)" }}
+              >
+                <div className="font-mono-code min-w-0 truncate" style={{ fontSize: 11, color: "#a6a6ad" }}>
+                  $ {activeProc.command}
+                  {activeProc.port ? ` (:${activeProc.port})` : ""}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={activeProc.status === "stopped"}
+                    onClick={async () => {
+                      await desktopApi.controlProcess(activeProc.id, "stop");
+                      await refreshSnapshot();
+                    }}
+                    className="tp-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 disabled:opacity-40"
+                    style={{
+                      fontSize: 11,
+                      background: "rgba(255,255,255,0.08)",
+                      color: "#f2f2f4",
+                    }}
+                  >
+                    <Square size={9.5} /> 停止
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await desktopApi.controlProcess(activeProc.id, "restart");
+                      await refreshSnapshot();
+                    }}
+                    className="tp-press inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                    style={{
+                      fontSize: 11,
+                      background: "rgba(255,255,255,0.12)",
+                      color: "#ffffff",
+                    }}
+                  >
+                    <RotateCcw size={9.5} /> 重启
+                  </button>
+                </div>
+              </div>
+
+              <pre
+                ref={logViewportRef}
+                className="font-mono-code m-0 min-h-0 flex-1 overflow-y-auto p-3 whitespace-pre-wrap break-words"
+                style={{
+                  fontSize: 11,
+                  lineHeight: 1.55,
+                  color: "#dcdce0",
+                }}
+              >
+                {activeProc.logs.length > 0
+                  ? activeProc.logs.slice(-120).join("\n")
+                  : "(waiting for stdout / stderr…)"}
+              </pre>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Upper Zone 3: Web (Live Browser Webview & 小程序 Screen)                    */
+/* -------------------------------------------------------------------------- */
+
+function normalizeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "https://portal.example.com";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function DockWebTab() {
+  const { snapshot, activeMiniAppId, openMiniApp } = useAppState();
+  const [mode, setMode] = useState<"browser" | "mini_app">(() =>
+    activeMiniAppId ? "mini_app" : "browser",
+  );
+
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+  const urlApps = snapshot.miniApps.filter((m) => m.kind === "url" && m.url);
+  const activeUrlApp =
+    urlApps.find((m) => m.id === activeMiniAppId) ?? urlApps[0] ?? snapshot.miniApps[0];
+
+  const [browserUrl, setBrowserUrl] = useState(
+    () => activeUrlApp?.url ?? "https://portal.example.com",
+  );
+  const [urlInput, setUrlInput] = useState(
+    () => activeUrlApp?.url ?? "https://portal.example.com",
+  );
+  const [selectedMiniAppId, setSelectedMiniAppId] = useState<string>(activeMiniAppId || "");
+  const browserWebviewRef = useRef<ElectronWebviewElement | null>(null);
+
+  useEffect(() => {
+    if (activeMiniAppId) {
+      setSelectedMiniAppId(activeMiniAppId);
+      setMode("mini_app");
+    }
+  }, [activeMiniAppId]);
+
+  const chosenMiniApp =
+    snapshot.miniApps.find((m) => m.id === selectedMiniAppId) ??
+    activeUrlApp ??
+    snapshot.miniApps[0];
+
+  useEffect(() => {
+    const el = browserWebviewRef.current;
+    if (!el || mode !== "browser" || !isElectron) return;
+    const syncUrl = () => {
+      try {
+        const next = el.getURL();
+        if (next) setUrlInput(next);
+      } catch {
+        // ignore
+      }
+    };
+    el.addEventListener("did-navigate", syncUrl);
+    el.addEventListener("did-navigate-in-page", syncUrl);
+    return () => {
+      el.removeEventListener("did-navigate", syncUrl);
+      el.removeEventListener("did-navigate-in-page", syncUrl);
+    };
+  }, [mode, isElectron, browserUrl]);
+
+  const navigateBrowser = () => {
+    const next = normalizeUrl(urlInput);
+    setUrlInput(next);
+    setBrowserUrl(next);
+    try {
+      void browserWebviewRef.current?.loadURL(next);
+    } catch {
+      // handled via src prop
+    }
+  };
+
+  const openExternal = (target: string) => {
+    if (window.threePace?.openExternal) {
+      void window.threePace.openExternal(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setMode("browser")}
+            className={`tp-chip${mode === "browser" ? " tp-is-active" : ""}`}
+            style={{ height: 24, fontSize: 11.5, padding: "0 9px" }}
+          >
+            浏览器
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode("mini_app")}
+            className={`tp-chip${mode === "mini_app" ? " tp-is-active" : ""}`}
+            style={{ height: 24, fontSize: 11.5, padding: "0 9px" }}
+          >
+            小程序 ({snapshot.miniApps.length})
+          </button>
+        </div>
+        {mode === "mini_app" && chosenMiniApp ? (
+          <Button size="xs" variant="ghost" onClick={() => openMiniApp(chosenMiniApp.id)}>
+            全屏打开 <ExternalLink size={11} />
+          </Button>
+        ) : null}
+      </div>
+
+      {mode === "browser" ? (
+        <div
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px]"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div
+            className="flex shrink-0 items-center gap-1 px-2 py-1.5"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <IconButton
+              label="后退"
+              size="sm"
+              disabled={!isElectron}
+              onClick={() => {
+                try {
+                  browserWebviewRef.current?.goBack();
+                } catch {
+                  // ignore
+                }
+              }}
+            >
+              <ArrowLeft size={12} />
+            </IconButton>
+            <IconButton
+              label="刷新"
+              size="sm"
+              disabled={!isElectron}
+              onClick={() => {
+                try {
+                  browserWebviewRef.current?.reload();
+                } catch {
+                  // ignore
+                }
+              }}
+            >
+              <RotateCw size={11.5} />
+            </IconButton>
+            <input
+              type="text"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") navigateBrowser();
+              }}
+              placeholder="输入网址并回车…"
+              className="font-mono-code min-w-0 flex-1 rounded-[6px] px-2 py-1 outline-none"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 11,
+                color: "var(--ink-primary)",
+              }}
+            />
+            <IconButton
+              label="外部浏览器打开"
+              size="sm"
+              onClick={() => openExternal(normalizeUrl(urlInput))}
+            >
+              <ExternalLink size={11.5} />
+            </IconButton>
+          </div>
+
+          {isElectron ? (
+            <webview
+              ref={browserWebviewRef}
+              src={browserUrl}
+              partition="persist:3pace-browser"
+              allowpopups={true}
+              className="min-h-[190px] w-full flex-1 bg-white"
+            />
+          ) : (
+            <div className="flex flex-1 flex-col justify-center gap-2 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 600 }}>
+                  <Globe size={13} /> 嵌入式持久化浏览器
+                </span>
+                <Badge>Webview</Badge>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.55 }}>
+                桌面端运行时挂载 <span className="font-mono-code">persist:3pace-browser</span> 会话，你与 Bot 可实时共享同一页面状态。
+              </div>
+              <div>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => openExternal(normalizeUrl(urlInput))}
+                >
+                  <ExternalLink size={11} /> 在系统浏览器打开
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden rounded-[12px] p-2.5"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          {snapshot.miniApps.length > 1 ? (
+            <div className="flex shrink-0 flex-wrap gap-1">
+              {snapshot.miniApps.map((app) => {
+                const active = app.id === chosenMiniApp?.id;
+                return (
+                  <button
+                    key={app.id}
+                    type="button"
+                    onClick={() => setSelectedMiniAppId(app.id)}
+                    className={`tp-chip${active ? " tp-is-active" : ""}`}
+                    style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                  >
+                    {app.name}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {chosenMiniApp?.kind === "url" && chosenMiniApp.url ? (
+            isElectron ? (
+              <webview
+                key={chosenMiniApp.id}
+                src={chosenMiniApp.url}
+                partition={`persist:3pace-app-${chosenMiniApp.id}`}
+                allowpopups={true}
+                className="min-h-[180px] w-full flex-1 rounded-[8px] bg-white"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              />
+            ) : (
+              <div className="flex flex-col gap-1.5 py-2">
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{chosenMiniApp.name}</div>
+                <div className="font-mono-code truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                  {chosenMiniApp.url}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                  {chosenMiniApp.description}
+                </div>
+                <div className="pt-1">
+                  <Button size="xs" variant="secondary" onClick={() => openExternal(chosenMiniApp.url!)}>
+                    <ExternalLink size={11} /> 外部打开
+                  </Button>
+                </div>
+              </div>
+            )
+          ) : chosenMiniApp?.kind === "html" ? (
+            <iframe
+              title={chosenMiniApp.name}
+              sandbox="allow-scripts allow-forms"
+              srcDoc={chosenMiniApp.htmlContent ?? ""}
+              className="min-h-[180px] w-full flex-1 rounded-[8px] bg-white"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            />
+          ) : (
+            <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无可展示的小程序</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Lower Zone 2: 待我拍板 (Pending NeedsYou + ActionCard + Scratchpad Notes)   */
+/* -------------------------------------------------------------------------- */
+
+interface PersonalDirective {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
+function loadDirectives(threadId: string): PersonalDirective[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(`3pace-directives-${threadId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PersonalDirective[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDirectives(threadId: string, items: PersonalDirective[]) {
+  try {
+    window.localStorage.setItem(`3pace-directives-${threadId}`, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadScratchpad(threadId: string): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(`3pace-scratchpad-${threadId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+interface UnifiedApprovalEntry {
+  key: string;
+  threadId: string;
+  threadTitle: string;
+  actionCardId?: string;
+  kind: "permission" | "login" | "routine_error";
+  botId?: string;
+  botName?: string;
+  summary: string;
+  targetName?: string;
+  createdAt: number;
+}
+
+export function DockApprovalsTab({
+  threadId,
+  onInsertIntoComposer,
+}: {
+  threadId: string;
+  onInsertIntoComposer?: (text: string) => void;
+}) {
+  const { snapshot, resolveActionCard, openThread, togglePinMessage } = useAppState();
+  const [directives, setDirectives] = useState<PersonalDirective[]>(() => loadDirectives(threadId));
+  const [newDirective, setNewDirective] = useState("");
+  const [scratchpad, setScratchpad] = useState(() => loadScratchpad(threadId));
+
+  useEffect(() => {
+    setDirectives(loadDirectives(threadId));
+    setScratchpad(loadScratchpad(threadId));
+    setNewDirective("");
+  }, [threadId]);
+
+  const approvalEntries = useMemo<UnifiedApprovalEntry[]>(() => {
+    const byCardId = new Set<string>();
+    const entries: UnifiedApprovalEntry[] = [];
+
+    for (const item of snapshot.needsYou) {
+      if (item.actionCardId) byCardId.add(item.actionCardId);
+      entries.push({
+        key: item.id,
+        threadId: item.threadId,
+        threadTitle: item.threadTitle,
+        actionCardId: item.actionCardId,
+        kind: item.kind,
+        botId: item.botId,
+        botName: item.botName,
+        summary: item.summary,
+        createdAt: item.createdAt,
+      });
+    }
+
+    // Also surface any pending ActionCard inside the active thread not yet mirrored in needsYou
+    const threadObj = snapshot.threads.find((t) => t.id === threadId);
+    const msgs = snapshot.messagesByThread[threadId] ?? [];
+    for (const m of msgs) {
+      const card: ActionCardPayload | null | undefined = m.actionCard;
+      if (card && card.status === "pending" && !byCardId.has(card.id)) {
+        byCardId.add(card.id);
+        entries.push({
+          key: `ac_${card.id}`,
+          threadId,
+          threadTitle: threadObj?.title ?? "当前会话",
+          actionCardId: card.id,
+          kind: card.kind === "login_required" ? "login" : "permission",
+          botId: card.botId,
+          botName: card.botName,
+          summary: card.actionSummary,
+          targetName: card.targetName,
+          createdAt: m.createdAt,
+        });
+      }
+    }
+
+    return entries.sort((a, b) => {
+      const aHere = a.threadId === threadId ? 1 : 0;
+      const bHere = b.threadId === threadId ? 1 : 0;
+      if (aHere !== bHere) return bHere - aHere;
+      return b.createdAt - a.createdAt;
+    });
+  }, [snapshot.needsYou, snapshot.messagesByThread, snapshot.threads, threadId]);
+
+  const pinnedUserMessages = useMemo(() => {
+    const msgs = snapshot.messagesByThread[threadId] ?? [];
+    return msgs.filter((m) => m.pinned && m.role === "user");
+  }, [snapshot.messagesByThread, threadId]);
+
+  const botOf = (item: Pick<NeedsYouItem, "botId">) =>
+    snapshot.bots.find((b) => b.id === item.botId);
+
+  const handleAddDirective = () => {
+    const trimmed = newDirective.trim();
+    if (!trimmed) return;
+    const next: PersonalDirective[] = [
+      { id: `dir_${Date.now()}`, text: trimmed, createdAt: Date.now() },
+      ...directives,
+    ];
+    setDirectives(next);
+    saveDirectives(threadId, next);
+    setNewDirective("");
+  };
+
+  const handleDeleteDirective = (id: string) => {
+    const next = directives.filter((d) => d.id !== id);
+    setDirectives(next);
+    saveDirectives(threadId, next);
+  };
+
+  const handleScratchpadChange = (val: string) => {
+    setScratchpad(val);
+    try {
+      window.localStorage.setItem(`3pace-scratchpad-${threadId}`, val);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3.5">
+      {/* 1-Click Pending Approvals */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between">
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+            待我拍板 ({approvalEntries.length})
+          </span>
+        </div>
+
+        {approvalEntries.length === 0 ? (
+          <div
+            className="rounded-[12px] px-3 py-4 text-center"
+            style={{
+              background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
+              border: "0.5px dashed var(--edge-hairline)",
+              fontSize: 11.5,
+              color: "var(--ink-tertiary)",
+            }}
+          >
+            当前无待确认权限或登录请求
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {approvalEntries.map((item) => {
+              const bot = botOf(item);
+              const cardId = item.actionCardId;
+              const isOtherThread = item.threadId !== threadId;
+
+              return (
+                <div
+                  key={item.key}
+                  className="flex flex-col gap-2 rounded-[12px] p-2.5"
+                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <BotAvatar
+                      bot={bot ?? { id: item.botId ?? item.key, name: item.botName ?? "Bot" }}
+                      size={22}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div style={{ fontSize: 12.5, fontWeight: 550, lineHeight: 1.4 }}>
+                        {item.summary}
+                      </div>
+                      <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        {item.botName ? `${item.botName} · ` : ""}
+                        {item.targetName ? `${item.targetName} · ` : ""}
+                        {item.threadTitle}
+                      </div>
+                    </div>
+                    {isOtherThread ? (
+                      <button
+                        type="button"
+                        aria-label={`跳转到 ${item.threadTitle}`}
+                        title={`去 ${item.threadTitle}`}
+                        onClick={() => openThread(item.threadId)}
+                        className="tp-icon-btn tp-icon-btn-sm"
+                      >
+                        <ArrowUpRight size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {cardId ? (
+                    <div className="flex flex-wrap items-center justify-end gap-1">
+                      {item.kind === "permission" ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => void resolveActionCard(cardId, "denied")}
+                          >
+                            拒绝
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => void resolveActionCard(cardId, "approved_always")}
+                          >
+                            始终允许
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            onClick={() => void resolveActionCard(cardId, "approved_once")}
+                          >
+                            允许一次
+                          </Button>
+                        </>
+                      ) : item.kind === "login" ? (
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => void resolveActionCard(cardId, "signed_in")}
+                        >
+                          已登录，继续
+                        </Button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Scratchpad Notes */}
+      <div className="flex flex-col gap-1.5">
+        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+          对话随手便签
+        </span>
+        <textarea
+          rows={3}
+          value={scratchpad}
+          onChange={(e) => handleScratchpadChange(e.target.value)}
+          placeholder="记录临时想法、待核对要点或草稿（本机自动保存）…"
+          className="w-full resize-y rounded-[12px] p-2.5 outline-none"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 12,
+            color: "var(--ink-primary)",
+            lineHeight: 1.55,
+          }}
+        />
+      </div>
+
+      {/* Quick Directives & Pinned Prompts */}
+      <div className="flex flex-col gap-1.5">
+        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+          常用叮嘱与置顶话术
+        </span>
+
+        <div
+          className="flex items-center gap-1.5 rounded-[10px] px-2.5 py-1.5"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <input
+            value={newDirective}
+            onChange={(e) => setNewDirective(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleAddDirective();
+            }}
+            placeholder="添加快捷指令，随时一键填入输入框…"
+            className="min-w-0 flex-1 bg-transparent outline-none"
+            style={{ fontSize: 12, color: "var(--ink-primary)" }}
+          />
+          <button
+            type="button"
+            aria-label="添加叮嘱"
+            title="保存为常用叮嘱"
+            disabled={!newDirective.trim()}
+            onClick={handleAddDirective}
+            className="tp-icon-btn tp-icon-btn-sm"
+          >
+            <Plus size={13} />
+          </button>
+        </div>
+
+        {directives.length > 0 || pinnedUserMessages.length > 0 ? (
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {directives.map((dir) => (
+              <div
+                key={dir.id}
+                className="flex items-center justify-between gap-2 px-2.5 py-2"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <span className="min-w-0 flex-1 truncate" style={{ fontSize: 12 }}>
+                  {dir.text}
+                </span>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {onInsertIntoComposer ? (
+                    <button
+                      type="button"
+                      title="填入聊天输入框"
+                      aria-label="填入输入框"
+                      onClick={() => onInsertIntoComposer(dir.text)}
+                      className="tp-icon-btn tp-icon-btn-sm"
+                    >
+                      <CornerDownLeft size={12} />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    title="移除"
+                    aria-label="移除叮嘱"
+                    onClick={() => handleDeleteDirective(dir.id)}
+                    className="tp-icon-btn tp-icon-btn-sm"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {pinnedUserMessages.map((pm) => (
+              <div
+                key={pm.id}
+                className="flex items-center justify-between gap-2 px-2.5 py-2"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate" style={{ fontSize: 12 }}>
+                  <Pin size={11} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />
+                  <span className="truncate">{pm.text}</span>
+                </span>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {onInsertIntoComposer ? (
+                    <button
+                      type="button"
+                      title="再次填入输入框"
+                      aria-label="填入输入框"
+                      onClick={() => onInsertIntoComposer(pm.text)}
+                      className="tp-icon-btn tp-icon-btn-sm"
+                    >
+                      <CornerDownLeft size={12} />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    title="取消置顶"
+                    aria-label="取消置顶"
+                    onClick={() => void togglePinMessage(threadId, pm.id, false)}
+                    className="tp-icon-btn tp-icon-btn-sm"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export const DockMyWordsTab = DockApprovalsTab;

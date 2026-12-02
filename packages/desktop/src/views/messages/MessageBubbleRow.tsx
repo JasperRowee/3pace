@@ -1,0 +1,975 @@
+import type {
+  Bot,
+  ChatAttachment,
+  Message,
+  ReviewDiffItem,
+  SkillItem,
+  SkillSharePayload,
+} from "@3pace/shared";
+import { ActionCardView, BotAvatar, Button, ContextCapsuleChip, cn } from "@3pace/ui";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  CornerUpLeft,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  FolderOpen,
+  Pencil,
+  Pin,
+  PinOff,
+  RotateCcw,
+  Square,
+  Trash2,
+  Undo2,
+  Volume2,
+} from "lucide-react";
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { desktopApi } from "../../lib/api.ts";
+import { Markdown } from "../../lib/markdown.tsx";
+import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
+import {
+  AttachmentLightbox,
+  formatFileSize,
+  resolveAttachmentUrl,
+} from "./ComposerAttachmentBar.tsx";
+
+export interface MessageBubbleRowProps {
+  msg: Message;
+  quoted?: Message;
+  bot?: Bot;
+  skills: SkillItem[];
+  reviewDiffs?: ReviewDiffItem[];
+  isSearchMatch?: boolean;
+  isActiveSearchMatch?: boolean;
+  isFlashHighlighted?: boolean;
+  onReply: (msg: Message) => void;
+  onTogglePin: (msg: Message) => void;
+  onResolveCard: (
+    cardId: string,
+    decision: "approved_once" | "approved_always" | "denied" | "signed_in",
+  ) => void;
+  onResolveReview?: (id: string, decision: "accepted" | "reverted") => void;
+  onPreviewDiff?: (rev: ReviewDiffItem) => void;
+  onFocusLiveSurface?: (
+    surface: "file" | "terminal" | "web",
+    opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
+  ) => void;
+  onOpenDoc: (docId: string) => void;
+  onRefresh: () => Promise<void>;
+}
+
+const AVATAR = 28;
+const GUTTER = AVATAR + 8;
+
+interface DiffLine {
+  kind: "context" | "add" | "del" | "skip";
+  text: string;
+}
+
+function buildUnifiedDiffLines(beforeText: string, afterText: string): DiffLine[] {
+  const oldLines = beforeText ? beforeText.split(/\r?\n/) : [];
+  const newLines = afterText ? afterText.split(/\r?\n/) : [];
+
+  let start = 0;
+  while (
+    start < oldLines.length &&
+    start < newLines.length &&
+    oldLines[start] === newLines[start]
+  ) {
+    start += 1;
+  }
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  const prefixCtxStart = Math.max(0, start - 2);
+  const suffixCtxEndOld = Math.min(oldLines.length - 1, oldEnd + 2);
+
+  const result: DiffLine[] = [];
+  if (prefixCtxStart > 0) {
+    result.push({ kind: "skip", text: `… 省略前文 ${prefixCtxStart} 行 …` });
+  }
+  for (let i = prefixCtxStart; i < start; i += 1) {
+    result.push({ kind: "context", text: oldLines[i] ?? "" });
+  }
+
+  const midOld = oldLines.slice(start, oldEnd + 1);
+  const midNew = newLines.slice(start, newEnd + 1);
+
+  if (midOld.length * midNew.length <= 16_000) {
+    const m = midOld.length;
+    const n = midNew.length;
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (midOld[i] === midNew[j]) {
+          dp[i]![j] = (dp[i + 1]?.[j + 1] ?? 0) + 1;
+        } else {
+          dp[i]![j] = Math.max(dp[i + 1]?.[j] ?? 0, dp[i]?.[j + 1] ?? 0);
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midOld[i] === midNew[j]) {
+        result.push({ kind: "context", text: midOld[i] ?? "" });
+        i += 1;
+        j += 1;
+      } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+        result.push({ kind: "del", text: midOld[i] ?? "" });
+        i += 1;
+      } else {
+        result.push({ kind: "add", text: midNew[j] ?? "" });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      result.push({ kind: "del", text: midOld[i] ?? "" });
+      i += 1;
+    }
+    while (j < n) {
+      result.push({ kind: "add", text: midNew[j] ?? "" });
+      j += 1;
+    }
+  } else {
+    for (const line of midOld.slice(0, 60)) {
+      result.push({ kind: "del", text: line });
+    }
+    if (midOld.length > 60) {
+      result.push({ kind: "skip", text: `… 其余 ${midOld.length - 60} 行移除 …` });
+    }
+    for (const line of midNew.slice(0, 60)) {
+      result.push({ kind: "add", text: line });
+    }
+    if (midNew.length > 60) {
+      result.push({ kind: "skip", text: `… 其余 ${midNew.length - 60} 行新增 …` });
+    }
+  }
+
+  for (let i = oldEnd + 1; i <= suffixCtxEndOld; i += 1) {
+    result.push({ kind: "context", text: oldLines[i] ?? "" });
+  }
+  const trailingRemaining = oldLines.length - 1 - suffixCtxEndOld;
+  if (trailingRemaining > 0) {
+    result.push({ kind: "skip", text: `… 省略后文 ${trailingRemaining} 行 …` });
+  }
+
+  return result.slice(0, 140);
+}
+
+function SkillShareCard({
+  skill,
+  installed,
+  onRefresh,
+}: {
+  skill: SkillSharePayload;
+  installed: boolean;
+  onRefresh: () => Promise<void>;
+}) {
+  return (
+    <div className="tp-card flex w-full max-w-[360px] flex-col gap-1.5 p-3.5 text-left">
+      <div className="flex items-center justify-between gap-2">
+        <span style={{ fontSize: 14, fontWeight: 600 }}>{skill.name}</span>
+        <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>技能 v{skill.version}</span>
+      </div>
+      <div style={{ fontSize: 13, color: "var(--ink-secondary)" }}>{skill.description}</div>
+      <div className="flex items-center justify-between pt-1.5">
+        <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>来自 {skill.author}</span>
+        <Button
+          size="xs"
+          variant={installed ? "secondary" : "primary"}
+          disabled={installed}
+          onClick={async () => {
+            await desktopApi.toggleSkill(skill.skillId, true);
+            await onRefresh();
+          }}
+        >
+          {installed ? <Check size={12} /> : <Download size={12} />}
+          {installed ? "已装" : "装上"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function QuotePill({ quoted, align }: { quoted: Message; align: "start" | "end" }) {
+  return (
+    <div
+      className="flex max-w-full items-center gap-1.5 truncate rounded-full px-3 py-1"
+      style={{
+        alignSelf: align === "end" ? "flex-end" : "flex-start",
+        background: "var(--bg-card)",
+        fontSize: 12.5,
+        color: "var(--ink-tertiary)",
+      }}
+    >
+      <CornerUpLeft size={12} className="shrink-0" />
+      <span className="shrink-0" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+        {quoted.role === "user" ? "你" : (quoted.senderName ?? "消息")}
+      </span>
+      <span className="truncate">{quoted.text}</span>
+    </div>
+  );
+}
+
+function Tool({
+  label,
+  disabled,
+  danger,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled?: boolean;
+  danger?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="tp-icon-btn"
+      style={{
+        width: 26,
+        height: 26,
+        color: danger ? "var(--status-danger)" : undefined,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function MessageAttachmentsList({
+  attachments,
+  align,
+  senderBotId,
+  onOpenLightbox,
+  onFocusLiveSurface,
+}: {
+  attachments: ChatAttachment[];
+  align: "start" | "end";
+  senderBotId?: string;
+  onOpenLightbox: (att: ChatAttachment) => void;
+  onFocusLiveSurface?: MessageBubbleRowProps["onFocusLiveSurface"];
+}) {
+  if (attachments.length === 0) return null;
+  const images = attachments.filter((a) => a.kind === "image");
+  const files = attachments.filter((a) => a.kind !== "image");
+
+  const handleOpenFile = (att: ChatAttachment) => {
+    if (onFocusLiveSurface) {
+      onFocusLiveSurface("file", { botId: senderBotId ?? null });
+      return;
+    }
+    if (att.localPath && window.threePace?.revealInFinder) {
+      void window.threePace.revealInFinder(att.localPath);
+      return;
+    }
+    const url = resolveAttachmentUrl(att.url);
+    if (url) {
+      if (window.threePace?.openExternal) {
+        void window.threePace.openExternal(url);
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
+  };
+
+  return (
+    <div
+      className={cn(
+        "flex max-w-full flex-col gap-1.5",
+        align === "end" ? "items-end" : "items-start",
+      )}
+    >
+      {images.length > 0 ? (
+        <div
+          className={cn(
+            "flex flex-wrap gap-2",
+            align === "end" ? "justify-end" : "justify-start",
+          )}
+        >
+          {images.map((img) => (
+            <button
+              key={img.id}
+              type="button"
+              title={`${img.name} · 点击查看原图`}
+              onClick={() => onOpenLightbox(img)}
+              className="tp-press overflow-hidden rounded-[14px] border-0 bg-[var(--bg-subtle)] p-0 cursor-zoom-in shadow-[var(--shadow-xs)]"
+              style={{ boxShadow: "0 0 0 0.5px var(--edge-hairline)" }}
+            >
+              <img
+                src={resolveAttachmentUrl(img.url)}
+                alt={img.name}
+                className="block max-h-[220px] max-w-[280px] object-cover transition-transform hover:scale-[1.015]"
+              />
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {files.length > 0 ? (
+        <div
+          className={cn(
+            "flex flex-wrap gap-1.5",
+            align === "end" ? "justify-end" : "justify-start",
+          )}
+        >
+          {files.map((file) => {
+            const canReveal = Boolean(file.localPath && window.threePace?.revealInFinder);
+            return (
+              <div
+                key={file.id}
+                className="inline-flex max-w-[300px] items-center gap-2.5 rounded-[13px] px-3 py-2 transition-colors"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleOpenFile(file)}
+                  className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
+                >
+                  <FileText size={16} className="shrink-0 text-[var(--ink-secondary)]" />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {file.name}
+                    </span>
+                    <span className="tp-tabular text-[11px] text-[var(--ink-tertiary)]">
+                      {formatFileSize(file.sizeBytes)} · 点击预览
+                    </span>
+                  </span>
+                </button>
+                {canReveal ? (
+                  <button
+                    type="button"
+                    aria-label="在访达中显示"
+                    title="在访达中显示"
+                    onClick={() => {
+                      if (file.localPath) {
+                        void window.threePace?.revealInFinder(file.localPath);
+                      }
+                    }}
+                    className="tp-icon-btn"
+                    style={{ width: 24, height: 24 }}
+                  >
+                    <FolderOpen size={13} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function InlineChangeCard({
+  rev,
+  onResolve,
+  onPreview,
+}: {
+  rev: ReviewDiffItem;
+  onResolve: (decision: "accepted" | "reverted") => void;
+  onPreview: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  const diffLines = useMemo(
+    () => (expanded ? buildUnifiedDiffLines(rev.beforeText, rev.afterText) : []),
+    [expanded, rev.beforeText, rev.afterText],
+  );
+
+  return (
+    <div
+      className="flex w-full max-w-[540px] flex-col overflow-hidden rounded-[14px]"
+      style={{
+        background: "var(--bg-elevated)",
+        border: "0.5px solid var(--edge-strong)",
+        boxShadow: "var(--shadow-xs)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent p-0 text-left cursor-pointer"
+        >
+          {expanded ? (
+            <ChevronDown size={13.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+          ) : (
+            <ChevronRight size={13.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+          )}
+          <FileCode2 size={14} className="shrink-0 text-[var(--ink-secondary)]" />
+          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+            已修改《{rev.targetTitle}》
+          </span>
+          <span
+            className="font-mono-code shrink-0 text-[11.5px]"
+            style={{ color: "var(--status-online)" }}
+          >
+            +{rev.additions}
+          </span>
+          <span
+            className="font-mono-code shrink-0 text-[11.5px]"
+            style={{ color: "var(--status-danger)" }}
+          >
+            -{rev.deletions}
+          </span>
+          {rev.status === "accepted" ? (
+            <span
+              className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px]"
+              style={{
+                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                color: "var(--status-online)",
+              }}
+            >
+              已接受
+            </span>
+          ) : rev.status === "reverted" ? (
+            <span
+              className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px]"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-tertiary)",
+              }}
+            >
+              已撤回
+            </span>
+          ) : null}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onPreview}
+            className="tp-press inline-flex h-6 items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <ExternalLink size={11.5} />
+            在右栏预览
+          </button>
+
+          {rev.status === "pending" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onResolve("reverted")}
+                className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11.5px] cursor-pointer"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-strong)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Undo2 size={11} />
+                撤回
+              </button>
+              <button
+                type="button"
+                onClick={() => onResolve("accepted")}
+                className="tp-press inline-flex h-6 items-center gap-1 rounded-full border-0 px-2.5 text-[11.5px] font-medium cursor-pointer"
+                style={{
+                  background: "var(--ink-primary)",
+                  color: "var(--bg-canvas)",
+                }}
+              >
+                <Check size={11.5} strokeWidth={2.3} />
+                接受
+              </button>
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      {expanded ? (
+        <div
+          className="font-mono-code max-h-[260px] overflow-auto py-1.5 text-[11.5px] leading-[1.55]"
+          style={{
+            borderTop: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-subtle)",
+          }}
+        >
+          {diffLines.length === 0 ? (
+            <div className="px-3 py-2 text-[var(--ink-tertiary)]">{rev.summary || "无可见行级差异"}</div>
+          ) : (
+            diffLines.map((line, idx) => {
+              if (line.kind === "skip") {
+                return (
+                  <div
+                    key={idx}
+                    className="px-3 py-0.5 text-center text-[10.5px] text-[var(--ink-muted)]"
+                  >
+                    {line.text}
+                  </div>
+                );
+              }
+              const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+              return (
+                <div
+                  key={idx}
+                  className="flex whitespace-pre px-2.5"
+                  style={{
+                    background:
+                      line.kind === "add"
+                        ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                        : line.kind === "del"
+                          ? "color-mix(in srgb, var(--status-danger) 12%, transparent)"
+                          : "transparent",
+                    color:
+                      line.kind === "add"
+                        ? "var(--status-online)"
+                        : line.kind === "del"
+                          ? "var(--status-danger)"
+                          : "var(--ink-secondary)",
+                  }}
+                >
+                  <span className="mr-2 inline-block w-3 shrink-0 select-none opacity-75">
+                    {prefix}
+                  </span>
+                  <span>{line.text || " "}</span>
+                </div>
+              );
+            })
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function MessageBubbleRow({
+  msg,
+  quoted,
+  bot,
+  skills,
+  reviewDiffs,
+  isSearchMatch = false,
+  isActiveSearchMatch = false,
+  isFlashHighlighted = false,
+  onReply,
+  onTogglePin,
+  onResolveCard,
+  onResolveReview,
+  onPreviewDiff,
+  onFocusLiveSurface,
+  onOpenDoc,
+  onRefresh,
+}: MessageBubbleRowProps) {
+  const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(msg.text);
+  const [busyAction, setBusyAction] = useState(false);
+  const [lightboxAttachment, setLightboxAttachment] = useState<ChatAttachment | null>(null);
+
+  const speakingMessageId = useSyncExternalStore(subscribeTts, getSpeakingMessageId);
+  const isSpeaking = speakingMessageId === msg.id;
+  const ttsSupported = isTtsSupported();
+
+  const matchedDiffs = useMemo(() => {
+    if (!reviewDiffs || reviewDiffs.length === 0 || msg.role !== "bot") return [];
+    const explicitIds = new Set(msg.reviewDiffIds ?? []);
+    return reviewDiffs.filter((rev) => {
+      if (explicitIds.has(rev.id)) return true;
+      if (msg.senderBotId && rev.botId === msg.senderBotId) {
+        return Math.abs(rev.createdAt - msg.createdAt) <= 15_000;
+      }
+      return false;
+    });
+  }, [reviewDiffs, msg.role, msg.reviewDiffIds, msg.senderBotId, msg.createdAt]);
+
+  if (msg.role === "system") {
+    return (
+      <div id={`msg-${msg.id}`} data-message-id={msg.id} className="flex w-full justify-center">
+        <span
+          className={cn(
+            "rounded-full px-3 py-1",
+            (isActiveSearchMatch || isFlashHighlighted) && "ring-2 ring-[var(--ink-primary)]",
+          )}
+          style={{ fontSize: 12, color: "var(--ink-tertiary)", background: "var(--bg-card)" }}
+        >
+          {msg.text}
+        </span>
+      </div>
+    );
+  }
+
+  const handleCopy = () => {
+    void navigator.clipboard.writeText(msg.text);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1200);
+  };
+
+  const handleDelete = async () => {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      await desktopApi.deleteMessage(msg.threadId, msg.id);
+      await onRefresh();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRegenerate = async () => {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      await desktopApi.retryOrEditMessage(msg.threadId, msg.id);
+      await onRefresh();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSubmitEdit = async () => {
+    const trimmed = editDraft.trim();
+    if (!trimmed || busyAction) return;
+    setBusyAction(true);
+    try {
+      await desktopApi.retryOrEditMessage(msg.threadId, msg.id, trimmed);
+      setEditing(false);
+      await onRefresh();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const skill = msg.skillShare;
+  const skillInstalled = skill
+    ? skills.some((s) => (s.id === skill.skillId || s.slug === skill.slug) && s.installed)
+    : false;
+
+  const attachments = msg.attachments ?? [];
+  const isSyntheticAttachmentText =
+    attachments.length > 0 &&
+    (msg.text === "[图片]" || /^\[文件:\s*.+\]$/.test(msg.text.trim()));
+
+  const searchRingClass =
+    isActiveSearchMatch || isFlashHighlighted
+      ? "ring-2 ring-[var(--ink-primary)]"
+      : isSearchMatch
+        ? "ring-1 ring-[var(--edge-strong)]"
+        : "";
+
+  const tools = (
+    <>
+      <Tool label="回复" onClick={() => onReply(msg)}>
+        <CornerUpLeft size={13.5} />
+      </Tool>
+      {msg.role === "bot" ? (
+        <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
+          <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
+        </Tool>
+      ) : (
+        <Tool
+          label="编辑重发"
+          disabled={busyAction}
+          onClick={() => {
+            setEditDraft(msg.text);
+            setEditing(true);
+          }}
+        >
+          <Pencil size={13} />
+        </Tool>
+      )}
+      <Tool label={copied ? "已复制" : "复制"} onClick={handleCopy}>
+        {copied ? <Check size={13.5} /> : <Copy size={13.5} />}
+      </Tool>
+      {msg.text && ttsSupported ? (
+        <Tool
+          label={isSpeaking ? "停止朗读" : "朗读"}
+          onClick={() => toggleSpeakMessage(msg.id, msg.text)}
+        >
+          {isSpeaking ? <Square size={11} fill="currentColor" /> : <Volume2 size={14} />}
+        </Tool>
+      ) : null}
+      <Tool label={msg.pinned ? "取消置顶" : "置顶"} onClick={() => onTogglePin(msg)}>
+        {msg.pinned ? <PinOff size={13.5} /> : <Pin size={13.5} />}
+      </Tool>
+      <Tool label="删除" danger disabled={busyAction} onClick={() => void handleDelete()}>
+        <Trash2 size={13} />
+      </Tool>
+    </>
+  );
+
+  if (msg.role === "user") {
+    return (
+      <div
+        id={`msg-${msg.id}`}
+        data-message-id={msg.id}
+        className="group flex w-full flex-col items-end gap-1.5"
+      >
+        {quoted ? <QuotePill quoted={quoted} align="end" /> : null}
+        {msg.contextCapsule ? (
+          <ContextCapsuleChip
+            capsule={msg.contextCapsule}
+            onClick={() => {
+              if (msg.contextCapsule?.targetKind !== "local_file") {
+                onOpenDoc(msg.contextCapsule!.targetId);
+              }
+            }}
+          />
+        ) : null}
+
+        {attachments.length > 0 ? (
+          <div className="flex w-full items-center justify-end gap-1.5">
+            {isSyntheticAttachmentText && !editing ? (
+              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                {tools}
+              </div>
+            ) : null}
+            <MessageAttachmentsList
+              attachments={attachments}
+              align="end"
+              onOpenLightbox={setLightboxAttachment}
+              onFocusLiveSurface={onFocusLiveSurface}
+            />
+          </div>
+        ) : null}
+
+        {editing ? (
+          <div
+            className="flex w-full max-w-[82%] flex-col gap-2 rounded-[18px] p-3"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--edge-strong)",
+              boxShadow: "var(--shadow-float)",
+            }}
+          >
+            <textarea
+              autoFocus
+              rows={Math.min(6, Math.max(2, editDraft.split("\n").length))}
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  void handleSubmitEdit();
+                }
+              }}
+              className="w-full resize-none border-0 bg-transparent outline-none"
+              style={{ fontSize: 14, lineHeight: 1.55, color: "var(--ink-primary)" }}
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <Button size="xs" variant="ghost" onClick={() => setEditing(false)} disabled={busyAction}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                onClick={() => void handleSubmitEdit()}
+                disabled={busyAction || !editDraft.trim()}
+              >
+                保存并重发
+              </Button>
+            </div>
+          </div>
+        ) : !isSyntheticAttachmentText ? (
+          <div className="flex w-full items-center justify-end gap-1.5">
+            <div
+              className={cn(
+                "flex items-center gap-0.5 transition-opacity",
+                isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+              )}
+            >
+              {tools}
+            </div>
+            {msg.pinned ? <Pin size={12} style={{ color: "var(--ink-muted)" }} /> : null}
+            <div
+              className={cn(
+                "max-w-[80%] rounded-[18px] px-4 py-2.5 whitespace-pre-wrap break-words transition-shadow",
+                searchRingClass,
+              )}
+              style={{
+                background: "var(--bubble-user)",
+                color: "var(--bubble-user-ink)",
+                fontSize: 14.5,
+                lineHeight: 1.6,
+              }}
+            >
+              {msg.text}
+            </div>
+          </div>
+        ) : null}
+
+        {skill ? <SkillShareCard skill={skill} installed={skillInstalled} onRefresh={onRefresh} /> : null}
+        <AttachmentLightbox
+          attachment={lightboxAttachment}
+          onClose={() => setLightboxAttachment(null)}
+        />
+      </div>
+    );
+  }
+
+  const name = msg.senderName ?? bot?.name ?? "AI";
+  const hasBody =
+    (Boolean(msg.text) && !isSyntheticAttachmentText) || (msg.workflowSteps?.length ?? 0) > 0;
+
+  return (
+    <div
+      id={`msg-${msg.id}`}
+      data-message-id={msg.id}
+      className="group flex w-full min-w-0 flex-col gap-1.5"
+    >
+      <div className="flex items-center gap-2" style={{ paddingLeft: GUTTER }}>
+        <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>{name}</span>
+        {msg.pinned ? <Pin size={11} style={{ color: "var(--ink-muted)" }} /> : null}
+      </div>
+      {quoted ? (
+        <div style={{ paddingLeft: GUTTER }} className="flex">
+          <QuotePill quoted={quoted} align="start" />
+        </div>
+      ) : null}
+
+      <div className="flex items-end gap-2">
+        <div className="shrink-0" style={{ width: AVATAR }}>
+          <BotAvatar bot={bot ?? { id: msg.senderBotId ?? msg.id, name }} size={AVATAR} />
+        </div>
+        <div className="flex min-w-0 max-w-[calc(100%-36px)] flex-col items-start gap-2">
+          {attachments.length > 0 ? (
+            <div className="flex max-w-full items-start gap-2">
+              <MessageAttachmentsList
+                attachments={attachments}
+                align="start"
+                senderBotId={msg.senderBotId}
+                onOpenLightbox={setLightboxAttachment}
+                onFocusLiveSurface={onFocusLiveSurface}
+              />
+              {!hasBody ? (
+                <div
+                  className={cn(
+                    "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
+                    isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                  )}
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    boxShadow: "var(--shadow-xs)",
+                  }}
+                >
+                  {tools}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {hasBody ? (
+            <div className="flex max-w-full items-start gap-2">
+              <div
+                className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
+                style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
+              >
+                {msg.text && !isSyntheticAttachmentText ? <Markdown text={msg.text} /> : null}
+                {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
+                  <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", marginBottom: 2 }}>
+                      派单进度
+                    </div>
+                    {msg.workflowSteps.map((step) => (
+                      <div
+                        key={step.id}
+                        className="flex items-center justify-between gap-4"
+                        style={{ fontSize: 13.5 }}
+                      >
+                        <span className="flex items-center gap-2">
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{
+                              background:
+                                step.status === "done"
+                                  ? "var(--status-online)"
+                                  : step.status === "running"
+                                    ? "var(--accent-text)"
+                                    : "var(--edge-strong)",
+                            }}
+                          />
+                          {step.title}
+                        </span>
+                        <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                          {step.botName}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div
+                className={cn(
+                  "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
+                  isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                )}
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                {tools}
+              </div>
+            </div>
+          ) : null}
+
+          {matchedDiffs.map((rev) => (
+            <InlineChangeCard
+              key={rev.id}
+              rev={rev}
+              onResolve={(decision) => {
+                if (onResolveReview) {
+                  onResolveReview(rev.id, decision);
+                } else {
+                  void desktopApi.resolveReview(rev.id, decision).then(() => onRefresh());
+                }
+              }}
+              onPreview={() => {
+                if (onPreviewDiff) {
+                  onPreviewDiff(rev);
+                } else if (onFocusLiveSurface) {
+                  onFocusLiveSurface("file", {
+                    docId: rev.docId ?? null,
+                    reviewId: rev.id,
+                    botId: rev.botId,
+                  });
+                } else if (rev.docId) {
+                  onOpenDoc(rev.docId);
+                }
+              }}
+            />
+          ))}
+
+          {msg.actionCard ? (
+            <ActionCardView
+              card={msg.actionCard}
+              onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
+            />
+          ) : null}
+          {skill ? <SkillShareCard skill={skill} installed={skillInstalled} onRefresh={onRefresh} /> : null}
+        </div>
+      </div>
+
+      <AttachmentLightbox
+        attachment={lightboxAttachment}
+        onClose={() => setLightboxAttachment(null)}
+      />
+    </div>
+  );
+}

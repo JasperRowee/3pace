@@ -1,0 +1,2196 @@
+import {
+  inferMiniAppKind,
+  normalizeMiniAppPermissions,
+  type Bot,
+  type MiniAppAutomation,
+  type MiniAppIconMode,
+  type MiniAppIconPreset,
+  type MiniAppItem,
+  type MiniAppKind,
+  type Project,
+  type ServerEvent,
+} from "@3pace/shared";
+import {
+  ActionCardView,
+  BotAvatar,
+  Button,
+  IconButton,
+  Modal,
+  SegmentedControl,
+  SelectMenu,
+  SplitPane,
+  Switch,
+  cn,
+} from "@3pace/ui";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Check,
+  Clock,
+  Code2,
+  ExternalLink,
+  FolderKanban,
+  Globe,
+  LayoutGrid,
+  Loader2,
+  MessageSquareShare,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  ScanText,
+  Search,
+  Send,
+  Settings2,
+  ShieldCheck,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { EmptyState } from "../components/Page.tsx";
+import type { ElectronWebviewElement } from "../env.d.ts";
+import { desktopApi } from "../lib/api.ts";
+import { Markdown } from "../lib/markdown.tsx";
+import { useAppState } from "../state/AppStateContext.tsx";
+import { MINI_APP_ICON_PRESETS, MiniAppIcon } from "./miniapps/MiniAppIcon.tsx";
+
+type MiniAppDomCmdEvent = Extract<ServerEvent, { type: "mini_app_dom_cmd" }>;
+type WallFilter = "all" | MiniAppKind;
+type ModalTab = "basic" | "permissions" | "automations";
+
+export interface CapturedScreenContext {
+  title: string;
+  url: string;
+  text: string;
+  capturedAt: number;
+}
+
+export interface MiniAppSurfaceHandle {
+  reload: () => void;
+  getCurrentUrl: () => string;
+  readLiveScreen: () => Promise<CapturedScreenContext>;
+}
+
+interface MiniAppSurfaceProps {
+  appId: string;
+  appName: string;
+  kind: "url" | "html";
+  url: string;
+  htmlContent: string;
+  partition: string;
+  isElectron: boolean;
+  onNavStateChange?: (state: { url: string; loading: boolean }) => void;
+}
+
+function formatDomain(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.host.replace(/^www\./, "");
+  } catch {
+    return rawUrl.replace(/^https?:\/\//i, "").split("/")[0] ?? rawUrl;
+  }
+}
+
+function stripHtmlPlainText(html?: string): string {
+  if (!html) return "";
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, "\n")
+    .split(/\r?\n/)
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function executeWebviewDomCommand(
+  el: ElectronWebviewElement,
+  ev: MiniAppDomCmdEvent,
+): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  try {
+    if (ev.action === "navigate") {
+      const targetUrl = (ev.url ?? "").trim();
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        return { ok: false, error: `Blocked non-HTTP(S) URL: ${targetUrl}` };
+      }
+      await el.loadURL(targetUrl);
+      return { ok: true, result: { navigated: true, url: targetUrl } };
+    }
+
+    if (typeof el.executeJavaScript !== "function") {
+      return { ok: false, error: "WebView executeJavaScript API is unavailable" };
+    }
+
+    if (ev.action === "read_page") {
+      const result = await el.executeJavaScript(`(() => {
+        const text = (document.body?.innerText || "").slice(0, 12000);
+        const inputs = Array.from(document.querySelectorAll("input, textarea, select")).slice(0, 40).map((node) => ({
+          tag: node.tagName.toLowerCase(),
+          type: node.getAttribute("type") || "",
+          name: node.getAttribute("name") || "",
+          id: node.id || "",
+          placeholder: node.getAttribute("placeholder") || "",
+        }));
+        const buttons = Array.from(document.querySelectorAll("button, a, [role='button']")).slice(0, 50).map((node) => ({
+          tag: node.tagName.toLowerCase(),
+          id: node.id || "",
+          text: (node.textContent || "").trim().slice(0, 80),
+          href: node.getAttribute("href") || "",
+        }));
+        return { title: document.title || "", url: window.location.href, text, inputs, buttons };
+      })()`);
+      return { ok: true, result };
+    }
+
+    if (ev.action === "click") {
+      const selJson = JSON.stringify(ev.selector ?? "");
+      const textJson = JSON.stringify(ev.text ?? "");
+      const result = await el.executeJavaScript(`(() => {
+        const selector = ${selJson};
+        const matchText = ${textJson}.trim().toLowerCase();
+        let target = selector ? document.querySelector(selector) : null;
+        if (!target && matchText) {
+          const candidates = Array.from(document.querySelectorAll("button, a, [role='button'], input[type='submit']"));
+          target = candidates.find((n) => (n.textContent || n.getAttribute("value") || "").trim().toLowerCase().includes(matchText)) || null;
+        }
+        if (!target) return { clicked: false, error: "Element not found" };
+        target.scrollIntoView({ block: "center", inline: "center" });
+        target.click();
+        return { clicked: true, tagName: target.tagName.toLowerCase(), text: (target.textContent || "").trim().slice(0, 120) };
+      })()`);
+      const parsed = result as { clicked?: boolean; error?: string } | null;
+      return parsed?.clicked === false
+        ? { ok: false, result, error: parsed.error || "Element not found" }
+        : { ok: true, result };
+    }
+
+    if (ev.action === "type") {
+      const selJson = JSON.stringify(ev.selector ?? "");
+      const valJson = JSON.stringify(ev.text ?? "");
+      const result = await el.executeJavaScript(`(() => {
+        const target = ${selJson} ? document.querySelector(${selJson}) : document.activeElement;
+        if (!target || !("value" in target || target.isContentEditable)) {
+          return { typed: false, error: "Input element not found" };
+        }
+        target.focus();
+        const val = ${valJson};
+        if ("value" in target) {
+          const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (setter) setter.call(target, val);
+          else target.value = val;
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+        } else if (target.isContentEditable) {
+          target.textContent = val;
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        return { typed: true, length: val.length };
+      })()`);
+      const parsed = result as { typed?: boolean; error?: string } | null;
+      return parsed?.typed === false
+        ? { ok: false, result, error: parsed.error || "Input element not found" }
+        : { ok: true, result };
+    }
+
+    if (ev.action === "eval") {
+      const script = (ev.script ?? "").trim();
+      if (!script) return { ok: true, result: null };
+      const wrapped = `(async () => { return (${script}); })()`;
+      try {
+        const result = await el.executeJavaScript(wrapped);
+        return { ok: true, result };
+      } catch {
+        const stmtResult = await el.executeJavaScript(`(async () => { ${script} })()`);
+        return { ok: true, result: stmtResult };
+      }
+    }
+
+    return { ok: false, error: `Unsupported DOM action: ${String(ev.action)}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const SingleMiniAppSurface = memo(
+  forwardRef<MiniAppSurfaceHandle, MiniAppSurfaceProps>(function SingleMiniAppSurface(
+    { appId, appName, kind, url, htmlContent, partition, isElectron, onNavStateChange },
+    ref,
+  ) {
+    const webviewRef = useRef<ElectronWebviewElement | null>(null);
+    const iframeRef = useRef<HTMLIFrameElement | null>(null);
+    const latestUrlRef = useRef(url);
+    const navCbRef = useRef(onNavStateChange);
+    navCbRef.current = onNavStateChange;
+
+    const [iframeNonce, setIframeNonce] = useState(0);
+
+    useEffect(() => {
+      latestUrlRef.current = url;
+      navCbRef.current?.({ url, loading: false });
+    }, [appId, url]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        reload: () => {
+          if (kind === "url" && isElectron && webviewRef.current) {
+            try {
+              webviewRef.current.reload();
+              return;
+            } catch {
+              // fallback
+            }
+          }
+          setIframeNonce((n) => n + 1);
+        },
+        getCurrentUrl: () => latestUrlRef.current || url,
+        readLiveScreen: async () => {
+          const now = Date.now();
+          if (kind === "url" && isElectron && webviewRef.current && typeof webviewRef.current.executeJavaScript === "function") {
+            try {
+              const rawText = await webviewRef.current.executeJavaScript(
+                "(document.body ? document.body.innerText : '').slice(0, 4000)",
+              );
+              let liveTitle = appName;
+              try {
+                const t = await webviewRef.current.executeJavaScript("document.title || ''");
+                if (typeof t === "string" && t.trim()) liveTitle = t.trim();
+              } catch {
+                // ignore title read failure
+              }
+              return {
+                title: liveTitle,
+                url: latestUrlRef.current || url,
+                text: typeof rawText === "string" ? rawText.trim() : "",
+                capturedAt: now,
+              };
+            } catch {
+              // fallback below
+            }
+          }
+
+          if (iframeRef.current) {
+            try {
+              const doc = iframeRef.current.contentDocument;
+              if (doc?.body) {
+                return {
+                  title: doc.title?.trim() || appName,
+                  url: kind === "url" ? latestUrlRef.current || url : "local://html-widget",
+                  text: (doc.body.innerText || "").slice(0, 4000).trim(),
+                  capturedAt: now,
+                };
+              }
+            } catch {
+              // cross-origin iframe fallback
+            }
+          }
+
+          const fallbackText =
+            kind === "html"
+              ? stripHtmlPlainText(htmlContent).slice(0, 4000)
+              : `当前小程序地址：${latestUrlRef.current || url}`;
+
+          return {
+            title: appName,
+            url: latestUrlRef.current || url || "local://html-widget",
+            text: fallbackText,
+            capturedAt: now,
+          };
+        },
+      }),
+      [appName, htmlContent, isElectron, kind, url],
+    );
+
+    useEffect(() => {
+      if (kind !== "url" || !isElectron) return;
+      const el = webviewRef.current;
+      if (!el) return;
+
+      const syncNav = (loading: boolean) => {
+        try {
+          const cur = el.getURL() || url || "";
+          latestUrlRef.current = cur;
+          navCbRef.current?.({ url: cur, loading });
+        } catch {
+          navCbRef.current?.({ url, loading });
+        }
+      };
+
+      const onNavigate = () => syncNav(false);
+      const onStart = () => syncNav(true);
+      const onStop = () => syncNav(false);
+
+      el.addEventListener("did-navigate", onNavigate);
+      el.addEventListener("did-navigate-in-page", onNavigate);
+      el.addEventListener("did-start-loading", onStart);
+      el.addEventListener("did-stop-loading", onStop);
+      return () => {
+        el.removeEventListener("did-navigate", onNavigate);
+        el.removeEventListener("did-navigate-in-page", onNavigate);
+        el.removeEventListener("did-start-loading", onStart);
+        el.removeEventListener("did-stop-loading", onStop);
+      };
+    }, [appId, kind, url, partition, isElectron]);
+
+    useEffect(() => {
+      if (kind !== "url" || !isElectron) return;
+      const unsubscribe = desktopApi.subscribeEvents((ev) => {
+        if (ev.type !== "mini_app_dom_cmd" || ev.miniAppId !== appId) return;
+        const el = webviewRef.current;
+        if (!el) {
+          void desktopApi.postMiniAppDomResult(appId, {
+            requestId: ev.requestId,
+            ok: false,
+            error: "Mini-app WebView is not currently mounted",
+          });
+          return;
+        }
+        void executeWebviewDomCommand(el, ev).then((outcome) => {
+          void desktopApi.postMiniAppDomResult(appId, {
+            requestId: ev.requestId,
+            ok: outcome.ok,
+            result: outcome.result,
+            error: outcome.error,
+          });
+        });
+      });
+      return unsubscribe;
+    }, [appId, kind, isElectron]);
+
+    if (kind === "url" && isElectron && url) {
+      return (
+        <webview
+          key={`${appId}:${partition}`}
+          ref={webviewRef}
+          src={url}
+          partition={partition}
+          allowpopups={true}
+          className="h-full w-full flex-1"
+          style={{ background: "#ffffff" }}
+        />
+      );
+    }
+
+    if (kind === "html") {
+      return (
+        <iframe
+          key={`${appId}:html:${iframeNonce}`}
+          ref={iframeRef}
+          title={appName}
+          sandbox="allow-scripts allow-forms"
+          srcDoc={htmlContent}
+          className="h-full w-full flex-1 border-0"
+          style={{ background: "#ffffff" }}
+        />
+      );
+    }
+
+    if (url) {
+      return (
+        <iframe
+          key={`${appId}:url:${iframeNonce}`}
+          ref={iframeRef}
+          title={appName}
+          src={url}
+          className="h-full w-full flex-1 border-0 bg-white"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        />
+      );
+    }
+
+    return null;
+  }),
+  (prev, next) =>
+    prev.appId === next.appId &&
+    prev.url === next.url &&
+    prev.htmlContent === next.htmlContent &&
+    prev.partition === next.partition &&
+    prev.kind === next.kind &&
+    prev.isElectron === next.isElectron,
+);
+
+interface LiveStreamChunk {
+  messageId: string;
+  botId: string;
+  text: string;
+}
+
+/** Dedicated, sleek 360px MiniApp AI Side Panel with 1-click live screen capture. */
+function MiniAppAiSidePanel({
+  activeApp,
+  onReadScreen,
+}: {
+  activeApp: MiniAppItem;
+  onReadScreen: () => Promise<CapturedScreenContext | null>;
+}) {
+  const { snapshot, sendMessage, resolveActionCard, refreshSnapshot } = useAppState();
+
+  const assistantBot = useMemo(
+    () => snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId) ?? snapshot.bots[0] ?? null,
+    [snapshot.bots, snapshot.me.assistantBotId],
+  );
+
+  const switcherOptions = useMemo(() => {
+    const botOpts = snapshot.bots.map((b) => ({
+      value: b.dmThreadId,
+      label: `${b.name} · ${b.model}`,
+      description: b.title || "专属 AI 成员",
+    }));
+    const groupOpts = snapshot.groups.map((g) => ({
+      value: g.threadId,
+      label: `群聊 · ${g.name}`,
+      description: `${(g.memberBotIds ?? []).length} 个 Bot 协同`,
+    }));
+    return [...botOpts, ...groupOpts];
+  }, [snapshot.bots, snapshot.groups]);
+
+  const [selectedThreadId, setSelectedThreadId] = useState<string>(
+    () => assistantBot?.dmThreadId || switcherOptions[0]?.value || "",
+  );
+  const [draft, setDraft] = useState("");
+  const [capturing, setCapturing] = useState(false);
+  const [capturedCtx, setCapturedCtx] = useState<CapturedScreenContext | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [streamsByMsgId, setStreamsByMsgId] = useState<Record<string, LiveStreamChunk>>({});
+
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  const activeThreadId =
+    selectedThreadId && switcherOptions.some((o) => o.value === selectedThreadId)
+      ? selectedThreadId
+      : switcherOptions[0]?.value || "";
+
+  const messages = useMemo(
+    () => (activeThreadId ? snapshot.messagesByThread[activeThreadId] ?? [] : []),
+    [snapshot.messagesByThread, activeThreadId],
+  );
+
+  const botMap = useMemo(() => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
+
+  useEffect(() => {
+    setCapturedCtx(null);
+  }, [activeApp.id]);
+
+  useEffect(() => {
+    setStreamsByMsgId({});
+    if (!activeThreadId) return;
+    return desktopApi.subscribeEvents((ev) => {
+      if (ev.type === "stream_delta" && ev.threadId === activeThreadId) {
+        setStreamsByMsgId((prev) => {
+          const prevChunk = prev[ev.messageId];
+          return {
+            ...prev,
+            [ev.messageId]: {
+              messageId: ev.messageId,
+              botId: ev.botId,
+              text: `${prevChunk?.text ?? ""}${ev.delta}`,
+            },
+          };
+        });
+      } else if (ev.type === "stream_done" && ev.threadId === activeThreadId) {
+        setStreamsByMsgId((prev) => {
+          if (!(ev.messageId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[ev.messageId];
+          return copy;
+        });
+        void refreshSnapshot();
+      }
+    });
+  }, [activeThreadId, refreshSnapshot]);
+
+  const activeStreams = useMemo(() => Object.values(streamsByMsgId), [streamsByMsgId]);
+  const orphanStreams = useMemo(() => {
+    const known = new Set(messages.map((m) => m.id));
+    return activeStreams.filter((s) => !known.has(s.messageId));
+  }, [activeStreams, messages]);
+
+  const busyBots = useMemo(() => {
+    if (!activeThreadId) return [];
+    const grp = snapshot.groups.find((g) => g.threadId === activeThreadId);
+    if (grp) {
+      return snapshot.bots.filter((b) => (grp.memberBotIds ?? []).includes(b.id) && b.busy);
+    }
+    const dmBot = snapshot.bots.find((b) => b.dmThreadId === activeThreadId);
+    return dmBot?.busy ? [dmBot] : [];
+  }, [activeThreadId, snapshot.groups, snapshot.bots]);
+
+  const isBusy = busyBots.length > 0 || activeStreams.length > 0;
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, activeStreams.length, activeThreadId]);
+
+  const handleCaptureScreen = async () => {
+    setCapturing(true);
+    try {
+      const snap = await onReadScreen();
+      if (snap) {
+        setCapturedCtx(snap);
+      }
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!activeThreadId || stopping) return;
+    setStopping(true);
+    try {
+      await desktopApi.stopThread(activeThreadId);
+      setStreamsByMsgId({});
+      await refreshSnapshot();
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const handleSend = async () => {
+    const userText = draft.trim();
+    if (!userText || !activeThreadId) return;
+    setDraft("");
+
+    let fullPrompt = userText;
+    if (capturedCtx) {
+      const snippet = capturedCtx.text.trim() || "（当前画面无可见文本）";
+      fullPrompt = `【小程序画面：${capturedCtx.title || activeApp.name}】\n${
+        capturedCtx.url ? `地址：${capturedCtx.url}\n` : ""
+      }画面内容摘要：\n\`\`\`text\n${snippet}\n\`\`\`\n\n${userText}`;
+      setCapturedCtx(null);
+    }
+
+    await sendMessage(activeThreadId, fullPrompt);
+  };
+
+  return (
+    <aside
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-panel)", borderLeft: "0.5px solid var(--edge-hairline)" }}
+    >
+      {/* Clean Header: Bot / Model Switcher */}
+      <div
+        className="flex flex-col gap-2 px-3.5 py-3"
+        style={{ borderBottom: "0.5px solid var(--edge-hairline)", background: "var(--bg-panel)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-primary)" }}>
+            小程序 AI 助手
+          </span>
+          <span className="truncate" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+            {activeApp.name}
+          </span>
+        </div>
+
+        <SelectMenu
+          value={activeThreadId}
+          onChange={setSelectedThreadId}
+          options={switcherOptions}
+          placeholder="选择 AI 成员或群聊…"
+          className="w-full"
+        />
+      </div>
+
+      {/* Smooth Conversation Stream */}
+      <div className="flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
+        {messages.length === 0 && orphanStreams.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+            <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-secondary)" }}>
+              边看「{activeApp.name}」边问 AI
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-muted)", lineHeight: 1.5, maxWidth: 240 }}>
+              点击下方「读取当前小程序画面」，即可一键提取页面实时文字与表格数据交给 Bot 分析。
+            </div>
+          </div>
+        ) : null}
+
+        {messages.map((msg) => {
+          if (msg.role === "system") {
+            return (
+              <div key={msg.id} className="text-center" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                {msg.text}
+              </div>
+            );
+          }
+
+          if (msg.role === "user") {
+            return (
+              <div key={msg.id} className="flex w-full justify-end">
+                <div
+                  className="max-w-[86%] rounded-[15px] px-3 py-2 whitespace-pre-wrap break-words"
+                  style={{
+                    background: "var(--bubble-user)",
+                    color: "var(--bubble-user-ink)",
+                    fontSize: 12.5,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  {msg.text.length > 320 && msg.text.startsWith("【小程序画面：")
+                    ? `${msg.text.split("```\n\n").pop() ?? msg.text.slice(-240)}（已附小程序画面）`
+                    : msg.text}
+                </div>
+              </div>
+            );
+          }
+
+          const bot = msg.senderBotId ? botMap.get(msg.senderBotId) : undefined;
+          const liveStream = streamsByMsgId[msg.id];
+          const displayText =
+            liveStream && liveStream.text.length >= (msg.text?.length ?? 0) ? liveStream.text : msg.text;
+
+          return (
+            <div key={msg.id} className="flex items-start gap-2">
+              <BotAvatar
+                bot={bot ?? { id: msg.senderBotId ?? msg.id, name: msg.senderName ?? "AI" }}
+                size={24}
+                showBusyDot
+              />
+              <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+                <div className="flex items-center gap-1.5">
+                  <span style={{ fontSize: 11, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                    {msg.senderName ?? bot?.name ?? "AI"}
+                  </span>
+                  {liveStream ? (
+                    <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>输出中…</span>
+                  ) : null}
+                </div>
+                {displayText ? (
+                  <div
+                    className="max-w-[94%] rounded-[15px] px-3 py-2 break-words"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      fontSize: 12.5,
+                      lineHeight: 1.58,
+                    }}
+                  >
+                    <Markdown text={displayText} />
+                    {liveStream ? (
+                      <span className="ml-0.5 inline-block animate-pulse" style={{ color: "var(--ink-tertiary)" }}>
+                        ▍
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+                {msg.actionCard ? (
+                  <ActionCardView
+                    card={msg.actionCard}
+                    onResolve={(d) => void resolveActionCard(msg.actionCard!.id, d)}
+                  />
+                ) : null}
+              </div>
+            </div>
+          );
+        })}
+
+        {orphanStreams.map((stream) => {
+          const bot = botMap.get(stream.botId);
+          return (
+            <div key={`stream-${stream.messageId}`} className="flex items-start gap-2">
+              <BotAvatar bot={bot ?? { id: stream.botId, name: "AI", busy: true }} size={24} showBusyDot />
+              <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                  {bot?.name ?? "AI"}
+                </span>
+                <div
+                  className="max-w-[94%] rounded-[15px] px-3 py-2 whitespace-pre-wrap break-words"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    fontSize: 12.5,
+                    lineHeight: 1.52,
+                  }}
+                >
+                  {stream.text || "正在思考…"}
+                  <span className="ml-0.5 inline-block animate-pulse" style={{ color: "var(--ink-tertiary)" }}>
+                    ▍
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
+        <div ref={endRef} />
+      </div>
+
+      {/* Bottom Action Chip + Sleek Composer */}
+      <div className="shrink-0 p-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+          {capturedCtx ? (
+            <div
+              className="inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1"
+              style={{
+                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                color: "var(--status-online)",
+                fontSize: 11,
+                fontWeight: 550,
+              }}
+            >
+              <Check size={11} strokeWidth={2.5} />
+              <span className="truncate">
+                已读取「{capturedCtx.title || activeApp.name}」({capturedCtx.text.length} 字)
+              </span>
+              <button
+                type="button"
+                aria-label="移除画面上下文"
+                onClick={() => setCapturedCtx(null)}
+                className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
+              >
+                <X size={10.5} />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={capturing}
+              onClick={() => void handleCaptureScreen()}
+              className="tp-chip"
+              style={{ height: 26, fontSize: 11.5 }}
+            >
+              {capturing ? <Loader2 size={11.5} className="animate-spin" /> : <ScanText size={11.5} />}
+              <span>读取当前小程序画面</span>
+            </button>
+          )}
+
+          {isBusy ? (
+            <button
+              type="button"
+              disabled={stopping}
+              onClick={() => void handleStop()}
+              className="tp-chip"
+              style={{ height: 26, fontSize: 11 }}
+            >
+              <Square size={10} /> 停止
+            </button>
+          ) : null}
+        </div>
+
+        <div
+          className="flex items-end gap-1.5 rounded-[12px] p-2"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <textarea
+            rows={2}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            placeholder={
+              capturedCtx
+                ? "基于刚读取的小程序画面提问，如：核对异常数据…"
+                : "输入问题，或点上方读取当前画面…"
+            }
+            className="flex-1 resize-none border-0 bg-transparent outline-none"
+            style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+          />
+          <Button size="xs" variant="primary" onClick={() => void handleSend()} disabled={!draft.trim()}>
+            <Send size={11.5} />
+          </Button>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+const APP_KIND_META: Record<MiniAppKind, { shortLabel: string; label: string }> = {
+  web: { shortLabel: "网页", label: "网页应用" },
+  ide: { shortLabel: "IDE 程序", label: "本地 IDE 程序" },
+  automation: { shortLabel: "自动化", label: "自动化程序" },
+};
+
+function makeLocalAutoId(): string {
+  return `auto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function MiniAppWallCard({
+  app,
+  projectName,
+  onOpen,
+  onEdit,
+}: {
+  app: MiniAppItem;
+  projectName?: string | null;
+  onOpen: () => void;
+  onEdit: () => void;
+}) {
+  const appKind = inferMiniAppKind(app);
+  const kindMeta = APP_KIND_META[appKind];
+  const domain = formatDomain(app.url);
+  const autoCount = (app.automations ?? []).length;
+
+  const subtitle =
+    appKind === "ide"
+      ? domain || app.localPath || app.startCommand || app.description || "本地 IDE 程序"
+      : appKind === "automation"
+        ? app.description || domain || app.startCommand || "专属自动化程序"
+        : domain || app.description || "网页应用";
+
+  const secondaryHint =
+    appKind === "web" && domain && app.description
+      ? app.description
+      : appKind === "ide" && (app.localPath || app.startCommand) && domain
+        ? app.startCommand || app.localPath
+        : null;
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+      className="tp-press group flex items-center justify-between gap-3.5 rounded-[14px] px-4 py-3.5 text-left transition-all hover:bg-[var(--bg-hover)]"
+      style={{
+        background: "var(--bg-card)",
+        border: "0.5px solid var(--edge-hairline)",
+        cursor: "pointer",
+      }}
+    >
+      {/* Left: 44x44 Crisp App Icon */}
+      <MiniAppIcon app={app} size={44} />
+
+      {/* Middle: App Name + Type Badge + Project Tag + Automation Count */}
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className="truncate"
+            style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)", lineHeight: 1.25 }}
+          >
+            {app.name}
+          </span>
+
+          <span
+            className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              fontSize: 10.5,
+              fontWeight: 500,
+              color: "var(--ink-tertiary)",
+            }}
+          >
+            {kindMeta.shortLabel}
+          </span>
+
+          {projectName ? (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 10.5,
+                fontWeight: 500,
+                color: "var(--ink-tertiary)",
+              }}
+            >
+              <FolderKanban size={10} />
+              <span className="max-w-[96px] truncate">{projectName}</span>
+            </span>
+          ) : null}
+
+          {autoCount > 0 ? (
+            <span
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5"
+              title={`已绑定 ${autoCount} 个专属自动化`}
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 10.5,
+                fontWeight: 550,
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <Zap size={9.5} strokeWidth={2} />
+              <span>{autoCount}</span>
+            </span>
+          ) : null}
+        </div>
+
+        <div
+          className="mt-1 truncate"
+          style={{
+            fontSize: 12,
+            color: domain ? "var(--ink-secondary)" : "var(--ink-tertiary)",
+          }}
+        >
+          {subtitle}
+        </div>
+
+        {secondaryHint ? (
+          <div className="mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+            {secondaryHint}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Right: Clean Hover Actions (打开 / 设置) */}
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpen();
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
+          className="tp-chip opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{ height: 26, fontSize: 11.5, padding: "0 9px" }}
+        >
+          打开
+          <ArrowUpRight size={11.5} strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
+          aria-label={`设置小程序 ${app.name}`}
+          title="小程序设置"
+          onClick={(e) => {
+            e.stopPropagation();
+            onEdit();
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
+          className="tp-icon-btn tp-icon-btn-sm opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{ color: "var(--ink-muted)" }}
+        >
+          <Settings2 size={13.5} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface MiniAppEditorModalProps {
+  open: boolean;
+  editingApp: MiniAppItem | null;
+  projects: Project[];
+  bots: Bot[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+function MiniAppEditorModal({
+  open,
+  editingApp,
+  projects,
+  bots,
+  onClose,
+  onSaved,
+}: MiniAppEditorModalProps) {
+  const [activeTab, setActiveTab] = useState<ModalTab>("basic");
+
+  // Tab 1: 基础与启动
+  const [appKind, setAppKind] = useState<MiniAppKind>("web");
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [projectId, setProjectId] = useState<string>("");
+  const [url, setUrl] = useState("https://");
+  const [localPath, setLocalPath] = useState("");
+  const [startCommand, setStartCommand] = useState("");
+  const [iconMode, setIconMode] = useState<MiniAppIconMode>("auto");
+  const [iconPreset, setIconPreset] = useState<MiniAppIconPreset>("globe");
+  const [cachedIconDataUrl, setCachedIconDataUrl] = useState<string | undefined>(undefined);
+  const [fetchingFavicon, setFetchingFavicon] = useState(false);
+  const [faviconHint, setFaviconHint] = useState<string | null>(null);
+
+  // Tab 2: 权限设置
+  const [readDefaultAllow, setReadDefaultAllow] = useState(true);
+  const [writeRequiresConfirm, setWriteRequiresConfirm] = useState(true);
+  const [isolateSession, setIsolateSession] = useState(true);
+  const [botAccessScope, setBotAccessScope] = useState<"all" | "selected">("all");
+  const [allowedBotIds, setAllowedBotIds] = useState<string[]>([]);
+
+  // Tab 3: 专属自动化
+  const [automations, setAutomations] = useState<MiniAppAutomation[]>([]);
+  const [addingAuto, setAddingAuto] = useState(false);
+  const [draftAutoName, setDraftAutoName] = useState("");
+  const [draftAutoTrigger, setDraftAutoTrigger] = useState<"manual" | "schedule">("manual");
+  const [draftAutoSchedule, setDraftAutoSchedule] = useState("每天 09:00");
+  const [draftAutoPrompt, setDraftAutoPrompt] = useState("");
+  const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
+  const [autoFeedback, setAutoFeedback] = useState<Record<string, string>>({});
+
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setActiveTab("basic");
+    setFaviconHint(null);
+    setAddingAuto(false);
+    setDraftAutoName("");
+    setDraftAutoTrigger("manual");
+    setDraftAutoSchedule("每天 09:00");
+    setDraftAutoPrompt("");
+    setAutoFeedback({});
+
+    if (editingApp) {
+      const inferredKind = inferMiniAppKind(editingApp);
+      const perms = normalizeMiniAppPermissions(editingApp);
+      setAppKind(inferredKind);
+      setName(editingApp.name);
+      setDescription(editingApp.description ?? "");
+      setProjectId(editingApp.projectId ?? "");
+      setUrl(editingApp.url ?? (inferredKind === "web" ? "https://" : ""));
+      setLocalPath(editingApp.localPath ?? "");
+      setStartCommand(editingApp.startCommand ?? "");
+      setIconMode(editingApp.iconMode === "preset" ? "preset" : "auto");
+      setIconPreset(
+        (editingApp.iconPreset as MiniAppIconPreset | undefined) ||
+          (inferredKind === "ide" ? "terminal" : inferredKind === "automation" ? "zap" : "globe"),
+      );
+      setCachedIconDataUrl(editingApp.cachedIconDataUrl);
+
+      setReadDefaultAllow(perms.readDefaultAllow);
+      setWriteRequiresConfirm(perms.writeRequiresConfirm);
+      setIsolateSession(perms.isolateSession);
+      if (perms.allowedBotIds && perms.allowedBotIds.length > 0) {
+        setBotAccessScope("selected");
+        setAllowedBotIds(perms.allowedBotIds);
+      } else {
+        setBotAccessScope("all");
+        setAllowedBotIds([]);
+      }
+      setAutomations(editingApp.automations ? [...editingApp.automations] : []);
+    } else {
+      setAppKind("web");
+      setName("");
+      setDescription("");
+      setProjectId("");
+      setUrl("https://");
+      setLocalPath("");
+      setStartCommand("");
+      setIconMode("auto");
+      setIconPreset("globe");
+      setCachedIconDataUrl(undefined);
+      setReadDefaultAllow(true);
+      setWriteRequiresConfirm(true);
+      setIsolateSession(true);
+      setBotAccessScope("all");
+      setAllowedBotIds([]);
+      setAutomations([]);
+    }
+  }, [open, editingApp]);
+
+  const projectOptions = useMemo(
+    () => [
+      { value: "", label: "不绑定项目" },
+      ...projects.map((p) => ({ value: p.id, label: p.name })),
+    ],
+    [projects],
+  );
+
+  const handleKindChange = (nextKind: MiniAppKind) => {
+    setAppKind(nextKind);
+    if (!editingApp && nextKind === "ide" && url === "https://") {
+      setUrl("http://127.0.0.1:");
+    } else if (!editingApp && nextKind === "web" && (url === "" || url === "http://127.0.0.1:")) {
+      setUrl("https://");
+    } else if (!editingApp && nextKind === "automation" && url === "https://") {
+      setUrl("");
+    }
+    if (iconMode === "preset") {
+      setIconPreset(nextKind === "ide" ? "terminal" : nextKind === "automation" ? "zap" : "globe");
+    }
+  };
+
+  const handleFetchFavicon = async () => {
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      setFaviconHint("请先填写有效的 http(s) 网页地址");
+      return;
+    }
+    setFetchingFavicon(true);
+    setFaviconHint(null);
+    try {
+      const res = await desktopApi.resolveMiniAppFavicon(trimmedUrl, editingApp?.id);
+      if (res.ok && res.dataUrl) {
+        setCachedIconDataUrl(res.dataUrl);
+        setIconMode("auto");
+        setFaviconHint("已获取站点真实图标");
+      } else {
+        setFaviconHint("未检测到站点图标，已使用默认清晰图标");
+      }
+    } finally {
+      setFetchingFavicon(false);
+    }
+  };
+
+  const toggleAllowedBot = (botId: string) => {
+    setAllowedBotIds((prev) =>
+      prev.includes(botId) ? prev.filter((id) => id !== botId) : [...prev, botId],
+    );
+  };
+
+  const handleAddAutomation = () => {
+    const trimmedName = draftAutoName.trim();
+    const trimmedPrompt = draftAutoPrompt.trim();
+    if (!trimmedName || !trimmedPrompt) return;
+    const item: MiniAppAutomation = {
+      id: makeLocalAutoId(),
+      name: trimmedName,
+      trigger: draftAutoTrigger,
+      ...(draftAutoTrigger === "schedule" && draftAutoSchedule.trim()
+        ? { schedule: draftAutoSchedule.trim() }
+        : {}),
+      prompt: trimmedPrompt,
+      enabled: true,
+    };
+    setAutomations((prev) => [...prev, item]);
+    setDraftAutoName("");
+    setDraftAutoTrigger("manual");
+    setDraftAutoSchedule("每天 09:00");
+    setDraftAutoPrompt("");
+    setAddingAuto(false);
+  };
+
+  const handleToggleAutomation = (autoId: string, enabled: boolean) => {
+    setAutomations((prev) => prev.map((a) => (a.id === autoId ? { ...a, enabled } : a)));
+  };
+
+  const handleDeleteAutomation = (autoId: string) => {
+    setAutomations((prev) => prev.filter((a) => a.id !== autoId));
+  };
+
+  const handleRunAutomationNow = async (auto: MiniAppAutomation) => {
+    if (!editingApp) {
+      setAutoFeedback((prev) => ({ ...prev, [auto.id]: "请先点击右下角「新建小程序」保存后再运行" }));
+      return;
+    }
+    setRunningAutoId(auto.id);
+    try {
+      // Ensure newly added automations exist on server before running
+      const existsOnServer = (editingApp.automations ?? []).some((a) => a.id === auto.id);
+      if (!existsOnServer) {
+        await desktopApi.patchMiniApp(editingApp.id, { automations });
+      }
+      const res = await desktopApi.runMiniAppAutomation(editingApp.id, auto.id);
+      if (res.ok) {
+        const now = Date.now();
+        const summary = res.summary || "已触发执行";
+        setAutomations((prev) =>
+          prev.map((a) =>
+            a.id === auto.id ? { ...a, lastRunAt: now, lastStatus: "ok", lastSummary: summary } : a,
+          ),
+        );
+        setAutoFeedback((prev) => ({ ...prev, [auto.id]: summary }));
+        await onSaved();
+      } else {
+        setAutoFeedback((prev) => ({ ...prev, [auto.id]: res.error || "执行失败" }));
+      }
+    } finally {
+      setRunningAutoId(null);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    try {
+      const cleanUrl = url.trim() === "https://" || url.trim() === "http://127.0.0.1:" ? "" : url.trim();
+      const permissions = {
+        readDefaultAllow,
+        writeRequiresConfirm,
+        isolateSession,
+        ...(botAccessScope === "selected" && allowedBotIds.length > 0 ? { allowedBotIds } : {}),
+      };
+      const payload: Partial<MiniAppItem> = {
+        name: name.trim(),
+        description: description.trim(),
+        kind: editingApp?.kind ?? "url",
+        appKind,
+        projectId: projectId || null,
+        url: cleanUrl || undefined,
+        localPath: localPath.trim() || undefined,
+        startCommand: startCommand.trim() || undefined,
+        iconMode,
+        iconPreset,
+        cachedIconDataUrl: iconMode === "auto" ? cachedIconDataUrl : undefined,
+        permissions,
+        automations,
+        readDefaultAllow,
+        writeRequiresConfirmCard: writeRequiresConfirm,
+        sessionSignedIn: editingApp?.sessionSignedIn ?? true,
+      };
+
+      if (editingApp) {
+        await desktopApi.patchMiniApp(editingApp.id, payload);
+      } else {
+        await desktopApi.createMiniApp({
+          ...payload,
+          name: name.trim(),
+          kind: "url",
+        });
+      }
+      await onSaved();
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const previewApp = useMemo(
+    () => ({
+      id: editingApp?.id ?? "__draft__",
+      name: name.trim() || "小程序",
+      kind: (editingApp?.kind ?? "url") as "url" | "html",
+      url: url.trim(),
+      appKind,
+      iconMode,
+      iconPreset,
+      cachedIconDataUrl,
+    }),
+    [editingApp?.id, editingApp?.kind, name, url, appKind, iconMode, iconPreset, cachedIconDataUrl],
+  );
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={editingApp ? `设置 · ${editingApp.name}` : "新建小程序"}
+      subtitle="统一管理网页应用、本地 IDE 程序与专属自动化。"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button variant="primary" disabled={!name.trim() || saving} onClick={() => void handleSave()}>
+            {saving ? "保存中…" : editingApp ? "保存设置" : "新建小程序"}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        {/* Top 3-Tab Segmented Bar */}
+        <SegmentedControl
+          value={activeTab}
+          onChange={setActiveTab}
+          options={[
+            { value: "basic", label: "基础与启动" },
+            { value: "permissions", label: "权限设置" },
+            {
+              value: "automations",
+              label: automations.length > 0 ? `专属自动化 (${automations.length})` : "专属自动化",
+            },
+          ]}
+        />
+
+        {/* TAB 1: 基础与启动 */}
+        {activeTab === "basic" ? (
+          <div className="flex flex-col gap-3.5">
+            <div className="flex flex-col gap-1.5">
+              <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>应用类型</span>
+              <SegmentedControl
+                value={appKind}
+                onChange={handleKindChange}
+                options={[
+                  { value: "web", label: "网页应用" },
+                  { value: "ide", label: "本地 IDE 程序" },
+                  { value: "automation", label: "自动化程序" },
+                ]}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>名称</span>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={appKind === "ide" ? "如：Mask Lab" : appKind === "automation" ? "如：日报巡检" : "如：管理后台"}
+                  className="tp-input w-full"
+                />
+              </label>
+
+              <div className="flex flex-col gap-1">
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>归属项目（选填）</span>
+                <SelectMenu
+                  value={projectId}
+                  onChange={setProjectId}
+                  options={projectOptions}
+                  placeholder="不绑定项目"
+                  className="w-full"
+                />
+              </div>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>一句话说明（选填）</span>
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="简要描述这个程序的用途…"
+                className="tp-input w-full"
+              />
+            </label>
+
+            {/* Dynamic target fields by appKind */}
+            {appKind === "web" ? (
+              <label className="flex flex-col gap-1">
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>网页地址 (URL)</span>
+                <input
+                  type="text"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://example.com"
+                  className="tp-input font-mono-code w-full"
+                />
+              </label>
+            ) : appKind === "ide" ? (
+              <div className="flex flex-col gap-2.5">
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                    本地访问地址（如 http://127.0.0.1:18766）
+                  </span>
+                  <input
+                    type="text"
+                    value={url}
+                    onChange={(e) => setUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:18766"
+                    className="tp-input font-mono-code w-full"
+                  />
+                </label>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>项目目录（选填）</span>
+                    <input
+                      type="text"
+                      value={localPath}
+                      onChange={(e) => setLocalPath(e.target.value)}
+                      placeholder="/Users/you/Code/app"
+                      className="tp-input font-mono-code w-full"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>启动命令（选填）</span>
+                    <input
+                      type="text"
+                      value={startCommand}
+                      onChange={(e) => setStartCommand(e.target.value)}
+                      placeholder="npm run dev"
+                      className="tp-input font-mono-code w-full"
+                    />
+                  </label>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>关联目标地址或程序（选填）</span>
+                  <input
+                    type="text"
+                    value={url}
+                    onChange={(e) => setUrl(e.target.value)}
+                    placeholder="https://... 或本地服务地址"
+                    className="tp-input font-mono-code w-full"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>默认执行说明</span>
+                  <input
+                    type="text"
+                    value={startCommand}
+                    onChange={(e) => setStartCommand(e.target.value)}
+                    placeholder="例如：每日抓取报表并汇总异常指标"
+                    className="tp-input w-full"
+                  />
+                </label>
+              </div>
+            )}
+
+            {/* Icon Settings */}
+            <div
+              className="flex flex-col gap-3 rounded-[12px] p-3"
+              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <MiniAppIcon app={previewApp} size={40} />
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>图标设置</div>
+                    <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      {iconMode === "auto" ? "自动使用真实站点图标或清晰默认图标" : "使用固定系统矢量图标"}
+                    </div>
+                  </div>
+                </div>
+
+                <SegmentedControl
+                  value={iconMode}
+                  onChange={setIconMode}
+                  options={[
+                    { value: "auto", label: "自动默认图标" },
+                    { value: "preset", label: "选择系统图标" },
+                  ]}
+                />
+              </div>
+
+              {iconMode === "auto" && appKind === "web" ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={fetchingFavicon}
+                    onClick={() => void handleFetchFavicon()}
+                    className="tp-chip"
+                    style={{ height: 27, fontSize: 11.5 }}
+                  >
+                    {fetchingFavicon ? (
+                      <Loader2 size={11.5} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={11.5} />
+                    )}
+                    <span>重新获取站点图标</span>
+                  </button>
+                  {faviconHint ? (
+                    <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>{faviconHint}</span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {iconMode === "preset" ? (
+                <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+                  {MINI_APP_ICON_PRESETS.map((preset) => {
+                    const active = iconPreset === preset.id;
+                    const IconComp = preset.Icon;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setIconPreset(preset.id)}
+                        title={preset.label}
+                        className="flex flex-col items-center justify-center gap-1 rounded-[9px] py-2 transition-colors"
+                        style={{
+                          background: active ? "var(--bg-card)" : "transparent",
+                          border: active
+                            ? "1px solid var(--ink-primary)"
+                            : "0.5px solid var(--edge-hairline)",
+                          color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        }}
+                      >
+                        <IconComp size={15} strokeWidth={1.75} />
+                        <span style={{ fontSize: 10 }}>{preset.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* TAB 2: 权限设置 */}
+        {activeTab === "permissions" ? (
+          <div className="flex flex-col gap-3">
+            <div
+              className="flex flex-col divide-y rounded-[12px]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    AI 读屏与只读查询默认放行
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    允许 Bot 读取当前页面文本与表格信息，无需每次手动确认。
+                  </div>
+                </div>
+                <Switch checked={readDefaultAllow} onChange={setReadDefaultAllow} />
+              </div>
+
+              <div
+                className="flex items-center justify-between gap-4 px-3.5 py-3"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    点击、填表、提交等写操作需「拍板确认卡」
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    Bot 执行修改或提交动作前，先弹出可交互确认卡等待你批准。
+                  </div>
+                </div>
+                <Switch checked={writeRequiresConfirm} onChange={setWriteRequiresConfirm} />
+              </div>
+
+              <div
+                className="flex items-center justify-between gap-4 px-3.5 py-3"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    独立登录态与 Cookie 隔离
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    为当前小程序分配独立会话分区，与其他站点登录态互不干扰。
+                  </div>
+                </div>
+                <Switch checked={isolateSession} onChange={setIsolateSession} />
+              </div>
+            </div>
+
+            {/* Authorized Bots Selector */}
+            <div
+              className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
+              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>授权可用机器人</div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    控制哪些 AI 成员可以访问和操作这个小程序。
+                  </div>
+                </div>
+                <SegmentedControl
+                  value={botAccessScope}
+                  onChange={(v) => {
+                    setBotAccessScope(v);
+                    if (v === "all") setAllowedBotIds([]);
+                  }}
+                  options={[
+                    { value: "all", label: "全部机器人" },
+                    { value: "selected", label: "指定机器人" },
+                  ]}
+                />
+              </div>
+
+              {botAccessScope === "selected" ? (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {bots.map((bot) => {
+                    const selected = allowedBotIds.includes(bot.id);
+                    return (
+                      <button
+                        key={bot.id}
+                        type="button"
+                        onClick={() => toggleAllowedBot(bot.id)}
+                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 transition-colors"
+                        style={{
+                          background: selected ? "var(--bg-card)" : "transparent",
+                          border: selected
+                            ? "1px solid var(--ink-primary)"
+                            : "0.5px solid var(--edge-hairline)",
+                          fontSize: 12,
+                          color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        <BotAvatar bot={bot} size={18} />
+                        <span>{bot.name}</span>
+                        {selected ? <Check size={11.5} strokeWidth={2.4} /> : null}
+                      </button>
+                    );
+                  })}
+                  {bots.length === 0 ? (
+                    <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>暂无可用机器人</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* TAB 3: 专属自动化 */}
+        {activeTab === "automations" ? (
+          <div className="flex flex-col gap-3">
+            {automations.length === 0 && !addingAuto ? (
+              <div
+                className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-8 text-center"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Zap size={20} strokeWidth={1.6} style={{ color: "var(--ink-tertiary)" }} />
+                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}>
+                  还没有专属自动化
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", maxWidth: 320 }}>
+                  为这个小程序绑定常用一键任务或定时巡检，随时快速触发。
+                </div>
+              </div>
+            ) : null}
+
+            {automations.length > 0 ? (
+              <div className="flex flex-col gap-2">
+                {automations.map((auto) => {
+                  const isRunning = runningAutoId === auto.id;
+                  const feedback = autoFeedback[auto.id] || auto.lastSummary;
+                  return (
+                    <div
+                      key={auto.id}
+                      className="flex flex-col gap-2 rounded-[12px] p-3"
+                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                          >
+                            {auto.name}
+                          </span>
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+                            style={{
+                              background: "var(--bg-card)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 10.5,
+                              color: "var(--ink-tertiary)",
+                            }}
+                          >
+                            {auto.trigger === "schedule" ? (
+                              <>
+                                <Clock size={10} />
+                                <span>{auto.schedule || "定时执行"}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Zap size={10} />
+                                <span>手动一键</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Switch
+                            checked={auto.enabled}
+                            onChange={(v) => handleToggleAutomation(auto.id, v)}
+                          />
+                          <button
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => void handleRunAutomationNow(auto)}
+                            className="tp-chip"
+                            style={{ height: 26, fontSize: 11.5, padding: "0 9px" }}
+                          >
+                            {isRunning ? (
+                              <Loader2 size={11} className="animate-spin" />
+                            ) : (
+                              <Play size={10.5} />
+                            )}
+                            <span>立即运行</span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`删除自动化 ${auto.name}`}
+                            onClick={() => handleDeleteAutomation(auto.id)}
+                            className="tp-icon-btn tp-icon-btn-sm"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {auto.prompt ? (
+                        <div
+                          className="line-clamp-2"
+                          style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}
+                        >
+                          {auto.prompt}
+                        </div>
+                      ) : null}
+
+                      {feedback ? (
+                        <div
+                          className="rounded-[8px] px-2.5 py-1.5"
+                          style={{
+                            background: "var(--bg-card)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 11,
+                            color: "var(--ink-tertiary)",
+                          }}
+                        >
+                          {feedback}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* Inline Compact Add Automation Form */}
+            {addingAuto ? (
+              <div
+                className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
+                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-strong)" }}
+              >
+                <div className="flex items-center justify-between">
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                    添加专属自动化
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAddingAuto(false)}
+                    className="tp-icon-btn tp-icon-btn-sm"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={draftAutoName}
+                  onChange={(e) => setDraftAutoName(e.target.value)}
+                  placeholder="自动化名称，如：每日数据巡检"
+                  className="tp-input w-full"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <SegmentedControl
+                    value={draftAutoTrigger}
+                    onChange={setDraftAutoTrigger}
+                    options={[
+                      { value: "manual", label: "手动一键" },
+                      { value: "schedule", label: "定时执行" },
+                    ]}
+                  />
+                  {draftAutoTrigger === "schedule" ? (
+                    <input
+                      type="text"
+                      value={draftAutoSchedule}
+                      onChange={(e) => setDraftAutoSchedule(e.target.value)}
+                      placeholder="频率，如：每天 09:00"
+                      className="tp-input min-w-[140px] flex-1"
+                    />
+                  ) : null}
+                </div>
+
+                <textarea
+                  rows={2}
+                  value={draftAutoPrompt}
+                  onChange={(e) => setDraftAutoPrompt(e.target.value)}
+                  placeholder="执行指令：告诉 Bot 每次触发时要检查或执行什么…"
+                  className="tp-textarea w-full"
+                />
+
+                <div className="flex justify-end gap-2">
+                  <Button size="xs" variant="ghost" onClick={() => setAddingAuto(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={!draftAutoName.trim() || !draftAutoPrompt.trim()}
+                    onClick={handleAddAutomation}
+                  >
+                    添加到列表
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAddingAuto(true)}
+                className="flex items-center justify-center gap-1.5 rounded-[11px] py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  border: "0.5px dashed var(--edge-strong)",
+                  fontSize: 12.5,
+                  fontWeight: 550,
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Plus size={13.5} />
+                <span>添加专属自动化</span>
+              </button>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
+
+export function MiniAppsView() {
+  const {
+    snapshot,
+    openMiniAppIds,
+    activeMiniAppId,
+    openMiniApp,
+    closeMiniAppTab,
+    updateMiniApp,
+    refreshSnapshot,
+  } = useAppState();
+
+  const [openedId, setOpenedId] = useState<string>(activeMiniAppId || "");
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<WallFilter>("all");
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [aiWidth, setAiWidth] = useState(360);
+  const [policyOpen, setPolicyOpen] = useState(false);
+  const [navState, setNavState] = useState<{ url: string; loading: boolean }>({ url: "", loading: false });
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingAppId, setEditingAppId] = useState<string | null>(null);
+
+  const surfaceRef = useRef<MiniAppSurfaceHandle | null>(null);
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  useEffect(() => {
+    setOpenedId(activeMiniAppId || "");
+    setPolicyOpen(false);
+  }, [activeMiniAppId]);
+
+  const activeApp = openedId ? snapshot.miniApps.find((a) => a.id === openedId) ?? null : null;
+  const editingApp = editingAppId ? snapshot.miniApps.find((a) => a.id === editingAppId) ?? null : null;
+
+  const handleOpenCreate = () => {
+    setEditingAppId(null);
+    setEditorOpen(true);
+  };
+
+  const handleOpenEdit = (app: MiniAppItem) => {
+    setEditingAppId(app.id);
+    setEditorOpen(true);
+  };
+
+  const handleOpenCard = (appId: string) => {
+    for (const prevId of openMiniAppIds) {
+      if (prevId !== appId) closeMiniAppTab(prevId);
+    }
+    openMiniApp(appId);
+    setOpenedId(appId);
+    setPolicyOpen(false);
+  };
+
+  const handleBackToWall = () => {
+    setPolicyOpen(false);
+    const targetIds = new Set<string>(openMiniAppIds);
+    if (activeApp?.id) targetIds.add(activeApp.id);
+    if (openedId) targetIds.add(openedId);
+    for (const id of targetIds) {
+      closeMiniAppTab(id);
+    }
+    setOpenedId("");
+  };
+
+  const handleNavStateChange = useCallback((next: { url: string; loading: boolean }) => {
+    setNavState(next);
+  }, []);
+
+  const handleReadScreen = useCallback(async () => {
+    if (!surfaceRef.current) return null;
+    return surfaceRef.current.readLiveScreen();
+  }, []);
+
+  const resolveAppProjectName = (app: MiniAppItem): string | null => {
+    if (app.projectId) {
+      const found = snapshot.projects.find((p) => p.id === app.projectId);
+      if (found) return found.name;
+    }
+    const matched = snapshot.projects.find(
+      (p) =>
+        (p.sharedMarkdown ?? "").toLowerCase().includes(app.name.toLowerCase()) ||
+        (app.description ?? "").toLowerCase().includes(p.name.toLowerCase()),
+    );
+    return matched ? matched.name : null;
+  };
+
+  const counts = useMemo(() => {
+    let web = 0;
+    let ide = 0;
+    let automation = 0;
+    for (const app of snapshot.miniApps) {
+      const k = inferMiniAppKind(app);
+      if (k === "web") web += 1;
+      else if (k === "ide") ide += 1;
+      else automation += 1;
+    }
+    return { all: snapshot.miniApps.length, web, ide, automation };
+  }, [snapshot.miniApps]);
+
+  const q = query.trim().toLowerCase();
+  const filteredApps = snapshot.miniApps.filter((app) => {
+    const k = inferMiniAppKind(app);
+    if (filter !== "all" && k !== filter) return false;
+    if (!q) return true;
+    return (
+      app.name.toLowerCase().includes(q) ||
+      (app.description ?? "").toLowerCase().includes(q) ||
+      (app.url ?? "").toLowerCase().includes(q) ||
+      (app.localPath ?? "").toLowerCase().includes(q) ||
+      (app.startCommand ?? "").toLowerCase().includes(q)
+    );
+  });
+
+  const modal = (
+    <MiniAppEditorModal
+      open={editorOpen}
+      editingApp={editingApp}
+      projects={snapshot.projects}
+      bots={snapshot.bots}
+      onClose={() => {
+        setEditorOpen(false);
+        setEditingAppId(null);
+      }}
+      onSaved={refreshSnapshot}
+    />
+  );
+
+  // Calm Centered Wall Mode
+  if (!activeApp) {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+        <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
+          <div className="mx-auto flex w-full max-w-[900px] flex-col">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <h1 className="tp-title" style={{ fontSize: 23, fontWeight: 600, lineHeight: 1.18 }}>
+                  小程序
+                </h1>
+                <p className="mt-1.5" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+                  统一管理网页应用、本地 IDE 程序与专属自动化，独立保持会话并随时唤起 AI 协同。
+                </p>
+              </div>
+              <div className="app-no-drag">
+                <Button size="sm" variant="primary" onClick={handleOpenCreate}>
+                  <Plus size={14} /> 新建小程序
+                </Button>
+              </div>
+            </div>
+
+            <div
+              className="app-no-drag mt-5 flex flex-wrap items-center justify-between gap-4"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center gap-5">
+                {(
+                  [
+                    ["all", `全部 (${counts.all})`],
+                    ["web", `网页应用 (${counts.web})`],
+                    ["ide", `本地 IDE 程序 (${counts.ide})`],
+                    ["automation", `自动化程序 (${counts.automation})`],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setFilter(val)}
+                    className={cn("tp-tab", filter === val && "tp-is-active")}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div
+                className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
+                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索小程序…"
+                  className="min-w-0 flex-1 bg-transparent outline-none"
+                  style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                />
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto px-8 pt-4 pb-12">
+          <div className="mx-auto w-full max-w-[900px]">
+            {snapshot.miniApps.length === 0 ? (
+              <EmptyState
+                icon={<LayoutGrid size={24} strokeWidth={1.6} />}
+                title="还没有小程序"
+                body="接入一个常用的网页后台、本地 IDE 程序或专属自动化，随时一键打开。"
+                action={
+                  <Button variant="primary" onClick={handleOpenCreate}>
+                    <Plus size={14} /> 新建小程序
+                  </Button>
+                }
+              />
+            ) : filteredApps.length === 0 ? (
+              <EmptyState
+                icon={<Search size={22} strokeWidth={1.6} />}
+                title="没有匹配的小程序"
+                body="试试切换分类或关键词，或者直接新建一个小程序。"
+              />
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {filteredApps.map((app) => (
+                  <MiniAppWallCard
+                    key={app.id}
+                    app={app}
+                    projectName={resolveAppProjectName(app)}
+                    onOpen={() => handleOpenCard(app.id)}
+                    onEdit={() => handleOpenEdit(app)}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {modal}
+      </div>
+    );
+  }
+
+  // Opened Single Mini-App Mode
+  const activePerms = normalizeMiniAppPermissions(activeApp);
+  const activeKind = inferMiniAppKind(activeApp);
+  const partition =
+    (activeApp as MiniAppItem & { partition?: string }).partition ||
+    (activePerms.isolateSession ? `persist:3pace-app-${activeApp.id}` : "persist:3pace-shared");
+  const liveUrl = navState.url || activeApp.url || "";
+  const domainLabel = activeApp.kind === "url" ? formatDomain(liveUrl) : "HTML 小程序";
+
+  const openExternal = () => {
+    const target = surfaceRef.current?.getCurrentUrl() || liveUrl;
+    if (!target || activeApp.kind !== "url") return;
+    if (window.threePace?.openExternal) {
+      void window.threePace.openExternal(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  return (
+    <div className="flex h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Clean minimal header */}
+        <header
+          className="app-drag-region flex h-[48px] shrink-0 items-center justify-between gap-3 px-4"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)", background: "var(--bg-canvas)" }}
+        >
+          <div className="app-no-drag flex min-w-0 items-center gap-2.5">
+            <Button size="xs" variant="secondary" onClick={handleBackToWall}>
+              <ArrowLeft size={13} /> 返回小程序
+            </Button>
+
+            <span className="h-3.5 w-[0.5px] shrink-0" style={{ background: "var(--edge-strong)" }} />
+
+            <div className="flex min-w-0 items-center gap-2">
+              {activeKind === "ide" ? (
+                <Terminal size={14} strokeWidth={1.65} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
+              ) : activeKind === "automation" ? (
+                <Zap size={14} strokeWidth={1.65} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
+              ) : activeApp.kind === "url" ? (
+                <Globe size={14} strokeWidth={1.65} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
+              ) : (
+                <Code2 size={14} strokeWidth={1.65} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
+              )}
+              <span className="truncate" style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                {activeApp.name}
+              </span>
+              {domainLabel ? (
+                <span
+                  className="font-mono-code hidden truncate rounded-full px-2.5 py-0.5 sm:inline-block"
+                  style={{ background: "var(--bg-subtle)", fontSize: 11.5, color: "var(--ink-tertiary)", maxWidth: 260 }}
+                >
+                  {domainLabel}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="app-no-drag relative flex shrink-0 items-center gap-1.5">
+            <IconButton label="刷新小程序" size="sm" onClick={() => surfaceRef.current?.reload()}>
+              <RotateCw size={13.5} className={navState.loading ? "animate-spin" : ""} />
+            </IconButton>
+
+            {activeApp.kind === "url" && activeApp.url ? (
+              <IconButton label="在系统浏览器打开" size="sm" onClick={openExternal}>
+                <ExternalLink size={13.5} />
+              </IconButton>
+            ) : null}
+
+            <IconButton label="小程序设置" size="sm" onClick={() => handleOpenEdit(activeApp)}>
+              <Settings2 size={13.5} />
+            </IconButton>
+
+            <button
+              type="button"
+              className={cn("tp-chip", policyOpen && "tp-is-active")}
+              aria-expanded={policyOpen}
+              onClick={() => setPolicyOpen((v) => !v)}
+            >
+              <ShieldCheck size={14} strokeWidth={1.7} /> AI 权限
+            </button>
+
+            {policyOpen ? (
+              <div className="tp-popover absolute top-9 right-16 z-30 flex w-[272px] flex-col gap-3 p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <span style={{ fontSize: 12.5 }}>AI 读屏与只读查询放行</span>
+                  <Switch
+                    checked={activePerms.readDefaultAllow}
+                    onChange={(v) =>
+                      void updateMiniApp(activeApp.id, {
+                        readDefaultAllow: v,
+                        permissions: { ...activePerms, readDefaultAllow: v },
+                      })
+                    }
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span style={{ fontSize: 12.5 }}>写操作需「拍板确认卡」</span>
+                  <Switch
+                    checked={activePerms.writeRequiresConfirm}
+                    onChange={(v) =>
+                      void updateMiniApp(activeApp.id, {
+                        writeRequiresConfirmCard: v,
+                        permissions: { ...activePerms, writeRequiresConfirm: v },
+                      })
+                    }
+                  />
+                </div>
+                {activeApp.kind === "url" ? (
+                  <p className="tp-hint">
+                    {activePerms.isolateSession
+                      ? "会话数据独立保存在当前小程序隔离分区中。"
+                      : "当前与其他小程序共享会话分区。"}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              className={cn("tp-chip", aiDrawerOpen && "tp-is-active")}
+              onClick={() => setAiDrawerOpen((v) => !v)}
+            >
+              <MessageSquareShare size={14} strokeWidth={1.7} /> 问 AI
+            </button>
+          </div>
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <SingleMiniAppSurface
+            ref={surfaceRef}
+            appId={activeApp.id}
+            appName={activeApp.name}
+            kind={activeApp.kind}
+            url={activeApp.url ?? ""}
+            htmlContent={activeApp.htmlContent ?? ""}
+            partition={partition}
+            isElectron={isElectron}
+            onNavStateChange={handleNavStateChange}
+          />
+        </div>
+      </div>
+
+      {aiDrawerOpen ? (
+        <SplitPane side="right" width={aiWidth} minWidth={300} maxWidth={480} onWidthChange={setAiWidth}>
+          <MiniAppAiSidePanel activeApp={activeApp} onReadScreen={handleReadScreen} />
+        </SplitPane>
+      ) : null}
+
+      {modal}
+    </div>
+  );
+}

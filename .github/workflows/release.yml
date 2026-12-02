@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-14
+          - arch: x64
+            os: macos-13
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Build desktop bundle
+        run: pnpm build
+
+      - name: Build macOS DMG
+        run: node scripts/build-dmg.mjs
+
+      - name: Upload DMG and checksum artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac-${{ matrix.arch }}
+          path: |
+            dist-release/*.dmg
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect DMGs and merge SHA256SUMS.txt
+        run: |
+          mkdir -p release-out
+          find release-artifacts -type f -name '*.dmg' -exec cp {} release-out/ \;
+          find release-artifacts -type f -name 'SHA256SUMS.txt' -exec cat {} + | sort -u > release-out/SHA256SUMS.txt
+          ls -la release-out
+          cat release-out/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/*.dmg
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true

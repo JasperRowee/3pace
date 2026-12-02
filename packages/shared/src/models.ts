@@ -1,0 +1,802 @@
+import type { BotAvatarCrop, MausState } from "./avatar.ts";
+
+export const SERVER_PORT = 19300;
+export const DESKTOP_VITE_PORT = 15300;
+
+/** 1. Core Identity & Contacts (Me · Friends · Projects · Bots) */
+export interface UserProfile {
+  id: string;
+  name: string;
+  avatarUrl?: string | null;
+  irohNodeId: string;
+  deviceName: string;
+  p2pOnline: boolean;
+  pairedDevices: Array<{ id: string; name: string; platform: "ios" | "mac"; online: boolean; lastSeenAt: number }>;
+  /** The one bot that works only for you: it sits at the top of the sidebar and gathers everything waiting on you. */
+  assistantBotId?: string | null;
+  /** Set once the first-run setup is done; until then the app shows the setup flow. */
+  onboardedAt?: number | null;
+}
+
+export interface Friend {
+  id: string;
+  name: string;
+  note?: string;
+  avatarUrl?: string | null;
+  irohNodeId: string;
+  status: "online" | "offline" | "pending_in" | "pending_out";
+  dmThreadId: string;
+  addedAt: number;
+}
+
+/** Project shared content restrictions — enforced even when a project member uses their OWN Bot! */
+export interface ProjectContentPolicy {
+  allowMemberDocEdit: boolean;
+  allowMemberSheetWrite: boolean;
+  allowMemberMiniAppWrite: boolean;
+  allowMemberExport: boolean;
+  allowExternalShare: boolean;
+}
+
+export interface ProjectNormDoc {
+  id: string;
+  /** Ordered slot name shown at the top of Overview, e.g. "项目记忆" / "设计规范" / "费用与返佣" */
+  slot: string;
+  title: string;
+  content: string;
+  alwaysLoad?: boolean;
+  order: number;
+  updatedAt: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  /** Shared .md knowledge & rules injected into every Group inside this Project */
+  sharedMarkdown: string;
+  /** Ordered project specifications & memory slots (e.g. 项目记忆、设计规范、架构规范) */
+  normDocs?: ProjectNormDoc[];
+  memberFriendIds: string[];
+  botIds: string[];
+  memberBotIds?: string[];
+  contentPolicy: ProjectContentPolicy;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AiEngineId = "codex" | "claude" | "antigravity" | "antigravity-acp" | "gemini" | "openai";
+
+export type ModelFamily = "claude" | "gpt" | "gemini";
+
+export function detectModelFamily(model?: string | null, engine?: AiEngineId | string | null): ModelFamily {
+  const m = (model ?? "").toLowerCase();
+  const e = (engine ?? "").toLowerCase();
+  if (m.includes("claude") || m.includes("fable") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku") || e === "claude") {
+    return "claude";
+  }
+  if (m.includes("gemini") || e === "gemini" || e === "antigravity" || e === "antigravity-acp") {
+    return "gemini";
+  }
+  return "gpt";
+}
+
+export function compileSkillForModel(
+  skill: Pick<SkillItem, "contentMd" | "modelRules">,
+  model?: string | null,
+  engine?: AiEngineId | string | null,
+): string {
+  let out = typeof skill.contentMd === "string" ? skill.contentMd : "";
+  const rules = skill.modelRules ?? [];
+  if (rules.length === 0) return out;
+
+  const family = detectModelFamily(model, engine);
+  const normModel = (model ?? "").trim().toLowerCase();
+
+  for (const rule of rules) {
+    const target = (rule.targetValue ?? "").trim().toLowerCase();
+    if (!target) continue;
+    const matched =
+      rule.targetType === "family"
+        ? target === family
+        : normModel === target || normModel.replace(/[\s_-]+/g, "") === target.replace(/[\s_-]+/g, "");
+    if (!matched) continue;
+
+    const anchor = (rule.anchorText ?? "").trim();
+    const rep = rule.replacementMd ?? "";
+
+    if (rule.action === "append") {
+      out = out.trimEnd() ? `${out.trimEnd()}\n\n${rep.trim()}` : rep.trim();
+    } else if (rule.action === "omit") {
+      if (anchor && out.includes(anchor)) {
+        out = out.split(anchor).join("").replace(/\n{3,}/g, "\n\n").trim();
+      } else if (!anchor) {
+        return "";
+      }
+    } else if (rule.action === "replace") {
+      if (anchor && out.includes(anchor)) {
+        out = out.split(anchor).join(rep);
+      } else if (!anchor) {
+        out = rep;
+      }
+    }
+  }
+  return out.trim();
+}
+
+export type AboutMeCategory = "identity" | "preference" | "workspace" | "taboo";
+
+export interface AboutMeMemoryItem {
+  id: string;
+  category: AboutMeCategory;
+  content: string;
+  enabled: boolean;
+}
+
+/** Permission 1: What callers are allowed/forbidden to do with MY Bot on MY Mac */
+export interface BotCallPolicy {
+  /** Friend IDs or Project IDs allowed to invoke this bot ("*" = anyone in a group I pulled this bot into) */
+  allowedCallers: string[];
+  allowChatAndRead: boolean;
+  allowDocAndSheetWrite: boolean;
+  allowShellExecution: boolean;
+  allowMiniAppWrite: boolean;
+  allowBrowserControl: boolean;
+  /** Computer Use / macOS Accessibility & AppleScript control (high-risk writes still require ActionCard) */
+  allowOsControl?: boolean;
+  /** Default false: shields owner's DM/private-file memory when bot speaks in multi-person groups */
+  exposeOwnerPrivateMemoryInGroups: boolean;
+}
+
+export interface BotSlashCommand {
+  id: string;
+  command: string;       // e.g. "review" (without leading slash)
+  description: string;   // e.g. "审查代码改动并列出风险"
+  promptTemplate: string;// e.g. "请仔细审查以下内容并按严重程度列出问题："
+}
+
+export interface Bot {
+  id: string;
+  name: string;
+  title: string;
+  ownerId: string;
+  ownerName: string;
+  ownerDeviceName: string;
+  /** True when this bot belongs to a remote P2P friend and only participates when pulled into a shared group */
+  isRemoteFriendBot?: boolean;
+  avatarShape?: string | null;
+  avatarColor?: string | null;
+  avatarCrop?: BotAvatarCrop;
+  avatarUrl?: string | null;
+  mascotExpression?: MausState | null;
+  engine: AiEngineId;
+  model: string;
+  /** Optional bound EngineAccountProfile ID (multi-account CLI support) */
+  accountProfileId?: string | null;
+  /** When set, this Bot belongs exclusively to this single Project (专属成员); null/omitted = 全局常驻 */
+  exclusiveProjectId?: string | null;
+  /** Execution target environment: current macOS session, isolated Linux container, or Background Mac */
+  runtimeTarget?: "local_mac" | "linux_sandbox" | "background_mac";
+  /** Layer 1: General skill/methodology memory usable across groups */
+  memoryGeneral: string;
+  /** Layer 2: Owner-private context shielded from external groups unless explicitly allowed */
+  memoryOwnerPrivate: string;
+  systemPrompt: string;
+  callPolicy: BotCallPolicy;
+  skillIds: string[];
+  slashCommands?: BotSlashCommand[];
+  busy: boolean;
+  /** Fine-grained turn lifecycle for H3-style top bar presence rings */
+  turnPhase?: "idle" | "queued" | "starting" | "thinking";
+  /** Live surface the bot is currently touching (opens its live screen on click) */
+  activeSurface?: "file" | "terminal" | "web" | null;
+  /** Thinking effort level for CLI / reasoning models */
+  effortLevel?: "low" | "medium" | "high";
+  currentActivity?: string | null;
+  dmThreadId: string;
+  createdAt: number;
+}
+
+/** 2. Conversations & Groups (No private/shared split — ONLY who is pulled in!) */
+export type DefaultResponderMode =
+  | { kind: "bot"; botId: string }
+  | { kind: "auto" }
+  | { kind: "mention_only" };
+
+export interface WorkflowStepDef {
+  id: string;
+  title: string;
+  botId: string;
+  instruction: string;
+  requireApproval?: boolean;
+}
+
+export interface WorkflowDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  groupId?: string | null;
+  steps: WorkflowStepDef[];
+  updatedAt: number;
+}
+
+export type RhythmWorkMode = "auto" | "solo" | "dispatch";
+export type RhythmExecution = "auto" | "direct" | "confirm_first" | "verify_on_edit" | "tdd" | "sdd";
+export type RhythmEffort = "auto" | "low" | "medium" | "high";
+export type RhythmDispatchStrategy = "auto" | "parallel" | "pool" | "arena";
+export type RhythmModelTier = "auto" | "light" | "balanced" | "heavy";
+export type RhythmVerification = "auto" | "none" | "auto_check" | "independent_review";
+
+export interface CoreWorkflowRhythm {
+  id: string;
+  builtIn?: boolean;
+  name: string;
+  description?: string;
+  workMode: RhythmWorkMode;
+  execution: RhythmExecution;
+  defaultEffort: RhythmEffort;
+  dispatchStrategy: RhythmDispatchStrategy;
+  modelTier: RhythmModelTier;
+  verification: RhythmVerification;
+  updatedAt?: number;
+}
+
+export type DiscussionStyleId =
+  | "auto"
+  | "free"
+  | "listen"
+  | "research_first"
+  | "parallel"
+  | "interview";
+
+export interface DiscussionChannelState {
+  enabled: boolean;
+  style: DiscussionStyleId;
+  thinking?: "none" | "low" | "medium" | "high";
+}
+
+/**
+ * Group recipient routing mode in composer:
+ * - "auto": automatic model/capability matching among idle group members
+ * - "by_member": route by @mention, reply target, or group default lead member
+ * - "model:<modelSlug>": route to an idle group member running the chosen model
+ */
+export type GroupRecipientRouting = "auto" | "by_member" | `model:${string}`;
+
+export interface Group {
+  id: string;
+  name: string;
+  projectId?: string | null;
+  memberFriendIds: string[];
+  memberBotIds: string[];
+  defaultResponder: DefaultResponderMode;
+  /** Composer routing selection ("auto" | "by_member" | "model:<slug>") */
+  recipientRouting?: GroupRecipientRouting;
+  workflowMode: "chat" | "orchestrated";
+  activeWorkflowId?: string | null;
+  /** Optional sticky or last-used CoreWorkflowRhythm ID */
+  activeRhythmId?: string | null;
+  /** Optional read-only discussion channel state for this group */
+  discussionState?: DiscussionChannelState | null;
+  /** Group-level ordered norm docs when group has no parent project */
+  normDocs?: ProjectNormDoc[];
+  thinkingPresetId?: string | null;
+  threadId: string;
+  createdAt: number;
+}
+
+export interface ThreadSummary {
+  id: string;
+  kind: "group" | "bot_dm" | "friend_dm";
+  targetId: string; // groupId | botId | friendId
+  title: string;
+  subtitle?: string;
+  projectId?: string | null;
+  projectName?: string | null;
+  pinned: boolean;
+  /** WeChat-style "Don't show this chat" — hidden until searched or new message arrives */
+  hidden: boolean;
+  unreadCount: number;
+  lastMessagePreview: string;
+  lastMessageAt: number;
+}
+
+export interface FileContextCapsule {
+  targetKind: "doc" | "sheet" | "local_file";
+  targetId: string;
+  title: string;
+  selectionLabel?: string; // e.g. "C2:G10" or "L340-370"
+}
+
+export interface ActionCardPayload {
+  id: string;
+  kind: "permission_confirm" | "login_required";
+  status: "pending" | "approved_once" | "approved_always" | "denied" | "signed_in";
+  botId: string;
+  botName: string;
+  surface: "mini_app" | "browser" | "shell" | "file_share" | "os_control";
+  targetName: string;
+  actionSummary: string;
+  resolvedAt?: number;
+}
+
+export interface SkillSharePayload {
+  skillId: string;
+  name: string;
+  slug: string;
+  description: string;
+  version: string;
+  author: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: "image" | "file";
+  url: string;
+  localPath?: string;
+  textPreview?: string;
+}
+
+export interface Message {
+  id: string;
+  threadId: string;
+  role: "user" | "bot" | "system";
+  senderUserId?: string;
+  senderName?: string;
+  senderBotId?: string;
+  kind: "text" | "action_card" | "skill_share" | "workflow_plan";
+  text: string;
+  replyToId?: string | null;
+  pinned?: boolean;
+  editedAt?: number | null;
+  attachments?: ChatAttachment[];
+  reviewDiffIds?: string[];
+  contextCapsule?: FileContextCapsule | null;
+  actionCard?: ActionCardPayload | null;
+  skillShare?: SkillSharePayload | null;
+  workflowSteps?: Array<{ id: string; title: string; botId: string; botName: string; status: "pending" | "running" | "done" }>;
+  createdAt: number;
+}
+
+export interface NeedsYouItem {
+  id: string;
+  threadId: string;
+  threadTitle: string;
+  actionCardId?: string;
+  routineId?: string;
+  kind: "permission" | "login" | "routine_error";
+  botId?: string;
+  botName?: string;
+  summary: string;
+  createdAt: number;
+}
+
+/** 3. Right Dock: Task Line, Subagents, Review Diffs, Artifacts, Live Surface & Terminal */
+export interface SubagentRun {
+  id: string;
+  role: string;
+  botId: string;
+  status: "running" | "done" | "failed";
+  summary: string;
+  startedAt: number;
+}
+
+export interface TaskLineItem {
+  id: string;
+  threadId: string;
+  title: string;
+  status: "running" | "waiting_user" | "done" | "failed";
+  leadBotId: string;
+  steps: Array<{ id: string; title: string; status: "pending" | "running" | "done" | "blocked"; assigneeName?: string }>;
+  subagents: SubagentRun[];
+  progressPct?: number;
+  createdAt?: number;
+  completedAt?: number | null;
+  source?: "live" | "history";
+  updatedAt: number;
+}
+
+export interface ReviewDiffItem {
+  id: string;
+  threadId: string;
+  docId?: string | null;
+  localFilePath?: string | null;
+  targetTitle: string;
+  kind: "code" | "sheet" | "doc";
+  botId: string;
+  botName: string;
+  summary: string;
+  additions: number;
+  deletions: number;
+  beforeText: string;
+  afterText: string;
+  status: "pending" | "accepted" | "reverted";
+  createdAt: number;
+}
+
+export interface ArtifactItem {
+  id: string;
+  threadId: string;
+  docId?: string | null;
+  localFilePath?: string | null;
+  title: string;
+  kind: "doc" | "sheet" | "board" | "slide" | "code" | "pdf";
+  createdByBotId?: string | null;
+  createdByName: string;
+  pinnedAt: number;
+}
+
+export interface BackgroundProcessItem {
+  id: string;
+  threadId?: string | null;
+  title: string;
+  command: string;
+  cwd: string;
+  pid?: number;
+  port?: number | null;
+  status: "running" | "stopped" | "failed";
+  logs: string[];
+  startedAt: number;
+}
+
+/** 4. Unified Docs + Sheet + Board + Slide + Mounted Local Code IDE */
+export type DocKind = "doc" | "sheet" | "board" | "slide" | "design" | "code";
+
+export interface FileAccessGrant {
+  id: string;
+  targetKind: "friend" | "project";
+  targetId: string;
+  targetName: string;
+  access: "read" | "write";
+}
+
+export type CellAlign = "left" | "center" | "right";
+export type CellFormat = "plain" | "number" | "currency_usd" | "percent";
+
+export interface SheetCell {
+  raw: string; // value or formula starting with '='
+  align?: CellAlign;
+  bold?: boolean;
+  format?: CellFormat;
+  tone?: "default" | "muted" | "subtle";
+}
+
+export interface SheetTab {
+  id: string;
+  title: string;
+  frozenRows: number;
+  frozenCols: number;
+  colWidths: Record<number, number>;
+  rows: SheetCell[][];
+}
+
+export interface BoardNode {
+  id: string;
+  kind: "rect" | "pill" | "note";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+  sublabel?: string;
+  connectToIds?: string[];
+}
+
+export interface SlidePage {
+  id: string;
+  title: string;
+  subtitle?: string;
+  bullets: string[];
+  notes?: string;
+}
+
+export interface DocItem {
+  id: string;
+  title: string;
+  kind: DocKind;
+  ownerId: string;
+  ownerName: string;
+  projectId?: string | null;
+  groupId?: string | null;
+  /** Google Workspace model: default private, explicit grants for friends or projects */
+  visibility: "private" | "shared";
+  grants: FileAccessGrant[];
+  content: string;
+  sheets?: SheetTab[];
+  boardNodes?: BoardNode[];
+  slides?: SlidePage[];
+  createdBy: "person" | "bot";
+  createdByBotId?: string | null;
+  updatedAt: number;
+  createdAt: number;
+}
+
+export interface MountedFolder {
+  id: string;
+  name: string;
+  rootPath: string;
+  projectId?: string | null;
+  addedAt: number;
+}
+
+export interface LocalFileNode {
+  name: string;
+  relativePath: string;
+  absolutePath: string;
+  kind: "file" | "dir";
+  gitStatus?: "M" | "A" | "U" | null;
+  children?: LocalFileNode[];
+}
+
+/** 5. Mini Apps, Routines, Studio (Skills, MCP, Model Lab, Selective Export) */
+export interface MiniAppItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: "url" | "html";
+  url?: string;
+  htmlContent?: string;
+  readDefaultAllow: boolean;
+  writeRequiresConfirmCard: boolean;
+  sessionSignedIn: boolean;
+  updatedAt: number;
+}
+
+export interface RoutineItem {
+  id: string;
+  name: string;
+  botId: string;
+  projectId?: string | null;
+  targetGroupId?: string | null;
+  scheduleLabel: string;
+  cronExpr: string;
+  timezone: string;
+  channel: "in_app" | "telegram" | "webhook";
+  prompt: string;
+  enabled: boolean;
+  lastRunAt?: number | null;
+  lastStatus?: "ok" | "blocked_auth" | "failed" | null;
+  lastSummary?: string | null;
+}
+
+export type SkillOverrideAction = "replace" | "omit" | "append";
+
+export interface SkillModelRule {
+  id: string;
+  /** Match either a whole model family ("claude" | "gpt" | "gemini") or a specific model slug/name */
+  targetType: "family" | "model";
+  targetValue: string;
+  action: SkillOverrideAction;
+  /** Snippet/section anchor to replace or omit (empty = applies to whole skill or appends at end) */
+  anchorText?: string;
+  replacementMd?: string;
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  version: string;
+  author: string;
+  installed: boolean;
+  contentMd: string;
+  /** Uncategorized = manual invocation only; categorized = enters that Thinking Module slot AND remains manually invocable */
+  category?: string | null;
+  /** Model-family or specific-model conditional adaptations */
+  modelRules?: SkillModelRule[];
+  /** Built-in Superpowers methodology preset skill */
+  isSuperpowerPreset?: boolean;
+  updatedAt: number;
+}
+
+export interface ThinkingModulePreset {
+  id: string;
+  name: string;
+  description?: string;
+  /** Maps category name -> active Skill ID (null/empty = disabled for this category) */
+  slotSkillMap: Record<string, string | null>;
+  isBuiltIn?: boolean;
+  updatedAt: number;
+}
+
+export interface McpServerItem {
+  id: string;
+  name: string;
+  commandOrUrl: string;
+  transport: "stdio" | "http";
+  enabled: boolean;
+  toolCount: number;
+}
+
+export type CapabilityModuleId =
+  | "overall"
+  | "clarify"
+  | "plan"
+  | "coding"
+  | "debug"
+  | "review"
+  | "writing";
+
+export interface ModuleRoutingRule {
+  moduleId: CapabilityModuleId;
+  label: string;
+  engine?: AiEngineId | null;
+  model?: string | null;
+  botId?: string | null;
+}
+
+export type ScoreboardDomainId = "overall" | "frontend" | "backend" | "mobile" | "debug" | "docs";
+
+export interface ModelDomainPreferences {
+  /** Per-domain ordered list of canonical model slugs/IDs dragged by the user */
+  customOrder: Partial<Record<ScoreboardDomainId, string[]>>;
+  /** Per-model, per-domain user adjustments (e.g. +2 / -3 from thumbs or blind arena adoption) */
+  scoreDeltas: Record<string, Partial<Record<ScoreboardDomainId, number>>>;
+  updatedAt: number;
+}
+
+export type MacPermissionId =
+  | "full_disk"
+  | "accessibility"
+  | "screen_recording"
+  | "automation"
+  | "microphone"
+  | "notifications"
+  | "folders";
+
+export interface MacPermissionItem {
+  id: MacPermissionId;
+  label: string;
+  description: string;
+  status: "granted" | "not_granted" | "prompt";
+  settingsUrl: string;
+  canPrompt?: boolean;
+}
+
+export interface RuntimeEnvironmentStatus {
+  id: "local_mac" | "linux_sandbox" | "background_mac";
+  label: string;
+  available: boolean;
+  detail: string;
+  runtimeName?: string | null;
+}
+
+export interface EngineQuotaReading {
+  fiveHourUsedPct: number;
+  weeklyUsedPct: number;
+  fiveHourAvailable?: boolean;
+  fiveHourLeftPct?: number | null;
+  fiveHourResetsAt?: string | null;
+  sevenDayAvailable?: boolean;
+  sevenDayLeftPct?: number | null;
+  sevenDayResetsAt?: string | null;
+  planLabel?: string | null;
+  modelQuotas?: Array<{ name: string; leftPct: number; resetsAt?: string | null }>;
+  liveCheckedAt?: string | null;
+  tokensToday: number;
+  turnsToday: number;
+  estimatedCostUsd: number;
+  status: "healthy" | "warning" | "rerouted";
+  resetLabel?: string;
+}
+
+export interface ModelBenchmarkEntry {
+  id: string;
+  engine: AiEngineId;
+  model: string;
+  displayName: string;
+  /** Official Artificial Analysis Intelligence Index v5 score (0-100 scale, e.g. 65, 62, 59). Null if unindexed. */
+  aaIntelligence: number | null;
+  aaCoding: number;
+  aaReasoning?: number;
+  aaSpeedTps?: number;
+  pricePer1MUsd?: number;
+  /** Official AA Cost per Task in USD (e.g. 26.54, 4.00, 1.01) */
+  aaCostToRunUsd?: number | null;
+  /** Official AA Time per Task in minutes (e.g. 41.6, 17.2, 10.4) */
+  aaTimeMin?: number | null;
+  /** Official AA First Answer Token latency in seconds */
+  aaTtftSec?: number | null;
+  /** Context window label from AA (e.g. "1M", "500k", "256k") */
+  contextWindow?: string | null;
+  /** Vendor/creator display name (e.g. "Anthropic", "OpenAI", "Google", "DeepSeek") */
+  vendor?: string | null;
+  /** Official AA slug for linking to https://artificialanalysis.ai/models/<slug> */
+  aaSlug?: string | null;
+  localTasksCount: number;
+  localApprovalRate: number;
+  avgDurationSec: number;
+  costPerTaskUsd: number;
+  connected: boolean;
+  aaSource?: "live" | "cached" | "bundled";
+  aaVersion?: string;
+  aaUpdatedAt?: string;
+}
+
+/** Complete initial state snapshot returned by GET /api/bootstrap */
+export interface AppBootstrapSnapshot {
+  me: UserProfile;
+  friends: Friend[];
+  projects: Project[];
+  bots: Bot[];
+  groups: Group[];
+  threads: ThreadSummary[];
+  messagesByThread: Record<string, Message[]>;
+  needsYou: NeedsYouItem[];
+  taskLines: TaskLineItem[];
+  reviewDiffs: ReviewDiffItem[];
+  artifacts: ArtifactItem[];
+  processes: BackgroundProcessItem[];
+  docs: DocItem[];
+  mountedFolders: MountedFolder[];
+  miniApps: MiniAppItem[];
+  routines: RoutineItem[];
+  skills: SkillItem[];
+  thinkingPresets?: ThinkingModulePreset[];
+  activeThinkingPresetId?: string | null;
+  customThinkingCategories?: string[];
+  workflows?: WorkflowDefinition[];
+  coreWorkflows?: CoreWorkflowRhythm[];
+  moduleRouting?: ModuleRoutingRule[];
+  modelDomainPrefs?: ModelDomainPreferences;
+  mcpServers: McpServerItem[];
+  models: ModelBenchmarkEntry[];
+}
+
+export interface EngineModelOption {
+  id: string;
+  label: string;
+}
+
+export interface EngineAccountProfile {
+  id: string;
+  engine: AiEngineId;
+  label: string;
+  profileDir: string;
+  apiKeyConfigured?: boolean;
+  baseUrl?: string | null;
+  defaultModel?: string | null;
+  isDefault?: boolean;
+  authenticated?: boolean;
+  quota?: EngineQuotaReading;
+  createdAt: number;
+}
+
+export interface EngineAccountStatus {
+  engine: AiEngineId;
+  label: string;
+  cliInstalled: boolean;
+  cliPath?: string | null;
+  apiKeyConfigured: boolean;
+  baseUrl?: string | null;
+  defaultModel: string;
+  defaultModelLabel?: string;
+  models?: EngineModelOption[];
+  accounts?: EngineAccountProfile[];
+  activeAccountId?: string | null;
+  quota?: EngineQuotaReading;
+  available: boolean;
+}
+
+export type ServerEvent =
+  | { type: "ready"; at: number }
+  | { type: "snapshot_updated"; reason: string; at: number }
+  | { type: "message_created"; threadId: string; message: Message; at: number }
+  | { type: "stream_delta"; threadId: string; messageId: string; botId: string; delta: string; at: number }
+  | { type: "stream_done"; threadId: string; messageId: string; botId: string; text: string; at: number }
+  | { type: "process_log"; processId: string; line: string; status: "running" | "stopped" | "failed"; at: number }
+  | {
+      type: "mini_app_dom_cmd";
+      requestId: string;
+      miniAppId: string;
+      action: "read_page" | "click" | "type" | "navigate" | "eval";
+      selector?: string;
+      text?: string;
+      url?: string;
+      script?: string;
+      at: number;
+    };

@@ -1,0 +1,744 @@
+import { Button, Modal, Switch } from "@3pace/ui";
+import { Check, ExternalLink, KeyRound, Loader2, Plug, Plus, RefreshCw, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi } from "../../lib/api.ts";
+import {
+  type ComposioAppItem,
+  type ComposioStatusResponse,
+  composioApi,
+  createInitialComposioStatus,
+} from "../../lib/composio-api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
+import { BrandLogo } from "./BrandLogo.tsx";
+
+const BASE_CATEGORIES: readonly string[] = [
+  "谷歌套件",
+  "办公协作",
+  "研发设计",
+  "社交消息",
+  "商业财务",
+  "苹果与本地",
+  "数据与云",
+];
+
+const COMPOSIO_ROUTER_MCP_ID = "mcp_composio_router";
+
+function openExternalUrl(url: string): void {
+  const bridge = (window as Window & { threePace?: { openExternal?: (u: string) => unknown } }).threePace;
+  if (bridge?.openExternal) {
+    void bridge.openExternal(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export function ConnectAppsPanel() {
+  const { snapshot, refreshSnapshot } = useAppState();
+  const [status, setStatus] = useState<ComposioStatusResponse>(() => createInitialComposioStatus());
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [editingKey, setEditingKey] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyHighlight, setKeyHighlight] = useState(false);
+  const [keyPromptHint, setKeyPromptHint] = useState<string | null>(null);
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [query, setQuery] = useState("");
+  const [activeFilter, setActiveFilter] = useState<string>("全部");
+
+  const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [authorizingUrls, setAuthorizingUrls] = useState<Record<string, string>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customCmd, setCustomCmd] = useState("");
+  const [customBusy, setCustomBusy] = useState(false);
+
+  const loadStatus = useCallback(
+    async (silent = false) => {
+      if (!silent) setRefreshing(true);
+      try {
+        const next = await composioApi.fetchStatus();
+        setStatus(next);
+        setAuthorizingUrls((prev) => {
+          const prevKeys = Object.keys(prev);
+          if (prevKeys.length === 0) return prev;
+          let changed = false;
+          const updated: Record<string, string> = {};
+          for (const slug of prevKeys) {
+            const matched = next.apps.find((a) => a.slug === slug);
+            if (matched?.connected) {
+              changed = true;
+            } else if (prev[slug]) {
+              updated[slug] = prev[slug]!;
+            }
+          }
+          if (changed) {
+            void refreshSnapshot();
+            return updated;
+          }
+          return prev;
+        });
+      } finally {
+        if (!silent) setRefreshing(false);
+      }
+    },
+    [refreshSnapshot],
+  );
+
+  useEffect(() => {
+    void loadStatus(false);
+  }, [loadStatus]);
+
+  const hasAuthorizingApps = useMemo(
+    () => Object.keys(authorizingUrls).length > 0 || status.apps.some((a) => a.pending),
+    [authorizingUrls, status.apps],
+  );
+
+  useEffect(() => {
+    if (!hasAuthorizingApps) return;
+    const timer = window.setInterval(() => {
+      void loadStatus(true);
+    }, 3000);
+    const handleFocus = () => {
+      void loadStatus(true);
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [hasAuthorizingApps, loadStatus]);
+
+  const focusKeySetupBanner = (appName: string) => {
+    setEditingKey(true);
+    setKeyHighlight(true);
+    setKeyPromptHint(`请先填入 Composio API Key，保存后即可一键浏览器授权连接 ${appName}`);
+    window.requestAnimationFrame(() => {
+      keyInputRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      keyInputRef.current?.focus();
+    });
+    window.setTimeout(() => setKeyHighlight(false), 2200);
+  };
+
+  const handleSaveApiKey = async () => {
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) {
+      keyInputRef.current?.focus();
+      return;
+    }
+    setSavingKey(true);
+    setActionError(null);
+    try {
+      const next = await composioApi.saveConfig({ apiKey: trimmed });
+      if (!next.ok) {
+        setActionError(next.error ?? "保存密钥失败");
+        return;
+      }
+      setStatus(next);
+      setApiKeyInput("");
+      setEditingKey(false);
+      setKeyPromptHint(null);
+      await refreshSnapshot();
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    setSavingKey(true);
+    setActionError(null);
+    try {
+      const next = await composioApi.saveConfig({ clear: true });
+      setStatus(next);
+      setAuthorizingUrls({});
+      setEditingKey(false);
+      setApiKeyInput("");
+      await refreshSnapshot();
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleConnectApp = async (app: ComposioAppItem) => {
+    if (!status.configured) {
+      focusKeySetupBanner(app.name);
+      return;
+    }
+    setBusySlug(app.slug);
+    setActionError(null);
+    try {
+      const res = await composioApi.authorize(app.slug);
+      if (!res.ok || !res.redirectUrl) {
+        setActionError(res.error ?? `无法获取 ${app.name} 的授权链接`);
+        return;
+      }
+      setAuthorizingUrls((prev) => ({ ...prev, [app.slug]: res.redirectUrl! }));
+      openExternalUrl(res.redirectUrl);
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const handleReopenAuth = async (app: ComposioAppItem) => {
+    const cachedUrl = authorizingUrls[app.slug];
+    if (cachedUrl) {
+      openExternalUrl(cachedUrl);
+      return;
+    }
+    await handleConnectApp(app);
+  };
+
+  const handleDisconnectApp = async (app: ComposioAppItem) => {
+    setBusySlug(app.slug);
+    setActionError(null);
+    try {
+      const res = await composioApi.disconnect(app.slug);
+      if (!res.ok) {
+        setActionError(res.error ?? `断开 ${app.name} 失败`);
+        return;
+      }
+      setAuthorizingUrls((prev) => {
+        const copy = { ...prev };
+        delete copy[app.slug];
+        return copy;
+      });
+      await loadStatus(true);
+      await refreshSnapshot();
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
+  const handleAddCustomMcp = async () => {
+    if (!customName.trim() || !customCmd.trim()) return;
+    setCustomBusy(true);
+    try {
+      await desktopApi.createMcpServer({
+        name: customName.trim(),
+        transport: customCmd.trim().startsWith("http") ? "http" : "stdio",
+        commandOrUrl: customCmd.trim(),
+        enabled: true,
+        toolCount: 4,
+      });
+      await refreshSnapshot();
+      setCustomOpen(false);
+      setCustomName("");
+      setCustomCmd("");
+    } finally {
+      setCustomBusy(false);
+    }
+  };
+
+  const connectedCount = useMemo(
+    () => status.apps.filter((a) => a.connected).length,
+    [status.apps],
+  );
+
+  const filterTabs = useMemo(() => {
+    const presentCategories = new Set<string>(
+      status.apps.map((a) => String(a.category || "").trim()).filter(Boolean),
+    );
+    const ordered: string[] = ["全部", "已连接"];
+    for (const cat of BASE_CATEGORIES) {
+      if (presentCategories.has(cat)) {
+        ordered.push(cat);
+      }
+    }
+    for (const cat of presentCategories) {
+      if (!ordered.includes(cat)) {
+        ordered.push(cat);
+      }
+    }
+    return ordered;
+  }, [status.apps]);
+
+  const filteredApps = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return status.apps.filter((app) => {
+      const appCategory = String(app.category || "");
+      if (activeFilter === "已连接" && !app.connected) return false;
+      if (activeFilter !== "全部" && activeFilter !== "已连接" && appCategory !== activeFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.slug.toLowerCase().includes(q) ||
+        app.description.toLowerCase().includes(q) ||
+        appCategory.toLowerCase().includes(q)
+      );
+    });
+  }, [status.apps, activeFilter, query]);
+
+  const groupedSections = useMemo(() => {
+    const byCat = new Map<string, ComposioAppItem[]>();
+    for (const app of filteredApps) {
+      const cat = String(app.category || "其他应用").trim() || "其他应用";
+      const list = byCat.get(cat);
+      if (list) list.push(app);
+      else byCat.set(cat, [app]);
+    }
+    const ordered: Array<{ category: string; items: ComposioAppItem[] }> = [];
+    for (const cat of BASE_CATEGORIES) {
+      const items = byCat.get(cat);
+      if (items && items.length > 0) {
+        ordered.push({ category: cat, items });
+        byCat.delete(cat);
+      }
+    }
+    for (const [cat, items] of byCat.entries()) {
+      if (items.length > 0) {
+        ordered.push({ category: cat, items });
+      }
+    }
+    return ordered;
+  }, [filteredApps]);
+
+  const customServers = useMemo(
+    () => snapshot.mcpServers.filter((m) => m.id !== COMPOSIO_ROUTER_MCP_ID),
+    [snapshot.mcpServers],
+  );
+
+  const showKeySetup = !status.configured || editingKey;
+  const visibleError = actionError ?? status.error ?? null;
+  const totalCatalogCount = status.apps.length || 88;
+
+  return (
+    <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6 pt-2">
+      {/* Top Composio Key / Status Strip */}
+      {showKeySetup ? (
+        <section
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3 transition-all"
+          style={{
+            background: "var(--bg-card)",
+            border: keyHighlight ? "0.5px solid var(--edge-strong)" : "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex min-w-[220px] flex-1 items-center gap-2.5">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
+              style={{ background: "var(--bg-elevated)", color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <KeyRound size={14} strokeWidth={1.7} />
+            </div>
+            <div className="min-w-0">
+              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>
+                连接 {totalCatalogCount}+ 常用应用与本机服务
+              </div>
+              <div
+                className="truncate"
+                style={{
+                  fontSize: 11.5,
+                  color: keyPromptHint ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                }}
+              >
+                {keyPromptHint ?? "密钥仅保存在本机，授权后所有 Bot 即刻获得实时工具访问"}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={keyInputRef}
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleSaveApiKey();
+              }}
+              placeholder="粘贴 Composio Key (ak_...)"
+              className="font-mono-code h-[30px] w-[204px] rounded-full px-3 outline-none"
+              style={{
+                fontSize: 12,
+                background: "var(--bg-elevated)",
+                color: "var(--ink-primary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            />
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={savingKey || !apiKeyInput.trim()}
+              onClick={() => void handleSaveApiKey()}
+            >
+              {savingKey ? "同步中…" : "保存并同步"}
+            </Button>
+            {status.configured && editingKey ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingKey}
+                  onClick={() => {
+                    setEditingKey(false);
+                    setKeyPromptHint(null);
+                    setApiKeyInput("");
+                  }}
+                >
+                  取消
+                </Button>
+                <Button size="sm" variant="ghost" disabled={savingKey} onClick={() => void handleClearApiKey()}>
+                  清除
+                </Button>
+              </>
+            ) : null}
+            {!status.configured ? (
+              <Button size="sm" variant="ghost" onClick={() => setCustomOpen(true)}>
+                <Plus size={13} /> 自定义 MCP
+              </Button>
+            ) : null}
+          </div>
+        </section>
+      ) : (
+        <section className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex h-[28px] items-center gap-2 rounded-full px-3"
+              style={{
+                background: "var(--bg-card)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--status-online)",
+                  flexShrink: 0,
+                }}
+              />
+              <span style={{ fontWeight: 550, color: "var(--ink-primary)" }}>密钥已同步</span>
+              <span style={{ color: "var(--ink-muted)" }}>·</span>
+              <span className="font-mono-code" style={{ color: "var(--ink-tertiary)" }}>
+                {status.keyHint ?? "ak_••••"}
+              </span>
+              <span style={{ color: "var(--ink-muted)" }}>·</span>
+              <span
+                className="tp-tabular"
+                style={{
+                  fontWeight: connectedCount > 0 ? 560 : 450,
+                  color: connectedCount > 0 ? "var(--status-online)" : "var(--ink-secondary)",
+                }}
+              >
+                已连接 {connectedCount} 项
+              </span>
+            </div>
+
+            <Button size="xs" variant="secondary" disabled={refreshing} onClick={() => void loadStatus(false)}>
+              <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
+              同步已连接应用
+            </Button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setEditingKey(true);
+                setKeyPromptHint(null);
+              }}
+            >
+              更换密钥
+            </Button>
+            <Button size="xs" variant="secondary" onClick={() => setCustomOpen(true)}>
+              <Plus size={12.5} /> 自定义 MCP
+            </Button>
+          </div>
+        </section>
+      )}
+
+      {visibleError ? (
+        <div
+          className="flex items-center justify-between gap-3 rounded-[11px] px-3.5 py-2"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 12,
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <span className="min-w-0 flex-1 truncate">{visibleError}</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="xs" variant="ghost" onClick={() => void loadStatus(false)}>
+              重试
+            </Button>
+            {actionError ? (
+              <Button size="xs" variant="ghost" onClick={() => setActionError(null)}>
+                关闭
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Calm Filter Chips + Search Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1">
+          {filterTabs.map((tabName) => {
+            const active = activeFilter === tabName;
+            const label =
+              tabName === "全部"
+                ? `全部 (${status.apps.length})`
+                : tabName === "已连接" && connectedCount > 0
+                  ? `已连接 (${connectedCount})`
+                  : tabName;
+            return (
+              <button
+                key={tabName}
+                type="button"
+                onClick={() => setActiveFilter(tabName)}
+                className={`tp-chip${active ? " tp-is-active" : ""}`}
+                style={{ fontWeight: active ? 550 : 420 }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div
+          className="flex h-[32px] w-[240px] items-center gap-2 rounded-full px-3"
+          style={{
+            background: "var(--bg-card)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <Search size={13} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索应用…"
+            className="min-w-0 flex-1 bg-transparent outline-none"
+            style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+          />
+          {query ? (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              aria-label="清空搜索"
+              className="flex items-center justify-center rounded-full p-0.5"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Category Sections with Calm 2-Column Rows (H3 AppsSection style) */}
+      {groupedSections.length === 0 ? (
+        <div className="flex w-full flex-col items-center justify-center gap-1.5 py-14 text-center">
+          <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-secondary)" }}>没有匹配的应用</div>
+          <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>试试切换分类筛选或清空搜索关键词</div>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-7">
+          {groupedSections.map(({ category, items }) => (
+            <section key={category} className="flex flex-col gap-2">
+              <div
+                className="flex items-center justify-between pb-1.5"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <h3 style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-secondary)", margin: 0 }}>
+                  {category}
+                </h3>
+                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  {items.length}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-x-8 gap-y-1 md:grid-cols-2">
+                {items.map((app) => {
+                  const isAuthorizing = !app.connected && (Boolean(authorizingUrls[app.slug]) || app.pending);
+                  const isBusy = busySlug === app.slug;
+
+                  return (
+                    <div
+                      key={app.slug}
+                      className="group flex items-center justify-between gap-3 rounded-[11px] px-2.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <BrandLogo slug={app.slug} name={app.name} />
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="truncate"
+                            style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+                          >
+                            {app.name}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate"
+                            title={app.description}
+                            style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                          >
+                            {app.description}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center">
+                        {app.connected ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDisconnectApp(app)}
+                            title="点击断开连接"
+                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 transition-colors"
+                            style={{
+                              background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
+                              color: "var(--status-online)",
+                              fontSize: 11.5,
+                              fontWeight: 550,
+                            }}
+                          >
+                            <Check size={11.5} strokeWidth={2.4} />
+                            <span>{isBusy ? "断开中" : "已连接"}</span>
+                          </button>
+                        ) : isAuthorizing ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleReopenAuth(app)}
+                            title="重新打开浏览器授权页面"
+                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-secondary)",
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                            }}
+                          >
+                            <Loader2 size={11} className="animate-spin" />
+                            <span>授权中</span>
+                            <ExternalLink size={10.5} />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleConnectApp(app)}
+                            className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 transition-colors hover:bg-[var(--bg-raised)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-primary)",
+                              fontSize: 12,
+                              fontWeight: 520,
+                            }}
+                          >
+                            {isBusy ? "请求中…" : "连接"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {/* Custom MCP Section */}
+      {customServers.length > 0 ? (
+        <section className="flex flex-col gap-2 pt-2">
+          <div
+            className="flex items-center justify-between pb-1.5"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              自定义 MCP 服务
+            </span>
+            <Button size="xs" variant="ghost" onClick={() => setCustomOpen(true)}>
+              <Plus size={12} /> 添加
+            </Button>
+          </div>
+          <div className="grid grid-cols-1 gap-x-8 gap-y-1 md:grid-cols-2">
+            {customServers.map((mcp) => (
+              <div
+                key={mcp.id}
+                className="flex items-center justify-between gap-3 rounded-[11px] px-2.5 py-2.5 hover:bg-[var(--bg-hover)]"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <div
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
+                    style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <Plug size={15} style={{ color: "var(--ink-tertiary)" }} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate" style={{ fontSize: 13.5, fontWeight: 580 }}>
+                      {mcp.name}
+                    </div>
+                    <div
+                      className="font-mono-code truncate"
+                      style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                    >
+                      {mcp.commandOrUrl}
+                    </div>
+                  </div>
+                </div>
+                <Switch
+                  checked={mcp.enabled}
+                  onChange={async (next) => {
+                    await desktopApi.patchMcpServer(mcp.id, { enabled: next });
+                    await refreshSnapshot();
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      <Modal
+        open={customOpen}
+        onClose={() => setCustomOpen(false)}
+        title="添加自定义 MCP 连接"
+        subtitle="支持本机 stdio 进程命令或远程 Streamable HTTP MCP 地址。"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCustomOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={customBusy || !customName.trim() || !customCmd.trim()}
+              onClick={() => void handleAddCustomMcp()}
+            >
+              {customBusy ? "添加中…" : "添加"}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3.5">
+          <label className="flex flex-col gap-1.5">
+            <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>连接名称</span>
+            <input
+              autoFocus
+              value={customName}
+              onChange={(e) => setCustomName(e.target.value)}
+              placeholder="例如：内部数据库 / 本地文件系统 MCP"
+              className="tp-input"
+            />
+          </label>
+          <label className="flex flex-col gap-1.5">
+            <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>启动命令或 HTTP URL</span>
+            <input
+              value={customCmd}
+              onChange={(e) => setCustomCmd(e.target.value)}
+              placeholder="npx -y @modelcontextprotocol/server-..."
+              className="tp-input font-mono-code"
+            />
+          </label>
+        </div>
+      </Modal>
+    </div>
+  );
+}

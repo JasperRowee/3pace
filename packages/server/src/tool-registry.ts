@@ -1,0 +1,430 @@
+import type { AppBootstrapSnapshot, Bot, CellAlign, CellFormat, Message } from "@3pace/shared";
+import type { StoreHelpers, ThreePaceStore } from "./db.ts";
+import {
+  type PermissionDecision,
+  checkBotCallPermission,
+  checkFileAccess,
+  checkProjectContentPolicy,
+  createActionCardAndNeedsYou,
+  getUserProjectIds,
+  makeId,
+} from "./permissions.ts";
+import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
+import {
+  type MiniAppDomCommand,
+  emitMiniAppDomCommandSync,
+  evaluateMiniAppDomPolicy,
+  mapToolNameToMiniAppAction,
+} from "./tool-miniapp-ops.ts";
+import {
+  execOsAppleScript,
+  execOsFrontmostApp,
+  execOsOpenApp,
+  execOsScreenshot,
+} from "./tool-os-ops.ts";
+
+export { applySheetCenterAndOps } from "./tool-doc-ops.ts";
+export {
+  dispatchMiniAppDomCommand,
+  invokeMiniAppDomToolAsync,
+  resolveMiniAppDomResult,
+} from "./tool-miniapp-ops.ts";
+
+export interface ToolDescriptor {
+  name: string;
+  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os";
+  description: string;
+  surface: "doc_write" | "sheet_write" | "mini_app_read" | "mini_app_write" | "read" | "shell" | "os_control";
+}
+
+export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
+  { name: "sheet_ops", category: "docs", description: "表格单元格对齐、公式写入与数值格式修改（自动生成 ReviewDiff）", surface: "sheet_write" },
+  { name: "doc_edit", category: "docs", description: "文稿 Markdown 编辑与追加（自动生成 ReviewDiff）", surface: "doc_write" },
+  { name: "board_ops", category: "docs", description: "架构白板节点新增、移动与连线修改", surface: "doc_write" },
+  { name: "slide_ops", category: "docs", description: "演示简报页面新增与要点编辑", surface: "doc_write" },
+  { name: "file_share_grant", category: "docs", description: "Google Workspace 风格文件读写共享授权管理", surface: "doc_write" },
+  { name: "mini_app_read", category: "mini_app", description: "读取受控小程序页面摘要（默认放行，未登录时发卡提醒）", surface: "mini_app_read" },
+  { name: "mini_app_write_with_card", category: "mini_app", description: "向小程序执行高危写操作（强制经过 ActionCard 审批）", surface: "mini_app_write" },
+  { name: "mini_app.read_page", category: "mini_app", description: "读取小程序 WebView 当前页面 DOM 文本与结构（只读默认放行，绝不返回 403）", surface: "mini_app_read" },
+  { name: "mini_app.click", category: "mini_app", description: "在小程序 WebView 中点击元素（敏感操作自动弹 ActionCard 审批）", surface: "mini_app_write" },
+  { name: "mini_app.type", category: "mini_app", description: "在小程序 WebView 输入框中输入文本（敏感操作自动弹 ActionCard 审批）", surface: "mini_app_write" },
+  { name: "mini_app.navigate", category: "mini_app", description: "控制小程序 WebView 导航至目标 URL", surface: "mini_app_read" },
+  { name: "mini_app.eval", category: "mini_app", description: "在小程序 WebView 中执行脚本（只读查询放行，变更操作自动弹 ActionCard 审批）", surface: "mini_app_read" },
+  { name: "project_md_read_write", category: "project", description: "读取或更新项目共享规范 sharedMarkdown", surface: "doc_write" },
+  { name: "routine_manage", category: "automation", description: "创建、启停或立即执行定时巡检任务", surface: "doc_write" },
+  { name: "skill_share", category: "studio", description: "将已安装的 Skill 卡片分享到群聊或私聊", surface: "read" },
+  { name: "local_repo_diff", category: "code", description: "修改挂载目录代码文件并生成可回滚的 ReviewDiff", surface: "shell" },
+  { name: "os_frontmost_app", category: "os", description: "读取当前 macOS 前台应用名称与活动窗口标题（只读）", surface: "read" },
+  { name: "os_screenshot", category: "os", description: "静默截取屏幕快照保存至 ~/.3pace/screenshots/shot-<ts>.png（只读）", surface: "read" },
+  { name: "os_open_app", category: "os", description: "唤起或切换 macOS 应用程序（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
+  { name: "os_applescript", category: "os", description: "执行 macOS AppleScript 系统控制脚本（未始终允许时强制生成 ActionCard）", surface: "os_control" },
+];
+
+export interface ToolInvokeInput {
+  tool: string;
+  botId?: string;
+  callerUserId?: string;
+  threadId?: string;
+  projectId?: string | null;
+  approvedCardId?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface ToolInvokeResult {
+  ok: boolean;
+  status: "executed" | "confirmation_required" | "login_required";
+  code: string;
+  reason?: string;
+  data?: Record<string, unknown>;
+  actionCard?: unknown;
+  needsYou?: unknown;
+}
+
+function resolveThread(snap: AppBootstrapSnapshot, bot: Bot, threadId?: string, projectId?: string | null): string {
+  if (threadId && snap.threads.some((t) => t.id === threadId)) return threadId;
+  if (projectId) {
+    const grpThread = snap.threads.find((t) => t.projectId === projectId && t.kind === "group");
+    if (grpThread) return grpThread.id;
+  }
+  return bot.dmThreadId;
+}
+
+function toCardResult(
+  snap: AppBootstrapSnapshot,
+  helpers: StoreHelpers,
+  decision: PermissionDecision,
+  bot: Bot,
+  threadId: string,
+  targetName: string,
+): ToolInvokeResult {
+  const created = createActionCardAndNeedsYou(snap, helpers, {
+    threadId,
+    bot,
+    kind: decision.code === "LOGIN_REQUIRED" ? "login_required" : "permission_confirm",
+    surface: decision.surface,
+    targetName,
+    actionSummary: decision.reason,
+    pendingOp: decision.pendingOp,
+  });
+  return {
+    ok: false,
+    status: decision.code === "LOGIN_REQUIRED" ? "login_required" : "confirmation_required",
+    code: decision.code,
+    reason: decision.reason,
+    actionCard: created.card,
+    needsYou: created.needsYou,
+  };
+}
+
+export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
+  return store.mutate(`tool:${input.tool}`, (snap, helpers) => {
+    const args = input.args ?? {};
+    const callerUserId = input.callerUserId || snap.me.id;
+    const bot: Bot =
+      snap.bots.find((b) => b.id === input.botId) ??
+      snap.bots[0] ?? {
+        id: input.botId || "bot_system",
+        name: "系统助手",
+        title: "工作区守卫",
+        ownerId: snap.me.id,
+        ownerName: snap.me.name || "Owner",
+        ownerDeviceName: snap.me.deviceName || "Mac",
+        engine: "claude",
+        model: "claude-opus-4-6",
+        memoryGeneral: "",
+        memoryOwnerPrivate: "",
+        systemPrompt: "",
+        callPolicy: {
+          allowedCallers: ["*"],
+          allowChatAndRead: true,
+          allowDocAndSheetWrite: true,
+          allowShellExecution: false,
+          allowMiniAppWrite: false,
+          allowBrowserControl: false,
+          allowOsControl: false,
+          exposeOwnerPrivateMemoryInGroups: false,
+        },
+        skillIds: [],
+        busy: false,
+        currentActivity: null,
+        dmThreadId: `thr_${input.botId || "bot_system"}`,
+        createdAt: Date.now(),
+      };
+    const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === input.tool);
+    if (!descriptor) {
+      return { ok: false, status: "confirmation_required", code: "UNKNOWN_TOOL", reason: `未知工具: ${input.tool}` };
+    }
+
+    const docId = typeof args.docId === "string" ? args.docId : undefined;
+    const targetDoc = docId ? snap.docs.find((d) => d.id === docId) : undefined;
+    const projectId = input.projectId ?? targetDoc?.projectId ?? (typeof args.projectId === "string" ? args.projectId : null);
+    const project = projectId ? snap.projects.find((p) => p.id === projectId) : undefined;
+    const threadId = resolveThread(snap, bot, input.threadId, projectId);
+    const threadObj = snap.threads.find((t) => t.id === threadId);
+
+    const approvedCard = input.approvedCardId
+      ? Object.values(snap.messagesByThread).flat().map((m) => m.actionCard)
+          .find((c) => c && c.id === input.approvedCardId && (c.status === "approved_once" || c.status === "approved_always"))
+      : undefined;
+
+    const isMiniAppDomTool = input.tool.startsWith("mini_app.");
+    if (!approvedCard && input.tool !== "mini_app_write_with_card" && !isMiniAppDomTool) {
+      const bp = checkBotCallPermission({ bot, callerUserId, projectId, surface: descriptor.surface, isMultiPersonGroup: threadObj?.kind === "group" });
+      if (!bp.allowed) {
+        const osTarget =
+          descriptor.surface === "os_control"
+            ? String(args.appName ?? args.app ?? (input.tool === "os_applescript" ? "macOS AppleScript" : bot.name))
+            : (targetDoc?.title ?? bot.name);
+        const enrichedReason =
+          descriptor.surface === "os_control" && input.tool === "os_open_app" && (args.appName || args.app)
+            ? `${bp.reason}（目标应用：${String(args.appName ?? args.app)}）`
+            : descriptor.surface === "os_control" && input.tool === "os_applescript" && typeof args.script === "string"
+              ? `${bp.reason}（脚本摘要：${args.script.slice(0, 60)}）`
+              : bp.reason;
+        return toCardResult(
+          snap,
+          helpers,
+          { ...bp, reason: enrichedReason, pendingOp: bp.pendingOp ? { ...bp.pendingOp, summary: enrichedReason } : undefined },
+          bot,
+          threadId,
+          osTarget,
+        );
+      }
+    }
+
+    const userProjectIds = getUserProjectIds(snap, callerUserId);
+
+    switch (input.tool) {
+      case "sheet_ops": {
+        const doc = targetDoc ?? snap.docs.find((d) => d.kind === "sheet")!;
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "sheet_write" });
+          if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return toCardResult(snap, helpers, fa, bot, threadId, doc.title);
+        const review = applySheetCenterAndOps(snap, helpers, {
+          doc,
+          bot,
+          threadId,
+          align: args.align === null ? undefined : ((args.align as CellAlign | undefined) ?? "center"),
+          cellUpdates: Array.isArray(args.cellUpdates) ? (args.cellUpdates as Array<{ row: number; col: number; raw?: string; format?: CellFormat; bold?: boolean; align?: CellAlign }>) : undefined,
+          summary: typeof args.summary === "string" ? args.summary : undefined,
+        });
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: review } };
+      }
+
+      case "doc_edit": {
+        const doc = targetDoc ?? snap.docs.find((d) => d.kind === "doc")!;
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return toCardResult(snap, helpers, fa, bot, threadId, doc.title);
+        const review = applyDocEdit(snap, doc, bot, threadId, args);
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: review } };
+      }
+
+      case "board_ops":
+      case "slide_ops": {
+        const kind = input.tool === "board_ops" ? "board" : "slide";
+        const doc = targetDoc ?? snap.docs.find((d) => d.kind === kind)!;
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return toCardResult(snap, helpers, fa, bot, threadId, doc.title);
+        applyBoardOrSlideOp(doc, kind, args);
+        return { ok: true, status: "executed", code: "OK", data: { doc } };
+      }
+
+      case "file_share_grant": {
+        const doc = targetDoc ?? snap.docs[0]!;
+        const targetKind = (args.targetKind as "friend" | "project") ?? "friend";
+        const targetId = String(args.targetId ?? "");
+        const targetName = String(args.targetName ?? targetId);
+        const access = (args.access as "read" | "write") ?? "read";
+        if (doc.projectId && targetKind === "friend" && !approvedCard) {
+          const docProj = snap.projects.find((p) => p.id === doc.projectId);
+          if (docProj && !docProj.memberFriendIds.includes(targetId)) {
+            const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "external_share" });
+            if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, doc.title);
+          }
+        }
+        if (doc.ownerId !== callerUserId && !approvedCard) {
+          const created = createActionCardAndNeedsYou(snap, helpers, {
+            threadId, bot, kind: "permission_confirm", surface: "file_share", targetName: doc.title,
+            actionSummary: `${callerUserId} 请求为 ${targetName} 开通《${doc.title}》的 ${access} 权限`,
+            pendingOp: { kind: "file_share_grant", docId: doc.id, targetKind, targetId, targetName, access, summary: `授权 ${targetName} 访问《${doc.title}》` },
+          });
+          return { ok: false, status: "confirmation_required", code: "FILE_ACCESS_REQUIRED", reason: created.card.actionSummary, actionCard: created.card, needsYou: created.needsYou };
+        }
+        doc.grants = doc.grants.filter((g) => !(g.targetKind === targetKind && g.targetId === targetId));
+        if (args.revoke !== true) doc.grants.push({ id: makeId("grant"), targetKind, targetId, targetName, access });
+        doc.visibility = doc.grants.length > 0 ? "shared" : "private";
+        doc.updatedAt = Date.now();
+        return { ok: true, status: "executed", code: "OK", data: { doc } };
+      }
+
+      case "mini_app_read": {
+        const app = snap.miniApps.find((a) => a.id === args.appId || a.name === args.appName) ?? snap.miniApps[0]!;
+        if (!app.sessionSignedIn) {
+          return toCardResult(snap, helpers, { allowed: false, requiresConfirmation: true, code: "LOGIN_REQUIRED", surface: "mini_app", reason: `小程序「${app.name}」尚未登录，请先完成登录再读取数据。` }, bot, threadId, app.name);
+        }
+        return { ok: true, status: "executed", code: "OK", data: { appId: app.id, name: app.name, summary: `已读取 ${app.name} 快照` } };
+      }
+
+      case "mini_app_write_with_card": {
+        const app = snap.miniApps.find((a) => a.id === args.appId || a.name === args.appName) ?? snap.miniApps[0]!;
+        if (!app.sessionSignedIn) {
+          return toCardResult(snap, helpers, { allowed: false, requiresConfirmation: true, code: "LOGIN_REQUIRED", surface: "mini_app", reason: `小程序「${app.name}」未登录，无法执行写入。` }, bot, threadId, app.name);
+        }
+        if (project && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project, actorUserId: callerUserId, bot, action: "mini_app_write" });
+          if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, app.name);
+        }
+        if ((app.writeRequiresConfirmCard || !bot.callPolicy.allowMiniAppWrite) && !approvedCard) {
+          const actionSummary = String(args.actionSummary ?? `请求向小程序「${app.name}」写入数据`);
+          const created = createActionCardAndNeedsYou(snap, helpers, {
+            threadId, bot, kind: "permission_confirm", surface: "mini_app", targetName: app.name, actionSummary,
+            pendingOp: { kind: "mini_app_write", appId: app.id, summary: actionSummary },
+          });
+          return { ok: false, status: "confirmation_required", code: "MINI_APP_CONFIRM_REQUIRED", reason: actionSummary, actionCard: created.card, needsYou: created.needsYou };
+        }
+        return { ok: true, status: "executed", code: "OK", data: { appId: app.id, executedSummary: String(args.actionSummary ?? `已完成 ${app.name} 写入`) } };
+      }
+
+      case "mini_app.read_page":
+      case "mini_app.click":
+      case "mini_app.type":
+      case "mini_app.navigate":
+      case "mini_app.eval": {
+        const action = mapToolNameToMiniAppAction(input.tool)!;
+        const app =
+          snap.miniApps.find((a) => a.id === args.miniAppId || a.id === args.appId || a.name === args.appName) ??
+          snap.miniApps[0];
+        if (!app) {
+          return { ok: false, status: "confirmation_required", code: "MINI_APP_NOT_FOUND", reason: "未找到可用的小程序实例" };
+        }
+        const cmd: MiniAppDomCommand = {
+          action,
+          selector: typeof args.selector === "string" ? args.selector : undefined,
+          text: typeof args.text === "string" ? args.text : undefined,
+          url: typeof args.url === "string" ? args.url : undefined,
+          script: typeof args.script === "string" ? args.script : undefined,
+          label: typeof args.label === "string" ? args.label : undefined,
+        };
+        const policy = evaluateMiniAppDomPolicy(snap, helpers, {
+          app,
+          bot,
+          threadId,
+          cmd,
+          approvedCard: Boolean(approvedCard),
+        });
+        if (!policy.allowed) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: policy.code,
+            reason: policy.reason,
+            actionCard: policy.actionCard,
+            needsYou: policy.needsYou,
+          };
+        }
+        const emitted = emitMiniAppDomCommandSync(store, app.id, cmd);
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            appId: app.id,
+            miniAppId: app.id,
+            requestId: emitted.requestId,
+            action: emitted.action,
+            dispatched: true,
+          },
+        };
+      }
+
+      case "project_md_read_write": {
+        const proj = project ?? snap.projects[0]!;
+        const mode = String(args.mode ?? "read");
+        if (mode === "read") return { ok: true, status: "executed", code: "OK", data: { projectId: proj.id, sharedMarkdown: proj.sharedMarkdown } };
+        if (!approvedCard) {
+          const pp = checkProjectContentPolicy({ project: proj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return toCardResult(snap, helpers, pp, bot, threadId, proj.name);
+        }
+        proj.sharedMarkdown = mode === "append" ? `${proj.sharedMarkdown}\n${String(args.content ?? "")}` : String(args.content ?? proj.sharedMarkdown);
+        proj.updatedAt = Date.now();
+        return { ok: true, status: "executed", code: "OK", data: { project: proj } };
+      }
+
+      case "routine_manage": {
+        const routine = snap.routines.find((r) => r.id === args.routineId) ?? snap.routines[0]!;
+        if (typeof args.enabled === "boolean") routine.enabled = args.enabled;
+        if (args.runNow) {
+          routine.lastRunAt = Date.now();
+          routine.lastStatus = "ok";
+          routine.lastSummary = `由 ${bot.name} 触发执行完成`;
+        }
+        return { ok: true, status: "executed", code: "OK", data: { routine } };
+      }
+
+      case "skill_share": {
+        const skill = snap.skills.find((s) => s.id === args.skillId) ?? snap.skills[0]!;
+        const now = Date.now();
+        const msg: Message = {
+          id: makeId("msg"), threadId, role: "user", senderUserId: callerUserId,
+          senderName: callerUserId === snap.me.id ? snap.me.name : callerUserId,
+          kind: "skill_share", text: `分享技能：${skill.name}`,
+          skillShare: { skillId: skill.id, name: skill.name, slug: skill.slug, description: skill.description, version: skill.version, author: skill.author },
+          createdAt: now,
+        };
+        (snap.messagesByThread[threadId] ??= []).push(msg);
+        if (threadObj) { threadObj.hidden = false; threadObj.lastMessagePreview = msg.text; threadObj.lastMessageAt = now; }
+        helpers.emitMessage(msg);
+        return { ok: true, status: "executed", code: "OK", data: { message: msg, skill } };
+      }
+
+      case "local_repo_diff": {
+        const res = applyLocalRepoDiff(snap, store.dataDir, bot, threadId, args);
+        if (!res.ok) return { ok: false, status: "confirmation_required", code: "PATH_OUTSIDE_MOUNT", reason: res.reason };
+        return { ok: true, status: "executed", code: "OK", data: { reviewDiff: res.review } };
+      }
+
+      case "os_frontmost_app": {
+        const info = execOsFrontmostApp();
+        return { ok: true, status: "executed", code: "OK", data: info };
+      }
+
+      case "os_screenshot": {
+        const shot = execOsScreenshot(store.dataDir, args);
+        return { ok: true, status: "executed", code: "OK", data: shot };
+      }
+
+      case "os_open_app": {
+        const resOpen = execOsOpenApp(args);
+        if (!resOpen.ok) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: resOpen.error };
+        }
+        return { ok: true, status: "executed", code: "OK", data: resOpen };
+      }
+
+      case "os_applescript": {
+        const resScript = execOsAppleScript(args);
+        if (!resScript.ok) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: resScript.error };
+        }
+        return { ok: true, status: "executed", code: "OK", data: resScript };
+      }
+
+      default:
+        return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
+    }
+  });
+}

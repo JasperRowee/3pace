@@ -1,0 +1,1024 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { McpServerItem } from "@3pace/shared";
+import type { ThreePaceStore } from "../db.ts";
+import { loadVaultKeys } from "./settings-store.ts";
+
+export type ComposioCategory =
+  | "谷歌套件"
+  | "办公协作"
+  | "研发设计"
+  | "社交消息"
+  | "商业财务"
+  | "苹果与本地"
+  | "数据与云";
+
+export interface CuratedComposioApp {
+  slug: string;
+  name: string;
+  category: ComposioCategory;
+  description: string;
+}
+
+export interface ComposioAccountSummary {
+  id: string;
+  alias?: string;
+  status: string;
+}
+
+export interface ComposioAppStatus extends CuratedComposioApp {
+  connected: boolean;
+  pending: boolean;
+  status: string;
+  accounts: ComposioAccountSummary[];
+}
+
+export interface ComposioStatusPayload {
+  ok: true;
+  configured: boolean;
+  keyHint: string | null;
+  mcpUrl: string | null;
+  apps: ComposioAppStatus[];
+  error?: string;
+  offline?: boolean;
+}
+
+export interface ComposioPersistedConfig {
+  apiKey?: string;
+  userId: string;
+  sessionId?: string;
+  mcpUrl?: string;
+}
+
+export const COMPOSIO_MCP_SERVER_ID = "mcp_composio_router";
+export const COMPOSIO_MCP_SERVER_NAME = "Composio Connected Apps";
+
+export const CURATED_APPS: readonly CuratedComposioApp[] = [
+  // Google Suite (谷歌套件) — 12
+  { slug: "gmail", name: "Gmail", category: "谷歌套件", description: "收发邮件、检索收件箱会话与自动起草回复" },
+  { slug: "googlecalendar", name: "Google Calendar", category: "谷歌套件", description: "查看日程安排、创建会议邀请与空闲时段协调" },
+  { slug: "googlesheets", name: "Google Sheets", category: "谷歌套件", description: "读写云端电子表格、批量追加数据与同步公式" },
+  { slug: "googledocs", name: "Google Docs", category: "谷歌套件", description: "创建、读取与结构化更新云端协作文档" },
+  { slug: "googledrive", name: "Google Drive", category: "谷歌套件", description: "检索云盘目录、管理文件权限与跨目录归档" },
+  { slug: "youtube", name: "YouTube", category: "谷歌套件", description: "查询频道视频、字幕文稿、播放列表与数据表现" },
+  { slug: "googleslides", name: "Google Slides", category: "谷歌套件", description: "生成与编辑在线演示幻灯片、版式母版与演讲备注" },
+  { slug: "googlemeet", name: "Google Meet", category: "谷歌套件", description: "创建在线视频会议室、同步参会链接与会议纪要" },
+  { slug: "googletasks", name: "Google Tasks", category: "谷歌套件", description: "管理个人待办清单、截止日期提醒与子任务状态" },
+  { slug: "googlephotos", name: "Google Photos", category: "谷歌套件", description: "检索云端相册媒体资产、按标签归档与整理图集" },
+  { slug: "googleanalytics", name: "Google Analytics", category: "谷歌套件", description: "拉取站点流量漏斗、转化指标与活跃留存报表" },
+  { slug: "googlemaps", name: "Google Maps", category: "谷歌套件", description: "地理编码查询、路线距离规划与周边地点检索" },
+
+  // Productivity (办公协作) — 15
+  { slug: "notion", name: "Notion", category: "办公协作", description: "检索知识库页面、同步笔记块与读写数据库条目" },
+  { slug: "airtable", name: "Airtable", category: "办公协作", description: "查询多维数据表视图、筛选记录与自动化字段更新" },
+  { slug: "dropbox", name: "Dropbox", category: "办公协作", description: "同步云端文件夹、搜索共享文件与生成访问链接" },
+  { slug: "lark", name: "飞书 / Lark", category: "办公协作", description: "连接飞书文档、多维表格、日历与群组消息通知" },
+  { slug: "asana", name: "Asana", category: "办公协作", description: "追踪项目任务、更新负责人节点与同步里程碑进度" },
+  { slug: "trello", name: "Trello", category: "办公协作", description: "读取看板列表、移动任务卡片与管理检查清单" },
+  { slug: "zapier", name: "Zapier", category: "办公协作", description: "触发跨应用自动化工作流与外部 Webhook 动作" },
+  { slug: "clickup", name: "ClickUp", category: "办公协作", description: "管理空间任务层级、冲刺面板、工时记录与文档" },
+  { slug: "monday", name: "monday.com", category: "办公协作", description: "读写团队项目工作板、自定义状态列与时间线" },
+  { slug: "todoist", name: "Todoist", category: "办公协作", description: "高效捕获日常任务、设置优先级标签与周期提醒" },
+  { slug: "coda", name: "Coda", category: "办公协作", description: "读写交互式文档表格、自动化按钮与团队知识空间" },
+  { slug: "box", name: "Box", category: "办公协作", description: "企业级云存储文件检索、权限管控与审阅协作" },
+  { slug: "onedrive", name: "Microsoft OneDrive", category: "办公协作", description: "同步微软云盘文档目录、共享链接与跨端备份" },
+  { slug: "calendly", name: "Calendly", category: "办公协作", description: "读取外部预约排期、确认访客时段与变更通知" },
+  { slug: "miro", name: "Miro", category: "办公协作", description: "读取无限白板便签、架构脑图节点与团队头脑风暴" },
+
+  // Dev & Design (研发设计) — 18
+  { slug: "github", name: "GitHub", category: "研发设计", description: "管理仓库 Issue、审查 Pull Request、查看提交与评论" },
+  { slug: "linear", name: "Linear", category: "研发设计", description: "同步研发需求单、迭代周期状态与自动分派任务" },
+  { slug: "jira", name: "Jira", category: "研发设计", description: "查询敏捷看板工单、更新流转状态与编写缺陷跟进" },
+  { slug: "figma", name: "Figma", category: "研发设计", description: "读取设计稿文件树、组件节点元数据与评审评论" },
+  { slug: "sentry", name: "Sentry", category: "研发设计", description: "拉取线上异常堆栈、错误频次趋势与告警事件状态" },
+  { slug: "posthog", name: "PostHog", category: "研发设计", description: "查询产品漏斗分析、事件洞察、实验开关与用户分群" },
+  { slug: "gitlab", name: "GitLab", category: "研发设计", description: "管理 Merge Request、CI/CD 流水线运行状态与代码库" },
+  { slug: "bitbucket", name: "Bitbucket", category: "研发设计", description: "检索团队代码分支、Pull Request 评审与构建状态" },
+  { slug: "vercel", name: "Vercel", category: "研发设计", description: "监控前端预览部署、环境变量配置与边缘函数日志" },
+  { slug: "netlify", name: "Netlify", category: "研发设计", description: "管理静态站点构建发布、表单回执与无服务函数" },
+  { slug: "render", name: "Render", category: "研发设计", description: "查看云原生服务实例状态、触发重新部署与运行日志" },
+  { slug: "railway", name: "Railway", category: "研发设计", description: "管理全栈容器环境、服务拓扑与构建部署流水线" },
+  { slug: "pagerduty", name: "PagerDuty", category: "研发设计", description: "响应线上值班告警、升级事件单与值守排班查询" },
+  { slug: "datadog", name: "Datadog", category: "研发设计", description: "查询基础设施监控指标、APM 链路追踪与日志告警" },
+  { slug: "newrelic", name: "New Relic", category: "研发设计", description: "检索应用性能遥测指标、慢查询分析与异常告警" },
+  { slug: "circleci", name: "CircleCI", category: "研发设计", description: "追踪持续集成构建作业、测试报告与流水线重试" },
+  { slug: "webflow", name: "Webflow", category: "研发设计", description: "管理视觉建站 CMS 内容集合、页面发布与表单数据" },
+  { slug: "canva", name: "Canva", category: "研发设计", description: "创建与导出品牌海报、社媒配图与演示视觉模板" },
+
+  // Messaging & Social (社交消息) — 13
+  { slug: "slack", name: "Slack", category: "社交消息", description: "读取工作区频道讨论、检索历史消息与发送团队摘要" },
+  { slug: "discord", name: "Discord", category: "社交消息", description: "管理社区服务器频道、读取讨论串与推送通知消息" },
+  { slug: "telegram", name: "Telegram", category: "社交消息", description: "收发频道与群组动态、处理私聊指令与即时提醒推送" },
+  { slug: "whatsapp", name: "WhatsApp", category: "社交消息", description: "通过商业会话接口发送客户通知、模板消息与跟进" },
+  { slug: "twitter", name: "X / Twitter", category: "社交消息", description: "检索时间线动态、发布推文串与监测互动提及" },
+  { slug: "reddit", name: "Reddit", category: "社交消息", description: "浏览社区版块热帖、检索行业讨论与跟进评论动态" },
+  { slug: "linkedin", name: "LinkedIn", category: "社交消息", description: "发布职场专栏动态、管理机构主页与检索商业人脉" },
+  { slug: "instagram", name: "Instagram", category: "社交消息", description: "管理创作者视觉帖文、互动评论与账号传播表现" },
+  { slug: "tiktok", name: "TikTok", category: "社交消息", description: "查询短视频发布状态、播放互动指标与评论反馈" },
+  { slug: "threads", name: "Threads", category: "社交消息", description: "发布轻量文字动态、同步话题串与监测社区回复" },
+  { slug: "microsoftteams", name: "Microsoft Teams", category: "社交消息", description: "同步企业团队频道消息、在线会议通知与协作卡片" },
+  { slug: "zoom", name: "Zoom", category: "社交消息", description: "创建云视频会议、拉取云录制摘要与参会人员名单" },
+  { slug: "intercom", name: "Intercom", category: "社交消息", description: "处理客户在线咨询会话、工单流转与帮助中心文章" },
+
+  // Business & Finance (商业财务) — 12
+  { slug: "stripe", name: "Stripe", category: "商业财务", description: "查询收款订单、订阅账单、客户流水与退款状态" },
+  { slug: "hubspot", name: "HubSpot", category: "商业财务", description: "同步 CRM 客户档案、销售线索漏斗与跟进记录" },
+  { slug: "salesforce", name: "Salesforce", category: "商业财务", description: "检索企业客户商机、联系人记录与销售阶段报表" },
+  { slug: "shopify", name: "Shopify", category: "商业财务", description: "管理独立站商品库存、跨境订单履约与客户记录" },
+  { slug: "quickbooks", name: "QuickBooks", category: "商业财务", description: "核对企业财务总账、应收应付发票与月度损益报表" },
+  { slug: "xero", name: "Xero", category: "商业财务", description: "同步跨境企业银行对账单、多币种发票与税务摘要" },
+  { slug: "zendesk", name: "Zendesk", category: "商业财务", description: "跟进售后客服工单、SLA 响应进度与客户满意度" },
+  { slug: "pipedrive", name: "Pipedrive", category: "商业财务", description: "管理销售管道阶段、客户交易跟进与业绩预测" },
+  { slug: "freshdesk", name: "Freshdesk", category: "商业财务", description: "汇总多渠道客户支持工单、自动分派与知识库回复" },
+  { slug: "mailchimp", name: "Mailchimp", category: "商业财务", description: "管理邮件订阅受众分群、营销活动发送与打开率" },
+  { slug: "resend", name: "Resend", category: "商业财务", description: "发送开发者事务邮件、验证域名投递状态与回执" },
+  { slug: "sendgrid", name: "SendGrid", category: "商业财务", description: "批量投递通知邮件、管理模板变量与退信统计" },
+
+  // Apple & Local macOS (苹果与本地) — 8
+  { slug: "apple_calendar", name: "Apple 日历 (iCloud)", category: "苹果与本地", description: "同步 macOS / iCloud 原生日历事件与日程提醒" },
+  { slug: "apple_reminders", name: "Apple 提醒事项", category: "苹果与本地", description: "读写本机与 iCloud 提醒事项列表、地理围栏与截止时间" },
+  { slug: "apple_notes", name: "Apple 备忘录", category: "苹果与本地", description: "快速检索与整理 macOS 原生备忘录文件夹与速记" },
+  { slug: "apple_mail", name: "Apple 邮件", category: "苹果与本地", description: "联动 macOS 原生邮件客户端草拟与检索本地信件" },
+  { slug: "obsidian", name: "Obsidian 本地库", category: "苹果与本地", description: "连接本地 Markdown 双链知识库、每日笔记与标签图谱" },
+  { slug: "raycast", name: "Raycast", category: "苹果与本地", description: "触发 macOS 快捷命令、剪贴板工作流与本地效率扩展" },
+  { slug: "shortcuts", name: "macOS 快捷指令", category: "苹果与本地", description: "调用 Apple Shortcuts 系统级自动化动作与跨应用串联" },
+  { slug: "things", name: "Things 3", category: "苹果与本地", description: "管理个人 GTD 今日待办、项目领域与晚间计划清单" },
+
+  // Data & Cloud (数据与云) — 10
+  { slug: "supabase", name: "Supabase", category: "数据与云", description: "查询托管 Postgres 表数据、Auth 用户与边缘存储桶" },
+  { slug: "postgres", name: "PostgreSQL", category: "数据与云", description: "执行受控关系型数据库元数据探查、只读分析与报表查询" },
+  { slug: "mysql", name: "MySQL", category: "数据与云", description: "连接业务 MySQL 实例核对订单流水表结构与聚合统计" },
+  { slug: "mongodb", name: "MongoDB", category: "数据与云", description: "检索文档数据库集合、聚合管道分析与索引状态" },
+  { slug: "redis", name: "Redis / Upstash", category: "数据与云", description: "检查缓存键值状态、队列深度与实时计数器指标" },
+  { slug: "snowflake", name: "Snowflake", category: "数据与云", description: "运行云端数据仓库 OLAP 查询、数据集市与BI聚合" },
+  { slug: "bigquery", name: "Google BigQuery", category: "数据与云", description: "执行大规模无服务器 SQL 数据分析与事件日志透视" },
+  { slug: "cloudflare", name: "Cloudflare", category: "数据与云", description: "管理 DNS 解析记录、Workers 边缘脚本、KV 与 R2 存储" },
+  { slug: "aws", name: "AWS Cloud", category: "数据与云", description: "巡检 S3 存储桶、Lambda 函数日志与云基础设施状态" },
+  { slug: "exa", name: "Exa AI Search", category: "数据与云", description: "面向 AI 代理的语义网页检索、论文抓取与实时情报提取" },
+] as const;
+
+const SLUG_ALIASES: Record<string, string> = {
+  x: "twitter",
+  feishu: "lark",
+  gcal: "googlecalendar",
+  gsheets: "googlesheets",
+  gdocs: "googledocs",
+  gdrive: "googledrive",
+  gslides: "googleslides",
+  gmeet: "googlemeet",
+  teams: "microsoftteams",
+  postgresql: "postgres",
+};
+
+export function composioApiBase(): string {
+  return (process.env.THREE_PACE_COMPOSIO_API ?? "https://backend.composio.dev/api/v3.1").replace(/\/$/, "");
+}
+
+export function composioToolkitsApiBase(): string {
+  if (process.env.THREE_PACE_COMPOSIO_TOOLKITS_API?.trim()) {
+    return process.env.THREE_PACE_COMPOSIO_TOOLKITS_API.trim().replace(/\/$/, "");
+  }
+  const customApi = process.env.THREE_PACE_COMPOSIO_API?.trim();
+  if (customApi) {
+    try {
+      const parsed = new URL(customApi);
+      return `${parsed.origin}/api/v3`;
+    } catch {
+      // fall through
+    }
+  }
+  return "https://backend.composio.dev/api/v3";
+}
+
+export function canonicalizeToolkitSlug(rawSlug: string): string {
+  const clean = rawSlug.trim().toLowerCase();
+  return SLUG_ALIASES[clean] ?? clean;
+}
+
+export function maskComposioKey(raw?: string | null): string | null {
+  const s = (raw ?? "").trim();
+  if (!s) return null;
+  if (s.length <= 6) return "••••••";
+  const prefix = s.startsWith("ak_") ? "ak_" : s.slice(0, 3);
+  return `${prefix}••••${s.slice(-4)}`;
+}
+
+function composioConfigPath(dataDir: string): string {
+  return path.join(dataDir, "composio.json");
+}
+
+function defaultUserId(store: ThreePaceStore): string {
+  const meId = store.getSnapshot().me.id?.trim();
+  if (meId) return `3pace_${meId}`;
+  return `3pace_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+export function loadComposioConfig(store: ThreePaceStore): ComposioPersistedConfig {
+  const fallbackUserId = defaultUserId(store);
+  try {
+    const filePath = composioConfigPath(store.dataDir);
+    if (!fs.existsSync(filePath)) {
+      return { userId: fallbackUserId };
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ComposioPersistedConfig>;
+    const savedUserId = typeof parsed.userId === "string" && parsed.userId.trim() ? parsed.userId.trim() : "";
+    const savedSessionId =
+      typeof parsed.sessionId === "string" && parsed.sessionId.trim() ? parsed.sessionId.trim() : undefined;
+
+    return {
+      apiKey: typeof parsed.apiKey === "string" && parsed.apiKey.trim() ? parsed.apiKey.trim() : undefined,
+      userId: savedUserId || fallbackUserId,
+      sessionId: savedSessionId,
+      mcpUrl: typeof parsed.mcpUrl === "string" && parsed.mcpUrl.trim() ? parsed.mcpUrl.trim() : undefined,
+    };
+  } catch {
+    return { userId: fallbackUserId };
+  }
+}
+
+export function writeComposioConfig(dataDir: string, cfg: ComposioPersistedConfig): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const filePath = composioConfigPath(dataDir);
+  const payload: ComposioPersistedConfig = {
+    ...(cfg.apiKey?.trim() ? { apiKey: cfg.apiKey.trim() } : {}),
+    userId: cfg.userId,
+    ...(cfg.sessionId?.trim() ? { sessionId: cfg.sessionId.trim() } : {}),
+    ...(cfg.mcpUrl?.trim() ? { mcpUrl: cfg.mcpUrl.trim() } : {}),
+  };
+  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
+}
+
+function resolveEffectiveApiKey(cfg: ComposioPersistedConfig, dataDir?: string): string | undefined {
+  const fromFile = cfg.apiKey?.trim();
+  if (fromFile) return fromFile;
+  if (dataDir) {
+    const vaultMatch = loadVaultKeys(dataDir).find(
+      (k) => k.name.trim().toUpperCase() === "COMPOSIO_API_KEY" && k.value.trim().length > 0,
+    );
+    if (vaultMatch) {
+      const vaultKey = vaultMatch.value.trim();
+      writeComposioConfig(dataDir, { ...cfg, apiKey: vaultKey });
+      return vaultKey;
+    }
+  }
+  const fromEnv = process.env.COMPOSIO_API_KEY?.trim();
+  return fromEnv || undefined;
+}
+
+export function isAllowedComposioUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const customApi = process.env.THREE_PACE_COMPOSIO_API?.trim();
+    if (customApi) {
+      try {
+        const customOrigin = new URL(customApi).origin;
+        if (parsed.origin === customOrigin) return true;
+      } catch {
+        // Fall through to standard composio.dev validation
+      }
+    }
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "composio.dev" || host.endsWith(".composio.dev");
+  } catch {
+    return false;
+  }
+}
+
+function buildDisconnectedCatalog(): ComposioAppStatus[] {
+  return CURATED_APPS.map((app) => ({
+    ...app,
+    connected: false,
+    pending: false,
+    status: "DISCONNECTED",
+    accounts: [],
+  }));
+}
+
+function syncComposioMcpInStore(store: ThreePaceStore, mcpUrl: string | null, forceEnable = false): void {
+  const snap = store.getSnapshot();
+  const existing = snap.mcpServers.find((m) => m.id === COMPOSIO_MCP_SERVER_ID);
+
+  if (!mcpUrl) {
+    if (!existing) return;
+    store.mutate("composio_mcp_removed", (draft) => {
+      draft.mcpServers = draft.mcpServers.filter((m) => m.id !== COMPOSIO_MCP_SERVER_ID);
+    });
+    return;
+  }
+
+  if (
+    existing &&
+    existing.commandOrUrl === mcpUrl &&
+    existing.transport === "http" &&
+    existing.name === COMPOSIO_MCP_SERVER_NAME &&
+    (!forceEnable || existing.enabled)
+  ) {
+    return;
+  }
+
+  store.mutate("composio_mcp_synced", (draft) => {
+    const found = draft.mcpServers.find((m) => m.id === COMPOSIO_MCP_SERVER_ID);
+    if (found) {
+      found.name = COMPOSIO_MCP_SERVER_NAME;
+      found.transport = "http";
+      found.commandOrUrl = mcpUrl;
+      if (forceEnable) found.enabled = true;
+    } else {
+      const item: McpServerItem = {
+        id: COMPOSIO_MCP_SERVER_ID,
+        name: COMPOSIO_MCP_SERVER_NAME,
+        transport: "http",
+        commandOrUrl: mcpUrl,
+        enabled: true,
+        toolCount: CURATED_APPS.length,
+      };
+      draft.mcpServers.unshift(item);
+    }
+  });
+}
+
+class ComposioHttpError extends Error {
+  public readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function composioFetchJson<T = Record<string, unknown>>(
+  url: string,
+  apiKey: string,
+  init?: RequestInit,
+): Promise<{ status: number; data: T }> {
+  const res = await fetch(url, {
+    ...init,
+    signal: init?.signal ?? AbortSignal.timeout(15_000),
+    headers: {
+      Accept: "application/json",
+      "x-api-key": apiKey,
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  const text = await res.text();
+  let parsed: unknown = {};
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { raw: text.slice(0, 300) };
+    }
+  }
+
+  if (!res.ok) {
+    const errObj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    const detail =
+      typeof errObj.message === "string"
+        ? errObj.message
+        : typeof (errObj.error as Record<string, unknown> | undefined)?.message === "string"
+          ? String((errObj.error as Record<string, unknown>).message)
+          : typeof errObj.error === "string"
+            ? errObj.error
+            : `HTTP ${res.status}`;
+    if (res.status === 401 || res.status === 403) {
+      throw new ComposioHttpError(res.status, `Composio API Key 无效或无权限 (${detail})`);
+    }
+    throw new ComposioHttpError(res.status, `Composio 请求失败 (${detail})`);
+  }
+
+  return { status: res.status, data: parsed as T };
+}
+
+function extractSessionFields(data: Record<string, unknown>, fallbackSessionId?: string, fallbackMcpUrl?: string) {
+  const sessionId = String(data.session_id ?? data.sessionId ?? data.id ?? fallbackSessionId ?? "").trim();
+  const mcpObj = data.mcp && typeof data.mcp === "object" ? (data.mcp as Record<string, unknown>) : undefined;
+  const mcpUrl = String(mcpObj?.url ?? data.mcp_url ?? data.mcpUrl ?? fallbackMcpUrl ?? "").trim();
+  return { sessionId, mcpUrl };
+}
+
+export async function ensureComposioSession(
+  store: ThreePaceStore,
+  options?: { forceEnableMcp?: boolean },
+): Promise<{ apiKey: string; userId: string; sessionId: string; mcpUrl: string }> {
+  const cfg = loadComposioConfig(store);
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+  if (!apiKey) {
+    throw new Error("尚未配置 Composio API Key");
+  }
+
+  const base = composioApiBase();
+  let sessionId = cfg.sessionId;
+  let mcpUrl = cfg.mcpUrl;
+
+  if (sessionId) {
+    try {
+      const existing = await composioFetchJson<Record<string, unknown>>(
+        `${base}/tool_router/session/${encodeURIComponent(sessionId)}`,
+        apiKey,
+      );
+      const extracted = extractSessionFields(existing.data, sessionId, mcpUrl);
+      if (extracted.sessionId && extracted.mcpUrl) {
+        if (!isAllowedComposioUrl(extracted.mcpUrl)) {
+          throw new Error(`Composio 返回了不受信任的 MCP 地址: ${extracted.mcpUrl}`);
+        }
+        sessionId = extracted.sessionId;
+        mcpUrl = extracted.mcpUrl;
+        if (sessionId !== cfg.sessionId || mcpUrl !== cfg.mcpUrl) {
+          writeComposioConfig(store.dataDir, { ...cfg, sessionId, mcpUrl });
+        }
+        syncComposioMcpInStore(store, mcpUrl, Boolean(options?.forceEnableMcp));
+        return { apiKey, userId: cfg.userId, sessionId, mcpUrl };
+      }
+    } catch (err) {
+      if (
+        err instanceof ComposioHttpError &&
+        (err.status === 404 || err.status === 400 || err.status === 403 || err.status === 410 || err.status === 422)
+      ) {
+        sessionId = undefined;
+        mcpUrl = undefined;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const created = await composioFetchJson<Record<string, unknown>>(`${base}/tool_router/session`, apiKey, {
+    method: "POST",
+    body: JSON.stringify({
+      user_id: cfg.userId,
+      manage_connections: {
+        enable: true,
+        enable_wait_for_connections: true,
+        enable_connection_removal: true,
+      },
+      multi_account: {
+        enable: true,
+        max_accounts_per_toolkit: 5,
+        require_explicit_selection: true,
+      },
+    }),
+  });
+
+  const extracted = extractSessionFields(created.data);
+  if (!extracted.sessionId) {
+    throw new Error("Composio 未返回有效的 Tool Router session_id");
+  }
+  if (!extracted.mcpUrl || !isAllowedComposioUrl(extracted.mcpUrl)) {
+    throw new Error("Composio 未返回受信任的 MCP URL");
+  }
+
+  writeComposioConfig(store.dataDir, {
+    ...cfg,
+    sessionId: extracted.sessionId,
+    mcpUrl: extracted.mcpUrl,
+  });
+  syncComposioMcpInStore(store, extracted.mcpUrl, true);
+
+  return {
+    apiKey,
+    userId: cfg.userId,
+    sessionId: extracted.sessionId,
+    mcpUrl: extracted.mcpUrl,
+  };
+}
+
+function unwrapItems(payload: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(payload)) return payload as Array<Record<string, unknown>>;
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    if (Array.isArray(obj.items)) return obj.items as Array<Record<string, unknown>>;
+    if (Array.isArray(obj.data)) return obj.data as Array<Record<string, unknown>>;
+    if (Array.isArray(obj.toolkits)) return obj.toolkits as Array<Record<string, unknown>>;
+  }
+  return [];
+}
+
+function extractAccountSlug(acc: Record<string, unknown>): string {
+  const tk = acc.toolkit;
+  if (typeof tk === "string" && tk.trim()) return canonicalizeToolkitSlug(tk);
+  if (tk && typeof tk === "object") {
+    const tkObj = tk as Record<string, unknown>;
+    const raw = String(tkObj.slug ?? tkObj.name ?? "").trim();
+    if (raw) return canonicalizeToolkitSlug(raw);
+  }
+  const fallback = String(acc.toolkit_slug ?? acc.toolkitSlug ?? acc.appName ?? acc.appUniqueId ?? "").trim();
+  return canonicalizeToolkitSlug(fallback);
+}
+
+function isActiveStatus(status: string): boolean {
+  const upper = status.toUpperCase();
+  return upper === "ACTIVE" || upper === "CONNECTED";
+}
+
+function isPendingStatus(status: string): boolean {
+  const upper = status.toUpperCase();
+  return upper === "INITIATED" || upper === "INITIALIZING" || upper === "PENDING";
+}
+
+function inferDynamicToolkitCategory(rawTk: Record<string, unknown>, slug: string): ComposioCategory {
+  const metaObj = rawTk.meta && typeof rawTk.meta === "object" ? (rawTk.meta as Record<string, unknown>) : undefined;
+  const rawCats = Array.isArray(rawTk.categories)
+    ? rawTk.categories
+    : Array.isArray(metaObj?.categories)
+      ? (metaObj.categories as unknown[])
+      : [];
+  const catHint = `${slug} ${rawCats
+    .map((c) => (typeof c === "string" ? c : c && typeof c === "object" ? String((c as { name?: unknown; slug?: unknown }).name ?? (c as { slug?: unknown }).slug ?? "") : ""))
+    .join(" ")}`.toLowerCase();
+
+  if (catHint.includes("google") || catHint.includes("youtube") || slug.startsWith("google")) return "谷歌套件";
+  if (catHint.includes("apple") || catHint.includes("macos") || catHint.includes("icloud") || catHint.includes("obsidian") || catHint.includes("raycast")) {
+    return "苹果与本地";
+  }
+  if (
+    catHint.includes("database") ||
+    catHint.includes("data") ||
+    catHint.includes("cloud") ||
+    catHint.includes("sql") ||
+    catHint.includes("storage") ||
+    catHint.includes("search")
+  ) {
+    return "数据与云";
+  }
+  if (
+    catHint.includes("developer") ||
+    catHint.includes("dev") ||
+    catHint.includes("code") ||
+    catHint.includes("git") ||
+    catHint.includes("design") ||
+    catHint.includes("devops") ||
+    catHint.includes("monitoring")
+  ) {
+    return "研发设计";
+  }
+  if (
+    catHint.includes("social") ||
+    catHint.includes("messaging") ||
+    catHint.includes("communication") ||
+    catHint.includes("chat")
+  ) {
+    return "社交消息";
+  }
+  if (
+    catHint.includes("crm") ||
+    catHint.includes("finance") ||
+    catHint.includes("payment") ||
+    catHint.includes("sales") ||
+    catHint.includes("ecommerce") ||
+    catHint.includes("marketing")
+  ) {
+    return "商业财务";
+  }
+  return "办公协作";
+}
+
+function formatDynamicToolkitApp(rawTk: Record<string, unknown>, slug: string): CuratedComposioApp {
+  const metaObj = rawTk.meta && typeof rawTk.meta === "object" ? (rawTk.meta as Record<string, unknown>) : undefined;
+  const rawName = String(rawTk.name ?? metaObj?.name ?? slug).trim();
+  const name = rawName || slug.charAt(0).toUpperCase() + slug.slice(1);
+  const rawDesc = String(rawTk.description ?? metaObj?.description ?? "").trim();
+  return {
+    slug,
+    name,
+    category: inferDynamicToolkitCategory(rawTk, slug),
+    description: rawDesc ? rawDesc.slice(0, 140) : `连接 ${name} 工具集并同步自动化动作`,
+  };
+}
+
+function extractAccountUserId(acc: Record<string, unknown>): string {
+  const candidates = [
+    acc.user_id,
+    acc.userId,
+    acc.clientUniqueUserId,
+    acc.client_unique_user_id,
+    acc.entity_id,
+    acc.entityId,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+function pickDominantActiveUserId(items: Array<Record<string, unknown>>): string | null {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const status = String(item.status ?? "UNKNOWN").toUpperCase();
+    if (!isActiveStatus(status)) continue;
+    const uid = extractAccountUserId(item);
+    if (!uid) continue;
+    counts.set(uid, (counts.get(uid) ?? 0) + 1);
+  }
+  let bestUid: string | null = null;
+  let bestCount = 0;
+  for (const [uid, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      bestUid = uid;
+      bestCount = cnt;
+    }
+  }
+  return bestUid;
+}
+
+function assembleComposioApps(
+  toolkitItems: Array<Record<string, unknown>>,
+  accountItems: Array<Record<string, unknown>>,
+  dynamicCatalogItems: Array<Record<string, unknown>>,
+): ComposioAppStatus[] {
+  const accountsBySlug = new Map<string, ComposioAccountSummary[]>();
+  for (const rawAcc of accountItems) {
+    const slug = extractAccountSlug(rawAcc);
+    const id = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
+    if (!slug || !id) continue;
+    const status = String(rawAcc.status ?? "UNKNOWN").toUpperCase();
+    const aliasRaw = rawAcc.alias ?? rawAcc.label ?? rawAcc.word_id;
+    const alias = typeof aliasRaw === "string" && aliasRaw.trim() ? aliasRaw.trim() : undefined;
+    const list = accountsBySlug.get(slug) ?? [];
+    if (!list.some((existing) => existing.id === id)) {
+      list.push({ id, ...(alias ? { alias } : {}), status });
+    }
+    accountsBySlug.set(slug, list);
+  }
+
+  const toolkitStateBySlug = new Map<string, { active: boolean; pending: boolean; status: string }>();
+  for (const rawTk of toolkitItems) {
+    const rawSlug = String(rawTk.slug ?? rawTk.toolkit ?? rawTk.name ?? "").trim();
+    if (!rawSlug) continue;
+    const slug = canonicalizeToolkitSlug(rawSlug);
+    const connObj = rawTk.connection && typeof rawTk.connection === "object" ? (rawTk.connection as Record<string, unknown>) : undefined;
+    const connAcc =
+      (rawTk.connected_account && typeof rawTk.connected_account === "object"
+        ? (rawTk.connected_account as Record<string, unknown>)
+        : undefined) ??
+      (connObj?.connected_account && typeof connObj.connected_account === "object"
+        ? (connObj.connected_account as Record<string, unknown>)
+        : undefined);
+
+    if (connAcc) {
+      const accId = String(connAcc.id ?? "").trim();
+      const accStatus = String(connAcc.status ?? "ACTIVE").toUpperCase();
+      if (accId) {
+        const list = accountsBySlug.get(slug) ?? [];
+        if (!list.some((existing) => existing.id === accId)) {
+          list.push({ id: accId, status: accStatus });
+          accountsBySlug.set(slug, list);
+        }
+      }
+    }
+
+    const rawStatus = String(connAcc?.status ?? rawTk.status ?? "").toUpperCase();
+    const active =
+      Boolean(rawTk.connected) ||
+      Boolean(rawTk.is_active) ||
+      Boolean(connObj?.is_active) ||
+      isActiveStatus(rawStatus);
+    const pending = !active && isPendingStatus(rawStatus);
+    toolkitStateBySlug.set(slug, {
+      active,
+      pending,
+      status: rawStatus || (active ? "ACTIVE" : "DISCONNECTED"),
+    });
+  }
+
+  const mergedSeeds: CuratedComposioApp[] = [...CURATED_APPS];
+  const seenSlugs = new Set<string>(CURATED_APPS.map((a) => a.slug));
+  for (const rawTk of dynamicCatalogItems) {
+    const rawSlug = String(rawTk.slug ?? rawTk.toolkit ?? "").trim();
+    if (!rawSlug) continue;
+    const slug = canonicalizeToolkitSlug(rawSlug);
+    if (!slug || !/^[a-z0-9_-]+$/.test(slug) || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+    mergedSeeds.push(formatDynamicToolkitApp(rawTk, slug));
+  }
+
+  return mergedSeeds.map((app) => {
+    const accounts = accountsBySlug.get(app.slug) ?? [];
+    const tkState = toolkitStateBySlug.get(app.slug);
+    const hasActive = accounts.some((a) => isActiveStatus(a.status)) || Boolean(tkState?.active);
+    const hasPending = !hasActive && (accounts.some((a) => isPendingStatus(a.status)) || Boolean(tkState?.pending));
+    const status = hasActive
+      ? "ACTIVE"
+      : hasPending
+        ? "INITIATED"
+        : accounts[0]?.status || tkState?.status || "DISCONNECTED";
+
+    return {
+      ...app,
+      connected: hasActive,
+      pending: hasPending,
+      status,
+      accounts,
+    };
+  });
+}
+
+export async function getComposioStatus(store: ThreePaceStore): Promise<ComposioStatusPayload> {
+  const cfg = loadComposioConfig(store);
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+
+  if (!apiKey) {
+    return {
+      ok: true,
+      configured: false,
+      keyHint: null,
+      mcpUrl: null,
+      apps: buildDisconnectedCatalog(),
+    };
+  }
+
+  const keyHint = maskComposioKey(apiKey);
+  const base = composioApiBase();
+  const v3Base = composioToolkitsApiBase();
+
+  try {
+    let session: { apiKey: string; userId: string; sessionId: string; mcpUrl: string } | null = null;
+    try {
+      session = await ensureComposioSession(store);
+    } catch (sessionErr) {
+      // If API key itself is invalid (401), do not mask the auth error unless v3 connected_accounts succeeds
+      const [v3AccountsRes, v3ToolkitsRes] = await Promise.all([
+        composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null),
+        composioFetchJson<unknown>(`${v3Base}/toolkits?limit=200`, apiKey).catch(() => null),
+      ]);
+      if (!v3AccountsRes) {
+        throw sessionErr;
+      }
+      const fallbackAccounts = unwrapItems(v3AccountsRes.data);
+      const adoptedUserId = pickDominantActiveUserId(fallbackAccounts);
+      if (adoptedUserId && adoptedUserId !== cfg.userId) {
+        writeComposioConfig(store.dataDir, {
+          ...cfg,
+          apiKey,
+          userId: adoptedUserId,
+          sessionId: undefined,
+        });
+      }
+      const dynamicCatalogItems = v3ToolkitsRes ? unwrapItems(v3ToolkitsRes.data) : [];
+      const apps = assembleComposioApps([], fallbackAccounts, dynamicCatalogItems);
+      return {
+        ok: true,
+        configured: true,
+        keyHint,
+        mcpUrl: cfg.mcpUrl ?? null,
+        apps,
+      };
+    }
+
+    const [toolkitsRes, accountsRes, catalogToolkitsRes] = await Promise.all([
+      composioFetchJson<unknown>(
+        `${base}/tool_router/session/${encodeURIComponent(session.sessionId)}/toolkits?limit=200`,
+        session.apiKey,
+      ),
+      composioFetchJson<unknown>(
+        `${base}/connected_accounts?user_ids=${encodeURIComponent(session.userId)}&limit=100`,
+        session.apiKey,
+      ),
+      composioFetchJson<unknown>(`${v3Base}/toolkits?limit=200`, session.apiKey).catch(() => null),
+    ]);
+
+    const toolkitItems = unwrapItems(toolkitsRes.data);
+    let accountItems = unwrapItems(accountsRes.data);
+    const dynamicCatalogItems = catalogToolkitsRes ? unwrapItems(catalogToolkitsRes.data) : [];
+    let effectiveMcpUrl: string | null = session.mcpUrl;
+
+    if (accountItems.length === 0) {
+      const projectWideRes =
+        (await composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, session.apiKey).catch(() => null)) ??
+        (await composioFetchJson<unknown>(`${base}/connected_accounts?limit=100`, session.apiKey).catch(() => null));
+      if (projectWideRes) {
+        const projectItems = unwrapItems(projectWideRes.data);
+        const activeOrPending = projectItems.filter((item) => {
+          const st = String(item.status ?? "").toUpperCase();
+          return isActiveStatus(st) || isPendingStatus(st);
+        });
+        if (activeOrPending.length > 0) {
+          accountItems = activeOrPending;
+          const adoptedUserId = pickDominantActiveUserId(activeOrPending);
+          if (adoptedUserId && adoptedUserId !== session.userId) {
+            writeComposioConfig(store.dataDir, {
+              ...cfg,
+              apiKey: session.apiKey,
+              userId: adoptedUserId,
+              sessionId: undefined,
+              mcpUrl: undefined,
+            });
+            try {
+              const refreshedSession = await ensureComposioSession(store, { forceEnableMcp: true });
+              effectiveMcpUrl = refreshedSession.mcpUrl;
+            } catch {
+              // Keep existing MCP URL if session recreation fails
+            }
+          }
+        }
+      }
+    }
+
+    const apps = assembleComposioApps(toolkitItems, accountItems, dynamicCatalogItems);
+
+    return {
+      ok: true,
+      configured: true,
+      keyHint,
+      mcpUrl: effectiveMcpUrl,
+      apps,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const offline = !(err instanceof ComposioHttpError);
+    return {
+      ok: true,
+      configured: true,
+      keyHint,
+      mcpUrl: cfg.mcpUrl ?? null,
+      apps: buildDisconnectedCatalog(),
+      error: offline ? `暂时无法连接 Composio 服务：${message}` : message,
+      offline,
+    };
+  }
+}
+
+export async function saveComposioConfig(
+  store: ThreePaceStore,
+  input: { apiKey?: string; clear?: boolean; [key: string]: unknown },
+): Promise<(ComposioStatusPayload & { ok: true }) | { ok: false; error: string }> {
+  const current = loadComposioConfig(store);
+
+  if (input.clear) {
+    writeComposioConfig(store.dataDir, { userId: current.userId });
+    syncComposioMcpInStore(store, null);
+    return getComposioStatus(store);
+  }
+
+  const nextKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+
+  if (!nextKey) {
+    return { ok: false, error: "请输入有效的 Composio API Key" };
+  }
+
+  const keyChanged = current.apiKey !== nextKey;
+  writeComposioConfig(store.dataDir, {
+    apiKey: nextKey,
+    userId: current.userId,
+    sessionId: keyChanged ? undefined : current.sessionId,
+    mcpUrl: keyChanged ? undefined : current.mcpUrl,
+  });
+
+  try {
+    await ensureComposioSession(store, { forceEnableMcp: true });
+  } catch {
+    // getComposioStatus below surfaces session/network errors or falls back cleanly to v3 connected_accounts
+  }
+
+  return getComposioStatus(store);
+}
+
+export async function authorizeComposioApp(
+  store: ThreePaceStore,
+  slug: string,
+  alias?: string,
+): Promise<{ ok: true; slug: string; redirectUrl: string; connectedAccountId?: string }> {
+  const canonicalSlug = canonicalizeToolkitSlug(slug);
+  if (!canonicalSlug || !/^[a-z0-9_-]+$/.test(canonicalSlug)) {
+    throw new Error("无效的应用标识 (slug)");
+  }
+
+  const session = await ensureComposioSession(store);
+  const base = composioApiBase();
+  const body: Record<string, unknown> = { toolkit: canonicalSlug };
+  if (alias?.trim()) {
+    body.alias = alias.trim();
+  }
+
+  const linked = await composioFetchJson<Record<string, unknown>>(
+    `${base}/tool_router/session/${encodeURIComponent(session.sessionId)}/link`,
+    session.apiKey,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+
+  const redirectUrl = String(linked.data.redirect_url ?? linked.data.redirectUrl ?? "").trim();
+  if (!redirectUrl || !isAllowedComposioUrl(redirectUrl)) {
+    throw new Error("Composio 未返回受信任的浏览器授权链接 (redirect_url)");
+  }
+
+  const connectedAccountIdRaw = linked.data.connected_account_id ?? linked.data.connectedAccountId ?? linked.data.id;
+  const connectedAccountId =
+    typeof connectedAccountIdRaw === "string" && connectedAccountIdRaw.trim()
+      ? connectedAccountIdRaw.trim()
+      : undefined;
+
+  return {
+    ok: true,
+    slug: canonicalSlug,
+    redirectUrl,
+    ...(connectedAccountId ? { connectedAccountId } : {}),
+  };
+}
+
+export async function disconnectComposioApp(
+  store: ThreePaceStore,
+  slug: string,
+  accountId?: string,
+): Promise<{ ok: true; slug: string; disconnectedIds: string[] }> {
+  const canonicalSlug = canonicalizeToolkitSlug(slug);
+  const cfg = loadComposioConfig(store);
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+  if (!apiKey) {
+    throw new Error("尚未配置 Composio API Key");
+  }
+
+  const base = composioApiBase();
+  const v3Base = composioToolkitsApiBase();
+  let targetIds: string[] = [];
+
+  if (accountId?.trim()) {
+    targetIds = [accountId.trim()];
+  } else {
+    const accountsRes =
+      (await composioFetchJson<unknown>(
+        `${base}/connected_accounts?user_ids=${encodeURIComponent(cfg.userId)}&limit=100`,
+        apiKey,
+      ).catch(() => null)) ??
+      (await composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null));
+    const items = accountsRes ? unwrapItems(accountsRes.data) : [];
+    for (const acc of items) {
+      const accSlug = extractAccountSlug(acc);
+      const id = String(acc.id ?? acc.nanoid ?? "").trim();
+      if (id && accSlug === canonicalSlug) {
+        targetIds.push(id);
+      }
+    }
+  }
+
+  for (const id of targetIds) {
+    await composioFetchJson<unknown>(
+      `${base}/connected_accounts/${encodeURIComponent(id)}?revoke_on_delete=true`,
+      apiKey,
+      { method: "DELETE" },
+    );
+  }
+
+  return {
+    ok: true,
+    slug: canonicalSlug,
+    disconnectedIds: targetIds,
+  };
+}
+
+export async function relayComposioMcp(
+  store: ThreePaceStore,
+  rpcBody: Record<string, unknown>,
+): Promise<unknown> {
+  const session = await ensureComposioSession(store);
+  if (!isAllowedComposioUrl(session.mcpUrl)) {
+    throw new Error("不受信任的 Composio MCP 地址");
+  }
+
+  const res = await fetch(session.mcpUrl, {
+    method: "POST",
+    signal: AbortSignal.timeout(30_000),
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "x-api-key": session.apiKey,
+    },
+    body: JSON.stringify(rpcBody),
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ComposioHttpError(res.status, `Composio MCP 调用失败 (HTTP ${res.status})`);
+  }
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("text/event-stream") || text.startsWith("event:") || text.startsWith("data:")) {
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!.trim();
+      if (line.startsWith("data:")) {
+        const dataStr = line.slice(5).trim();
+        if (dataStr) {
+          try {
+            return JSON.parse(dataStr);
+          } catch {
+            // Try earlier data line
+          }
+        }
+      }
+    }
+  }
+
+  return text.trim() ? JSON.parse(text) : { ok: true };
+}

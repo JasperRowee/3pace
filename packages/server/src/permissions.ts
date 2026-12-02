@@ -1,0 +1,302 @@
+import crypto from "node:crypto";
+import type { ActionCardPayload, AppBootstrapSnapshot, Bot, DocItem, Message, NeedsYouItem, Project } from "@3pace/shared";
+import type { PendingCardOp, StoreHelpers } from "./db.ts";
+
+export type BotCallSurface =
+  | "chat"
+  | "read"
+  | "doc_write"
+  | "sheet_write"
+  | "shell"
+  | "mini_app_read"
+  | "mini_app_write"
+  | "browser"
+  | "os_control";
+export type ProjectPolicyAction = "doc_edit" | "sheet_write" | "mini_app_write" | "export" | "external_share";
+
+export interface PermissionDecision {
+  allowed: boolean;
+  requiresConfirmation: boolean;
+  code: "OK" | "BOT_CALL_POLICY" | "PROJECT_CONTENT_POLICY" | "FILE_ACCESS_REQUIRED" | "LOGIN_REQUIRED";
+  surface: ActionCardPayload["surface"];
+  reason: string;
+  effectiveMemory?: { general: string; ownerPrivate: string | null };
+  pendingOp?: PendingCardOp;
+}
+
+const recentDeniedOpsByReason = new Map<string, PendingCardOp>();
+
+function rememberDeniedOp(reason: string, op: PendingCardOp): void {
+  if (recentDeniedOpsByReason.size >= 64) {
+    const oldest = recentDeniedOpsByReason.keys().next().value;
+    if (oldest !== undefined) recentDeniedOpsByReason.delete(oldest);
+  }
+  recentDeniedOpsByReason.set(reason, op);
+}
+
+export function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+}
+
+function deny(
+  code: PermissionDecision["code"],
+  surface: ActionCardPayload["surface"],
+  reason: string,
+  effectiveMemory?: PermissionDecision["effectiveMemory"],
+  pendingOp?: PendingCardOp,
+): PermissionDecision {
+  if (pendingOp) rememberDeniedOp(reason, pendingOp);
+  return { allowed: false, requiresConfirmation: true, code, surface, reason, effectiveMemory, pendingOp };
+}
+
+/** Permission Engine 1: Bot Call Policy (protects owner's Mac & private memory) */
+export function checkBotCallPermission(params: {
+  bot: Bot;
+  callerUserId: string;
+  projectId?: string | null;
+  surface: BotCallSurface;
+  isMultiPersonGroup?: boolean;
+  shieldPrivateMem?: boolean;
+}): PermissionDecision {
+  const { bot, callerUserId, projectId, surface, isMultiPersonGroup = false, shieldPrivateMem } = params;
+  const isOwner = callerUserId === bot.ownerId;
+  const policy = bot.callPolicy;
+  const allowPrivateInGroup = shieldPrivateMem === true ? false : policy.exposeOwnerPrivateMemoryInGroups;
+  const effectiveMemory = {
+    general: bot.memoryGeneral,
+    ownerPrivate: !isMultiPersonGroup || allowPrivateInGroup ? bot.memoryOwnerPrivate : null,
+  };
+
+  const makeBotOp = (reason: string): PendingCardOp => ({
+    kind: "bot_call_override",
+    botId: bot.id,
+    callerUserId,
+    projectId: projectId ?? null,
+    blockedCode: "BOT_CALL_POLICY",
+    blockedSurface: surface,
+    summary: reason,
+  });
+
+  if (!isOwner) {
+    const callerAllowed =
+      policy.allowedCallers.includes("*") ||
+      policy.allowedCallers.includes(callerUserId) ||
+      Boolean(projectId && policy.allowedCallers.includes(projectId));
+    if (!callerAllowed) {
+      const surf =
+        surface === "os_control"
+          ? "os_control"
+          : surface === "shell"
+            ? "shell"
+            : surface.startsWith("mini_app")
+              ? "mini_app"
+              : "file_share";
+      const reason = `调用者 ${callerUserId} 不在 Bot「${bot.name}」的允许调用白名单中，需等待所有者授权。`;
+      return deny("BOT_CALL_POLICY", surf, reason, effectiveMemory, makeBotOp(reason));
+    }
+    if ((surface === "chat" || surface === "read" || surface === "mini_app_read") && !policy.allowChatAndRead) {
+      const reason = `Bot「${bot.name}」未对外部成员开放读取/对话权限，需确认。`;
+      return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
+    }
+    if ((surface === "doc_write" || surface === "sheet_write") && !policy.allowDocAndSheetWrite) {
+      const reason = `Bot「${bot.name}」未对外部成员开放文档/表格写入权限，需所有者确认。`;
+      return deny("BOT_CALL_POLICY", "file_share", reason, effectiveMemory, makeBotOp(reason));
+    }
+  }
+
+  if (surface === "shell" && !policy.allowShellExecution) {
+    const reason = `Bot「${bot.name}」默认禁止直接执行终端命令，需人工确认。`;
+    return deny("BOT_CALL_POLICY", "shell", reason, effectiveMemory, makeBotOp(reason));
+  }
+  if (surface === "mini_app_write" && !policy.allowMiniAppWrite) {
+    const reason = `Bot「${bot.name}」对小程序执行写操作需通过 ActionCard 审批。`;
+    return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
+  }
+  if (surface === "browser" && !policy.allowBrowserControl) {
+    const reason = `Bot「${bot.name}」受控浏览器操作需人工确认。`;
+    return deny("BOT_CALL_POLICY", "browser", reason, effectiveMemory, makeBotOp(reason));
+  }
+  if (surface === "os_control" && !policy.allowOsControl) {
+    const reason = `Bot「${bot.name}」默认禁止直接执行 macOS 系统控制或 AppleScript，需通过 ActionCard 人工审批。`;
+    return deny("BOT_CALL_POLICY", "os_control", reason, effectiveMemory, makeBotOp(reason));
+  }
+  return { allowed: true, requiresConfirmation: false, code: "OK", surface: "mini_app", reason: "Allowed", effectiveMemory };
+}
+
+/** Permission Engine 2: Project Shared Content Policy (restricts even a member's OWN bot!) */
+export function checkProjectContentPolicy(params: {
+  project: Project;
+  actorUserId: string;
+  bot?: Bot | null;
+  action: ProjectPolicyAction;
+}): PermissionDecision {
+  const { project, actorUserId, bot, action } = params;
+  const cp = project.contentPolicy;
+  const ownNote = bot && bot.ownerId === actorUserId ? `（即使 ${actorUserId} 使用自己的 Bot「${bot.name}」同样受限）` : "";
+
+  const makeProjOp = (reason: string): PendingCardOp => ({
+    kind: "project_policy_override",
+    projectId: project.id,
+    callerUserId: actorUserId,
+    botId: bot?.id,
+    blockedCode: "PROJECT_CONTENT_POLICY",
+    blockedProjectAction: action,
+    summary: reason,
+  });
+
+  if (action === "doc_edit" && !cp.allowMemberDocEdit) {
+    const reason = `项目「${project.name}」内容策略禁止直接修改共享文档${ownNote}。`;
+    return deny("PROJECT_CONTENT_POLICY", "file_share", reason, undefined, makeProjOp(reason));
+  }
+  if (action === "sheet_write" && !cp.allowMemberSheetWrite) {
+    const reason = `项目「${project.name}」内容策略禁止直接写入共享表格${ownNote}。`;
+    return deny("PROJECT_CONTENT_POLICY", "file_share", reason, undefined, makeProjOp(reason));
+  }
+  if (action === "mini_app_write" && !cp.allowMemberMiniAppWrite) {
+    const reason = `项目「${project.name}」内容策略禁止直接向关联后台写入数据${ownNote}，请通过 ActionCard 审批。`;
+    return deny("PROJECT_CONTENT_POLICY", "mini_app", reason, undefined, makeProjOp(reason));
+  }
+  if (action === "export" && !cp.allowMemberExport) {
+    const reason = `项目「${project.name}」内容策略禁止直接导出项目资产${ownNote}。`;
+    return deny("PROJECT_CONTENT_POLICY", "file_share", reason, undefined, makeProjOp(reason));
+  }
+  if (action === "external_share" && !cp.allowExternalShare) {
+    const reason = `项目「${project.name}」内容策略禁止将项目文档分享给项目外联系人${ownNote}。`;
+    return deny("PROJECT_CONTENT_POLICY", "file_share", reason, undefined, makeProjOp(reason));
+  }
+  return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Allowed" };
+}
+
+/** Permission Engine 3: Google Workspace File Access Model */
+export function checkFileAccess(params: {
+  doc: DocItem;
+  userId: string;
+  userProjectIds: string[];
+  requiredAccess: "read" | "write";
+}): PermissionDecision {
+  const { doc, userId, userProjectIds, requiredAccess } = params;
+  if (doc.ownerId === userId) {
+    return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Owner access" };
+  }
+
+  const makeFileOp = (reason: string): PendingCardOp => ({
+    kind: "file_share_grant",
+    docId: doc.id,
+    targetKind: "friend",
+    targetId: userId,
+    callerUserId: userId,
+    projectId: doc.projectId ?? null,
+    blockedCode: "FILE_ACCESS_REQUIRED",
+    requiredAccess,
+    access: requiredAccess,
+    summary: reason,
+  });
+
+  const matching = doc.grants.filter(
+    (g) => (g.targetKind === "friend" && g.targetId === userId) || (g.targetKind === "project" && userProjectIds.includes(g.targetId)),
+  );
+  if (matching.length === 0) {
+    const reason = `文件《${doc.title}》默认私有或未向 ${userId} 授权，需所有者授予访问权限。`;
+    return deny("FILE_ACCESS_REQUIRED", "file_share", reason, undefined, makeFileOp(reason));
+  }
+  if (requiredAccess === "write" && !matching.some((g) => g.access === "write")) {
+    const reason = `调用者对《${doc.title}》仅有只读权限 (read)，写入需升级授权。`;
+    return deny("FILE_ACCESS_REQUIRED", "file_share", reason, undefined, makeFileOp(reason));
+  }
+  return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Granted" };
+}
+
+export function getUserProjectIds(snap: AppBootstrapSnapshot, userId: string): string[] {
+  if (userId === snap.me.id) return snap.projects.map((p) => p.id);
+  return snap.projects.filter((p) => p.memberFriendIds.includes(userId)).map((p) => p.id);
+}
+
+export function createActionCardAndNeedsYou(
+  snap: AppBootstrapSnapshot,
+  helpers: StoreHelpers,
+  opts: {
+    threadId: string;
+    bot: Bot;
+    kind: ActionCardPayload["kind"];
+    surface: ActionCardPayload["surface"];
+    targetName: string;
+    actionSummary: string;
+    pendingOp?: PendingCardOp;
+  },
+): { card: ActionCardPayload; message: Message; needsYou: NeedsYouItem } {
+  const now = Date.now();
+  const cardId = makeId("card");
+  const card: ActionCardPayload = {
+    id: cardId,
+    kind: opts.kind,
+    status: "pending",
+    botId: opts.bot.id,
+    botName: opts.bot.name,
+    surface: opts.surface,
+    targetName: opts.targetName,
+    actionSummary: opts.actionSummary,
+  };
+
+  const thread = snap.threads.find((t) => t.id === opts.threadId) ?? snap.threads[0];
+  const effectiveThreadId = thread?.id ?? opts.threadId ?? opts.bot.dmThreadId ?? `thr_${opts.bot.id}`;
+  const effectiveThreadTitle = thread?.title ?? opts.bot.name ?? "对话";
+  if (thread) {
+    thread.hidden = false;
+    thread.lastMessagePreview = opts.actionSummary;
+    thread.lastMessageAt = now;
+  }
+
+  const message: Message = {
+    id: makeId("msg"),
+    threadId: effectiveThreadId,
+    role: "bot",
+    senderBotId: opts.bot.id,
+    senderName: opts.bot.name,
+    kind: "action_card",
+    text: opts.actionSummary,
+    actionCard: card,
+    createdAt: now,
+  };
+  (snap.messagesByThread[effectiveThreadId] ??= []).push(message);
+  helpers.emitMessage(message);
+
+  const needsYou: NeedsYouItem = {
+    id: makeId("ny"),
+    threadId: effectiveThreadId,
+    threadTitle: effectiveThreadTitle,
+    actionCardId: cardId,
+    kind: opts.kind === "login_required" ? "login" : "permission",
+    botId: opts.bot.id,
+    botName: opts.bot.name,
+    summary: opts.actionSummary,
+    createdAt: now,
+  };
+  snap.needsYou.unshift(needsYou);
+
+  const rememberedOp = recentDeniedOpsByReason.get(opts.actionSummary);
+  if (rememberedOp) recentDeniedOpsByReason.delete(opts.actionSummary);
+
+  let effectivePendingOp: PendingCardOp | undefined = rememberedOp && opts.pendingOp
+    ? { ...rememberedOp, ...opts.pendingOp }
+    : (opts.pendingOp ?? rememberedOp);
+
+  if (!effectivePendingOp && opts.surface === "mini_app") {
+    const matchedApp = snap.miniApps.find((a) => a.name === opts.targetName);
+    effectivePendingOp = {
+      kind: "mini_app_write",
+      appId: matchedApp?.id,
+      botId: opts.bot.id,
+      blockedCode: opts.kind === "login_required" ? "LOGIN_REQUIRED" : undefined,
+      summary: opts.actionSummary,
+    };
+  }
+
+  if (effectivePendingOp) {
+    helpers.saveCardOp(cardId, {
+      ...effectivePendingOp,
+      botId: effectivePendingOp.botId ?? opts.bot.id,
+    });
+  }
+
+  return { card, message, needsYou };
+}

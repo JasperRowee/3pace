@@ -1,0 +1,644 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { AiEngineId } from "@3pace/shared";
+import { resolveAntigravityAcpBinary, resolveCliBinary } from "./engines.ts";
+
+const execFileAsync = promisify(execFile);
+
+export const QUOTA_CACHE_TTL_MS = 45_000;
+const PROVIDER_TIMEOUT_MS = 3_500;
+
+export interface LiveProviderQuotaSnapshot {
+  fiveHourAvailable: boolean;
+  fiveHourUsedPct: number;
+  fiveHourLeftPct: number | null;
+  fiveHourResetsAt: string | null;
+  sevenDayAvailable: boolean;
+  weeklyUsedPct: number;
+  sevenDayLeftPct: number | null;
+  sevenDayResetsAt: string | null;
+  planLabel: string | null;
+  modelQuotas?: Array<{ name: string; leftPct: number; resetsAt?: string | null }>;
+  liveCheckedAt: string;
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  snapshot: LiveProviderQuotaSnapshot | null;
+}
+
+const liveQuotaCache = new Map<string, CacheEntry>();
+
+export function canonicalQuotaFamily(engine: AiEngineId): "codex" | "claude" | "gemini" | "openai" {
+  if (engine === "codex") return "codex";
+  if (engine === "claude") return "claude";
+  if (engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini") return "gemini";
+  return "openai";
+}
+
+function makeCacheKey(family: "codex" | "claude" | "gemini" | "openai", profileDir: string): string {
+  return `${family}::${path.resolve(profileDir)}`;
+}
+
+export function getCachedLiveQuota(engine: AiEngineId, profileDir: string): LiveProviderQuotaSnapshot | null {
+  const family = canonicalQuotaFamily(engine);
+  const entry = liveQuotaCache.get(makeCacheKey(family, profileDir));
+  return entry?.snapshot ?? null;
+}
+
+export function clearLiveQuotaCache(): void {
+  liveQuotaCache.clear();
+}
+
+function clampPct(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function normalizeResetTimestamp(raw: unknown, resetAfterSec?: unknown): string | null {
+  if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      const ms = numeric < 1e12 ? numeric * 1000 : numeric;
+      return new Date(ms).toISOString();
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? trimmed : new Date(parsed).toISOString();
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return new Date(ms).toISOString();
+  }
+  if (typeof resetAfterSec === "number" && Number.isFinite(resetAfterSec) && resetAfterSec > 0) {
+    return new Date(Date.now() + resetAfterSec * 1000).toISOString();
+  }
+  return null;
+}
+
+function formatCodexPlanLabel(rawPlan: unknown): string | null {
+  if (typeof rawPlan !== "string" || !rawPlan.trim()) return null;
+  const clean = rawPlan.trim().toLowerCase();
+  if (clean === "promax" || clean === "pro_max") return "Pro Max";
+  if (clean === "pro") return "ChatGPT Pro";
+  if (clean === "plus") return "ChatGPT Plus";
+  if (clean === "team") return "ChatGPT Team";
+  if (clean === "enterprise") return "Enterprise";
+  return rawPlan.trim()[0]!.toUpperCase() + rawPlan.trim().slice(1);
+}
+
+export function parseCodexWhamUsage(payload: unknown): LiveProviderQuotaSnapshot | null {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload as Record<string, unknown>;
+  const rateLimit =
+    obj.rate_limit && typeof obj.rate_limit === "object"
+      ? (obj.rate_limit as Record<string, unknown>)
+      : null;
+  if (!rateLimit) return null;
+
+  let fiveHourAvailable = false;
+  let fiveHourUsedPct = 0;
+  let fiveHourLeftPct: number | null = null;
+  let fiveHourResetsAt: string | null = null;
+
+  let sevenDayAvailable = false;
+  let weeklyUsedPct = 0;
+  let sevenDayLeftPct: number | null = null;
+  let sevenDayResetsAt: string | null = null;
+
+  const assignWindow = (winRaw: unknown, fallbackSlot: "5h" | "7d") => {
+    if (!winRaw || typeof winRaw !== "object") return;
+    const win = winRaw as Record<string, unknown>;
+    const rawUsed =
+      typeof win.used_percent === "number"
+        ? win.used_percent
+        : typeof win.utilization === "number"
+          ? win.utilization
+          : null;
+    if (rawUsed === null || !Number.isFinite(rawUsed)) return;
+
+    const winSec = typeof win.limit_window_seconds === "number" ? win.limit_window_seconds : null;
+    let target: "5h" | "7d" | null = null;
+    if (winSec !== null) {
+      if (winSec >= 3 * 3600 && winSec <= 8 * 3600) target = "5h";
+      else if (winSec >= 5 * 86400 && winSec <= 9 * 86400) target = "7d";
+      else target = fallbackSlot;
+    } else {
+      target = fallbackSlot;
+    }
+
+    const usedPct = clampPct(rawUsed);
+    const leftPct = clampPct(100 - usedPct);
+    const resetsAt = normalizeResetTimestamp(win.reset_at ?? win.resets_at, win.reset_after_seconds);
+
+    if (target === "5h") {
+      fiveHourAvailable = true;
+      fiveHourUsedPct = usedPct;
+      fiveHourLeftPct = leftPct;
+      fiveHourResetsAt = resetsAt;
+    } else {
+      sevenDayAvailable = true;
+      weeklyUsedPct = usedPct;
+      sevenDayLeftPct = leftPct;
+      sevenDayResetsAt = resetsAt;
+    }
+  };
+
+  assignWindow(rateLimit.primary_window, "5h");
+  assignWindow(rateLimit.secondary_window, "7d");
+
+  if (!fiveHourAvailable && !sevenDayAvailable) return null;
+
+  return {
+    fiveHourAvailable,
+    fiveHourUsedPct,
+    fiveHourLeftPct,
+    fiveHourResetsAt,
+    sevenDayAvailable,
+    weeklyUsedPct,
+    sevenDayLeftPct,
+    sevenDayResetsAt,
+    planLabel: formatCodexPlanLabel(obj.plan_type),
+    liveCheckedAt: new Date().toISOString(),
+  };
+}
+
+export function parseClaudeOauthUsage(payload: unknown): LiveProviderQuotaSnapshot | null {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload as Record<string, unknown>;
+  const fiveHourObj =
+    obj.five_hour && typeof obj.five_hour === "object" ? (obj.five_hour as Record<string, unknown>) : null;
+  const sevenDayObj =
+    obj.seven_day && typeof obj.seven_day === "object" ? (obj.seven_day as Record<string, unknown>) : null;
+
+  const raw5h = typeof fiveHourObj?.utilization === "number" ? fiveHourObj.utilization : null;
+  const raw7d = typeof sevenDayObj?.utilization === "number" ? sevenDayObj.utilization : null;
+
+  if (raw5h === null && raw7d === null) return null;
+
+  const presentVals = [raw5h, raw7d].filter((v): v is number => v !== null && Number.isFinite(v));
+  const isUnitFractionScale =
+    presentVals.length > 0 &&
+    presentVals.every((v) => v >= 0 && v <= 1) &&
+    presentVals.some((v) => v > 0 && v < 1 && !Number.isInteger(v));
+
+  const toPct = (v: number): number => clampPct(isUnitFractionScale ? v * 100 : v);
+
+  const fiveHourAvailable = raw5h !== null && Number.isFinite(raw5h);
+  const fiveHourUsedPct = fiveHourAvailable ? toPct(raw5h!) : 0;
+  const fiveHourLeftPct = fiveHourAvailable ? clampPct(100 - fiveHourUsedPct) : null;
+  const fiveHourResetsAt = fiveHourAvailable ? normalizeResetTimestamp(fiveHourObj?.resets_at) : null;
+
+  const sevenDayAvailable = raw7d !== null && Number.isFinite(raw7d);
+  const weeklyUsedPct = sevenDayAvailable ? toPct(raw7d!) : 0;
+  const sevenDayLeftPct = sevenDayAvailable ? clampPct(100 - weeklyUsedPct) : null;
+  const sevenDayResetsAt = sevenDayAvailable ? normalizeResetTimestamp(sevenDayObj?.resets_at) : null;
+
+  const modelQuotas: Array<{ name: string; leftPct: number; resetsAt?: string | null }> = [];
+  for (const [key, label] of [
+    ["seven_day_opus", "Claude Opus (7天)"],
+    ["seven_day_sonnet", "Claude Sonnet (7天)"],
+  ] as const) {
+    const sub = obj[key];
+    if (sub && typeof sub === "object") {
+      const subObj = sub as Record<string, unknown>;
+      if (typeof subObj.utilization === "number" && Number.isFinite(subObj.utilization)) {
+        const used = toPct(subObj.utilization);
+        modelQuotas.push({
+          name: label,
+          leftPct: clampPct(100 - used),
+          resetsAt: normalizeResetTimestamp(subObj.resets_at),
+        });
+      }
+    }
+  }
+
+  return {
+    fiveHourAvailable,
+    fiveHourUsedPct,
+    fiveHourLeftPct,
+    fiveHourResetsAt,
+    sevenDayAvailable,
+    weeklyUsedPct,
+    sevenDayLeftPct,
+    sevenDayResetsAt,
+    planLabel: "Claude Code",
+    ...(modelQuotas.length > 0 ? { modelQuotas } : {}),
+    liveCheckedAt: new Date().toISOString(),
+  };
+}
+
+function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCodexAccessToken(profileDir: string): string | null {
+  const candidates = [
+    path.join(profileDir, ".codex", "auth.json"),
+    path.join(profileDir, "auth.json"),
+  ];
+  for (const fp of candidates) {
+    const data = readJsonFileSafe(fp);
+    if (!data) continue;
+    const tokens = data.tokens && typeof data.tokens === "object" ? (data.tokens as Record<string, unknown>) : null;
+    const token =
+      typeof tokens?.access_token === "string"
+        ? tokens.access_token.trim()
+        : typeof data.access_token === "string"
+          ? data.access_token.trim()
+          : "";
+    if (token) return token;
+  }
+  return null;
+}
+
+async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean): Promise<string | null> {
+  const candidates = [
+    path.join(profileDir, ".claude", ".credentials.json"),
+    path.join(profileDir, ".credentials.json"),
+    path.join(profileDir, "credentials.json"),
+  ];
+  for (const fp of candidates) {
+    const data = readJsonFileSafe(fp);
+    if (!data) continue;
+    const oauth =
+      data.claudeAiOauth && typeof data.claudeAiOauth === "object"
+        ? (data.claudeAiOauth as Record<string, unknown>)
+        : null;
+    const token =
+      typeof oauth?.accessToken === "string"
+        ? oauth.accessToken.trim()
+        : typeof data.accessToken === "string"
+          ? data.accessToken.trim()
+          : "";
+    if (token) return token;
+  }
+
+  if (
+    isDefault &&
+    process.platform === "darwin" &&
+    process.env.THREE_PACE_TEST_MODE !== "1"
+  ) {
+    try {
+      const { stdout } = await execFileAsync(
+        "/usr/bin/security",
+        ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        { timeout: 2_000, encoding: "utf8" },
+      );
+      const trimmed = stdout.trim();
+      if (trimmed.startsWith("{")) {
+        const parsed = JSON.parse(trimmed) as { claudeAiOauth?: { accessToken?: unknown } };
+        const tok = typeof parsed?.claudeAiOauth?.accessToken === "string" ? parsed.claudeAiOauth.accessToken.trim() : "";
+        if (tok) return tok;
+      } else if (trimmed.length > 16) {
+        return trimmed;
+      }
+    } catch {
+      // Keychain entry absent or locked; fail silently
+    }
+  }
+  return null;
+}
+
+async function fetchCodexLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+  const token = resolveCodexAccessToken(profileDir);
+  if (!token) return null;
+  const endpoint = process.env.THREE_PACE_CODEX_USAGE_URL?.trim() || "https://chatgpt.com/backend-api/wham/usage";
+  try {
+    const res = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "User-Agent": "3pace/0.2",
+      },
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as unknown;
+    return parseCodexWhamUsage(json);
+  } catch {
+    return null;
+  }
+}
+
+const claudeRenewCooldown = new Map<string, number>();
+
+async function tryRenewClaudeCliToken(profileDir: string, isDefault: boolean): Promise<void> {
+  if (process.env.THREE_PACE_TEST_MODE === "1") return;
+  const key = path.resolve(profileDir);
+  const now = Date.now();
+  const lastAt = claudeRenewCooldown.get(key) ?? 0;
+  if (now - lastAt < 10 * 60_000) return;
+  claudeRenewCooldown.set(key, now);
+
+  const claudeBin = resolveCliBinary("claude");
+  if (!claudeBin) return;
+  try {
+    const env = isDefault
+      ? process.env
+      : { ...process.env, CLAUDE_CONFIG_DIR: path.join(profileDir, ".claude") };
+    await execFileAsync(claudeBin, ["-p", "/usage"], {
+      timeout: 7_000,
+      encoding: "utf8",
+      env,
+    });
+  } catch {
+    // Non-fatal: CLI prints /usage or exits after refreshing OAuth credentials
+  }
+}
+
+async function fetchClaudeLiveQuota(profileDir: string, isDefault: boolean): Promise<LiveProviderQuotaSnapshot | null> {
+  let token = await resolveClaudeAccessToken(profileDir, isDefault);
+  if (!token) return null;
+  const endpoint = process.env.THREE_PACE_CLAUDE_USAGE_URL?.trim() || "https://api.anthropic.com/api/oauth/usage";
+  const requestOnce = async (bearer: string) =>
+    fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        Accept: "application/json",
+        "User-Agent": "claude-code/2.0",
+      },
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    });
+
+  try {
+    let res = await requestOnce(token);
+    if (res.status === 401 && !process.env.THREE_PACE_CLAUDE_USAGE_URL) {
+      await tryRenewClaudeCliToken(profileDir, isDefault);
+      const refreshed = await resolveClaudeAccessToken(profileDir, isDefault);
+      if (refreshed && refreshed !== token) {
+        token = refreshed;
+        res = await requestOnce(token);
+      }
+    }
+    if (!res.ok) return null;
+    const json = (await res.json()) as unknown;
+    return parseClaudeOauthUsage(json);
+  } catch {
+    return null;
+  }
+}
+
+export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSnapshot | null {
+  const trimmed = rawStdout.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const root = JSON.parse(trimmed) as Record<string, unknown>;
+    if (root.status !== "SUCCESS") return null;
+    const cmd = root.command && typeof root.command === "object" ? (root.command as Record<string, unknown>) : null;
+    const data = cmd?.data && typeof cmd.data === "object" ? (cmd.data as Record<string, unknown>) : null;
+    const groups = Array.isArray(data?.groups) ? data.groups : [];
+
+    let fiveHourAvailable = false;
+    let fiveHourUsedPct = 0;
+    let fiveHourLeftPct: number | null = null;
+    let fiveHourResetsAt: string | null = null;
+
+    let sevenDayAvailable = false;
+    let weeklyUsedPct = 0;
+    let sevenDayLeftPct: number | null = null;
+    let sevenDayResetsAt: string | null = null;
+
+    for (const grpRaw of groups) {
+      if (!grpRaw || typeof grpRaw !== "object") continue;
+      const grp = grpRaw as Record<string, unknown>;
+      const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+      for (const bRaw of buckets) {
+        if (!bRaw || typeof bRaw !== "object") continue;
+        const b = bRaw as Record<string, unknown>;
+        const frac = typeof b.remaining_fraction === "number" ? b.remaining_fraction : Number.NaN;
+        if (!Number.isFinite(frac) || frac < 0 || frac > 1) continue;
+        const idStr = String(b.id ?? "").toLowerCase();
+        const winStr = String(b.window ?? "").toLowerCase();
+        const left = clampPct(frac * 100);
+        const used = clampPct(100 - left);
+        const resetIso = normalizeResetTimestamp(b.reset_time);
+
+        if ((idStr === "gemini-5h" || idStr.includes("gemini")) && winStr === "5h") {
+          fiveHourAvailable = true;
+          fiveHourLeftPct = left;
+          fiveHourUsedPct = used;
+          fiveHourResetsAt = resetIso;
+        } else if ((idStr === "gemini-weekly" || idStr.includes("gemini")) && winStr === "weekly") {
+          sevenDayAvailable = true;
+          sevenDayLeftPct = left;
+          weeklyUsedPct = used;
+          sevenDayResetsAt = resetIso;
+        }
+      }
+    }
+
+    // Fallback TSV response parsing if groups/buckets shape changes
+    if (!fiveHourAvailable && !sevenDayAvailable && typeof root.response === "string") {
+      for (const line of root.response.split(/\r?\n/)) {
+        const cols = line.split("\t");
+        if (cols.length < 3 || !cols[0]!.toLowerCase().includes("gemini")) continue;
+        const pctMatch = cols[2]!.match(/(\d+(?:\.\d+)?)%/);
+        if (!pctMatch) continue;
+        const left = clampPct(Number(pctMatch[1]));
+        const resetIso = cols[3] ? normalizeResetTimestamp(cols[3]) : null;
+        if (/five\s*hour|5h/i.test(cols[1]!)) {
+          fiveHourAvailable = true;
+          fiveHourLeftPct = left;
+          fiveHourUsedPct = clampPct(100 - left);
+          fiveHourResetsAt = resetIso;
+        } else if (/weekly|7/i.test(cols[1]!)) {
+          sevenDayAvailable = true;
+          sevenDayLeftPct = left;
+          weeklyUsedPct = clampPct(100 - left);
+          sevenDayResetsAt = resetIso;
+        }
+      }
+    }
+
+    if (!fiveHourAvailable && !sevenDayAvailable) return null;
+    return {
+      fiveHourAvailable,
+      fiveHourUsedPct,
+      fiveHourLeftPct,
+      fiveHourResetsAt,
+      sevenDayAvailable,
+      weeklyUsedPct,
+      sevenDayLeftPct,
+      sevenDayResetsAt,
+      planLabel: "Antigravity · Gemini",
+      liveCheckedAt: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAntigravityGeminiLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+  // Primary: Antigravity `agy --print /usage --output-format json` reports exact 5h + weekly Gemini limits
+  if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
+    const agyBin = resolveAntigravityAcpBinary();
+    if (agyBin) {
+      try {
+        const { stdout } = await execFileAsync(
+          agyBin,
+          ["--print", "/usage", "--output-format", "json", "--print-timeout", "5s"],
+          { timeout: 5_500, encoding: "utf8" },
+        );
+        const parsedAgy = parseAgyUsageCommandJson(stdout);
+        if (parsedAgy) return parsedAgy;
+      } catch {
+        // Fall through to Gemini OAuth bucket check
+      }
+    }
+  }
+  const credsCandidates = [
+    path.join(profileDir, ".gemini", "oauth_creds.json"),
+    path.join(profileDir, "oauth_creds.json"),
+  ];
+  let accessToken = "";
+  let notExpired = false;
+  for (const fp of credsCandidates) {
+    const creds = readJsonFileSafe(fp);
+    if (!creds) continue;
+    const tok = typeof creds.access_token === "string" ? creds.access_token.trim() : "";
+    const expiry = typeof creds.expiry_date === "number" ? creds.expiry_date : 0;
+    if (tok) {
+      accessToken = tok;
+      notExpired = expiry === 0 || expiry > Date.now() + 10_000;
+      break;
+    }
+  }
+
+  let modelQuotas: Array<{ name: string; leftPct: number; resetsAt?: string | null }> | undefined;
+  const customGeminiQuotaUrl = process.env.THREE_PACE_GEMINI_USAGE_URL?.trim();
+
+  if (accessToken && (notExpired || customGeminiQuotaUrl)) {
+    const endpoint =
+      customGeminiQuotaUrl || "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          buckets?: Array<{ modelId?: unknown; remainingFraction?: unknown; resetTime?: unknown }>;
+        };
+        if (Array.isArray(json.buckets) && json.buckets.length > 0) {
+          const parsedBuckets: Array<{ name: string; leftPct: number; resetsAt?: string | null }> = [];
+          const seen = new Set<string>();
+          for (const b of json.buckets) {
+            const name = typeof b.modelId === "string" ? b.modelId.trim() : "";
+            const frac = typeof b.remainingFraction === "number" ? b.remainingFraction : Number.NaN;
+            if (!name || seen.has(name) || !Number.isFinite(frac)) continue;
+            seen.add(name);
+            parsedBuckets.push({
+              name,
+              leftPct: clampPct(frac <= 1 ? frac * 100 : frac),
+              resetsAt: normalizeResetTimestamp(b.resetTime),
+            });
+            if (parsedBuckets.length >= 6) break;
+          }
+          if (parsedBuckets.length > 0) {
+            modelQuotas = parsedBuckets;
+          }
+        }
+      }
+    } catch {
+      // Ignore quota probe errors; never fabricate 5h/7d windows
+    }
+  }
+
+  // Never fabricate fake 5h/7d 100% windows when real window data wasn't returned
+  return {
+    fiveHourAvailable: false,
+    fiveHourUsedPct: 0,
+    fiveHourLeftPct: null,
+    fiveHourResetsAt: null,
+    sevenDayAvailable: false,
+    weeklyUsedPct: 0,
+    sevenDayLeftPct: null,
+    sevenDayResetsAt: null,
+    planLabel: "Antigravity · Gemini",
+    ...(modelQuotas ? { modelQuotas } : {}),
+    liveCheckedAt: new Date().toISOString(),
+  };
+}
+
+export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
+  if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") {
+    return;
+  }
+
+  const now = Date.now();
+  const homeDir = os.homedir();
+  const targets: Array<{
+    family: "codex" | "claude" | "gemini";
+    profileDir: string;
+    isDefault: boolean;
+  }> = [
+    { family: "codex", profileDir: homeDir, isDefault: true },
+    { family: "claude", profileDir: homeDir, isDefault: true },
+    { family: "gemini", profileDir: homeDir, isDefault: true },
+  ];
+
+  // Also check custom isolated profiles from engine-accounts.json
+  try {
+    const accPath = path.join(dataDir, "engine-accounts.json");
+    if (fs.existsSync(accPath)) {
+      const parsed = JSON.parse(fs.readFileSync(accPath, "utf8")) as {
+        accounts?: Array<{ engine?: AiEngineId; profileDir?: string; isDefault?: boolean }>;
+      };
+      for (const acc of parsed.accounts ?? []) {
+        if (!acc?.engine || !acc.profileDir || acc.isDefault) continue;
+        const family = canonicalQuotaFamily(acc.engine);
+        if (family === "openai") continue;
+        targets.push({ family, profileDir: acc.profileDir, isDefault: false });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const tasks = targets
+    .filter((t) => {
+      const key = makeCacheKey(t.family, t.profileDir);
+      const cached = liveQuotaCache.get(key);
+      return !cached || cached.expiresAt <= now;
+    })
+    .map(async (t) => {
+      const key = makeCacheKey(t.family, t.profileDir);
+      let snapshot: LiveProviderQuotaSnapshot | null = null;
+      if (t.family === "codex") {
+        snapshot = await fetchCodexLiveQuota(t.profileDir);
+      } else if (t.family === "claude") {
+        snapshot = await fetchClaudeLiveQuota(t.profileDir, t.isDefault);
+      } else if (t.family === "gemini") {
+        snapshot = await fetchAntigravityGeminiLiveQuota(t.profileDir);
+      }
+      liveQuotaCache.set(key, {
+        expiresAt: Date.now() + QUOTA_CACHE_TTL_MS,
+        snapshot,
+      });
+    });
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}

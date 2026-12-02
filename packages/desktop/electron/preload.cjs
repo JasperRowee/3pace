@@ -1,0 +1,27 @@
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
+
+const macPermBridge = {
+  getMacPermissions: () => ipcRenderer.invoke("threePace:getMacPermissions"),
+  promptMacPermission: (permissionId) => ipcRenderer.invoke("threePace:promptMacPermission", permissionId),
+};
+
+contextBridge.exposeInMainWorld("threePace", {
+  isElectron: true,
+  pickFolder: () => ipcRenderer.invoke("threePace:pickFolder"),
+  openExternal: (url) => ipcRenderer.invoke("3pace:open-external", url),
+  setLoginItem: (enabled) => ipcRenderer.invoke("3pace:set-login-item", Boolean(enabled)),
+  revealInFinder: (absPath) => ipcRenderer.invoke("threePace:revealInFinder", absPath),
+  ...macPermBridge,
+  getPathForFile: (file) => {
+    try {
+      return webUtils && typeof webUtils.getPathForFile === "function" ? webUtils.getPathForFile(file) : "";
+    } catch {
+      return "";
+    }
+  },
+});
+
+contextBridge.exposeInMainWorld("threePaceDesktop", {
+  isElectron: true,
+  ...macPermBridge,
+});

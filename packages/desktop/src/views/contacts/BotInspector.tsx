@@ -1,0 +1,660 @@
+import type {
+  Bot,
+  BotSlashCommand,
+  EngineAccountStatus,
+} from "@3pace/shared";
+import { Badge, BotAvatar, Button, Checkbox, SelectMenu, Switch } from "@3pace/ui";
+import {
+  Box,
+  FolderKanban,
+  Hash,
+  KeyRound,
+  Laptop,
+  MessageSquare,
+  MonitorCog,
+  Palette,
+  Plus,
+  Save,
+  Shield,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { desktopApi } from "../../lib/api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
+import { BotAppearanceModal } from "./BotAppearanceModal.tsx";
+import { applyBotExclusiveAffiliation, resolveBotAffiliation } from "./botAffiliation.ts";
+
+const DEFAULT_ACCOUNT_KEY = "__default__";
+const RESIDENT_AFFILIATION_KEY = "__resident__";
+
+export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => void }) {
+  const { snapshot, updateBot, updateProject, updateGroup, openThread, refreshSnapshot } = useAppState();
+  const [memGeneral, setMemGeneral] = useState(bot.memoryGeneral);
+  const [memPrivate, setMemPrivate] = useState(bot.memoryOwnerPrivate);
+  const [savedToast, setSavedToast] = useState(false);
+  const [addingCmd, setAddingCmd] = useState(false);
+  const [newCmd, setNewCmd] = useState("");
+  const [newCmdDesc, setNewCmdDesc] = useState("");
+  const [newCmdPrompt, setNewCmdPrompt] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+
+  const slashCommands = bot.slashCommands ?? [];
+
+  useEffect(() => {
+    let active = true;
+    void desktopApi.fetchEnginesStatus().then((res) => {
+      if (active && res?.engines) {
+        setEngines(res.engines);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [bot.engine]);
+
+  useEffect(() => {
+    setMemGeneral(bot.memoryGeneral);
+    setMemPrivate(bot.memoryOwnerPrivate);
+    setConfirmDelete(false);
+    setDeleting(false);
+    setAppearanceModalOpen(false);
+  }, [bot.id, bot.memoryGeneral, bot.memoryOwnerPrivate]);
+
+  const affiliation = useMemo(
+    () => resolveBotAffiliation(bot, snapshot.projects, snapshot.groups),
+    [bot, snapshot.projects, snapshot.groups],
+  );
+
+  const affiliationOptions = useMemo(
+    () => [
+      {
+        value: RESIDENT_AFFILIATION_KEY,
+        label: "全局常驻（可跨项目调配）",
+        description: "可在多个项目与群聊之间自由勾选复用",
+      },
+      ...snapshot.projects.map((p) => ({
+        value: p.id,
+        label: `设为「${p.name}」专属`,
+        description: "仅限此项目使用，自动从其他项目中移出并隐藏",
+      })),
+    ],
+    [snapshot.projects],
+  );
+
+  const selectedAffiliationValue =
+    bot.exclusiveProjectId && snapshot.projects.some((p) => p.id === bot.exclusiveProjectId)
+      ? bot.exclusiveProjectId
+      : RESIDENT_AFFILIATION_KEY;
+
+  const engineStatus = useMemo(
+    () => engines.find((e) => e.engine === bot.engine),
+    [engines, bot.engine],
+  );
+
+  const accountOptions = useMemo(() => {
+    const rawAccounts = engineStatus?.accounts ?? [];
+    const opts: Array<{ value: string; label: string; description?: string }> = [
+      {
+        value: DEFAULT_ACCOUNT_KEY,
+        label: "默认本机账号",
+        description: `跟随 ${engineStatus?.label ?? bot.engine} 当前默认活跃凭证`,
+      },
+    ];
+    for (const acc of rawAccounts) {
+      if (acc.isDefault) continue;
+      opts.push({
+        value: acc.id,
+        label: acc.label,
+        description: acc.authenticated ? "CLI / 凭证已就绪" : acc.profileDir,
+      });
+    }
+    if (bot.accountProfileId && !opts.some((o) => o.value === bot.accountProfileId)) {
+      const matchedDefault = rawAccounts.find((a) => a.id === bot.accountProfileId);
+      if (matchedDefault && !matchedDefault.isDefault) {
+        opts.push({ value: matchedDefault.id, label: matchedDefault.label });
+      } else if (!matchedDefault) {
+        opts.push({ value: bot.accountProfileId, label: `账号 (${bot.accountProfileId})` });
+      }
+    }
+    return opts;
+  }, [engineStatus, bot.engine, bot.accountProfileId]);
+
+  const selectedAccountValue = useMemo(() => {
+    if (!bot.accountProfileId) return DEFAULT_ACCOUNT_KEY;
+    const rawDefault = (engineStatus?.accounts ?? []).find((a) => a.id === bot.accountProfileId && a.isDefault);
+    if (rawDefault) return DEFAULT_ACCOUNT_KEY;
+    return bot.accountProfileId;
+  }, [bot.accountProfileId, engineStatus]);
+
+  const handleAddSlashCommand = () => {
+    const clean = newCmd.trim().replace(/^\/+/, "").replace(/\s+/g, "-");
+    if (!clean) return;
+    const item: BotSlashCommand = {
+      id: `cmd_${Date.now().toString(36)}`,
+      command: clean,
+      description: newCmdDesc.trim() || `调用 /${clean}`,
+      promptTemplate: newCmdPrompt.trim() || `请执行 /${clean}：`,
+    };
+    const next = [...slashCommands.filter((c) => c.command !== clean), item];
+    void updateBot(bot.id, { slashCommands: next });
+    setNewCmd("");
+    setNewCmdDesc("");
+    setNewCmdPrompt("");
+    setAddingCmd(false);
+  };
+
+  const handleRemoveSlashCommand = (id: string) => {
+    void updateBot(bot.id, { slashCommands: slashCommands.filter((c) => c.id !== id) });
+  };
+
+  const handleDeleteBot = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await desktopApi.deleteBot(bot.id);
+      if (ok) {
+        onDeleted?.();
+        await refreshSnapshot();
+      }
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(false);
+    }
+  };
+
+  const existingBotNames = useMemo(() => snapshot.bots.map((b) => b.name), [snapshot.bots]);
+
+  const policy = bot.callPolicy;
+  const allowAllInGroups = (policy.allowedCallers ?? []).includes("*");
+  const memDirty = memGeneral !== bot.memoryGeneral || memPrivate !== bot.memoryOwnerPrivate;
+
+  const patchPolicy = (partial: Partial<Bot["callPolicy"]>) => {
+    void updateBot(bot.id, { callPolicy: { ...policy, ...partial } });
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
+      {/* Header + Affiliation & Membership Summary + Clean Meta Selectors */}
+      <div
+        className="flex flex-col gap-4 rounded-[16px] p-5"
+        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setAppearanceModalOpen(true)}
+              title="点击自定义形象与名字"
+              className="tp-press relative flex shrink-0 items-center justify-center rounded-[16px] p-1 transition-colors hover:bg-[var(--bg-subtle)]"
+            >
+              <BotAvatar bot={bot} size={56} state={bot.mascotExpression ?? "idle"} followPointer />
+            </button>
+
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span style={{ fontSize: 18.5, fontWeight: 650, color: "var(--ink-primary)" }}>{bot.name}</span>
+                <Badge tone={bot.busy ? "online" : "neutral"}>{bot.title || "AI 成员"}</Badge>
+
+                {/* Crisp Affiliation Badge */}
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    background: affiliation.isExclusive
+                      ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                      : "var(--bg-elevated)",
+                    color: affiliation.isExclusive ? "var(--status-online)" : "var(--ink-secondary)",
+                    border: affiliation.isExclusive ? "none" : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {affiliation.badgeLabel}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setAppearanceModalOpen(true)}
+                  className="tp-chip"
+                  style={{ height: 25, fontSize: 11.5, color: "var(--ink-secondary)" }}
+                >
+                  <Palette size={12} />
+                  <span>自定义形象</span>
+                </button>
+              </div>
+
+              <div
+                className="mt-1.5 flex flex-wrap items-center gap-2"
+                style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+              >
+                <Laptop size={12.5} />
+                <span>
+                  宿主：{bot.ownerName} · {bot.ownerDeviceName}
+                </span>
+                <span>·</span>
+                <span className="font-mono-code">
+                  {bot.engine} / {bot.model}
+                </span>
+              </div>
+
+              {/* Associated Group Chats */}
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5" style={{ fontSize: 11.5 }}>
+                <span style={{ color: "var(--ink-muted)" }}>关联群组：</span>
+                {affiliation.joinedGroups.length > 0 ? (
+                  affiliation.joinedGroups.map((grp) => (
+                    <button
+                      key={grp.id}
+                      type="button"
+                      onClick={() => openThread(grp.threadId)}
+                      className="tp-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                        fontSize: 11,
+                        fontWeight: 500,
+                      }}
+                      title={`打开群聊 #${grp.name}`}
+                    >
+                      <Hash size={10} style={{ color: "var(--ink-muted)" }} />
+                      <span>{grp.name}</span>
+                    </button>
+                  ))
+                ) : (
+                  <span style={{ color: "var(--ink-muted)" }}>暂未加入群聊（仅私聊）</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {confirmDelete ? (
+              <>
+                <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
+                  取消
+                </Button>
+                <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteBot()}>
+                  <Trash2 size={13} />
+                  {deleting ? "删除中…" : "确认删除"}
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
+                <Trash2 size={13} />
+                删除机器人
+              </Button>
+            )}
+            <Button size="sm" variant="primary" onClick={() => openThread(bot.dmThreadId)}>
+              <MessageSquare size={13.5} />
+              发私聊消息
+            </Button>
+          </div>
+        </div>
+
+        {/* Clean 3-Column Affiliation, Engine Account & Runtime Selector Strip */}
+        <div
+          className="grid grid-cols-1 gap-3.5 pt-4 md:grid-cols-3"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div>
+            <div
+              className="flex items-center gap-1.5"
+              style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)", marginBottom: 6 }}
+            >
+              <FolderKanban size={11.5} />
+              <span>团队归属（项目专属 / 全局常驻）</span>
+            </div>
+            <SelectMenu
+              value={selectedAffiliationValue}
+              onChange={(val) =>
+                void applyBotExclusiveAffiliation({
+                  botId: bot.id,
+                  exclusiveProjectId: val === RESIDENT_AFFILIATION_KEY ? null : val,
+                  projects: snapshot.projects,
+                  groups: snapshot.groups,
+                  updateBot,
+                  updateProject,
+                  updateGroup,
+                })
+              }
+              options={affiliationOptions}
+              className="w-full"
+            />
+          </div>
+
+          <div>
+            <div
+              className="flex items-center gap-1.5"
+              style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)", marginBottom: 6 }}
+            >
+              <KeyRound size={11.5} />
+              <span>绑定引擎账号 ({bot.engine})</span>
+            </div>
+            <SelectMenu
+              value={selectedAccountValue}
+              onChange={(val) =>
+                void updateBot(bot.id, {
+                  accountProfileId: val === DEFAULT_ACCOUNT_KEY ? null : val,
+                })
+              }
+              options={accountOptions}
+              className="w-full"
+            />
+          </div>
+
+          <div>
+            <div
+              className="flex items-center gap-1.5"
+              style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)", marginBottom: 6 }}
+            >
+              <Box size={11.5} />
+              <span>默认执行环境</span>
+            </div>
+            <SelectMenu
+              value={bot.runtimeTarget ?? "local_mac"}
+              onChange={(val) =>
+                void updateBot(bot.id, {
+                  runtimeTarget: val as NonNullable<Bot["runtimeTarget"]>,
+                })
+              }
+              options={[
+                { value: "local_mac", label: "本机 macOS", description: "直接在当前 Mac 用户会话运行" },
+                { value: "linux_sandbox", label: "Linux 隔离沙盒", description: "在隔离容器内运行构建与命令" },
+                { value: "background_mac", label: "后台电脑会话", description: "独立后台目录与无焦点自动化" },
+              ]}
+              className="w-full"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Dual-Layer Memory */}
+      <div
+        className="flex flex-col gap-4 rounded-[16px] p-5"
+        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>双层记忆隔离架构</div>
+            <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+              通用方法论跨群复用，主人私密记忆在多人合作群默认自动隔离
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant={memDirty ? "primary" : "secondary"}
+            onClick={async () => {
+              await updateBot(bot.id, { memoryGeneral: memGeneral, memoryOwnerPrivate: memPrivate });
+              setSavedToast(true);
+              window.setTimeout(() => setSavedToast(false), 1400);
+            }}
+          >
+            <Save size={12} />
+            {savedToast ? "记忆已保存" : "保存记忆"}
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>通用技能与方法论记忆</span>
+              <Badge>跨群可用</Badge>
+            </div>
+            <textarea
+              rows={4}
+              value={memGeneral}
+              onChange={(e) => setMemGeneral(e.target.value)}
+              placeholder="工作习惯、代码规范、SOP，可在被拉入的合作群正常发挥…"
+              className="tp-textarea font-mono-code w-full rounded-[12px] p-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+              }}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>主人私密记忆</span>
+              <Badge tone="warning">外部群默认隔离</Badge>
+            </div>
+            <textarea
+              rows={4}
+              value={memPrivate}
+              onChange={(e) => setMemPrivate(e.target.value)}
+              placeholder="与主人的私聊上下文、私人偏好与未共享文件，多人群聊自动屏蔽…"
+              className="tp-textarea font-mono-code w-full rounded-[12px] p-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Calm Hairline Call Policy */}
+      <div
+        className="flex flex-col gap-3.5 rounded-[16px] p-5"
+        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Shield size={14.5} style={{ color: "var(--ink-secondary)" }} />
+            <span style={{ fontSize: 14, fontWeight: 600 }}>本机硬件调用权限护栏</span>
+          </div>
+          <Badge>{bot.ownerDeviceName}</Badge>
+        </div>
+
+        <div
+          className="rounded-[12px] px-4 py-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>允许谁调用该 Bot</div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Checkbox
+              checked={allowAllInGroups}
+              label="所有我主动拉入同群的成员 (*)"
+              onChange={(next) =>
+                patchPolicy({ allowedCallers: next ? ["*"] : snapshot.friends.slice(0, 1).map((f) => f.id) })
+              }
+            />
+            {!allowAllInGroups
+              ? snapshot.friends.map((fr) => (
+                  <Checkbox
+                    key={fr.id}
+                    checked={(policy.allowedCallers ?? []).includes(fr.id)}
+                    label={fr.name}
+                    onChange={(next) => {
+                      const curr = policy.allowedCallers ?? [];
+                      const ids = next ? [...curr, fr.id] : curr.filter((id) => id !== fr.id);
+                      patchPolicy({ allowedCallers: ids });
+                    }}
+                  />
+                ))
+              : null}
+          </div>
+        </div>
+
+        <div
+          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
+        >
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>允许对话与只读查询</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>响应聊天提问、检索已授权上下文</div>
+            </div>
+            <Switch checked={policy.allowChatAndRead} onChange={(v) => patchPolicy({ allowChatAndRead: v })} />
+          </div>
+
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>允许改写文档与表格</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>在共享文档和表格中直接生成修改差异</div>
+            </div>
+            <Switch checked={policy.allowDocAndSheetWrite} onChange={(v) => patchPolicy({ allowDocAndSheetWrite: v })} />
+          </div>
+
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>允许执行本机 Shell 命令</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>运行构建、测试与脚本命令</div>
+            </div>
+            <Switch checked={policy.allowShellExecution} onChange={(v) => patchPolicy({ allowShellExecution: v })} />
+          </div>
+
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>允许操作小程序 & 浏览器</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>驱动小程序 DOM 或浏览器自动化点击填表</div>
+            </div>
+            <Switch
+              checked={policy.allowMiniAppWrite && policy.allowBrowserControl}
+              onChange={(v) => patchPolicy({ allowMiniAppWrite: v, allowBrowserControl: v })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div className="min-w-0 pr-3">
+              <div className="flex items-center gap-1.5" style={{ fontSize: 13, fontWeight: 550 }}>
+                <MonitorCog size={13.5} style={{ color: "var(--ink-secondary)" }} />
+                <span>允许操控操作系统 (macOS Computer Use)</span>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                通过辅助功能与 AppleScript 操控桌面应用，高风险操作仍需确认卡片
+              </div>
+            </div>
+            <Switch checked={Boolean(policy.allowOsControl)} onChange={(v) => patchPolicy({ allowOsControl: v })} />
+          </div>
+
+          <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 550 }}>允许外部群引用主人私密记忆</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                默认关闭，防止合作群成员套取你与 Bot 私聊中的私人信息
+              </div>
+            </div>
+            <Switch
+              checked={policy.exposeOwnerPrivateMemoryInGroups}
+              onChange={(v) => patchPolicy({ exposeOwnerPrivateMemoryInGroups: v })}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Bot-specific Slash Commands */}
+      <div
+        className="flex flex-col gap-3 rounded-[16px] p-5"
+        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Terminal size={14.5} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
+            <span style={{ fontSize: 14, fontWeight: 600 }}>专属斜杠命令</span>
+            <span className="truncate" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              私聊打 / 或群聊打 /@{bot.name} 触发
+            </span>
+          </div>
+          <Button size="xs" variant="secondary" onClick={() => setAddingCmd((v) => !v)}>
+            <Plus size={12} /> 添加命令
+          </Button>
+        </div>
+
+        {addingCmd ? (
+          <div
+            className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                autoFocus
+                value={newCmd}
+                onChange={(e) => setNewCmd(e.target.value)}
+                placeholder="命令名（不含 /）"
+                className="tp-input font-mono-code"
+                style={{ height: 34, fontSize: 12 }}
+              />
+              <input
+                value={newCmdDesc}
+                onChange={(e) => setNewCmdDesc(e.target.value)}
+                placeholder="简短说明"
+                className="tp-input"
+                style={{ height: 34, fontSize: 12 }}
+              />
+            </div>
+            <input
+              value={newCmdPrompt}
+              onChange={(e) => setNewCmdPrompt(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleAddSlashCommand()}
+              placeholder="触发后自动展开的提示词模板"
+              className="tp-input"
+              style={{ height: 34, fontSize: 12 }}
+            />
+            <div className="flex justify-end gap-1.5">
+              <Button size="xs" variant="ghost" onClick={() => setAddingCmd(false)}>
+                取消
+              </Button>
+              <Button size="xs" variant="primary" disabled={!newCmd.trim()} onClick={handleAddSlashCommand}>
+                保存命令
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {slashCommands.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>还没有专属命令，点击右上角添加。</div>
+        ) : (
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {slashCommands.map((cmd) => (
+              <div
+                key={cmd.id}
+                className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono-code" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      /{cmd.command}
+                    </span>
+                    <span className="truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                      {cmd.description}
+                    </span>
+                  </div>
+                </div>
+                <Button size="xs" variant="ghost" onClick={() => handleRemoveSlashCommand(cmd.id)}>
+                  <Trash2 size={12.5} />
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Draft-Isolated Avatar & Name Customizer Modal */}
+      <BotAppearanceModal
+        open={appearanceModalOpen}
+        bot={bot}
+        existingBotNames={existingBotNames}
+        onClose={() => setAppearanceModalOpen(false)}
+        onSave={(patch) => updateBot(bot.id, patch)}
+      />
+    </div>
+  );
+}

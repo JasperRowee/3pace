@@ -1,0 +1,443 @@
+import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem } from "@3pace/shared";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { desktopApi } from "../lib/api.ts";
+import { EMPTY_SNAPSHOT, type AppStateValue, type NavSection, type SelectedLocalFile, type ThemeMode } from "./appTypes.ts";
+
+export type { AppStateValue, NavSection, SelectedLocalFile, ThemeMode } from "./appTypes.ts";
+
+function playSoftChime(): void {
+  try {
+    if (window.localStorage.getItem("3pace-sound") === "false") return;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.09);
+    gain.gain.setValueAtTime(0.035, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.19);
+    window.setTimeout(() => void ctx.close(), 300);
+  } catch {
+    // ignore audio restriction
+  }
+}
+
+function fireDesktopNotification(title: string, body: string, onClick?: () => void): void {
+  try {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (window.localStorage.getItem("3pace-notifications") === "false") return;
+    const show = () => {
+      const n = new Notification(title, { body: body.slice(0, 140), silent: true });
+      if (onClick) {
+        n.onclick = () => {
+          window.focus();
+          onClick();
+        };
+      }
+      playSoftChime();
+    };
+    if (Notification.permission === "granted") {
+      show();
+    } else if (Notification.permission === "default") {
+      void Notification.requestPermission().then((p) => {
+        if (p === "granted") show();
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const AppStateContext = createContext<AppStateValue | null>(null);
+
+export function AppStateProvider({ children }: { children: ReactNode }) {
+  const [snapshot, setSnapshot] = useState<AppBootstrapSnapshot>(EMPTY_SNAPSHOT);
+  const [loading, setLoading] = useState(true);
+  const [serverConnected, setServerConnected] = useState(true);
+  const [theme, setThemeState] = useState<ThemeMode>(() =>
+    typeof window !== "undefined" && window.localStorage.getItem("3pace-theme") === "dark" ? "dark" : "light",
+  );
+  const [activeSection, setActiveSection] = useState<NavSection>("messages");
+  const [activeThreadId, setActiveThreadId] = useState("");
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [activeLocalFile, setActiveLocalFile] = useState<SelectedLocalFile | null>(null);
+  const [docsAiPanelOpen, setDocsAiPanelOpen] = useState(false);
+  const [docsAiThreadId, setDocsAiThreadId] = useState("");
+  const [docsSelectionLabel, setDocsSelectionLabel] = useState("A1:H8");
+  const [capsuleDetached, setCapsuleDetached] = useState(false);
+  const [openMiniAppIds, setOpenMiniAppIds] = useState<string[]>([]);
+  const [activeMiniAppId, setActiveMiniAppId] = useState("");
+  const [mobilePreviewOpen, setMobilePreviewOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  const setTheme = useCallback((next: ThemeMode) => {
+    setThemeState(next);
+    window.localStorage.setItem("3pace-theme", next);
+    document.documentElement.dataset.theme = next;
+    document.documentElement.classList.toggle("dark", next === "dark");
+  }, []);
+
+  const toggleTheme = useCallback(() => setTheme(theme === "light" ? "dark" : "light"), [theme, setTheme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+
+  const refreshSnapshot = useCallback(async () => {
+    const data = await desktopApi.fetchBootstrap();
+    if (data) {
+      setSnapshot(data);
+      const assistantThread = data.bots.find((b) => b.id === data.me.assistantBotId)?.dmThreadId;
+      setActiveThreadId((p) => (p && data.threads.some((t) => t.id === p) ? p : assistantThread || data.threads[0]?.id || ""));
+      setDocsAiThreadId((p) => p || data.groups[0]?.threadId || data.bots[0]?.dmThreadId || data.threads[0]?.id || "");
+      setActiveDocId((p) => (p !== null ? p : data.docs.find((d) => d.kind === "sheet")?.id ?? data.docs[0]?.id ?? null));
+      setServerConnected(true);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void refreshSnapshot();
+    return desktopApi.subscribeEvents(
+      (ev) => {
+        if (ev.type === "ready") return;
+
+        if (ev.type === "stream_delta") {
+          setSnapshot((prev) => {
+            const existing = prev.messagesByThread[ev.threadId] ?? [];
+            const bot = prev.bots.find((b) => b.id === ev.botId);
+            const idx = existing.findIndex((m) => m.id === ev.messageId);
+            const nextMsgs =
+              idx >= 0
+                ? existing.map((m, i) => (i === idx ? { ...m, text: m.text + ev.delta } : m))
+                : [
+                    ...existing,
+                    {
+                      id: ev.messageId,
+                      threadId: ev.threadId,
+                      role: "bot" as const,
+                      senderBotId: ev.botId,
+                      senderName: bot?.name ?? "AI",
+                      kind: "text" as const,
+                      text: ev.delta,
+                      createdAt: ev.at,
+                    },
+                  ];
+            const nextBots = prev.bots.map((b) => (b.id === ev.botId && !b.busy ? { ...b, busy: true } : b));
+            return {
+              ...prev,
+              bots: nextBots,
+              messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs },
+            };
+          });
+          return;
+        }
+
+        if (ev.type === "stream_done") {
+          setSnapshot((prev) => {
+            const existing = prev.messagesByThread[ev.threadId] ?? [];
+            const bot = prev.bots.find((b) => b.id === ev.botId);
+            const idx = existing.findIndex((m) => m.id === ev.messageId);
+            const nextMsgs =
+              idx >= 0
+                ? existing.map((m, i) => (i === idx ? { ...m, text: ev.text } : m))
+                : [
+                    ...existing,
+                    {
+                      id: ev.messageId,
+                      threadId: ev.threadId,
+                      role: "bot" as const,
+                      senderBotId: ev.botId,
+                      senderName: bot?.name ?? "AI",
+                      kind: "text" as const,
+                      text: ev.text,
+                      createdAt: ev.at,
+                    },
+                  ];
+            const nextBots = prev.bots.map((b) => (b.id === ev.botId ? { ...b, busy: false, turnPhase: "idle" as const } : b));
+            if (typeof document !== "undefined" && document.hidden && ev.text.trim()) {
+              fireDesktopNotification(
+                bot?.name ?? "3pace AI",
+                ev.text.replace(/\s+/g, " ").trim(),
+                () => {
+                  setActiveSection("messages");
+                  setActiveThreadId(ev.threadId);
+                },
+              );
+            }
+            return {
+              ...prev,
+              bots: nextBots,
+              messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs },
+            };
+          });
+          void refreshSnapshot();
+          return;
+        }
+
+        if (ev.type === "process_log") {
+          let found = false;
+          setSnapshot((prev) => {
+            const nextProcesses = prev.processes.map((proc) => {
+              if (proc.id !== ev.processId) return proc;
+              found = true;
+              const nextLogs = ev.line ? [...proc.logs, ev.line].slice(-200) : proc.logs;
+              return { ...proc, logs: nextLogs, status: ev.status };
+            });
+            if (!found) return prev;
+            return { ...prev, processes: nextProcesses };
+          });
+          if (!found) {
+            void refreshSnapshot();
+          }
+          return;
+        }
+
+        if (ev.type === "message_created") {
+          if (ev.message.kind === "action_card" && ev.message.actionCard?.status === "pending") {
+            fireDesktopNotification(
+              `待你确认 · ${ev.message.actionCard.botName}`,
+              ev.message.actionCard.actionSummary,
+              () => {
+                setActiveSection("messages");
+                setActiveThreadId(ev.threadId);
+              },
+            );
+          }
+          setSnapshot((prev) => {
+            const existing = prev.messagesByThread[ev.threadId] ?? [];
+            const idx = existing.findIndex((m) => m.id === ev.message.id);
+            const nextMsgs =
+              idx >= 0 ? existing.map((m, i) => (i === idx ? ev.message : m)) : [...existing, ev.message];
+            return { ...prev, messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs } };
+          });
+        }
+
+        void refreshSnapshot();
+      },
+      (connected) => setServerConnected(connected),
+    );
+  }, [refreshSnapshot]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const openThread = useCallback((threadId: string) => {
+    setActiveSection("messages");
+    setActiveThreadId(threadId);
+    setSnapshot((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) => (t.id === threadId ? { ...t, unreadCount: 0, hidden: false } : t)),
+    }));
+    void desktopApi.patchThread(threadId, { unreadCount: 0, hidden: false, markRead: true });
+  }, []);
+
+  const openDocInWorkspace = useCallback((docId: string, opts?: { summonThreadId?: string }) => {
+    setActiveSection("docs");
+    setActiveLocalFile(null);
+    setActiveDocId(docId);
+    setCapsuleDetached(false);
+    if (opts?.summonThreadId) {
+      setDocsAiThreadId(opts.summonThreadId);
+      setDocsAiPanelOpen(true);
+    }
+  }, []);
+
+  const openLocalFileInWorkspace = useCallback((sel: SelectedLocalFile) => {
+    setActiveSection("docs");
+    setActiveDocId(null);
+    setActiveLocalFile(sel);
+    setDocsSelectionLabel("L1-40");
+    setCapsuleDetached(false);
+  }, []);
+
+  const openMiniApp = useCallback((appId: string) => {
+    setActiveSection("apps");
+    setOpenMiniAppIds((prev) => (prev.includes(appId) ? prev : [...prev, appId]));
+    setActiveMiniAppId(appId);
+  }, []);
+
+  const closeMiniAppTab = useCallback((appId: string) => {
+    setOpenMiniAppIds((prev) => {
+      const next = prev.filter((id) => id !== appId);
+      setActiveMiniAppId((curr) => (curr === appId ? next[0] ?? "" : curr));
+      return next;
+    });
+  }, []);
+
+  const sendMessage: AppStateValue["sendMessage"] = async (threadId, text, opts) => {
+    const skillPayload = opts?.skillShare
+      ? {
+          skillId: opts.skillShare.id,
+          name: opts.skillShare.name,
+          slug: opts.skillShare.slug,
+          description: opts.skillShare.description,
+          version: opts.skillShare.version,
+          author: opts.skillShare.author,
+        }
+      : null;
+    const optimistic: Message = {
+      id: `local-${Date.now()}`,
+      threadId,
+      role: "user",
+      senderUserId: snapshot.me.id,
+      senderName: snapshot.me.name,
+      kind: skillPayload ? "skill_share" : "text",
+      text,
+      replyToId: opts?.replyToId ?? null,
+      attachments: opts?.attachments,
+      contextCapsule: opts?.contextCapsule ?? null,
+      skillShare: skillPayload,
+      createdAt: Date.now(),
+    };
+    setSnapshot((prev) => ({
+      ...prev,
+      messagesByThread: { ...prev.messagesByThread, [threadId]: [...(prev.messagesByThread[threadId] ?? []), optimistic] },
+    }));
+    await desktopApi.sendMessage({
+      threadId,
+      text,
+      replyToId: opts?.replyToId ?? null,
+      attachments: opts?.attachments,
+      contextCapsule: opts?.contextCapsule ?? null,
+      kind: optimistic.kind === "skill_share" ? "skill_share" : "text",
+      skillShare: skillPayload,
+      workflowMode: opts?.workflowMode,
+      targetBotId: opts?.targetBotId,
+      recipientRouting: opts?.recipientRouting,
+      discussion: opts?.discussion,
+      rhythmId: opts?.rhythmId,
+    });
+    await refreshSnapshot();
+  };
+
+  const updateThreadFlags: AppStateValue["updateThreadFlags"] = async (threadId, patch) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      threads: prev.threads.map((t) =>
+        t.id === threadId
+          ? { ...t, pinned: patch.pinned ?? t.pinned, hidden: patch.hidden ?? t.hidden, unreadCount: patch.markRead ? 0 : t.unreadCount }
+          : t,
+      ),
+    }));
+    await desktopApi.patchThread(threadId, { ...patch, unreadCount: patch.markRead ? 0 : undefined });
+    await refreshSnapshot();
+  };
+
+  const togglePinMessage = async (threadId: string, messageId: string, pinned: boolean) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      messagesByThread: {
+        ...prev.messagesByThread,
+        [threadId]: (prev.messagesByThread[threadId] ?? []).map((m) => (m.id === messageId ? { ...m, pinned } : m)),
+      },
+    }));
+    await desktopApi.patchMessage(threadId, messageId, { pinned });
+    await refreshSnapshot();
+  };
+
+  const resolveActionCard: AppStateValue["resolveActionCard"] = async (cardId, decision) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      needsYou: prev.needsYou.filter((n) => n.actionCardId !== cardId),
+      messagesByThread: Object.fromEntries(
+        Object.entries(prev.messagesByThread).map(([tid, msgs]) => [
+          tid,
+          msgs.map((m) => (m.actionCard?.id === cardId ? { ...m, actionCard: { ...m.actionCard, status: decision } } : m)),
+        ]),
+      ),
+    }));
+    await desktopApi.resolveActionCard(cardId, decision);
+    await refreshSnapshot();
+  };
+
+  const resolveReview = async (reviewId: string, decision: "accepted" | "reverted") => {
+    setSnapshot((prev) => ({ ...prev, reviewDiffs: prev.reviewDiffs.map((r) => (r.id === reviewId ? { ...r, status: decision } : r)) }));
+    await desktopApi.resolveReview(reviewId, decision);
+    await refreshSnapshot();
+  };
+
+  const updateGroup = async (groupId: string, patch: Partial<Group>) => {
+    setSnapshot((prev) => ({ ...prev, groups: prev.groups.map((g) => (g.id === groupId ? { ...g, ...patch } : g)) }));
+    await desktopApi.patchGroup(groupId, patch);
+    await refreshSnapshot();
+  };
+
+  const updateProject = async (projectId: string, patch: Partial<Project>) => {
+    setSnapshot((prev) => ({ ...prev, projects: prev.projects.map((p) => (p.id === projectId ? { ...p, ...patch } : p)) }));
+    await desktopApi.patchProject(projectId, patch);
+    await refreshSnapshot();
+  };
+
+  const updateBot = async (botId: string, patch: Partial<Bot>) => {
+    setSnapshot((prev) => ({ ...prev, bots: prev.bots.map((b) => (b.id === botId ? { ...b, ...patch } : b)) }));
+    await desktopApi.patchBot(botId, patch);
+    await refreshSnapshot();
+  };
+
+  const updateDocOptimistic = async (docId: string, patch: Partial<DocItem>) => {
+    setSnapshot((prev) => ({ ...prev, docs: prev.docs.map((d) => (d.id === docId ? { ...d, ...patch, updatedAt: Date.now() } : d)) }));
+    await desktopApi.patchDoc(docId, patch);
+  };
+
+  const createNewDoc = async (kind: DocItem["kind"], title: string, projectId?: string | null) => {
+    const created = await desktopApi.createDoc({ title, kind, projectId: projectId ?? null, visibility: "private" });
+    await refreshSnapshot();
+    if (created?.id) {
+      setActiveLocalFile(null);
+      setActiveDocId(created.id);
+    }
+  };
+
+  const updateMiniApp = async (appId: string, patch: Partial<MiniAppItem>) => {
+    setSnapshot((prev) => ({ ...prev, miniApps: prev.miniApps.map((m) => (m.id === appId ? { ...m, ...patch } : m)) }));
+    await desktopApi.patchMiniApp(appId, patch);
+    await refreshSnapshot();
+  };
+
+  const updateRoutine = async (routineId: string, patch: Partial<RoutineItem>) => {
+    setSnapshot((prev) => ({ ...prev, routines: prev.routines.map((r) => (r.id === routineId ? { ...r, ...patch } : r)) }));
+    await desktopApi.patchRoutine(routineId, patch);
+    await refreshSnapshot();
+  };
+
+  return (
+    <AppStateContext.Provider
+      value={{
+        snapshot, loading, serverConnected, theme, setTheme, toggleTheme, activeSection, setActiveSection,
+        activeThreadId, setActiveThreadId, activeDocId, activeLocalFile, docsAiPanelOpen, setDocsAiPanelOpen,
+        docsAiThreadId, setDocsAiThreadId, docsSelectionLabel, setDocsSelectionLabel, capsuleDetached, setCapsuleDetached,
+        openMiniAppIds, activeMiniAppId, mobilePreviewOpen, setMobilePreviewOpen, settingsOpen, setSettingsOpen, sidebarCollapsed, setSidebarCollapsed,
+        commandPaletteOpen, setCommandPaletteOpen, refreshSnapshot, openThread, openDocInWorkspace,
+        openLocalFileInWorkspace, openMiniApp, closeMiniAppTab, sendMessage, updateThreadFlags, togglePinMessage,
+        resolveActionCard, resolveReview, updateGroup, updateProject, updateBot, updateDocOptimistic, createNewDoc,
+        updateMiniApp, updateRoutine,
+      }}
+    >
+      {children}
+    </AppStateContext.Provider>
+  );
+}
+
+export function useAppState(): AppStateValue {
+  const ctx = useContext(AppStateContext);
+  if (!ctx) throw new Error("useAppState must be used inside AppStateProvider");
+  return ctx;
+}

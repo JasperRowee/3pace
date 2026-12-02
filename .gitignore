@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-electron/
+dist-native/
+dist-release/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+coverage/

@@ -1,0 +1,2321 @@
+import type {
+  Bot,
+  BotSlashCommand,
+  ChatAttachment,
+  DiscussionChannelState,
+  EngineAccountStatus,
+  FileContextCapsule,
+  Friend,
+  GroupRecipientRouting,
+  Message,
+  ReviewDiffItem,
+  SkillItem,
+} from "@3pace/shared";
+import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, cn } from "@3pace/ui";
+import {
+  ArrowRight,
+  ArrowUp,
+  AtSign,
+  ChevronDown,
+  ChevronUp,
+  Clock3,
+  FolderOpen,
+  Mic,
+  MoreHorizontal,
+  PanelRight,
+  Pin,
+  Plus,
+  Search,
+  Square,
+  Terminal,
+  Users,
+  X,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
+} from "react";
+import { ThreadFace } from "../../components/ThreadFace.tsx";
+import { desktopApi } from "../../lib/api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
+import { BotScreenModal } from "./BotScreenModal.tsx";
+import {
+  ComposerAttachmentBar,
+  ComposerDropOverlay,
+  uploadFilesToAttachments,
+} from "./ComposerAttachmentBar.tsx";
+import { ComposerControls, resolveEffectiveRhythms } from "./ComposerControls.tsx";
+import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
+import { buildLiveModelOptions, formatModelLabel, resolveAutoMatchedBot } from "./modelHelpers.ts";
+import { NeedsYouStack } from "./NeedsYouStack.tsx";
+import { TopRoomPill } from "./TopRoomPill.tsx";
+
+export interface ChatStreamProps {
+  dockOpen: boolean;
+  roomPanelOpen?: boolean;
+  onToggleDock: () => void;
+  onOpenRoomPanel?: (section?: "overview" | "members" | "skills" | "settings") => void;
+  onFocusLiveSurface?: (
+    surface: "file" | "terminal" | "web",
+    opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
+  ) => void;
+  onOpenThreadInfo?: (tab: "overview" | "members") => void;
+  pendingInsert?: { id: number; text: string } | null;
+  onConsumeInsert?: () => void;
+}
+
+/** The thread's reading column: fills a narrow pane, then centers cleanly with wide gutters. */
+const COLUMN = "mx-auto w-full max-w-[46rem] px-6";
+
+const DEFAULT_DISCUSSION_STATE: DiscussionChannelState = {
+  enabled: false,
+  style: "auto",
+};
+
+interface SlashSuggestion {
+  key: string;
+  bot?: Bot;
+  label: string;
+  description: string;
+  showAvatar: boolean;
+  apply: () => string;
+}
+
+interface MentionCandidateItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  bot?: Bot;
+  friend?: Friend;
+}
+
+interface QueuedChatItem {
+  id: string;
+  threadId: string;
+  text: string;
+  rawDraft: string;
+  replyTo: Message | null;
+  attachments: ChatAttachment[];
+  contextCapsule: FileContextCapsule | null;
+  workflowMode: "chat" | "orchestrated";
+  targetBotIds: string[];
+  recipientRouting?: GroupRecipientRouting;
+  discussion?: DiscussionChannelState | null;
+  rhythmId?: string | null;
+  createdAt: number;
+}
+
+const DRAFT_STORAGE_PREFIX = "3pace-draft:";
+
+function readSessionDraft(map: Map<string, string>, threadId: string): string {
+  if (!threadId) return "";
+  const inMem = map.get(threadId);
+  if (inMem !== undefined) return inMem;
+  try {
+    const saved =
+      typeof window !== "undefined"
+        ? window.sessionStorage.getItem(`${DRAFT_STORAGE_PREFIX}${threadId}`)
+        : null;
+    const val = saved ?? "";
+    map.set(threadId, val);
+    return val;
+  } catch {
+    return "";
+  }
+}
+
+function persistSessionDraft(map: Map<string, string>, threadId: string, value: string): void {
+  if (!threadId) return;
+  map.set(threadId, value);
+  try {
+    if (typeof window === "undefined") return;
+    const key = `${DRAFT_STORAGE_PREFIX}${threadId}`;
+    if (value) {
+      window.sessionStorage.setItem(key, value);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function ChatStream({
+  dockOpen,
+  roomPanelOpen = false,
+  onToggleDock,
+  onOpenRoomPanel,
+  onFocusLiveSurface,
+  onOpenThreadInfo,
+  pendingInsert,
+  onConsumeInsert,
+}: ChatStreamProps) {
+  const {
+    snapshot,
+    activeThreadId,
+    sidebarCollapsed,
+    sendMessage,
+    togglePinMessage,
+    resolveActionCard,
+    resolveReview,
+    openDocInWorkspace,
+    openMiniApp,
+    refreshSnapshot,
+    updateGroup,
+    updateBot,
+  } = useAppState();
+
+  const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
+  const currentThreadId = thread?.id ?? "";
+
+  const draftsMapRef = useRef<Map<string, string>>(new Map());
+  const currentThreadIdRef = useRef<string>(currentThreadId);
+  currentThreadIdRef.current = currentThreadId;
+
+  const [draft, setDraftState] = useState<string>(() =>
+    readSessionDraft(draftsMapRef.current, currentThreadId),
+  );
+  const [caretIndex, setCaretIndex] = useState<number>(0);
+
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
+
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissedDraft, setMentionDismissedDraft] = useState<string | null>(null);
+
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [attachedCapsule, setAttachedCapsule] = useState<FileContextCapsule | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const [queuedMessages, setQueuedMessages] = useState<QueuedChatItem[]>([]);
+  const [stopping, setStopping] = useState(false);
+  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [voiceHint, setVoiceHint] = useState<string | null>(null);
+
+  // Bot Screen Modal target Bot ID
+  const [screenModalBotId, setScreenModalBotId] = useState<string | null>(null);
+
+  // Per-thread armed workflow rhythm ID & DM read-only discussion state
+  const [armedRhythmByThread, setArmedRhythmByThread] = useState<Record<string, string | null>>({});
+  const [dmDiscussionByThread, setDmDiscussionByThread] = useState<
+    Record<string, DiscussionChannelState>
+  >({});
+
+  // Non-destructive Cmd+F Find Bar state
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [chatSearchQuery, setChatSearchQuery] = useState("");
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+
+  // Pinned message jump cursor & flash highlight
+  const [pinnedJumpCursor, setPinnedJumpCursor] = useState(0);
+  const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
+
+  const [liveEngines, setLiveEngines] = useState<EngineAccountStatus[]>([]);
+
+  const [plusMenu, setPlusMenu] = useState<{
+    x: number;
+    y: number;
+    kind: "root" | "docs" | "mention" | "skills" | "presets";
+  } | null>(null);
+  const [threadMoreMenu, setThreadMoreMenu] = useState<{ x: number; y: number } | null>(null);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const prevThreadIdRef = useRef<string | undefined>(undefined);
+  const prevMsgCountRef = useRef<number>(0);
+  const prevLastMsgLenRef = useRef<number>(0);
+
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
+  const flushingQueueIdsRef = useRef<Set<string>>(new Set());
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
+  const setDraft = useCallback((updater: string | ((prev: string) => string)) => {
+    setDraftState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      persistSessionDraft(draftsMapRef.current, currentThreadIdRef.current, next);
+      return next;
+    });
+  }, []);
+
+  // Restore per-thread draft cleanly when switching threads
+  useLayoutEffect(() => {
+    if (!currentThreadId) return;
+    const restored = readSessionDraft(draftsMapRef.current, currentThreadId);
+    setDraftState(restored);
+    setCaretIndex(restored.length);
+    setReplyTo(null);
+    setSlashDismissedDraft(null);
+    setMentionDismissedDraft(null);
+    setPinnedJumpCursor(0);
+    setScreenModalBotId(null);
+  }, [currentThreadId]);
+
+  // Fetch live engine models & quota on mount
+  useEffect(() => {
+    let cancelled = false;
+    void desktopApi.fetchEnginesStatus().then((res) => {
+      if (!cancelled && res?.engines) {
+        setLiveEngines(res.engines);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Consume external text insertions (e.g. from RoomDetailSidebar @mention or RightDock)
+  useEffect(() => {
+    if (!pendingInsert) return;
+    setDraft((prev) => {
+      const base = prev.trimEnd();
+      const next = base ? `${base} ${pendingInsert.text}` : pendingInsert.text;
+      setCaretIndex(next.length);
+      return next;
+    });
+    onConsumeInsert?.();
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  }, [pendingInsert, onConsumeInsert, setDraft]);
+
+  // Bind Cmd+F / Ctrl+F inside ChatStream for non-destructive search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        if (document.querySelector(".tp-modal-backdrop")) return;
+        e.preventDefault();
+        setChatSearchOpen(true);
+        window.requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Reset drag overlay if drag ends outside window
+  useEffect(() => {
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+    };
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("drop", resetDrag);
+    return () => {
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("drop", resetDrag);
+    };
+  }, []);
+
+  const group = thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined;
+  const dmBot = thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined;
+
+  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+  const project = useMemo(
+    () => (resolvedProjectId ? snapshot.projects.find((p) => p.id === resolvedProjectId) : undefined),
+    [resolvedProjectId, snapshot.projects],
+  );
+
+  const messages = useMemo(
+    () => (thread ? (snapshot.messagesByThread[thread.id] ?? []) : []),
+    [snapshot.messagesByThread, thread],
+  );
+
+  const botMap = useMemo(
+    () => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])),
+    [snapshot.bots],
+  );
+
+  const screenModalBot = useMemo(
+    () => (screenModalBotId ? botMap.get(screenModalBotId) : undefined),
+    [screenModalBotId, botMap],
+  );
+
+  const memberBots = useMemo(
+    () =>
+      group
+        ? group.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b))
+        : [],
+    [group, botMap],
+  );
+
+  const workflowMode = group?.workflowMode ?? "chat";
+  const activeWorkflow = useMemo(() => {
+    if (!group || group.workflowMode !== "orchestrated" || !group.activeWorkflowId) return undefined;
+    return (snapshot.workflows ?? []).find((w) => w.id === group.activeWorkflowId);
+  }, [group, snapshot.workflows]);
+
+  const effectiveRhythms = useMemo(
+    () => resolveEffectiveRhythms(snapshot.coreWorkflows),
+    [snapshot.coreWorkflows],
+  );
+
+  const armedRhythmId = useMemo<string | null>(() => {
+    if (!currentThreadId) return null;
+    if (Object.prototype.hasOwnProperty.call(armedRhythmByThread, currentThreadId)) {
+      return armedRhythmByThread[currentThreadId] ?? null;
+    }
+    return group?.activeRhythmId ?? null;
+  }, [currentThreadId, armedRhythmByThread, group?.activeRhythmId]);
+
+  const activeDiscussion = useMemo<DiscussionChannelState>(() => {
+    if (group) {
+      return group.discussionState ?? DEFAULT_DISCUSSION_STATE;
+    }
+    if (currentThreadId && dmDiscussionByThread[currentThreadId]) {
+      return dmDiscussionByThread[currentThreadId]!;
+    }
+    return DEFAULT_DISCUSSION_STATE;
+  }, [group, currentThreadId, dmDiscussionByThread]);
+
+  const handleChangeArmedRhythm = useCallback(
+    (nextRhythmId: string | null) => {
+      if (currentThreadId) {
+        setArmedRhythmByThread((prev) => ({ ...prev, [currentThreadId]: nextRhythmId }));
+      }
+      if (group) {
+        void updateGroup(group.id, { activeRhythmId: nextRhythmId });
+      }
+    },
+    [currentThreadId, group, updateGroup],
+  );
+
+  const handleChangeDiscussion = useCallback(
+    (next: DiscussionChannelState) => {
+      if (group) {
+        void updateGroup(group.id, { discussionState: next });
+      } else if (currentThreadId) {
+        setDmDiscussionByThread((prev) => ({ ...prev, [currentThreadId]: next }));
+      }
+    },
+    [group, currentThreadId, updateGroup],
+  );
+
+  const effectiveGroupRouting = useMemo<GroupRecipientRouting>(() => {
+    if (!group) return "auto";
+    if (group.recipientRouting) return group.recipientRouting;
+    return group.defaultResponder.kind === "auto" ? "auto" : "by_member";
+  }, [group]);
+
+  const isAssistant = Boolean(dmBot && dmBot.id === snapshot.me.assistantBotId);
+
+  const isThreadBusy = useMemo(() => {
+    if (dmBot) {
+      return Boolean(dmBot.busy || dmBot.turnPhase === "thinking" || dmBot.turnPhase === "starting");
+    }
+    return memberBots.some((b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting");
+  }, [dmBot, memberBots]);
+
+  const isSpecificThreadBusy = useCallback(
+    (tid: string): boolean => {
+      const th = snapshot.threads.find((t) => t.id === tid);
+      if (!th) return false;
+      if (th.kind === "bot_dm") {
+        const b = botMap.get(th.targetId);
+        return Boolean(b && (b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting"));
+      }
+      if (th.kind === "group") {
+        const g = snapshot.groups.find((gr) => gr.id === th.targetId);
+        if (!g) return false;
+        return g.memberBotIds.some((id) => {
+          const b = botMap.get(id);
+          return Boolean(b && (b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting"));
+        });
+      }
+      return false;
+    },
+    [snapshot.threads, snapshot.groups, botMap],
+  );
+
+  // Live Recipient Feedback calculation
+  const explicitMentionBots = useMemo<Bot[]>(() => {
+    if (!group || !draft) return [];
+    const matched: Bot[] = [];
+    const lowerDraft = draft.toLowerCase();
+    for (const b of memberBots) {
+      const needle = b.name.toLowerCase();
+      if (!needle) continue;
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?:^|\\s|\\/)@${escaped}(?:$|\\s|[，,。.!！?？:：])`, "i");
+      if (re.test(lowerDraft)) {
+        matched.push(b);
+      }
+    }
+    return matched;
+  }, [group, draft, memberBots]);
+
+  const recipientBots = useMemo<Bot[]>(() => {
+    if (!group) return dmBot ? [dmBot] : [];
+    if (explicitMentionBots.length > 0) return explicitMentionBots;
+
+    const isBotIdle = (b: Bot) =>
+      !b.busy && b.turnPhase !== "thinking" && b.turnPhase !== "starting";
+
+    if (effectiveGroupRouting.startsWith("model:")) {
+      const targetModel = effectiveGroupRouting.slice(6).trim().toLowerCase();
+      const matchingModelBots = memberBots.filter(
+        (b) =>
+          b.model.trim().toLowerCase() === targetModel ||
+          formatModelLabel(b.model).toLowerCase() === targetModel,
+      );
+      if (matchingModelBots.length === 0) return [];
+      const idleModelBot = matchingModelBots.find(isBotIdle);
+      return idleModelBot ? [idleModelBot] : [matchingModelBots[0]!];
+    }
+
+    if (effectiveGroupRouting === "auto") {
+      const idlePool = memberBots.filter(isBotIdle);
+      const autoBot = resolveAutoMatchedBot(
+        draft,
+        idlePool.length > 0 ? idlePool : memberBots,
+        snapshot.moduleRouting,
+      );
+      return autoBot ? [autoBot] : [];
+    }
+
+    // "by_member": @mention -> replyTo -> workflow step 0 -> defaultResponder
+    if (replyTo?.senderBotId) {
+      const replyBot = memberBots.find((b) => b.id === replyTo.senderBotId);
+      if (replyBot) return [replyBot];
+    }
+    if (workflowMode === "orchestrated" && activeWorkflow?.steps[0]?.botId) {
+      const stepBot = botMap.get(activeWorkflow.steps[0].botId);
+      if (stepBot) return [stepBot];
+    }
+    if (group.defaultResponder.kind === "bot") {
+      const b = botMap.get(group.defaultResponder.botId) ?? memberBots[0];
+      return b ? [b] : [];
+    }
+    if (group.defaultResponder.kind === "mention_only") {
+      return [];
+    }
+    return memberBots[0] ? [memberBots[0]] : [];
+  }, [
+    group,
+    dmBot,
+    explicitMentionBots,
+    effectiveGroupRouting,
+    replyTo,
+    workflowMode,
+    activeWorkflow,
+    botMap,
+    memberBots,
+    draft,
+    snapshot.moduleRouting,
+  ]);
+
+  const recipientBotIds = useMemo(
+    () => new Set<string>(recipientBots.map((b) => b.id)),
+    [recipientBots],
+  );
+
+  const threadQueuedMessages = useMemo(
+    () => (thread ? queuedMessages.filter((q) => q.threadId === thread.id) : []),
+    [queuedMessages, thread],
+  );
+
+  const queuedBotIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const q of threadQueuedMessages) {
+      for (const bid of q.targetBotIds) ids.add(bid);
+    }
+    return ids;
+  }, [threadQueuedMessages]);
+
+  // Auto-flush next queued message when thread becomes idle
+  useEffect(() => {
+    if (queuedMessages.length === 0) return;
+    const readyItem = queuedMessages.find(
+      (item) => !flushingQueueIdsRef.current.has(item.id) && !isSpecificThreadBusy(item.threadId),
+    );
+    if (!readyItem) return;
+
+    flushingQueueIdsRef.current.add(readyItem.id);
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== readyItem.id));
+
+    void sendMessage(readyItem.threadId, readyItem.text, {
+      replyToId: readyItem.replyTo?.id ?? null,
+      attachments: readyItem.attachments.length > 0 ? readyItem.attachments : undefined,
+      contextCapsule: readyItem.contextCapsule,
+      workflowMode: readyItem.workflowMode,
+      targetBotId: readyItem.targetBotIds.length === 1 ? readyItem.targetBotIds[0] : undefined,
+      recipientRouting: readyItem.recipientRouting,
+      discussion: readyItem.discussion,
+      rhythmId: readyItem.rhythmId,
+    }).finally(() => {
+      flushingQueueIdsRef.current.delete(readyItem.id);
+    });
+  }, [queuedMessages, isSpecificThreadBusy, sendMessage]);
+
+  const modelOptions = useMemo(
+    () => buildLiveModelOptions(liveEngines, snapshot.models),
+    [liveEngines, snapshot.models],
+  );
+
+  // Thinking Preset resolution
+  const thinkingPresets = snapshot.thinkingPresets ?? [];
+  const effectiveThinkingPresetId = useMemo(() => {
+    if (group) {
+      return group.thinkingPresetId !== undefined
+        ? group.thinkingPresetId
+        : (snapshot.activeThinkingPresetId ?? null);
+    }
+    return snapshot.activeThinkingPresetId ?? null;
+  }, [group, snapshot.activeThinkingPresetId]);
+
+  const activeThinkingPreset = useMemo(
+    () =>
+      effectiveThinkingPresetId && effectiveThinkingPresetId !== "none"
+        ? thinkingPresets.find((p) => p.id === effectiveThinkingPresetId)
+        : undefined,
+    [effectiveThinkingPresetId, thinkingPresets],
+  );
+
+  const installedSkills = useMemo<SkillItem[]>(() => {
+    const inst = snapshot.skills.filter((s) => s.installed);
+    return inst.length > 0 ? inst : snapshot.skills;
+  }, [snapshot.skills]);
+
+  const lastMessageLength = messages[messages.length - 1]?.text.length ?? 0;
+
+  // Instant Scroll-to-Latest on Thread Switch (frame 0, zero animation)
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+    isNearBottomRef.current = true;
+    prevThreadIdRef.current = thread?.id;
+    prevMsgCountRef.current = messages.length;
+    prevLastMsgLenRef.current = lastMessageLength;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [thread?.id]);
+
+  // Same-thread streaming deltas & newly arrived messages scroll handling
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    if (prevThreadIdRef.current !== thread?.id) {
+      prevThreadIdRef.current = thread?.id;
+      prevMsgCountRef.current = messages.length;
+      prevLastMsgLenRef.current = lastMessageLength;
+      return;
+    }
+
+    const wasInitialEmpty = prevMsgCountRef.current === 0 && messages.length > 0;
+    const isDeltaInSameMessage =
+      messages.length === prevMsgCountRef.current && lastMessageLength !== prevLastMsgLenRef.current;
+    const isNewMessage = messages.length > prevMsgCountRef.current;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const withinThreshold = isNearBottomRef.current || distanceFromBottom <= 180;
+
+    if (wasInitialEmpty) {
+      el.scrollTop = el.scrollHeight;
+    } else if (isDeltaInSameMessage) {
+      if (withinThreshold) {
+        el.scrollTop = el.scrollHeight;
+      }
+    } else if (isNewMessage) {
+      const newest = messages[messages.length - 1];
+      if (newest?.role === "user" || withinThreshold) {
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      }
+    }
+
+    prevMsgCountRef.current = messages.length;
+    prevLastMsgLenRef.current = lastMessageLength;
+  }, [thread?.id, messages, lastMessageLength]);
+
+  const handleStreamScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 180;
+  };
+
+  // Auto-grow composer textarea
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
+  }, [draft]);
+
+  // Mention candidates for @ autocomplete & + menu
+  const mentionCandidates = useMemo<MentionCandidateItem[]>(() => {
+    if (group) {
+      const friends = snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id));
+      return [
+        ...memberBots.map((b) => ({
+          id: b.id,
+          name: b.name,
+          subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
+          bot: b,
+        })),
+        ...friends.map((f) => ({
+          id: f.id,
+          name: f.name,
+          subtitle: f.note || "好友",
+          friend: f,
+        })),
+      ];
+    }
+    return snapshot.bots.map((b) => ({
+      id: b.id,
+      name: b.name,
+      subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
+      bot: b,
+    }));
+  }, [group, memberBots, snapshot.bots, snapshot.friends]);
+
+  const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
+    if (!draft || slashDismissedDraft === draft) return [];
+
+    const mapBotCmd = (
+      bot: Bot,
+      c: BotSlashCommand,
+      label: string,
+      showAvatar: boolean,
+      applyStr: string,
+    ): SlashSuggestion => ({
+      key: `${bot.id}:${c.id}`,
+      bot,
+      label,
+      description: c.description || c.promptTemplate,
+      showAvatar,
+      apply: () => applyStr,
+    });
+
+    const buildSkillItems = (q: string): SlashSuggestion[] =>
+      installedSkills
+        .filter((sk) => {
+          const hay = `skill ${sk.slug} ${sk.name} ${sk.description}`.toLowerCase();
+          return !q || hay.includes(q);
+        })
+        .map((sk) => ({
+          key: `skill:${sk.id}`,
+          label: `/skill:${sk.slug}`,
+          description: `${sk.name} · ${sk.description}`,
+          showAvatar: false,
+          apply: () => `/skill:${sk.slug} `,
+        }));
+
+    const atSlashMatch = draft.match(/^(.*)@([^\s]+)\s+\/([^\s]*)$/);
+    if (atSlashMatch) {
+      const prefix = atSlashMatch[1] ?? "";
+      const botNameQuery = (atSlashMatch[2] ?? "").toLowerCase();
+      const cmdQuery = (atSlashMatch[3] ?? "").toLowerCase();
+      const pool = group ? memberBots : dmBot ? [dmBot] : snapshot.bots;
+      const matchedBot =
+        pool.find((b) => b.name.toLowerCase() === botNameQuery) ??
+        snapshot.bots.find((b) => b.name.toLowerCase() === botNameQuery);
+      if (!matchedBot?.slashCommands?.length) return [];
+      return matchedBot.slashCommands
+        .filter(
+          (c) =>
+            !cmdQuery ||
+            c.command.toLowerCase().includes(cmdQuery) ||
+            c.description.toLowerCase().includes(cmdQuery),
+        )
+        .map((c) =>
+          mapBotCmd(matchedBot, c, `/${c.command}`, false, `${prefix}@${matchedBot.name} /${c.command} `),
+        );
+    }
+
+    if (dmBot && !group) {
+      const dmMatch = draft.match(/^\/([^\s]*)$/);
+      if (!dmMatch) return [];
+      const q = (dmMatch[1] ?? "").toLowerCase();
+      const botCmds = (dmBot.slashCommands ?? [])
+        .filter((c) => !q || c.command.toLowerCase().includes(q) || c.description.toLowerCase().includes(q))
+        .map((c) => mapBotCmd(dmBot, c, `/${c.command}`, false, `/${c.command} `));
+      return [...botCmds, ...buildSkillItems(q)];
+    }
+
+    if (group) {
+      const slashAtCmdMatch = draft.match(/^\/@([^\s]+)\s+([^\s]*)$/);
+      if (slashAtCmdMatch) {
+        const botNameQuery = (slashAtCmdMatch[1] ?? "").toLowerCase();
+        const cmdQuery = (slashAtCmdMatch[2] ?? "").replace(/^\/+/, "").toLowerCase();
+        const matchedBot = memberBots.find((b) => b.name.toLowerCase() === botNameQuery);
+        if (!matchedBot?.slashCommands?.length) return [];
+        return matchedBot.slashCommands
+          .filter(
+            (c) =>
+              !cmdQuery ||
+              c.command.toLowerCase().includes(cmdQuery) ||
+              c.description.toLowerCase().includes(cmdQuery),
+          )
+          .map((c) =>
+            mapBotCmd(matchedBot, c, `/@${matchedBot.name} ${c.command}`, true, `/@${matchedBot.name} ${c.command} `),
+          );
+      }
+
+      const groupSlashMatch = draft.match(/^\/([^\s]*)$/);
+      if (groupSlashMatch) {
+        const rawQ = (groupSlashMatch[1] ?? "").toLowerCase();
+        const q = rawQ.replace(/^@/, "");
+        const items: SlashSuggestion[] = [];
+        for (const bot of memberBots) {
+          if (!bot.slashCommands?.length) continue;
+          for (const c of bot.slashCommands) {
+            const hay = `${bot.name} ${c.command} ${c.description}`.toLowerCase();
+            if (!q || hay.includes(q)) {
+              items.push(mapBotCmd(bot, c, `/@${bot.name} ${c.command}`, true, `/@${bot.name} ${c.command} `));
+            }
+          }
+        }
+        return [...items, ...buildSkillItems(q)];
+      }
+    }
+
+    const fallbackSlash = draft.match(/^\/([^\s]*)$/);
+    if (fallbackSlash) {
+      return buildSkillItems((fallbackSlash[1] ?? "").toLowerCase());
+    }
+
+    return [];
+  }, [draft, slashDismissedDraft, group, memberBots, dmBot, snapshot.bots, installedSkills]);
+
+  // Inline @ Mention Autocomplete detection
+  const mentionQueryState = useMemo(() => {
+    if (!draft || mentionDismissedDraft === draft || slashSuggestions.length > 0) return null;
+    const safeCaret = Math.min(Math.max(0, caretIndex), draft.length);
+    const beforeCaret = draft.slice(0, safeCaret);
+    const match = beforeCaret.match(/(^|\s)@([^\s@/]*)$/);
+    if (!match) return null;
+
+    const query = (match[2] ?? "").toLowerCase();
+    const replaceStart = safeCaret - (match[2]?.length ?? 0) - 1;
+    const items = mentionCandidates.filter(
+      (c) => !query || c.name.toLowerCase().includes(query) || c.subtitle.toLowerCase().includes(query),
+    );
+    if (items.length === 0) return null;
+
+    return {
+      replaceStart,
+      replaceEnd: safeCaret,
+      items,
+    };
+  }, [draft, caretIndex, mentionDismissedDraft, slashSuggestions.length, mentionCandidates]);
+
+  const activeSlashIndex = slashSuggestions.length > 0 ? Math.min(slashIndex, slashSuggestions.length - 1) : 0;
+  const activeMentionIndex =
+    mentionQueryState && mentionQueryState.items.length > 0
+      ? Math.min(mentionIndex, mentionQueryState.items.length - 1)
+      : 0;
+
+  useEffect(() => {
+    setSlashIndex(0);
+    setMentionIndex(0);
+  }, [draft, thread?.id]);
+
+  // Cleanup voice stream on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
+  // Pre-match ReviewDiffItems to messages in this thread without duplicating across adjacent messages
+  const reviewDiffsByMessageId = useMemo(() => {
+    const map = new Map<string, ReviewDiffItem[]>();
+    if (!thread) return map;
+    const threadDiffs = snapshot.reviewDiffs.filter((r) => r.threadId === thread.id);
+    if (threadDiffs.length === 0) return map;
+
+    const botMessages = messages.filter((m) => m.role === "bot");
+    for (const rev of threadDiffs) {
+      let matchedMsg = botMessages.find((m) => m.reviewDiffIds?.includes(rev.id));
+      if (!matchedMsg) {
+        let bestDelta = Infinity;
+        for (const m of botMessages) {
+          if (m.senderBotId && m.senderBotId === rev.botId) {
+            const delta = Math.abs(rev.createdAt - m.createdAt);
+            if (delta <= 15_000 && delta < bestDelta) {
+              bestDelta = delta;
+              matchedMsg = m;
+            }
+          }
+        }
+      }
+      if (matchedMsg) {
+        const list = map.get(matchedMsg.id) ?? [];
+        list.push(rev);
+        map.set(matchedMsg.id, list);
+      }
+    }
+    return map;
+  }, [snapshot.reviewDiffs, thread, messages]);
+
+  // Pinned messages in current thread
+  const pinnedMessages = useMemo(() => messages.filter((m) => m.pinned), [messages]);
+
+  // Non-destructive Cmd+F search matches (keeps ALL messages visible)
+  const searchMatchIds = useMemo(() => {
+    const q = chatSearchQuery.trim().toLowerCase();
+    if (!chatSearchOpen || !q) return [];
+    return messages
+      .filter((m) => m.text.toLowerCase().includes(q) || (m.senderName ?? "").toLowerCase().includes(q))
+      .map((m) => m.id);
+  }, [messages, chatSearchOpen, chatSearchQuery]);
+
+  const searchMatchSet = useMemo(() => new Set<string>(searchMatchIds), [searchMatchIds]);
+  const safeSearchIndex =
+    searchMatchIds.length > 0 ? Math.min(activeSearchIndex, searchMatchIds.length - 1) : 0;
+  const activeSearchMatchId = searchMatchIds[safeSearchIndex] ?? null;
+
+  const scrollToMessageById = useCallback((messageId: string, flash = false) => {
+    const el = document.getElementById(`msg-${messageId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (flash) {
+      setFlashMessageId(messageId);
+      window.setTimeout(() => {
+        setFlashMessageId((curr) => (curr === messageId ? null : curr));
+      }, 1600);
+    }
+  }, []);
+
+  // Jump to last match when search query changes
+  useEffect(() => {
+    if (!chatSearchOpen || searchMatchIds.length === 0) {
+      setActiveSearchIndex(0);
+      return;
+    }
+    const lastIdx = searchMatchIds.length - 1;
+    setActiveSearchIndex(lastIdx);
+    const targetId = searchMatchIds[lastIdx];
+    if (targetId) {
+      scrollToMessageById(targetId);
+    }
+  }, [chatSearchQuery, chatSearchOpen, searchMatchIds.length, scrollToMessageById]);
+
+  const stepSearchMatch = (dir: -1 | 1) => {
+    if (searchMatchIds.length === 0) return;
+    const nextIdx = (safeSearchIndex + dir + searchMatchIds.length) % searchMatchIds.length;
+    setActiveSearchIndex(nextIdx);
+    const targetId = searchMatchIds[nextIdx];
+    if (targetId) {
+      scrollToMessageById(targetId);
+    }
+  };
+
+  if (!thread) {
+    return (
+      <div className="flex flex-1 items-center justify-center" style={{ color: "var(--ink-tertiary)", fontSize: 13.5 }}>
+        从左边选一个聊天
+      </div>
+    );
+  }
+
+  const openRoomSection = (section: "overview" | "members" | "skills" | "settings" = "overview") => {
+    if (onOpenRoomPanel) {
+      onOpenRoomPanel(section);
+    } else {
+      onOpenThreadInfo?.(section === "members" ? "members" : "overview");
+    }
+  };
+
+  const focusLiveSurface = (
+    surface: "file" | "terminal" | "web",
+    opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
+  ) => {
+    if (onFocusLiveSurface) {
+      onFocusLiveSurface(surface, opts);
+    } else if (!dockOpen) {
+      onToggleDock();
+    }
+  };
+
+  const applySlashSuggestion = (item: SlashSuggestion) => {
+    const next = item.apply();
+    setDraft(next);
+    setCaretIndex(next.length);
+    setSlashDismissedDraft(null);
+    setSlashIndex(0);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      }
+    });
+  };
+
+  const applyMentionCandidate = (candidate: MentionCandidateItem) => {
+    if (!mentionQueryState) return;
+    const insertion = `@${candidate.name} `;
+    const before = draft.slice(0, mentionQueryState.replaceStart);
+    const after = draft.slice(mentionQueryState.replaceEnd);
+    const next = `${before}${insertion}${after}`;
+    const nextCaret = before.length + insertion.length;
+    setDraft(next);
+    setCaretIndex(nextCaret);
+    setMentionDismissedDraft(null);
+    setMentionIndex(0);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const handleUploadFiles = async (files: FileList | File[]) => {
+    const count = files.length;
+    if (count === 0) return;
+    setUploadingCount((c) => c + count);
+    try {
+      const uploaded = await uploadFilesToAttachments(files);
+      if (uploaded.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...uploaded]);
+        window.requestAnimationFrame(() => {
+          inputRef.current?.focus();
+        });
+      }
+    } finally {
+      setUploadingCount((c) => Math.max(0, c - count));
+    }
+  };
+
+  const handleSectionDragEnter = (e: ReactDragEvent<HTMLElement>) => {
+    if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleSectionDragOver = (e: ReactDragEvent<HTMLElement>) => {
+    if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+  };
+
+  const handleSectionDragLeave = (e: ReactDragEvent<HTMLElement>) => {
+    if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleSectionDrop = (e: ReactDragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      void handleUploadFiles(files);
+    }
+  };
+
+  const handleTextareaPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length === 0 && e.clipboardData?.files?.length) {
+      pastedFiles.push(...Array.from(e.clipboardData.files));
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleUploadFiles(pastedFiles);
+    }
+  };
+
+  const handleSend = async (forceImmediate = false) => {
+    const trimmed = draft.trim();
+    const atts = pendingAttachments;
+    if (!trimmed && atts.length === 0) return;
+    if (uploadingCount > 0) return;
+
+    const fallbackText =
+      atts.length > 0
+        ? atts.every((a) => a.kind === "image")
+          ? "[图片]"
+          : `[文件: ${atts.map((a) => a.name).join(", ")}]`
+        : "";
+    const finalText = trimmed || fallbackText;
+
+    const cap = attachedCapsule;
+    const rep = replyTo;
+    const targetIds = recipientBots.map((b) => b.id);
+    const routingToSend = group ? effectiveGroupRouting : undefined;
+    const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
+    const rhythmToSend = armedRhythmId;
+
+    setDraft("");
+    setCaretIndex(0);
+    setPendingAttachments([]);
+    setAttachedCapsule(null);
+    setReplyTo(null);
+
+    if (isThreadBusy && !forceImmediate) {
+      setQueuedMessages((prev) => [
+        ...prev,
+        {
+          id: `queue-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          threadId: thread.id,
+          text: finalText,
+          rawDraft: trimmed,
+          replyTo: rep,
+          attachments: atts,
+          contextCapsule: cap,
+          workflowMode,
+          targetBotIds: targetIds,
+          recipientRouting: routingToSend,
+          discussion: discussionToSend,
+          rhythmId: rhythmToSend,
+          createdAt: Date.now(),
+        },
+      ]);
+      return;
+    }
+
+    const singleRoutedBotId =
+      group &&
+      explicitMentionBots.length === 0 &&
+      (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
+      recipientBots[0]
+        ? recipientBots[0].id
+        : undefined;
+
+    await sendMessage(thread.id, finalText, {
+      replyToId: rep?.id ?? null,
+      attachments: atts.length > 0 ? atts : undefined,
+      contextCapsule: cap,
+      workflowMode,
+      targetBotId: singleRoutedBotId,
+      recipientRouting: routingToSend,
+      discussion: discussionToSend,
+      rhythmId: rhythmToSend,
+    });
+  };
+
+  const handleSendQueuedNow = async (item: QueuedChatItem) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
+    await sendMessage(item.threadId, item.text, {
+      replyToId: item.replyTo?.id ?? null,
+      attachments: item.attachments.length > 0 ? item.attachments : undefined,
+      contextCapsule: item.contextCapsule,
+      workflowMode: item.workflowMode,
+      targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
+      recipientRouting: item.recipientRouting,
+      discussion: item.discussion,
+      rhythmId: item.rhythmId,
+    });
+  };
+
+  const handleWithdrawQueued = (item: QueuedChatItem) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
+    setDraft(item.rawDraft);
+    setCaretIndex(item.rawDraft.length);
+    setPendingAttachments(item.attachments);
+    setReplyTo(item.replyTo);
+    setAttachedCapsule(item.contextCapsule);
+    window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  };
+
+  const handleTransitionDiscussionToWorkflow = () => {
+    handleChangeDiscussion({ ...activeDiscussion, enabled: false });
+    const preferredRhythm =
+      effectiveRhythms.find((r) => r.id === "smart" || r.name === "智能") ??
+      effectiveRhythms.find((r) => r.id === "daily" || r.name === "日常任务") ??
+      effectiveRhythms[0];
+    if (preferredRhythm) {
+      handleChangeArmedRhythm(preferredRhythm.id);
+    }
+    const nextText = "按刚才讨论确认的方案执行落地";
+    setDraft(nextText);
+    setCaretIndex(nextText.length);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextText.length, nextText.length);
+      }
+    });
+  };
+
+  const showVoiceHint = (msg: string) => {
+    setVoiceHint(msg);
+    window.setTimeout(() => {
+      setVoiceHint((prev) => (prev === msg ? null : prev));
+    }, 3600);
+  };
+
+  const handleToggleVoice = async () => {
+    if (voiceState === "transcribing") return;
+
+    if (voiceState === "recording") {
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        setVoiceState("idle");
+      }
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      showVoiceHint("当前环境不支持麦克风录音");
+      return;
+    }
+
+    try {
+      setVoiceHint(null);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : MediaRecorder.isTypeSupported("audio/mp4")
+            ? "audio/mp4"
+            : "";
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || preferredMime || "audio/webm";
+        const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+
+        if (blob.size === 0) {
+          setVoiceState("idle");
+          showVoiceHint("未录到有效语音");
+          return;
+        }
+
+        setVoiceState("transcribing");
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          try {
+            const dataUrl = typeof reader.result === "string" ? reader.result : "";
+            const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
+            const res = await desktopApi.transcribeVoice({ audioBase64: base64, mimeType });
+            if (res.ok && res.text.trim()) {
+              const spoken = res.text.trim();
+              setDraft((prev) => {
+                const next = `${prev}${prev && !/\s$/.test(prev) ? " " : ""}${spoken}`;
+                setCaretIndex(next.length);
+                return next;
+              });
+              inputRef.current?.focus();
+            } else if (res.ok) {
+              showVoiceHint("未识别到清晰文字");
+            } else {
+              showVoiceHint(res.error || "语音转文字失败");
+            }
+          } catch {
+            showVoiceHint("连接本地语音引擎失败");
+          } finally {
+            setVoiceState("idle");
+          }
+        };
+        reader.onerror = () => {
+          setVoiceState("idle");
+          showVoiceHint("音频编码失败");
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start();
+      setVoiceState("recording");
+    } catch {
+      showVoiceHint("无法访问麦克风，请检查系统权限");
+      setVoiceState("idle");
+    }
+  };
+
+  const handleStop = async () => {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await desktopApi.stopThread(thread.id);
+      await refreshSnapshot();
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const handleSelectThinkingPreset = async (presetId: string | null) => {
+    if (group) {
+      await updateGroup(group.id, { thinkingPresetId: presetId ?? "none" });
+    } else {
+      await desktopApi.saveThinkingPresets({
+        presets: snapshot.thinkingPresets,
+        activeThinkingPresetId: presetId,
+      });
+      await refreshSnapshot();
+    }
+  };
+
+  const invokeSkillInComposer = (sk: SkillItem) => {
+    setDraft((prev) => {
+      const prefix = prev.trimEnd();
+      const token = `/skill:${sk.slug} `;
+      const next = prefix ? `${prefix} ${token}` : token;
+      setCaretIndex(next.length);
+      return next;
+    });
+    window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  };
+
+  const mentionBot = (botName: string) => {
+    setDraft((prev) => {
+      const next = prev.trim() ? `${prev.trimEnd()} @${botName} ` : `@${botName} `;
+      setCaretIndex(next.length);
+      return next;
+    });
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  };
+
+  const canSend = (Boolean(draft.trim()) || pendingAttachments.length > 0) && uploadingCount === 0;
+
+  const hasActiveTasksOrNeeds =
+    snapshot.needsYou.some((n) => n.threadId === thread.id) ||
+    snapshot.taskLines.some((tl) => tl.threadId === thread.id && tl.status === "running");
+
+  const lastMessage = messages[messages.length - 1];
+  const showDiscussionExecutePill =
+    activeDiscussion.enabled && Boolean(lastMessage && lastMessage.role === "bot") && !isThreadBusy;
+
+  // Whisper-quiet recipient hint when typing in a group
+  const groupRecipientHint = (() => {
+    if (!group) return null;
+    const isComposing = draft.trim().length > 0 || pendingAttachments.length > 0;
+    if (!isComposing) return null;
+
+    if (recipientBots.length === 0) {
+      if (effectiveGroupRouting === "by_member" && group.defaultResponder.kind === "mention_only") {
+        return "当前只在 @ 时回 · 输入 @ 点名成员接单";
+      }
+      return null;
+    }
+
+    const names = recipientBots.map((b) => b.name).join("、");
+    const busyBot = recipientBots.find(
+      (b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting",
+    );
+    if (busyBot) {
+      return `${busyBot.name} 正在思考 · 发送后自动排队`;
+    }
+    if (workflowMode === "orchestrated" && activeWorkflow && explicitMentionBots.length === 0) {
+      return `即将发给 ${names} · 按「${activeWorkflow.name}」依序接力`;
+    }
+    return `即将发给 ${names}`;
+  })();
+
+  const latestPinned = pinnedMessages[pinnedMessages.length - 1];
+
+  return (
+    <section
+      onDragEnter={handleSectionDragEnter}
+      onDragOver={handleSectionDragOver}
+      onDragLeave={handleSectionDragLeave}
+      onDrop={handleSectionDrop}
+      className="relative flex h-full min-w-0 flex-1 flex-col"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      {/* Hidden File Input for + Menu Upload */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void handleUploadFiles(e.target.files);
+          }
+          e.target.value = "";
+        }}
+      />
+
+      {/* Drag & Drop Glass Overlay */}
+      <ComposerDropOverlay visible={isDraggingFiles} />
+
+      {/* H3-Authentic Single-Layer Floating Top Bar */}
+      <header
+        className="app-drag-region pointer-events-none absolute inset-x-0 top-0 z-20 flex h-[64px] items-start justify-between gap-2.5 pr-4 pt-3"
+        style={{
+          background: "linear-gradient(var(--bg-canvas) 48%, transparent)",
+          paddingLeft: sidebarCollapsed ? 56 : 16,
+        }}
+      >
+        <div className="min-w-0 flex-1" aria-hidden="true" />
+
+        <TopRoomPill
+          thread={thread}
+          snapshot={snapshot}
+          group={group}
+          dmBot={dmBot}
+          project={project}
+          memberBots={memberBots}
+          recipientBotIds={recipientBotIds}
+          queuedBotIds={queuedBotIds}
+          modelOptions={modelOptions}
+          liveEngines={liveEngines}
+          stopping={stopping}
+          onMentionBot={mentionBot}
+          onStopTurn={() => void handleStop()}
+          onOpenOverview={() => openRoomSection("overview")}
+          onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
+          onUpdateBot={updateBot}
+        />
+
+        {/* Top-Right Clean Icon Bar */}
+        <div className="app-no-drag pointer-events-auto flex shrink-0 flex-1 items-center justify-end gap-1">
+          {chatSearchOpen ? (
+            <div
+              className="flex h-[32px] items-center gap-1 rounded-full pl-2.5 pr-1"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              <Search size={12.5} style={{ color: "var(--ink-tertiary)" }} className="shrink-0" />
+              <input
+                ref={searchInputRef}
+                autoFocus
+                value={chatSearchQuery}
+                onChange={(e) => setChatSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setChatSearchQuery("");
+                    setChatSearchOpen(false);
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    stepSearchMatch(e.shiftKey ? -1 : 1);
+                  }
+                }}
+                placeholder="查找消息 (⌘F)…"
+                className="w-[126px] bg-transparent outline-none"
+                style={{ fontSize: 12, color: "var(--ink-primary)" }}
+              />
+              {chatSearchQuery.trim() ? (
+                <span
+                  className="tp-tabular shrink-0 px-1 text-[11px]"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  {searchMatchIds.length > 0
+                    ? `第 ${safeSearchIndex + 1} / ${searchMatchIds.length} 条`
+                    : "0 条"}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                aria-label="上一条匹配"
+                title="上一条 (⇧Enter)"
+                disabled={searchMatchIds.length === 0}
+                onClick={() => stepSearchMatch(-1)}
+                className="tp-icon-btn"
+                style={{ width: 20, height: 20 }}
+              >
+                <ChevronUp size={12.5} />
+              </button>
+              <button
+                type="button"
+                aria-label="下一条匹配"
+                title="下一条 (Enter)"
+                disabled={searchMatchIds.length === 0}
+                onClick={() => stepSearchMatch(1)}
+                className="tp-icon-btn"
+                style={{ width: 20, height: 20 }}
+              >
+                <ChevronDown size={12.5} />
+              </button>
+              <button
+                type="button"
+                aria-label="关闭搜索"
+                onClick={() => {
+                  setChatSearchQuery("");
+                  setChatSearchOpen(false);
+                }}
+                className="tp-icon-btn"
+                style={{ width: 20, height: 20 }}
+              >
+                <X size={11.5} />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              aria-label="搜索聊天记录"
+              title="查找聊天记录 (⌘F)"
+              onClick={() => setChatSearchOpen(true)}
+              className="tp-icon-btn tp-icon-btn-md"
+            >
+              <Search size={16} strokeWidth={1.7} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            aria-label="概览与成员"
+            title="概览与成员"
+            onClick={() => openRoomSection("overview")}
+            className={cn("tp-icon-btn tp-icon-btn-md", roomPanelOpen && "tp-is-active")}
+          >
+            {project || !group ? (
+              <FolderOpen size={16} strokeWidth={1.7} />
+            ) : (
+              <Users size={16} strokeWidth={1.7} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-label="对话菜单"
+            title="更多操作"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setThreadMoreMenu({ x: r.right - 188, y: r.bottom + 6 });
+            }}
+            className="tp-icon-btn tp-icon-btn-md"
+          >
+            <MoreHorizontal size={16} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            aria-label={dockOpen ? "收起右侧工作台" : "展开右侧工作台"}
+            title={dockOpen ? "收起右侧工作台" : "展开右侧工作台"}
+            onClick={onToggleDock}
+            className={cn("tp-icon-btn tp-icon-btn-md relative", dockOpen && "tp-is-active")}
+          >
+            <PanelRight size={17} strokeWidth={1.7} />
+            {!dockOpen && hasActiveTasksOrNeeds ? (
+              <span
+                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
+                style={{ background: "var(--ink-primary)" }}
+              />
+            ) : null}
+          </button>
+        </div>
+      </header>
+
+      {/* Sleek 32px Pinned Message Banner below Top Bar */}
+      {pinnedMessages.length > 0 && latestPinned ? (
+        <div className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6">
+          <button
+            type="button"
+            onClick={() => {
+              const target =
+                pinnedMessages[pinnedJumpCursor % pinnedMessages.length] ?? latestPinned;
+              setPinnedJumpCursor((c) => c + 1);
+              scrollToMessageById(target.id, true);
+            }}
+            className="tp-press pointer-events-auto flex h-[32px] w-full max-w-[43rem] items-center justify-between gap-2 rounded-full border-0 px-3.5 text-left cursor-pointer"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-xs)",
+              fontSize: 12,
+              color: "var(--ink-secondary)",
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Pin size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
+              <span className="shrink-0 font-medium text-[var(--ink-primary)]">
+                📌 {pinnedMessages.length} 条置顶消息：
+              </span>
+              <span className="truncate">{latestPinned.text.replace(/\s+/g, " ")}</span>
+            </span>
+            <span className="shrink-0 text-[11.5px] text-[var(--ink-tertiary)]">点击定位</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* Chat Message Stream (ALL messages always visible — non-destructive Cmd+F) */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleStreamScroll}
+        className="flex-1 overflow-y-auto"
+      >
+        <div
+          className={cn(
+            COLUMN,
+            "flex flex-col gap-5 pb-6",
+            pinnedMessages.length > 0 ? "pt-[102px]" : "pt-[72px]",
+          )}
+        >
+          {messages.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 py-24" style={{ color: "var(--ink-tertiary)" }}>
+              <ThreadFace thread={thread} snapshot={snapshot} size={56} />
+              <span style={{ fontSize: 13.5 }}>和 {thread.title} 说点什么</span>
+            </div>
+          ) : null}
+
+          {messages.map((msg) => (
+            <MessageBubbleRow
+              key={msg.id}
+              msg={msg}
+              quoted={msg.replyToId ? messages.find((m) => m.id === msg.replyToId) : undefined}
+              bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+              skills={snapshot.skills}
+              reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+              isSearchMatch={searchMatchSet.has(msg.id)}
+              isActiveSearchMatch={activeSearchMatchId === msg.id}
+              isFlashHighlighted={flashMessageId === msg.id}
+              onReply={(m) => {
+                setReplyTo(m);
+                inputRef.current?.focus();
+              }}
+              onTogglePin={(m) => void togglePinMessage(thread.id, m.id, !m.pinned)}
+              onResolveCard={(cardId, decision) => void resolveActionCard(cardId, decision)}
+              onResolveReview={(reviewId, decision) => void resolveReview(reviewId, decision)}
+              onPreviewDiff={(rev) =>
+                focusLiveSurface("file", {
+                  docId: rev.docId ?? null,
+                  reviewId: rev.id,
+                  botId: rev.botId,
+                })
+              }
+              onFocusLiveSurface={focusLiveSurface}
+              onOpenDoc={(docId) => openDocInWorkspace(docId, { summonThreadId: thread.id })}
+              onRefresh={refreshSnapshot}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* Composer Footer */}
+      <footer className="shrink-0 pb-4">
+        <div className={COLUMN}>
+          {isAssistant ? <NeedsYouStack /> : null}
+
+          {/* Queued Messages Strip */}
+          {threadQueuedMessages.length > 0 ? (
+            <div className="mb-2 flex flex-col gap-1.5">
+              {threadQueuedMessages.map((qItem) => (
+                <div
+                  key={qItem.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] px-3 py-2"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-strong)",
+                    boxShadow: "var(--shadow-xs)",
+                  }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Clock3 size={13} className="shrink-0 text-[var(--ink-tertiary)]" />
+                    <span className="shrink-0 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                      排队待发 · 本轮结束后自动发送
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--ink-tertiary)]">
+                      「{qItem.text}」
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleWithdrawQueued(qItem)}
+                      className="tp-press h-6 rounded-full border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      撤回改写
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSendQueuedNow(qItem)}
+                      className="tp-press h-6 rounded-full border-0 px-2.5 text-[11.5px] font-medium cursor-pointer"
+                      style={{
+                        background: "var(--bg-raised)",
+                        color: "var(--ink-primary)",
+                      }}
+                    >
+                      立即发送(插话)
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {/* 1-Click Discussion-to-Workflow Execution Pill */}
+          {showDiscussionExecutePill ? (
+            <div className="mb-1.5 flex items-center px-1">
+              <button
+                type="button"
+                onClick={handleTransitionDiscussionToWorkflow}
+                className="tp-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:opacity-90"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  color: "var(--ink-primary)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <span>按刚才讨论结论转入工作流执行</span>
+                <ArrowRight size={11.5} />
+              </button>
+            </div>
+          ) : null}
+
+          {/* Whisper-quiet Group Recipient Hint */}
+          {groupRecipientHint ? (
+            <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11.5px] text-[var(--ink-tertiary)]">
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{
+                  background: recipientBots.some((b) => b.busy)
+                    ? "var(--status-warning)"
+                    : "var(--ink-muted)",
+                }}
+              />
+              <span className="truncate">{groupRecipientHint}</span>
+            </div>
+          ) : null}
+
+          <div
+            className="relative flex flex-col gap-2 px-3 pt-3 pb-2"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--composer-ring)",
+              borderRadius: 22,
+              boxShadow: "var(--shadow-float)",
+            }}
+          >
+            {/* Slash Command & Skill Autocomplete */}
+            {slashSuggestions.length > 0 ? (
+              <div
+                role="listbox"
+                aria-label="命令与技能补全"
+                className="absolute right-0 bottom-full left-0 z-40 mb-2 overflow-hidden rounded-[16px] p-1.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-popover)",
+                  maxHeight: 260,
+                  overflowY: "auto",
+                }}
+              >
+                <div
+                  className="flex items-center justify-between px-2.5 py-1"
+                  style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <Terminal size={11} />
+                    斜杠命令与手动技能
+                  </span>
+                  <span>↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
+                </div>
+                {slashSuggestions.map((item, idx) => {
+                  const active = idx === activeSlashIndex;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setSlashIndex(idx)}
+                      onClick={() => applySlashSuggestion(item)}
+                      className="flex w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left cursor-pointer transition-colors"
+                      style={{
+                        background: active ? "var(--bg-raised)" : "transparent",
+                      }}
+                    >
+                      {item.showAvatar && item.bot ? (
+                        <BotAvatar bot={item.bot} size={18} staticOnly />
+                      ) : null}
+                      <span
+                        className="font-mono-code shrink-0"
+                        style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}
+                      >
+                        {item.label}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                      >
+                        {item.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* Inline @ Mention Autocomplete */}
+            {mentionQueryState && mentionQueryState.items.length > 0 ? (
+              <div
+                role="listbox"
+                aria-label="提及成员补全"
+                className="absolute right-0 bottom-full left-0 z-40 mb-2 overflow-hidden rounded-[16px] p-1.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-popover)",
+                  maxHeight: 248,
+                  overflowY: "auto",
+                }}
+              >
+                <div
+                  className="flex items-center justify-between px-2.5 py-1"
+                  style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <AtSign size={11} />
+                    提及成员
+                  </span>
+                  <span>↑↓ 选择 · Enter / Tab 完成 · Esc 关闭</span>
+                </div>
+                {mentionQueryState.items.map((cand, idx) => {
+                  const active = idx === activeMentionIndex;
+                  return (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setMentionIndex(idx)}
+                      onClick={() => applyMentionCandidate(cand)}
+                      className="flex w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-1.5 text-left cursor-pointer transition-colors"
+                      style={{
+                        background: active ? "var(--bg-raised)" : "transparent",
+                      }}
+                    >
+                      {cand.bot ? (
+                        <BotAvatar bot={cand.bot} size={20} staticOnly />
+                      ) : (
+                        <PersonAvatar
+                          name={cand.name}
+                          avatarUrl={cand.friend?.avatarUrl}
+                          size={20}
+                        />
+                      )}
+                      <span
+                        className="shrink-0"
+                        style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                      >
+                        @{cand.name}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                      >
+                        {cand.subtitle}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* Reply & Doc Context Capsule Bar */}
+            {replyTo || attachedCapsule ? (
+              <div className="flex flex-wrap items-center gap-1.5 px-1">
+                {replyTo ? (
+                  <span
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-full py-1 pr-1 pl-2.5"
+                    style={{
+                      border: "0.5px solid var(--edge-hairline)",
+                      fontSize: 12,
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    <span className="truncate">
+                      回复 {replyTo.senderName ?? "消息"}：{replyTo.text}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="取消回复"
+                      className="tp-icon-btn"
+                      style={{ width: 18, height: 18 }}
+                      onClick={() => setReplyTo(null)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ) : null}
+                {attachedCapsule ? (
+                  <ContextCapsuleChip
+                    capsule={attachedCapsule}
+                    onRemove={() => setAttachedCapsule(null)}
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Pending Image Thumbnails & File Chips */}
+            <ComposerAttachmentBar
+              attachments={pendingAttachments}
+              uploadingCount={uploadingCount}
+              onRemove={(id) =>
+                setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
+              }
+            />
+
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={draft}
+              onPaste={handleTextareaPaste}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setCaretIndex(e.target.selectionStart ?? e.target.value.length);
+                setSlashDismissedDraft(null);
+                setMentionDismissedDraft(null);
+              }}
+              onSelect={(e) => {
+                setCaretIndex(e.currentTarget.selectionStart ?? 0);
+              }}
+              onClick={(e) => {
+                setCaretIndex(e.currentTarget.selectionStart ?? 0);
+              }}
+              onKeyUp={(e) => {
+                setCaretIndex(e.currentTarget.selectionStart ?? 0);
+              }}
+              onKeyDown={(e) => {
+                if (slashSuggestions.length > 0 && !e.nativeEvent.isComposing) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i + 1) % slashSuggestions.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashIndex(
+                      (i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length,
+                    );
+                    return;
+                  }
+                  if (
+                    e.key === "Tab" ||
+                    (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
+                  ) {
+                    e.preventDefault();
+                    const picked = slashSuggestions[activeSlashIndex];
+                    if (picked) applySlashSuggestion(picked);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSlashDismissedDraft(draft);
+                    return;
+                  }
+                }
+
+                if (
+                  mentionQueryState &&
+                  mentionQueryState.items.length > 0 &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i + 1) % mentionQueryState.items.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIndex(
+                      (i) =>
+                        (i - 1 + mentionQueryState.items.length) %
+                        mentionQueryState.items.length,
+                    );
+                    return;
+                  }
+                  if (
+                    e.key === "Tab" ||
+                    (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
+                  ) {
+                    e.preventDefault();
+                    const picked = mentionQueryState.items[activeMentionIndex];
+                    if (picked) applyMentionCandidate(picked);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionDismissedDraft(draft);
+                    return;
+                  }
+                }
+
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                const mode =
+                  typeof window !== "undefined"
+                    ? window.localStorage.getItem("3pace-send-key")
+                    : "enter";
+                const shouldSend =
+                  mode === "cmd_enter" ? e.metaKey || e.ctrlKey : !e.shiftKey;
+                if (shouldSend) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder={
+                isThreadBusy
+                  ? "正在回复…现在发送会自动进入待发队列"
+                  : activeDiscussion.enabled
+                    ? "只读讨论模式：只分析讨论，不改动任何文件…"
+                    : group
+                      ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
+                      : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
+              }
+              className="w-full resize-none border-0 bg-transparent px-1.5 outline-none"
+              style={{ fontSize: 14.5, lineHeight: "24px", color: "var(--ink-primary)" }}
+            />
+
+            {/* Bottom Toolbar: + | Borderless H3 Controls | Mic | Stop | Send */}
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                aria-label="发送图片文件、附带文档或调用技能"
+                title="发送图片文件、附带文档或调用技能"
+                className="tp-round-btn"
+                style={{ width: 28, height: 28 }}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setPlusMenu({ x: r.left, y: r.top, kind: "root" });
+                }}
+              >
+                <Plus size={15} strokeWidth={1.85} />
+              </button>
+
+              <ComposerControls
+                group={group}
+                dmBot={dmBot}
+                memberBots={memberBots}
+                modelOptions={modelOptions}
+                liveEngines={liveEngines}
+                coreWorkflows={effectiveRhythms}
+                armedRhythmId={armedRhythmId}
+                discussion={activeDiscussion}
+                thinkingPresets={thinkingPresets}
+                activeThinkingPreset={activeThinkingPreset}
+                onChangeArmedRhythm={handleChangeArmedRhythm}
+                onChangeDiscussion={handleChangeDiscussion}
+                onUpdateBot={updateBot}
+                onUpdateGroup={updateGroup}
+                onSelectThinkingPreset={handleSelectThinkingPreset}
+                onRefreshSnapshot={refreshSnapshot}
+              />
+
+              <span className="flex-1" />
+
+              {voiceState !== "idle" || voiceHint ? (
+                <span
+                  className="inline-flex items-center gap-1.5 px-2"
+                  style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                >
+                  {voiceState === "recording" ? (
+                    <>
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full animate-pulse"
+                        style={{ background: "var(--ink-primary)" }}
+                      />
+                      正在听写…
+                    </>
+                  ) : voiceState === "transcribing" ? (
+                    "转写中…"
+                  ) : (
+                    voiceHint
+                  )}
+                </span>
+              ) : null}
+
+              <button
+                type="button"
+                aria-label={voiceState === "recording" ? "结束语音听写" : "语音听写"}
+                title={voiceState === "recording" ? "点击结束并转文字" : "本地 Whisper 语音听写"}
+                className={cn("tp-round-btn", voiceState === "recording" && "tp-is-active")}
+                style={{ width: 30, height: 30 }}
+                disabled={voiceState === "transcribing"}
+                onClick={() => void handleToggleVoice()}
+              >
+                {voiceState === "recording" ? (
+                  <Square size={10.5} fill="currentColor" />
+                ) : (
+                  <Mic size={14.5} strokeWidth={1.8} />
+                )}
+              </button>
+
+              {isThreadBusy ? (
+                <button
+                  type="button"
+                  aria-label="停止"
+                  title="停止当前回合"
+                  className="tp-round-btn"
+                  style={{ width: 30, height: 30 }}
+                  disabled={stopping}
+                  onClick={() => void handleStop()}
+                >
+                  <Square size={10.5} fill="currentColor" />
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                aria-label="发送"
+                title={isThreadBusy ? "加入排队待发（Enter）" : "发送（Enter）"}
+                className="tp-round-btn tp-round-btn-solid"
+                style={{ width: 30, height: 30 }}
+                disabled={!canSend}
+                onClick={() => void handleSend()}
+              >
+                <ArrowUp size={15.5} strokeWidth={2.2} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Dedicated Bot Live Screen Modal */}
+      <BotScreenModal
+        open={Boolean(screenModalBot)}
+        bot={screenModalBot}
+        threadId={thread.id}
+        isGroupChat={Boolean(group)}
+        project={project}
+        snapshot={snapshot}
+        queuedBotIds={queuedBotIds}
+        modelOptions={modelOptions}
+        liveEngines={liveEngines}
+        onClose={() => setScreenModalBotId(null)}
+        onSpeakToBot={(targetBot) => {
+          if (group) {
+            mentionBot(targetBot.name);
+          } else {
+            window.requestAnimationFrame(() => {
+              inputRef.current?.focus();
+            });
+          }
+        }}
+        onPinToRightDock={(surface, botId) => {
+          focusLiveSurface(surface, { botId });
+        }}
+        onUpdateBot={updateBot}
+        onResolveReview={resolveReview}
+        onOpenDocInWorkspace={(docId) => openDocInWorkspace(docId, { summonThreadId: thread.id })}
+        onOpenMiniAppWorkspace={(appId) => openMiniApp(appId)}
+        onRefreshSnapshot={refreshSnapshot}
+      />
+
+      {/* + Menu: Root */}
+      <ContextMenu
+        open={plusMenu?.kind === "root"}
+        x={plusMenu?.x ?? 0}
+        y={(plusMenu?.y ?? 0) - 196}
+        onClose={() => setPlusMenu(null)}
+        items={[
+          {
+            id: "upload-files",
+            label: "发送图片或文件…",
+            shortcut: "⌘V",
+            onSelect: () => {
+              window.requestAnimationFrame(() => {
+                fileInputRef.current?.click();
+              });
+            },
+          },
+          {
+            id: "thinking-presets",
+            label: "技能方案 ▸",
+            shortcut: activeThinkingPreset ? activeThinkingPreset.name : "无",
+            separatorBefore: true,
+            onSelect: () => setPlusMenu((m) => (m ? { ...m, kind: "presets" } : m)),
+          },
+          {
+            id: "skills",
+            label: "调用技能 (Manual Skill)…",
+            shortcut: `${installedSkills.length}`,
+            onSelect: () => setPlusMenu((m) => (m ? { ...m, kind: "skills" } : m)),
+          },
+          {
+            id: "docs",
+            label: "附上一份文档…",
+            onSelect: () => setPlusMenu((m) => (m ? { ...m, kind: "docs" } : m)),
+          },
+          {
+            id: "mention",
+            label: "叫一个成员…",
+            onSelect: () => setPlusMenu((m) => (m ? { ...m, kind: "mention" } : m)),
+          },
+        ]}
+      />
+
+      {/* + Menu: Skill / Thinking Scheme Presets */}
+      <ContextMenu
+        open={plusMenu?.kind === "presets"}
+        x={plusMenu?.x ?? 0}
+        y={(plusMenu?.y ?? 0) - Math.min(8, 1 + thinkingPresets.length) * 34 - 18}
+        onClose={() => setPlusMenu(null)}
+        items={[
+          {
+            id: "preset-none",
+            label: "无",
+            shortcut: !activeThinkingPreset ? "✓" : undefined,
+            onSelect: () => {
+              void handleSelectThinkingPreset(null);
+            },
+          },
+          ...thinkingPresets.map((preset, idx) => ({
+            id: `preset-${preset.id}`,
+            label: preset.name,
+            shortcut: activeThinkingPreset?.id === preset.id ? "✓" : undefined,
+            separatorBefore: idx === 0,
+            onSelect: () => {
+              void handleSelectThinkingPreset(preset.id);
+            },
+          })),
+        ]}
+      />
+
+      {/* + Menu: Manual Skills */}
+      <ContextMenu
+        open={plusMenu?.kind === "skills"}
+        x={plusMenu?.x ?? 0}
+        y={(plusMenu?.y ?? 0) - Math.min(8, Math.max(1, installedSkills.length)) * 33 - 16}
+        onClose={() => setPlusMenu(null)}
+        items={
+          installedSkills.length > 0
+            ? installedSkills.map((sk) => ({
+                id: sk.id,
+                label: sk.name,
+                shortcut: `/${sk.slug}`,
+                onSelect: () => invokeSkillInComposer(sk),
+              }))
+            : [
+                {
+                  id: "empty-skills",
+                  label: "暂无已安装的技能",
+                  onSelect: () => {},
+                },
+              ]
+        }
+      />
+
+      {/* + Menu: Docs */}
+      <ContextMenu
+        open={plusMenu?.kind === "docs"}
+        x={plusMenu?.x ?? 0}
+        y={(plusMenu?.y ?? 0) - Math.min(8, Math.max(1, snapshot.docs.length)) * 33 - 12}
+        onClose={() => setPlusMenu(null)}
+        items={
+          snapshot.docs.length > 0
+            ? snapshot.docs.map((d) => ({
+                id: d.id,
+                label: d.title,
+                onSelect: () =>
+                  setAttachedCapsule({
+                    targetKind: d.kind === "sheet" ? "sheet" : "doc",
+                    targetId: d.id,
+                    title: d.title,
+                    selectionLabel: d.kind === "sheet" ? "A1:H8" : undefined,
+                  }),
+              }))
+            : [
+                {
+                  id: "empty-docs",
+                  label: "暂无文档",
+                  onSelect: () => {},
+                },
+              ]
+        }
+      />
+
+      {/* + Menu: Mention */}
+      <ContextMenu
+        open={plusMenu?.kind === "mention"}
+        x={plusMenu?.x ?? 0}
+        y={(plusMenu?.y ?? 0) - Math.min(8, Math.max(1, mentionCandidates.length)) * 33 - 12}
+        onClose={() => setPlusMenu(null)}
+        items={mentionCandidates.map((c) => ({
+          id: c.id,
+          label: `@${c.name}`,
+          onSelect: () => mentionBot(c.name),
+        }))}
+      />
+
+      {/* Top-Right ... Thread Menu */}
+      <ContextMenu
+        open={Boolean(threadMoreMenu)}
+        x={threadMoreMenu?.x ?? 0}
+        y={threadMoreMenu?.y ?? 0}
+        onClose={() => setThreadMoreMenu(null)}
+        items={[
+          {
+            id: "compact-thread",
+            label: "压缩长对话上下文",
+            onSelect: () => {
+              void desktopApi.clearOrCompactThread(thread.id, "compact").then(() => refreshSnapshot());
+            },
+          },
+          {
+            id: "clear-thread",
+            label: "清空当前对话记录",
+            danger: true,
+            separatorBefore: true,
+            onSelect: () => {
+              void desktopApi.clearOrCompactThread(thread.id, "clear").then(() => refreshSnapshot());
+            },
+          },
+        ]}
+      />
+    </section>
+  );
+}

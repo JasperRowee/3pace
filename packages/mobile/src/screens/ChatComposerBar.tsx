@@ -1,0 +1,355 @@
+import React, { useEffect, useRef, useState } from "react";
+import type { DocItem, FileContextCapsule } from "@3pace/shared";
+import { ArrowUp, FileCode2, FileSpreadsheet, FileText, Mic, Paperclip, Plus, Square, X } from "lucide-react";
+
+export interface ChatComposerBarProps {
+  threadTitle: string;
+  contextHint?: string;
+  docs: DocItem[];
+  isBotBusy?: boolean;
+  stopping?: boolean;
+  pickerOpenExternal?: boolean;
+  onPickerOpenChange?: (open: boolean) => void;
+  onStop?: () => void;
+  onSend: (text: string, capsule: FileContextCapsule | null) => void;
+}
+
+function kindMeta(kind: DocItem["kind"] | FileContextCapsule["targetKind"]) {
+  if (kind === "sheet") return { label: "表格", Icon: FileSpreadsheet };
+  if (kind === "code" || kind === "local_file") return { label: "代码", Icon: FileCode2 };
+  return { label: "文档", Icon: FileText };
+}
+
+export function ChatComposerBar({
+  threadTitle,
+  contextHint = "本地端到端加密",
+  docs,
+  isBotBusy = false,
+  stopping = false,
+  pickerOpenExternal,
+  onPickerOpenChange,
+  onStop,
+  onSend,
+}: ChatComposerBarProps) {
+  const [draft, setDraft] = useState("");
+  const [internalPickerOpen, setInternalPickerOpen] = useState(false);
+  const [attachedCapsule, setAttachedCapsule] = useState<FileContextCapsule | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
+  const setPickerOpen = (next: boolean) => {
+    setInternalPickerOpen(next);
+    onPickerOpenChange?.(next);
+  };
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(108, Math.max(24, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const hasText = draft.trim().length > 0;
+
+  const submit = () => {
+    const text = draft.trim();
+    if (!text) return;
+    onSend(text, attachedCapsule);
+    setDraft("");
+    setAttachedCapsule(null);
+  };
+
+  const toggleVoiceHint = () => {
+    if (voiceActive) {
+      setVoiceActive(false);
+      return;
+    }
+    setVoiceActive(true);
+    setTimeout(() => setVoiceActive(false), 1800);
+  };
+
+  const attachedMeta = attachedCapsule ? kindMeta(attachedCapsule.targetKind) : null;
+
+  return (
+    <div className="tp-safe-bottom" style={{ background: "var(--m-canvas)" }}>
+      {/* Context Doc/Sheet Picker Popover */}
+      {pickerOpen && (
+        <div
+          style={{
+            margin: "0 12px 6px",
+            borderRadius: 18,
+            padding: 6,
+            background: "var(--m-surface)",
+            border: "1px solid var(--m-border)",
+            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.08)",
+            maxHeight: 176,
+            overflowY: "auto",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "4px 8px 6px",
+              fontSize: 11.5,
+              fontWeight: 600,
+              color: "var(--m-ink-3)",
+            }}
+          >
+            <span>附加文档或表格上下文</span>
+            <button
+              type="button"
+              onClick={() => setPickerOpen(false)}
+              style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", cursor: "pointer" }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          {docs.length === 0 ? (
+            <div style={{ padding: "8px 10px", fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无可引用文档</div>
+          ) : (
+            docs.slice(0, 8).map((d) => {
+              const meta = kindMeta(d.kind);
+              const Icon = meta.Icon;
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => {
+                    setAttachedCapsule({
+                      targetKind: d.kind === "sheet" ? "sheet" : d.kind === "code" ? "local_file" : "doc",
+                      targetId: d.id,
+                      title: d.title,
+                      selectionLabel: d.kind === "sheet" ? "A1:E8" : undefined,
+                    });
+                    setPickerOpen(false);
+                  }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    width: "100%",
+                    padding: "8px 9px",
+                    borderRadius: 11,
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink)",
+                    fontSize: 13,
+                    textAlign: "left",
+                    cursor: "pointer",
+                  }}
+                >
+                  <Icon size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                  <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>{meta.label}</span>
+                  <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
+                    {d.title}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Floating Rounded Composer Card (border-radius: 22px) */}
+      <div className="tp-composer-card">
+        {/* Top Slot: Detachable Context Pill ("关于 文档 · 标题 ×") */}
+        {attachedCapsule && attachedMeta && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                height: 26,
+                padding: "0 9px 0 10px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 550,
+                maxWidth: "100%",
+              }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                关于 {attachedMeta.label} · {attachedCapsule.title}
+                {attachedCapsule.selectionLabel ? ` · ${attachedCapsule.selectionLabel}` : ""}
+              </span>
+              <button
+                type="button"
+                aria-label="移除上下文"
+                onClick={() => setAttachedCapsule(null)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink-3)",
+                  padding: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  cursor: "pointer",
+                }}
+              >
+                <X size={13} />
+              </button>
+            </span>
+
+            <button
+              type="button"
+              aria-label="切换引用文档"
+              onClick={() => setPickerOpen(!pickerOpen)}
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-2)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        )}
+
+        {/* Middle: Clean 15px Auto-Growing Textarea */}
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+          placeholder={`给 ${threadTitle} 发消息…`}
+          style={{
+            width: "100%",
+            border: "none",
+            outline: "none",
+            resize: "none",
+            background: "transparent",
+            color: "var(--m-ink)",
+            fontSize: 15,
+            lineHeight: 1.5,
+            padding: "2px 0",
+            fontFamily: "inherit",
+            maxHeight: 108,
+          }}
+        />
+
+        {/* Bottom Row Inside Card: Context Line + Quiet Attach/Mic Icons + 34x34 Circular Send/Stop */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+            <button
+              type="button"
+              aria-label="添加文档上下文"
+              onClick={() => setPickerOpen(!pickerOpen)}
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 999,
+                border: "none",
+                background: pickerOpen ? "var(--m-subtle)" : "transparent",
+                color: pickerOpen ? "var(--m-ink)" : "var(--m-ink-3)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 0,
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <Paperclip size={15} strokeWidth={1.8} />
+            </button>
+
+            <button
+              type="button"
+              aria-label="语音输入"
+              onClick={toggleVoiceHint}
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 999,
+                border: "none",
+                background: voiceActive ? "var(--m-subtle)" : "transparent",
+                color: voiceActive ? "var(--m-ink)" : "var(--m-ink-3)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 0,
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <Mic size={15} strokeWidth={1.8} />
+            </button>
+
+            <span
+              style={{
+                fontSize: 11.5,
+                color: "var(--m-ink-3)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {voiceActive ? "点击键盘麦克风直接口述…" : contextHint}
+            </span>
+          </div>
+
+          {isBotBusy && !hasText ? (
+            <button
+              type="button"
+              aria-label="停止生成"
+              disabled={stopping}
+              onClick={onStop}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 34,
+                minHeight: 34,
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                flexShrink: 0,
+              }}
+            >
+              <Square size={12} fill="currentColor" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-label="发送消息"
+              onClick={submit}
+              disabled={!hasText}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 34,
+                minHeight: 34,
+                borderRadius: 999,
+                border: "none",
+                background: hasText ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                color: hasText ? "var(--m-capsule-ink)" : "var(--m-ink-muted)",
+                flexShrink: 0,
+              }}
+            >
+              <ArrowUp size={16} strokeWidth={2.3} />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

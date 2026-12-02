@@ -1,0 +1,904 @@
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const DEFAULT_GITHUB_REPO = "JasperRowee/3pace";
+
+export interface UpdaterConfig {
+  githubRepo?: string;
+  updateUrl?: string;
+  channel?: string;
+  autoCheck?: boolean;
+}
+
+export interface ActiveBundleInfo {
+  version: string;
+  bundleDir: string;
+  appliedAt: number;
+  sourceUrl?: string;
+  sha256?: string;
+}
+
+export interface ReleaseManifest {
+  version: string;
+  downloadUrl: string;
+  assetName?: string;
+  assetSize?: number;
+  htmlUrl?: string;
+  sha256?: string;
+  notes?: string;
+  publishedAt?: string;
+}
+
+export type UpdaterDownloadPhase = "idle" | "downloading" | "verifying" | "ready" | "error";
+
+export interface UpdaterDownloadState {
+  phase: UpdaterDownloadPhase;
+  version?: string;
+  assetName?: string;
+  filePath?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  sha256Verified?: boolean;
+  sha256?: string;
+  error?: string;
+}
+
+export interface UpdaterStatus {
+  ok: boolean;
+  currentVersion: string;
+  channel: string;
+  githubRepo: string;
+  updateUrl: string | null;
+  activeBundle: ActiveBundleInfo | null;
+  installedVersions: string[];
+  lastCheckedAt: number | null;
+  latestRelease: ReleaseManifest | null;
+  updateAvailable: boolean;
+  downloadState: UpdaterDownloadState;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  githubRepo: string;
+  updateAvailable: boolean;
+  latestRelease: ReleaseManifest | null;
+  checkedAt: number;
+  offline?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface ApplyUpdateResult {
+  ok: boolean;
+  version?: string;
+  bundleDir?: string;
+  sha256?: string;
+  restartRequired?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface OpenInstallerResult {
+  ok: boolean;
+  filePath?: string;
+  revealed?: boolean;
+  error?: string;
+}
+
+interface GitHubReleaseAsset {
+  name?: unknown;
+  browser_download_url?: unknown;
+  size?: unknown;
+}
+
+const DEFAULT_BASE_DIR = path.join(os.homedir(), ".3pace");
+const ACTIVE_BUNDLE_FILENAME = "active-bundle.json";
+
+let lastCheckedAt: number | null = null;
+let cachedLatestRelease: ReleaseManifest | null = null;
+let downloadState: UpdaterDownloadState = {
+  phase: "idle",
+  downloadedBytes: 0,
+  totalBytes: 0,
+  percent: 0,
+};
+
+function readPackageVersion(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../../../package.json"),
+    path.resolve(here, "../../package.json"),
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return "0.1.0";
+}
+
+function getUpdaterConfigPath(baseDir = DEFAULT_BASE_DIR): string {
+  return path.join(baseDir, "updater.json");
+}
+
+function getUpdatesDir(baseDir = DEFAULT_BASE_DIR): string {
+  return path.join(baseDir, "updates");
+}
+
+function getActiveBundlePath(baseDir = DEFAULT_BASE_DIR): string {
+  return path.join(getUpdatesDir(baseDir), ACTIVE_BUNDLE_FILENAME);
+}
+
+function loadUpdaterConfig(baseDir = DEFAULT_BASE_DIR): UpdaterConfig {
+  const cfgPath = getUpdaterConfigPath(baseDir);
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Partial<UpdaterConfig>;
+    return {
+      githubRepo: typeof raw.githubRepo === "string" && raw.githubRepo.trim() ? raw.githubRepo.trim() : undefined,
+      updateUrl: typeof raw.updateUrl === "string" && raw.updateUrl.trim() ? raw.updateUrl.trim() : undefined,
+      channel: typeof raw.channel === "string" && raw.channel.trim() ? raw.channel.trim() : undefined,
+      autoCheck: typeof raw.autoCheck === "boolean" ? raw.autoCheck : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveUpdaterConfig(
+  patch: Partial<UpdaterConfig>,
+  baseDir = DEFAULT_BASE_DIR,
+): UpdaterConfig {
+  const current = loadUpdaterConfig(baseDir);
+  const next: UpdaterConfig = { ...current };
+  if (patch.githubRepo !== undefined) {
+    next.githubRepo = patch.githubRepo.trim() || undefined;
+  }
+  if (patch.updateUrl !== undefined) {
+    next.updateUrl = patch.updateUrl.trim() || undefined;
+  }
+  if (patch.channel !== undefined) {
+    next.channel = patch.channel.trim() || undefined;
+  }
+  if (patch.autoCheck !== undefined) {
+    next.autoCheck = Boolean(patch.autoCheck);
+  }
+  fs.mkdirSync(baseDir, { recursive: true });
+  fs.writeFileSync(getUpdaterConfigPath(baseDir), JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+function resolveGithubRepo(cfg: UpdaterConfig): string {
+  return process.env.THREEPACE_GITHUB_REPO?.trim() || cfg.githubRepo || DEFAULT_GITHUB_REPO;
+}
+
+function readActiveBundle(baseDir = DEFAULT_BASE_DIR): ActiveBundleInfo | null {
+  const activePath = getActiveBundlePath(baseDir);
+  if (!fs.existsSync(activePath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(activePath, "utf8")) as Partial<ActiveBundleInfo>;
+    if (typeof raw.version === "string" && typeof raw.bundleDir === "string") {
+      return {
+        version: raw.version,
+        bundleDir: raw.bundleDir,
+        appliedAt: typeof raw.appliedAt === "number" ? raw.appliedAt : Date.now(),
+        sourceUrl: typeof raw.sourceUrl === "string" ? raw.sourceUrl : undefined,
+        sha256: typeof raw.sha256 === "string" ? raw.sha256 : undefined,
+      };
+    }
+  } catch {
+    // ignore malformed file
+  }
+  return null;
+}
+
+function listInstalledVersions(baseDir = DEFAULT_BASE_DIR): string[] {
+  const dir = getUpdatesDir(baseDir);
+  if (!fs.existsSync(dir)) return [];
+  try {
+    return fs
+      .readdirSync(dir)
+      .filter((entry) => {
+        if (entry === ACTIVE_BUNDLE_FILENAME || entry.startsWith(".")) return false;
+        try {
+          return fs.statSync(path.join(dir, entry)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .sort(compareSemver)
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+export function compareSemver(a: string, b: string): number {
+  const cleanA = a.replace(/^v/i, "").split("-")[0] ?? "0.0.0";
+  const cleanB = b.replace(/^v/i, "").split("-")[0] ?? "0.0.0";
+  const partsA = cleanA.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const partsB = cleanB.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(partsA.length, partsB.length, 3);
+  for (let i = 0; i < len; i++) {
+    const diff = (partsA[i] ?? 0) - (partsB[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function sanitizeVersion(version: string): string {
+  const cleaned = version.trim().replace(/^v/i, "");
+  if (!/^[0-9A-Za-z._-]+$/.test(cleaned) || cleaned.includes("..")) {
+    throw new Error(`Invalid version string: ${version}`);
+  }
+  return cleaned;
+}
+
+function sanitizeFilename(name: string): string {
+  const base = path.basename(name).replace(/[^0-9A-Za-z._-]/g, "_");
+  if (!base || base === "." || base === "..") return "3pace-installer.dmg";
+  return base;
+}
+
+function isMetadataAsset(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === "sha256sums.txt" ||
+    lower.endsWith(".sha256") ||
+    lower.endsWith(".sha256sum") ||
+    lower.endsWith(".sig") ||
+    lower.endsWith(".asc") ||
+    lower.endsWith(".yml") ||
+    lower.endsWith(".yaml") ||
+    lower.endsWith(".blockmap")
+  );
+}
+
+interface NormalizedAsset {
+  name: string;
+  downloadUrl: string;
+  size?: number;
+}
+
+function pickPlatformAsset(
+  assets: NormalizedAsset[],
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): NormalizedAsset | null {
+  const installers = assets.filter((a) => !isMetadataAsset(a.name));
+  if (installers.length === 0) return null;
+
+  const byExt = (extRegex: RegExp) => installers.filter((a) => extRegex.test(a.name));
+  const isArm64 = (n: string) => /arm64|aarch64|apple[-_]?silicon/i.test(n);
+  const isX64 = (n: string) => /x64|x86_64|amd64|intel/i.test(n);
+
+  if (platform === "darwin") {
+    const dmgs = byExt(/\.dmg$/i);
+    const zips = byExt(/\.zip$/i);
+    if (arch === "arm64") {
+      return (
+        dmgs.find((a) => isArm64(a.name)) ??
+        dmgs.find((a) => !isX64(a.name)) ??
+        dmgs[0] ??
+        zips.find((a) => isArm64(a.name)) ??
+        zips[0] ??
+        installers[0]!
+      );
+    }
+    return (
+      dmgs.find((a) => isX64(a.name)) ??
+      dmgs.find((a) => !isArm64(a.name)) ??
+      dmgs[0] ??
+      zips.find((a) => isX64(a.name)) ??
+      zips[0] ??
+      installers[0]!
+    );
+  }
+
+  if (platform === "win32") {
+    const exes = byExt(/\.exe$/i);
+    const msis = byExt(/\.msi$/i);
+    const zips = byExt(/\.zip$/i);
+    return exes[0] ?? msis[0] ?? zips[0] ?? installers[0]!;
+  }
+
+  if (platform === "linux") {
+    const appImages = byExt(/\.appimage$/i);
+    const debs = byExt(/\.deb$/i);
+    const tarballs = byExt(/\.(tar\.gz|tgz)$/i);
+    return appImages[0] ?? debs[0] ?? tarballs[0] ?? installers[0]!;
+  }
+
+  return installers[0]!;
+}
+
+function parseSha256Sums(content: string, assetName: string): string | undefined {
+  const targetLower = assetName.toLowerCase();
+  const lines = content.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (match) {
+      const hash = match[1]!.toLowerCase();
+      const filePart = path.basename(match[2]!.trim()).toLowerCase();
+      if (filePart === targetLower) {
+        return hash;
+      }
+    }
+  }
+  // Single-hash file (e.g., <asset>.sha256)
+  const solo = /^([0-9a-fA-F]{64})$/.exec(content.trim());
+  if (solo) return solo[1]!.toLowerCase();
+  return undefined;
+}
+
+async function fetchExpectedSha256(
+  assets: NormalizedAsset[],
+  chosenAssetName: string,
+): Promise<string | undefined> {
+  const sumsAsset =
+    assets.find((a) => a.name.toLowerCase() === "sha256sums.txt") ??
+    assets.find((a) => a.name.toLowerCase() === `${chosenAssetName.toLowerCase()}.sha256`);
+  if (!sumsAsset) return undefined;
+
+  try {
+    const res = await fetch(sumsAsset.downloadUrl, {
+      headers: { "User-Agent": "3pace-updater" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return undefined;
+    const text = await res.text();
+    return parseSha256Sums(text, chosenAssetName);
+  } catch {
+    return undefined;
+  }
+}
+
+async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null> {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+
+  // Custom manifest format: { version, url | downloadUrl, sha256?, notes?, publishedAt?, htmlUrl?, assetName? }
+  if (typeof obj.version === "string" && obj.version.trim()) {
+    const downloadUrl =
+      typeof obj.downloadUrl === "string"
+        ? obj.downloadUrl.trim()
+        : typeof obj.url === "string"
+          ? obj.url.trim()
+          : "";
+    if (!downloadUrl) return null;
+    return {
+      version: obj.version.trim().replace(/^v/i, ""),
+      downloadUrl,
+      assetName: typeof obj.assetName === "string" ? obj.assetName.trim() : undefined,
+      assetSize: typeof obj.assetSize === "number" ? obj.assetSize : undefined,
+      htmlUrl: typeof obj.htmlUrl === "string" ? obj.htmlUrl.trim() : undefined,
+      sha256: typeof obj.sha256 === "string" ? obj.sha256.trim() : undefined,
+      notes: typeof obj.notes === "string" ? obj.notes : undefined,
+      publishedAt: typeof obj.publishedAt === "string" ? obj.publishedAt : undefined,
+    };
+  }
+
+  // GitHub Releases API format: { tag_name, body, published_at, html_url, assets: [{ name, browser_download_url, size }] }
+  if (typeof obj.tag_name === "string" && obj.tag_name.trim()) {
+    const rawAssets = Array.isArray(obj.assets) ? (obj.assets as GitHubReleaseAsset[]) : [];
+    const normalizedAssets: NormalizedAsset[] = rawAssets
+      .filter(
+        (a): a is { name: string; browser_download_url: string; size?: number } =>
+          typeof a.name === "string" &&
+          a.name.trim().length > 0 &&
+          typeof a.browser_download_url === "string" &&
+          a.browser_download_url.trim().length > 0,
+      )
+      .map((a) => ({
+        name: a.name.trim(),
+        downloadUrl: a.browser_download_url.trim(),
+        size: typeof a.size === "number" ? a.size : undefined,
+      }));
+
+    const picked = pickPlatformAsset(normalizedAssets);
+    const downloadUrl =
+      picked?.downloadUrl ??
+      (typeof obj.tarball_url === "string" ? obj.tarball_url.trim() : "") ??
+      "";
+    if (!downloadUrl) return null;
+
+    const sha256 = picked ? await fetchExpectedSha256(normalizedAssets, picked.name) : undefined;
+
+    return {
+      version: obj.tag_name.trim().replace(/^v/i, ""),
+      downloadUrl,
+      assetName: picked?.name,
+      assetSize: picked?.size,
+      htmlUrl: typeof obj.html_url === "string" ? obj.html_url.trim() : undefined,
+      sha256,
+      notes: typeof obj.body === "string" ? obj.body : undefined,
+      publishedAt: typeof obj.published_at === "string" ? obj.published_at : undefined,
+    };
+  }
+
+  return null;
+}
+
+export function getDownloadState(): UpdaterDownloadState {
+  return { ...downloadState };
+}
+
+export function getUpdaterStatus(baseDir = DEFAULT_BASE_DIR): UpdaterStatus {
+  const cfg = loadUpdaterConfig(baseDir);
+  const currentVersion = readPackageVersion();
+  const activeBundle = readActiveBundle(baseDir);
+  const effectiveVersion = activeBundle?.version ?? currentVersion;
+  const githubRepo = resolveGithubRepo(cfg);
+  const updateUrl = process.env.THREE_PACE_UPDATE_URL?.trim() || cfg.updateUrl || null;
+  const updateAvailable = Boolean(
+    cachedLatestRelease && compareSemver(cachedLatestRelease.version, effectiveVersion) > 0,
+  );
+
+  return {
+    ok: true,
+    currentVersion,
+    channel: cfg.channel || "stable",
+    githubRepo,
+    updateUrl,
+    activeBundle,
+    installedVersions: listInstalledVersions(baseDir),
+    lastCheckedAt,
+    latestRelease: cachedLatestRelease,
+    updateAvailable,
+    downloadState: getDownloadState(),
+  };
+}
+
+export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<UpdateCheckResult> {
+  const checkedAt = Date.now();
+  const cfg = loadUpdaterConfig(baseDir);
+  const currentVersion = readPackageVersion();
+  const activeBundle = readActiveBundle(baseDir);
+  const effectiveVersion = activeBundle?.version ?? currentVersion;
+  const githubRepo = resolveGithubRepo(cfg);
+  const customUrl = process.env.THREE_PACE_UPDATE_URL?.trim() || cfg.updateUrl || null;
+  const targetUrl = customUrl || `https://api.github.com/repos/${githubRepo}/releases/latest`;
+
+  lastCheckedAt = checkedAt;
+
+  try {
+    const res = await fetch(targetUrl, {
+      headers: {
+        Accept: customUrl ? "application/json" : "application/vnd.github+json",
+        "User-Agent": "3pace-updater",
+      },
+      signal: AbortSignal.timeout(6_000),
+    });
+
+    if (res.status === 404) {
+      cachedLatestRelease = null;
+      return {
+        ok: true,
+        currentVersion,
+        githubRepo,
+        updateAvailable: false,
+        latestRelease: null,
+        checkedAt,
+        message: "当前已是最新版本",
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        currentVersion,
+        githubRepo,
+        updateAvailable: false,
+        latestRelease: cachedLatestRelease,
+        checkedAt,
+        offline: true,
+        error: `更新源返回 HTTP ${res.status}`,
+      };
+    }
+
+    const payload = (await res.json()) as unknown;
+    const manifest = await parseReleasePayload(payload);
+    if (!manifest) {
+      cachedLatestRelease = null;
+      return {
+        ok: true,
+        currentVersion,
+        githubRepo,
+        updateAvailable: false,
+        latestRelease: null,
+        checkedAt,
+        message: "当前已是最新版本",
+      };
+    }
+
+    cachedLatestRelease = manifest;
+    const updateAvailable = compareSemver(manifest.version, effectiveVersion) > 0;
+    return {
+      ok: true,
+      currentVersion,
+      githubRepo,
+      updateAvailable,
+      latestRelease: manifest,
+      checkedAt,
+      message: updateAvailable
+        ? `发现新版本 v${manifest.version}`
+        : `当前已是最新版本 (v${effectiveVersion})`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      currentVersion,
+      githubRepo,
+      updateAvailable: false,
+      latestRelease: cachedLatestRelease,
+      checkedAt,
+      offline: true,
+      error: err instanceof Error ? err.message : "无法连接到更新源（可能处于离线状态）",
+    };
+  }
+}
+
+export function openDownloadedInstaller(revealInFinder = false): OpenInstallerResult {
+  const filePath = downloadState.filePath;
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, error: "安装包尚未下载或文件已被移走" };
+  }
+
+  try {
+    if (process.platform === "darwin") {
+      const args = revealInFinder ? ["-R", filePath] : [filePath];
+      const child = spawn("open", args, { detached: true, stdio: "ignore" });
+      child.unref();
+    } else if (process.platform === "win32") {
+      const child = revealInFinder
+        ? spawn("explorer", [`/select,${filePath}`], { detached: true, stdio: "ignore" })
+        : spawn("cmd", ["/c", "start", "", filePath], { detached: true, stdio: "ignore" });
+      child.unref();
+    } else {
+      const target = revealInFinder ? path.dirname(filePath) : filePath;
+      const child = spawn("xdg-open", [target], { detached: true, stdio: "ignore" });
+      child.unref();
+    }
+    return { ok: true, filePath, revealed: revealInFinder };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function runInstallerDownloadTask(
+  release: ReleaseManifest,
+  filePath: string,
+  autoOpen: boolean,
+): Promise<void> {
+  const partPath = `${filePath}.part`;
+  let writeStream: fs.WriteStream | null = null;
+
+  try {
+    const res = await fetch(release.downloadUrl, {
+      headers: { "User-Agent": "3pace-updater" },
+      redirect: "follow",
+    });
+
+    if (!res.ok || !res.body) {
+      downloadState = {
+        ...downloadState,
+        phase: "error",
+        error: `下载安装包失败 (HTTP ${res.status})`,
+      };
+      return;
+    }
+
+    const contentLengthHeader = res.headers.get("content-length");
+    const parsedLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : 0;
+    const totalBytes = Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : (release.assetSize ?? 0);
+
+    downloadState = {
+      ...downloadState,
+      phase: "downloading",
+      totalBytes,
+      downloadedBytes: 0,
+      percent: 0,
+    };
+
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    writeStream = fs.createWriteStream(partPath);
+    const hash = createHash("sha256");
+    const reader = res.body.getReader();
+
+    let downloadedBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        hash.update(chunk);
+        if (!writeStream.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            writeStream!.once("drain", resolve);
+            writeStream!.once("error", reject);
+          });
+        }
+        downloadedBytes += chunk.byteLength;
+        const effectiveTotal = totalBytes > 0 ? totalBytes : downloadedBytes;
+        const percent = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / effectiveTotal) * 100)) : 0;
+        downloadState = {
+          ...downloadState,
+          phase: "downloading",
+          downloadedBytes,
+          totalBytes,
+          percent,
+        };
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      writeStream!.end((err?: Error | null) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    writeStream = null;
+
+    downloadState = {
+      ...downloadState,
+      phase: "verifying",
+      downloadedBytes,
+      totalBytes: totalBytes || downloadedBytes,
+      percent: 100,
+    };
+
+    const actualSha256 = hash.digest("hex").toLowerCase();
+    let sha256Verified: boolean | undefined;
+
+    if (release.sha256) {
+      if (release.sha256.toLowerCase() !== actualSha256) {
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // ignore
+        }
+        downloadState = {
+          ...downloadState,
+          phase: "error",
+          sha256: actualSha256,
+          sha256Verified: false,
+          error: "安装包 SHA-256 校验不匹配，已取消安装",
+        };
+        return;
+      }
+      sha256Verified = true;
+    }
+
+    fs.renameSync(partPath, filePath);
+
+    downloadState = {
+      ...downloadState,
+      phase: "ready",
+      filePath,
+      downloadedBytes,
+      totalBytes: totalBytes || downloadedBytes,
+      percent: 100,
+      sha256: actualSha256,
+      sha256Verified,
+      error: undefined,
+    };
+
+    if (autoOpen) {
+      openDownloadedInstaller(false);
+    }
+  } catch (err) {
+    if (writeStream) {
+      try {
+        writeStream.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    } catch {
+      // ignore
+    }
+    downloadState = {
+      ...downloadState,
+      phase: "error",
+      error: err instanceof Error ? err.message : "下载安装包时发生网络错误",
+    };
+  }
+}
+
+export async function startInstallerDownload(options?: {
+  autoOpen?: boolean;
+  baseDir?: string;
+}): Promise<UpdaterDownloadState> {
+  if (downloadState.phase === "downloading" || downloadState.phase === "verifying") {
+    return getDownloadState();
+  }
+
+  const baseDir = options?.baseDir ?? DEFAULT_BASE_DIR;
+  let release = cachedLatestRelease;
+  if (!release || !release.downloadUrl) {
+    const check = await checkForUpdates(baseDir);
+    release = check.latestRelease;
+  }
+
+  if (!release || !release.downloadUrl) {
+    downloadState = {
+      phase: "error",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      error: "未找到可下载的新版本安装包",
+    };
+    return getDownloadState();
+  }
+
+  let fallbackName = `3pace-${sanitizeVersion(release.version)}.dmg`;
+  try {
+    const urlPath = new URL(release.downloadUrl).pathname;
+    const base = path.basename(urlPath);
+    if (base && base.includes(".")) fallbackName = base;
+  } catch {
+    // keep fallback
+  }
+
+  const assetName = sanitizeFilename(release.assetName || fallbackName);
+  const downloadsDir = path.join(os.homedir(), "Downloads");
+  const filePath = path.join(downloadsDir, assetName);
+
+  downloadState = {
+    phase: "downloading",
+    version: release.version,
+    assetName,
+    filePath,
+    downloadedBytes: 0,
+    totalBytes: release.assetSize ?? 0,
+    percent: 0,
+    sha256Verified: undefined,
+    sha256: undefined,
+    error: undefined,
+  };
+
+  const autoOpen = options?.autoOpen !== false;
+  void runInstallerDownloadTask(release, filePath, autoOpen);
+
+  return getDownloadState();
+}
+
+function extractArchive(archivePath: string, targetDir: string): void {
+  const lower = archivePath.toLowerCase();
+  if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
+    const res = spawnSync("tar", ["-xzf", archivePath, "-C", targetDir], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (res.status !== 0) {
+      throw new Error(`解压 tar.gz 失败: ${(res.stderr || "").slice(0, 200)}`);
+    }
+    return;
+  }
+  if (lower.endsWith(".zip")) {
+    const res = spawnSync("unzip", ["-oq", archivePath, "-d", targetDir], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    if (res.status !== 0) {
+      throw new Error(`解压 zip 失败: ${(res.stderr || "").slice(0, 200)}`);
+    }
+    return;
+  }
+  fs.copyFileSync(archivePath, path.join(targetDir, path.basename(archivePath)));
+}
+
+export async function applyUpdate(version?: string, baseDir = DEFAULT_BASE_DIR): Promise<ApplyUpdateResult> {
+  const updatesDir = getUpdatesDir(baseDir);
+  fs.mkdirSync(updatesDir, { recursive: true });
+
+  // If caller asked to activate an already-installed local bundle version
+  if (version && version.trim()) {
+    const cleanVer = sanitizeVersion(version);
+    const existingDir = path.join(updatesDir, cleanVer);
+    if (fs.existsSync(existingDir) && fs.statSync(existingDir).isDirectory()) {
+      const active: ActiveBundleInfo = {
+        version: cleanVer,
+        bundleDir: existingDir,
+        appliedAt: Date.now(),
+      };
+      fs.writeFileSync(getActiveBundlePath(baseDir), JSON.stringify(active, null, 2), "utf8");
+      return {
+        ok: true,
+        version: cleanVer,
+        bundleDir: existingDir,
+        restartRequired: true,
+        message: `已切换到本地更新包 v${cleanVer}，下次启动生效`,
+      };
+    }
+  }
+
+  let release = cachedLatestRelease;
+  if (!release) {
+    const check = await checkForUpdates(baseDir);
+    release = check.latestRelease;
+  }
+  if (!release) {
+    return {
+      ok: false,
+      error: "没有可应用的新版本，请先检查更新",
+    };
+  }
+
+  const targetVersion = sanitizeVersion(version?.trim() || release.version);
+  const targetDir = path.join(updatesDir, targetVersion);
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `3pace-bundle-${targetVersion}-${Date.now()}${path.extname(release.downloadUrl) || ".tgz"}`,
+  );
+
+  try {
+    const res = await fetch(release.downloadUrl, {
+      headers: { "User-Agent": "3pace-updater" },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `下载更新包失败 (HTTP ${res.status})` };
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    if (release.sha256 && release.sha256.toLowerCase() !== sha256.toLowerCase()) {
+      return { ok: false, error: `更新包 SHA-256 校验失败（期望 ${release.sha256}，实际 ${sha256}）` };
+    }
+
+    fs.writeFileSync(tmpFile, buf);
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    fs.mkdirSync(targetDir, { recursive: true });
+    extractArchive(tmpFile, targetDir);
+
+    const active: ActiveBundleInfo = {
+      version: targetVersion,
+      bundleDir: targetDir,
+      appliedAt: Date.now(),
+      sourceUrl: release.downloadUrl,
+      sha256,
+    };
+    fs.writeFileSync(getActiveBundlePath(baseDir), JSON.stringify(active, null, 2), "utf8");
+
+    return {
+      ok: true,
+      version: targetVersion,
+      bundleDir: targetDir,
+      sha256,
+      restartRequired: true,
+      message: `更新包 v${targetVersion} 已校验并就绪，下次启动自动生效`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "3pace",
+  "version": "0.1.0",
+  "description": "Local-first multi-agent collaboration desktop workspace",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JasperRowee/3pace.git"
+  },
+  "homepage": "https://github.com/JasperRowee/3pace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @3pace/server --filter @3pace/desktop dev",
+    "dev:server": "pnpm --filter @3pace/server dev",
+    "dev:desktop": "pnpm --filter @3pace/desktop dev",
+    "dev:electron": "pnpm --filter @3pace/desktop dev:electron",
+    "build": "pnpm --filter @3pace/desktop build",
+    "build:dmg": "node scripts/build-dmg.mjs",
+    "typecheck": "pnpm --filter './packages/*' typecheck",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

@@ -1,0 +1,133 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { SERVER_PORT } from "@3pace/shared";
+import { stopAllAiRuns } from "./ai/runner.ts";
+import { ThreePaceStore, resolveDataDir } from "./db.ts";
+import { IrohP2pEngine } from "./p2p/iroh.ts";
+import { createRequestHandler } from "./routes.ts";
+import { stopAllProcesses } from "./runtime/process-runner.ts";
+import { RoutineScheduler } from "./runtime/scheduler.ts";
+
+export { ThreePaceStore, resolveDataDir } from "./db.ts";
+export {
+  checkBotCallPermission,
+  checkFileAccess,
+  checkProjectContentPolicy,
+  getUserProjectIds,
+} from "./permissions.ts";
+export { TOOL_DESCRIPTORS, invokeRegisteredTool } from "./tool-registry.ts";
+export { buildSelectiveRedactedExport, redactSecretsInText } from "./fs-ops.ts";
+
+export interface ServerOptions {
+  port?: number;
+  host?: string;
+  dataDir?: string;
+}
+
+export interface RunningThreePaceServer {
+  server: http.Server;
+  store: ThreePaceStore;
+  p2p: IrohP2pEngine;
+  scheduler: RoutineScheduler;
+  host: string;
+  port: number;
+  baseUrl: string;
+  close: () => Promise<void>;
+}
+
+export async function startThreePaceServer(options: ServerOptions = {}): Promise<RunningThreePaceServer> {
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? Number(process.env.PORT || SERVER_PORT);
+  const dataDir = resolveDataDir(options.dataDir);
+  const store = new ThreePaceStore(dataDir);
+  const p2p = new IrohP2pEngine(store);
+  const scheduler = new RoutineScheduler(store);
+
+  const desktopDistDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../desktop/dist");
+  const MIME: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+  };
+
+  let activePort = requestedPort;
+  const handler = createRequestHandler(store, () => activePort, p2p);
+  const server = http.createServer((req, res) => {
+    const remoteIp = req.socket.remoteAddress ?? "";
+    const isLoopback = remoteIp === "127.0.0.1" || remoteIp === "::1" || remoteIp === "::ffff:127.0.0.1";
+    if (!isLoopback) {
+      try {
+        const raw = fs.readFileSync(path.join(dataDir, "settings.json"), "utf8");
+        const parsed = JSON.parse(raw) as { p2p?: { remoteAccess?: boolean } };
+        if (parsed.p2p?.remoteAccess === false) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "已在设置中关闭局域网设备访问" }));
+          return;
+        }
+      } catch {
+        // default remoteAccess is true
+      }
+    }
+    const urlPath = (req.url ?? "/").split("?")[0] || "/";
+    if ((req.method === "GET" || req.method === "HEAD") && !urlPath.startsWith("/api/") && fs.existsSync(desktopDistDir)) {
+      const candidate = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+      const resolved = path.resolve(desktopDistDir, candidate);
+      const target = resolved.startsWith(desktopDistDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+        ? resolved
+        : path.join(desktopDistDir, "index.html");
+      if (fs.existsSync(target)) {
+        const ext = path.extname(target).toLowerCase();
+        res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
+        if (req.method === "HEAD") {
+          res.end();
+        } else {
+          fs.createReadStream(target).pipe(res);
+        }
+        return;
+      }
+    }
+    void handler(req, res);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, host, () => {
+      server.off("error", reject);
+      const addr = server.address() as AddressInfo | null;
+      if (addr && typeof addr === "object") {
+        activePort = addr.port;
+      }
+      resolve();
+    });
+  });
+
+  scheduler.start();
+  void p2p.start();
+
+  return {
+    server,
+    store,
+    p2p,
+    scheduler,
+    host,
+    port: activePort,
+    baseUrl: `http://${host}:${activePort}`,
+    close: async () => {
+      scheduler.stop();
+      stopAllAiRuns();
+      stopAllProcesses();
+      await p2p.close();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      store.close();
+    },
+  };
+}

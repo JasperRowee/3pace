@@ -1,0 +1,119 @@
+import type {
+  ActionCardPayload,
+  AppBootstrapSnapshot,
+  Bot,
+  ChatAttachment,
+  DiscussionChannelState,
+  DocItem,
+  FileContextCapsule,
+  Group,
+  GroupRecipientRouting,
+  LocalFileNode,
+  MiniAppItem,
+  Project,
+  RoutineItem,
+  SkillItem,
+} from "@3pace/shared";
+
+export type NavSection = "messages" | "contacts" | "docs" | "apps" | "routines" | "modellab" | "studio";
+export type ThemeMode = "light" | "dark";
+
+export interface SelectedLocalFile {
+  folderId: string;
+  folderName: string;
+  node: LocalFileNode;
+}
+
+export interface AppStateValue {
+  snapshot: AppBootstrapSnapshot;
+  loading: boolean;
+  serverConnected: boolean;
+  theme: ThemeMode;
+  setTheme: (next: ThemeMode) => void;
+  toggleTheme: () => void;
+  activeSection: NavSection;
+  setActiveSection: (s: NavSection) => void;
+  activeThreadId: string;
+  setActiveThreadId: (id: string) => void;
+  activeDocId: string | null;
+  activeLocalFile: SelectedLocalFile | null;
+  docsAiPanelOpen: boolean;
+  setDocsAiPanelOpen: (open: boolean) => void;
+  docsAiThreadId: string;
+  setDocsAiThreadId: (threadId: string) => void;
+  docsSelectionLabel: string;
+  setDocsSelectionLabel: (label: string) => void;
+  capsuleDetached: boolean;
+  setCapsuleDetached: (detached: boolean) => void;
+  openMiniAppIds: string[];
+  activeMiniAppId: string;
+  mobilePreviewOpen: boolean;
+  setMobilePreviewOpen: (open: boolean) => void;
+  settingsOpen: boolean;
+  setSettingsOpen: (open: boolean) => void;
+  sidebarCollapsed: boolean;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+  refreshSnapshot: () => Promise<void>;
+  openThread: (threadId: string) => void;
+  openDocInWorkspace: (docId: string, opts?: { summonThreadId?: string }) => void;
+  openLocalFileInWorkspace: (sel: SelectedLocalFile) => void;
+  openMiniApp: (appId: string) => void;
+  closeMiniAppTab: (appId: string) => void;
+  sendMessage: (
+    threadId: string,
+    text: string,
+    opts?: {
+      replyToId?: string | null;
+      attachments?: ChatAttachment[];
+      contextCapsule?: FileContextCapsule | null;
+      skillShare?: SkillItem | null;
+      workflowMode?: "chat" | "orchestrated";
+      targetBotId?: string;
+      recipientRouting?: GroupRecipientRouting;
+      discussion?: DiscussionChannelState | null;
+      rhythmId?: string | null;
+    },
+  ) => Promise<void>;
+  updateThreadFlags: (threadId: string, patch: { pinned?: boolean; hidden?: boolean; markRead?: boolean }) => Promise<void>;
+  togglePinMessage: (threadId: string, messageId: string, pinned: boolean) => Promise<void>;
+  resolveActionCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => Promise<void>;
+  resolveReview: (reviewId: string, decision: "accepted" | "reverted") => Promise<void>;
+  updateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
+  updateProject: (projectId: string, patch: Partial<Project>) => Promise<void>;
+  updateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
+  updateDocOptimistic: (docId: string, patch: Partial<DocItem>) => Promise<void>;
+  createNewDoc: (kind: DocItem["kind"], title: string, projectId?: string | null) => Promise<void>;
+  updateMiniApp: (appId: string, patch: Partial<MiniAppItem>) => Promise<void>;
+  updateRoutine: (routineId: string, patch: Partial<RoutineItem>) => Promise<void>;
+}
+
+export const EMPTY_SNAPSHOT: AppBootstrapSnapshot = {
+  me: {
+    id: "me",
+    name: "Sen",
+    irohNodeId: "iroh://node-3pace-local-mac",
+    deviceName: "Sen's MacBook Pro",
+    p2pOnline: true,
+    pairedDevices: [{ id: "ios-1", name: "Sen's iPhone 16 Pro", platform: "ios", online: true, lastSeenAt: Date.now() }],
+  },
+  friends: [],
+  projects: [],
+  bots: [],
+  groups: [],
+  threads: [],
+  messagesByThread: {},
+  needsYou: [],
+  taskLines: [],
+  reviewDiffs: [],
+  artifacts: [],
+  processes: [],
+  docs: [],
+  mountedFolders: [],
+  miniApps: [],
+  routines: [],
+  skills: [],
+  mcpServers: [],
+  models: [],
+};

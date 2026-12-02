@@ -222,11 +222,20 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages"))) {
-        sendJson(res, 200, postThreadMessage(store, params.threadId!, body as unknown as Parameters<typeof postThreadMessage>[2]));
+        const result = postThreadMessage(store, params.threadId!, body as unknown as Parameters<typeof postThreadMessage>[2]);
+        if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
+          void p2pMiniApp.sync.pushMessageToPeers(params.threadId!, result.message).catch(() => {});
+        }
+        sendJson(res, 200, result);
         return;
       }
       if (method === "POST" && pathname === "/api/messages" && typeof body.threadId === "string" && body.threadId.trim()) {
-        sendJson(res, 200, postThreadMessage(store, body.threadId.trim(), body as unknown as Parameters<typeof postThreadMessage>[2]));
+        const threadId = body.threadId.trim();
+        const result = postThreadMessage(store, threadId, body as unknown as Parameters<typeof postThreadMessage>[2]);
+        if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
+          void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
+        }
+        sendJson(res, 200, result);
         return;
       }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId"))) {

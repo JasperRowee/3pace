@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -37,8 +37,111 @@ const FULL_PATH = [
   process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin",
 ].filter(Boolean).join(":");
 
+function readOwnBundleVersion() {
+  const candidates = [
+    path.join(REPO_ROOT, "package.json"),
+    path.resolve(__dirname, "../package.json"),
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (typeof parsed?.version === "string" && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  try {
+    const appVer = app.getVersion?.();
+    if (typeof appVer === "string" && appVer.trim()) return appVer.trim();
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 1500) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function terminateProcessOnPort(port) {
+  if (process.platform === "win32") return;
+  try {
+    execFileSync("/bin/sh", ["-c", `lsof -ti :${port} 2>/dev/null | xargs kill -TERM 2>/dev/null || true`], {
+      timeout: 2000,
+      stdio: "ignore",
+    });
+  } catch {
+    // ignore
+  }
+  const termDeadline = Date.now() + 900;
+  while (Date.now() < termDeadline) {
+    if (!(await isPortListening(port))) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  try {
+    execFileSync("/bin/sh", ["-c", `lsof -ti :${port} 2>/dev/null | xargs kill -KILL 2>/dev/null || true`], {
+      timeout: 2000,
+      stdio: "ignore",
+    });
+  } catch {
+    // ignore
+  }
+  const killDeadline = Date.now() + 600;
+  while (Date.now() < killDeadline) {
+    if (!(await isPortListening(port))) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function killSpawnedServer() {
+  const proc = spawnedServer;
+  if (!proc) return;
+  spawnedServer = null;
+  const pid = proc.pid;
+  try {
+    if (!proc.killed) {
+      proc.kill("SIGTERM");
+    }
+  } catch {
+    // ignore
+  }
+  if (typeof pid === "number" && pid > 0) {
+    const timer = setTimeout(() => {
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }, 600);
+    if (typeof timer.unref === "function") timer.unref();
+  }
+}
+
 async function ensureLocalServer() {
-  if (await isPortListening(SERVER_PORT)) return;
+  if (await isPortListening(SERVER_PORT)) {
+    const health = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/health`, 1500);
+    const updater = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/updater/status`, 1500);
+    const ownVersion = readOwnBundleVersion();
+    const runningVersion = typeof updater?.currentVersion === "string" ? updater.currentVersion.trim() : null;
+    if (health && (!ownVersion || (runningVersion && runningVersion === ownVersion))) {
+      return;
+    }
+    console.warn(
+      `[3pace] taking over stale server on port ${SERVER_PORT} (running=${runningVersion ?? "unknown"}, bundle=${ownVersion ?? "unknown"})`,
+    );
+    await terminateProcessOnPort(SERVER_PORT);
+  }
 
   const bundledServerCandidates = [
     path.join(REPO_ROOT, "packages/server/dist/server-bundle.mjs"),
@@ -315,9 +418,10 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("before-quit", () => {
-    if (spawnedServer && !spawnedServer.killed) {
-      spawnedServer.kill("SIGTERM");
-      spawnedServer = null;
-    }
+    killSpawnedServer();
+  });
+
+  app.on("will-quit", () => {
+    killSpawnedServer();
   });
 }

@@ -151,18 +151,69 @@ export function discoverModelsForEngine(engine: AiEngineId): EngineModelOption[]
 }
 
 const EXTRA_MAC_BIN_DIRS = [
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
   path.join(os.homedir(), ".local", "bin"),
   path.join(os.homedir(), ".gemini", "bin"),
   path.join(os.homedir(), ".antigravity", "bin"),
   "/Applications/Antigravity.app/Contents/Resources/app/bin",
   path.join(os.homedir(), ".npm-global", "bin"),
-  "/opt/homebrew/bin",
-  "/usr/local/bin",
+  path.join(os.homedir(), ".volta", "bin"),
+  path.join(os.homedir(), ".fnm", "aliases", "default", "bin"),
+  path.join(os.homedir(), ".bun", "bin"),
 ];
 
+let cachedUserShellPath: string | null = null;
+
+function listNvmNodeBinDirs(): string[] {
+  const nvmRoot = path.join(os.homedir(), ".nvm", "versions", "node");
+  try {
+    if (!fs.existsSync(nvmRoot)) return [];
+    return fs
+      .readdirSync(nvmRoot)
+      .filter((entry) => !entry.startsWith("."))
+      .sort()
+      .reverse()
+      .map((entry) => path.join(nvmRoot, entry, "bin"));
+  } catch {
+    return [];
+  }
+}
+
+export function resolveUserShellPath(): string {
+  if (cachedUserShellPath !== null) return cachedUserShellPath;
+
+  let shellPath = "";
+  if (process.platform !== "win32") {
+    try {
+      shellPath = execFileSync("/bin/zsh", ["-lc", 'printf \'%s\' "$PATH"'], {
+        timeout: 1500,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      shellPath = "";
+    }
+  }
+
+  const parts = [
+    ...shellPath.split(path.delimiter),
+    ...(process.env.PATH || "").split(path.delimiter),
+    ...EXTRA_MAC_BIN_DIRS,
+    ...listNvmNodeBinDirs(),
+  ]
+    .map((dir) => dir.trim())
+    .filter(Boolean);
+
+  cachedUserShellPath = Array.from(new Set(parts)).join(path.delimiter);
+  if (cachedUserShellPath) {
+    process.env.PATH = cachedUserShellPath;
+  }
+  return cachedUserShellPath;
+}
+
 export function resolveCliBinary(cliName: string): string | null {
-  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  const dirs = Array.from(new Set([...EXTRA_MAC_BIN_DIRS, ...pathDirs]));
+  const dirs = resolveUserShellPath().split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     const candidate = path.join(dir, cliName);
     try {
@@ -581,6 +632,8 @@ export function resolveAccountExecutionContext(
         storedAccounts.accounts.find((a) => a.id === targetId)
       : undefined;
 
+  const enrichedPath = resolveUserShellPath();
+
   if (!customRecord) {
     return {
       profile: {
@@ -591,7 +644,7 @@ export function resolveAccountExecutionContext(
         isDefault: true,
         createdAt: 0,
       },
-      env: {},
+      env: { PATH: enrichedPath },
       apiCreds: resolveApiCredentials(dataDir, engine),
     };
   }
@@ -599,6 +652,7 @@ export function resolveAccountExecutionContext(
   fs.mkdirSync(path.join(customRecord.profileDir, ".config"), { recursive: true, mode: 0o700 });
   const xdgConfig = path.join(customRecord.profileDir, ".config");
   const env: Record<string, string> = {
+    PATH: enrichedPath,
     CODEX_HOME: customRecord.profileDir,
     CLAUDE_CONFIG_DIR: customRecord.profileDir,
     GEMINI_CLI_HOME: customRecord.profileDir,

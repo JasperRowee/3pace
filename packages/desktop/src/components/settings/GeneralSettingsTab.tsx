@@ -149,6 +149,7 @@ export function GeneralSettingsTab({
     percent: 0,
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingRestart, setInstallingRestart] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
 
@@ -200,10 +201,22 @@ export function GeneralSettingsTab({
 
   const handleStartDownload = async () => {
     setUpdateMessage(null);
-    const next = await desktopApi.startUpdaterDownload(true);
+    const next = await desktopApi.startUpdaterDownload(false);
     setDownloadState(next);
     if (next.phase === "error" && next.error) {
       setUpdateMessage(next.error);
+    }
+  };
+
+  const handleInstallAndRestart = async () => {
+    setInstallingRestart(true);
+    setUpdateMessage("正在安装新版并自动重启…");
+    const res = await desktopApi.installAndRestartUpdater();
+    if (!res.ok) {
+      setInstallingRestart(false);
+      setUpdateMessage(res.error ?? "安装重启失败，可尝试手动打开安装包");
+    } else if (res.message) {
+      setUpdateMessage(res.message);
     }
   };
 
@@ -778,10 +791,29 @@ export function GeneralSettingsTab({
                     ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button size="xs" variant="primary" onClick={() => void handleOpenInstaller(false)}>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={installingRestart}
+                      onClick={() => void handleInstallAndRestart()}
+                    >
+                      <RefreshCw size={12} className={installingRestart ? "animate-spin" : ""} />
+                      {installingRestart ? "正在安装新版并自动重启…" : "立即安装并重启"}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={installingRestart}
+                      onClick={() => void handleOpenInstaller(false)}
+                    >
                       <PackageOpen size={12.5} /> 打开安装包
                     </Button>
-                    <Button size="xs" variant="secondary" onClick={() => void handleOpenInstaller(true)}>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={installingRestart}
+                      onClick={() => void handleOpenInstaller(true)}
+                    >
                       <FolderOpen size={12.5} /> 在访达中显示
                     </Button>
                   </div>

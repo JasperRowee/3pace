@@ -135,6 +135,7 @@ export class IrohP2pEngine {
   private syncHandler: P2pSyncStreamHandler | null = null;
   private stopped = false;
   private peers = new Set<string>();
+  private connPool = new Map<string, IrohConnLike>();
   private lastError: string | null = null;
 
   constructor(store: ThreePaceStore) {
@@ -228,15 +229,18 @@ export class IrohP2pEngine {
           : null;
 
     const timeoutMs = opts.timeoutMs ?? 8_000;
-    const exec = async (): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> => {
+    const openFreshConn = async (): Promise<IrohConnLike> => {
       const epId = this.irohMod!.EndpointId!.fromString(rawId);
       const addr = new this.irohMod!.EndpointAddr!(epId, effectiveRelayUrl, effectiveDirectAddrs);
       const conn = await this.endpoint!.connect!(addr, ALPN_BYTES);
       if (!conn.openBi) {
-        return { ok: false, error: "Iroh connection does not expose openBi()" };
+        throw new Error("Iroh connection does not expose openBi()");
       }
-      this.peers.add(normalizedPeerId);
-      const bi = await conn.openBi();
+      this.connPool.set(rawId, conn);
+      return conn;
+    };
+
+    const sendOverStream = async (bi: IrohBiStreamLike): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> => {
       const payload = JSON.stringify({ path: reqPath, body });
       await bi.send.writeAll(Array.from(Buffer.from(payload, "utf8")));
       await bi.send.finish();
@@ -244,6 +248,30 @@ export class IrohP2pEngine {
       const respText = Buffer.from(respBytes).toString("utf8").trim();
       const parsed = respText ? (JSON.parse(respText) as Record<string, unknown>) : { ok: true };
       return { ok: true, response: parsed };
+    };
+
+    const exec = async (): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> => {
+      this.peers.add(normalizedPeerId);
+      const cached = this.connPool.get(rawId);
+      if (cached?.openBi) {
+        try {
+          const bi = await cached.openBi();
+          return await sendOverStream(bi);
+        } catch {
+          this.connPool.delete(rawId);
+          try { cached.close?.(0n, []); } catch { /* ignore */ }
+        }
+      }
+      const conn = await openFreshConn();
+      const bi = await conn.openBi!();
+      try {
+        return await sendOverStream(bi);
+      } catch (err) {
+        if (this.connPool.get(rawId) === conn) {
+          this.connPool.delete(rawId);
+        }
+        throw err;
+      }
     };
 
     try {
@@ -290,7 +318,22 @@ export class IrohP2pEngine {
       const conn = await accepting.connect();
       const remoteNodeId = `iroh://${conn.remoteId().toString()}`;
       this.peers.add(remoteNodeId);
-      const bi = await conn.acceptBi();
+      while (!this.stopped && !this.endpoint?.isClosed()) {
+        let bi: IrohBiStreamLike;
+        try {
+          bi = await conn.acceptBi();
+        } catch {
+          break;
+        }
+        void this.handleBiStream(bi, remoteNodeId);
+      }
+    } catch {
+      // ignore individual malformed peer connection
+    }
+  }
+
+  private async handleBiStream(bi: IrohBiStreamLike, remoteNodeId: string): Promise<void> {
+    try {
       const bytes = await bi.recv.readToEnd(1024 * 1024);
       const text = Buffer.from(bytes).toString("utf8").trim();
       const req = text ? (JSON.parse(text) as { path?: string; body?: Record<string, unknown> }) : {};
@@ -332,7 +375,7 @@ export class IrohP2pEngine {
           : (friend?.dmThreadId ?? snap.threads[0]?.id ?? "thr_grp_3pace_dev");
         const now = Date.now();
         const msg: Message = {
-          id: makeId("msg"), threadId, role: "user",
+          id: makeId("msg"), threadId, role: "bot",
           senderUserId: friend?.id ?? fromNodeId, senderName: friend?.name ?? senderName,
           kind: "text", text, createdAt: now,
         };
@@ -375,6 +418,8 @@ export class IrohP2pEngine {
     const nodeId = `iroh://${rawId}`;
     const shareParts: string[] = [];
     if (relayUrl) shareParts.push(`relay=${encodeURIComponent(relayUrl)}`);
+    const topDirectAddrs = directAddrs.map((a) => a.trim()).filter(Boolean).slice(0, 3);
+    if (topDirectAddrs.length > 0) shareParts.push(`addrs=${encodeURIComponent(topDirectAddrs.join(","))}`);
     if (snap.me.name?.trim()) shareParts.push(`name=${encodeURIComponent(snap.me.name.trim())}`);
     const shareCard = shareParts.length > 0 ? `${nodeId}?${shareParts.join("&")}` : nodeId;
     return {
@@ -387,8 +432,16 @@ export class IrohP2pEngine {
     };
   }
 
+  public async stop(): Promise<void> {
+    await this.close();
+  }
+
   public async close(): Promise<void> {
     this.stopped = true;
+    for (const conn of this.connPool.values()) {
+      try { conn.close?.(0n, []); } catch { /* ignore */ }
+    }
+    this.connPool.clear();
     if (this.endpoint && !this.endpoint.isClosed()) {
       try { await this.endpoint.close(); } catch { /* ignore */ }
     }

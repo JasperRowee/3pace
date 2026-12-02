@@ -5,6 +5,7 @@ import {
   checkForUpdates,
   getDownloadState,
   getUpdaterStatus,
+  installAndRestartFromDownloadedDmg,
   openDownloadedInstaller,
   saveUpdaterConfig,
   startInstallerDownload,
@@ -85,7 +86,7 @@ export async function handleVoiceAndUpdaterMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/updater/download") {
-    const autoOpen = typeof body.autoOpen === "boolean" ? body.autoOpen : true;
+    const autoOpen = typeof body.autoOpen === "boolean" ? body.autoOpen : false;
     const state = await startInstallerDownload({
       autoOpen,
       baseDir: ctx?.updaterBaseDir,
@@ -95,6 +96,11 @@ export async function handleVoiceAndUpdaterMutationRoute(
       status: state.phase === "error" ? 400 : 200,
       payload: { ok: state.phase !== "error", ...state },
     };
+  }
+
+  if (method === "POST" && pathname === "/api/updater/install-restart") {
+    const result = installAndRestartFromDownloadedDmg();
+    return { handled: true, status: result.ok ? 200 : 400, payload: result };
   }
 
   if (method === "POST" && pathname === "/api/updater/open-installer") {

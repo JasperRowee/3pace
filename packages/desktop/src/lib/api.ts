@@ -174,6 +174,12 @@ export interface UpdaterOpenInstallerResponse {
   error?: string;
 }
 
+export interface UpdaterInstallRestartResponse {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
 export interface UpdaterApplyResponse {
   ok: boolean;
   version?: string;
@@ -706,7 +712,7 @@ export const desktopApi = {
     return desktopApi.checkForUpdates();
   },
 
-  async startUpdaterDownload(autoOpen = true): Promise<UpdaterDownloadState> {
+  async startUpdaterDownload(autoOpen = false): Promise<UpdaterDownloadState> {
     const res = await reqJson<UpdaterDownloadState>("/api/updater/download", {
       method: "POST",
       body: JSON.stringify({ autoOpen }),
@@ -725,6 +731,15 @@ export const desktopApi = {
   async getUpdaterDownloadStatus(): Promise<UpdaterDownloadState | null> {
     const res = await reqJson<UpdaterDownloadState>("/api/updater/download-status");
     return res.ok ? res.data : null;
+  },
+
+  async installAndRestartUpdater(): Promise<UpdaterInstallRestartResponse> {
+    const res = await reqJson<UpdaterInstallRestartResponse>("/api/updater/install-restart", {
+      method: "POST",
+      body: "{}",
+    });
+    if (res.data) return res.data;
+    return { ok: false, error: `启动安装重启失败 (HTTP ${res.status})` };
   },
 
   async openUpdaterInstaller(reveal = false): Promise<UpdaterOpenInstallerResponse> {

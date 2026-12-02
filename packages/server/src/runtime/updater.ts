@@ -91,6 +91,12 @@ export interface OpenInstallerResult {
   error?: string;
 }
 
+export interface InstallAndRestartResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
 interface GitHubReleaseAsset {
   name?: unknown;
   browser_download_url?: unknown;
@@ -553,6 +559,104 @@ export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<Updat
   }
 }
 
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
+  if (process.platform !== "darwin") {
+    return {
+      ok: false,
+      error: "当前平台暂不支持一键替换安装，请手动打开安装包完成更新",
+    };
+  }
+
+  const filePath = downloadState.filePath;
+  if (
+    downloadState.phase !== "ready" ||
+    !filePath ||
+    !filePath.toLowerCase().endsWith(".dmg") ||
+    !fs.existsSync(filePath)
+  ) {
+    return {
+      ok: false,
+      error: "安装包尚未下载完成或不是有效的 macOS .dmg 安装包",
+    };
+  }
+
+  const scriptPath = path.join(os.tmpdir(), `3pace-self-update-${Date.now()}.sh`);
+  const scriptContent = [
+    "#!/bin/sh",
+    "set -u",
+    `DMG=${shellSingleQuote(filePath)}`,
+    `SCRIPT=${shellSingleQuote(scriptPath)}`,
+    'MNT=""',
+    "",
+    "cleanup() {",
+    '  if [ -n "$MNT" ]; then',
+    '    hdiutil detach "$MNT" -force >/dev/null 2>&1 || true',
+    '    rmdir "$MNT" >/dev/null 2>&1 || true',
+    "  fi",
+    '  rm -f "$SCRIPT" >/dev/null 2>&1 || true',
+    "}",
+    "trap cleanup EXIT",
+    "",
+    "sleep 0.6",
+    "",
+    'pkill -TERM -f "3pace.app" 2>/dev/null || true',
+    "lsof -ti :19300 2>/dev/null | xargs kill -TERM 2>/dev/null || true",
+    "sleep 1.0",
+    "",
+    'pkill -KILL -f "3pace.app" 2>/dev/null || true',
+    "lsof -ti :19300 2>/dev/null | xargs kill -KILL 2>/dev/null || true",
+    "sleep 0.2",
+    "",
+    'MNT=$(mktemp -d /tmp/3pace-update-XXXXXX)',
+    'if [ -z "$MNT" ] || ! hdiutil attach -nobrowse -quiet -mountpoint "$MNT" "$DMG"; then',
+    "  exit 1",
+    "fi",
+    "",
+    'if [ ! -d "$MNT/3pace.app" ]; then',
+    "  exit 1",
+    "fi",
+    "",
+    'rm -rf "/Applications/3pace.app"',
+    'ditto "$MNT/3pace.app" "/Applications/3pace.app"',
+    'xattr -cr "/Applications/3pace.app" 2>/dev/null || true',
+    "",
+    'hdiutil detach "$MNT" -force >/dev/null 2>&1 || true',
+    'rmdir "$MNT" >/dev/null 2>&1 || true',
+    'MNT=""',
+    'rm -f "$SCRIPT" >/dev/null 2>&1 || true',
+    "",
+    'open -a "/Applications/3pace.app"',
+    "",
+  ].join("\n");
+
+  try {
+    fs.writeFileSync(scriptPath, scriptContent, { encoding: "utf8", mode: 0o755 });
+    const child = spawn("/bin/sh", [scriptPath], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    return {
+      ok: true,
+      message: "正在替换安装并自动重启 3pace…",
+    };
+  } catch (err) {
+    try {
+      if (fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath);
+    } catch {
+      // ignore
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function openDownloadedInstaller(revealInFinder = false): OpenInstallerResult {
   const filePath = downloadState.filePath;
   if (!filePath || !fs.existsSync(filePath)) {
@@ -778,7 +882,7 @@ export async function startInstallerDownload(options?: {
     error: undefined,
   };
 
-  const autoOpen = options?.autoOpen !== false;
+  const autoOpen = options?.autoOpen === true;
   void runInstallerDownloadTask(release, filePath, autoOpen);
 
   return getDownloadState();

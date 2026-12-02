@@ -10,14 +10,24 @@ function normalizeRawNodeId(nodeId?: string | null): string {
   return parsePeerCard(nodeId).rawNodeId;
 }
 
-function mergeRelayIntoNodeId(nodeId: string, relayUrl?: string | null): string {
+function mergeRelayIntoNodeId(
+  nodeId: string,
+  relayUrl?: string | null,
+  directAddrs?: string[] | null,
+): string {
   const parsed = parsePeerCard(nodeId);
   if (!parsed.rawNodeId) return nodeId.trim();
   const effectiveRelay = parsed.relayUrl || relayUrl?.trim() || null;
+  const mergedAddrs = Array.from(
+    new Set([
+      ...parsed.directAddrs,
+      ...(Array.isArray(directAddrs) ? directAddrs.map((a) => a.trim()).filter(Boolean) : []),
+    ]),
+  ).slice(0, 6);
   const parts: string[] = [];
   if (effectiveRelay) parts.push(`relay=${encodeURIComponent(effectiveRelay)}`);
+  if (mergedAddrs.length > 0) parts.push(`addrs=${encodeURIComponent(mergedAddrs.join(","))}`);
   if (parsed.name) parts.push(`name=${encodeURIComponent(parsed.name)}`);
-  if (parsed.directAddrs.length > 0) parts.push(`addrs=${encodeURIComponent(parsed.directAddrs.join(","))}`);
   const base = `iroh://${parsed.rawNodeId}`;
   return parts.length > 0 ? `${base}?${parts.join("&")}` : base;
 }
@@ -42,6 +52,7 @@ export interface P2pMessageEnvelope {
   fromUserId?: string;
   fromName?: string;
   threadId: string;
+  threadKind?: "friend_dm" | "group";
   groupId?: string | null;
   message: Message;
   botProfile?: P2pBotProfile | null;
@@ -266,7 +277,7 @@ export class P2pSyncCoordinator {
   public handleIncomingFriendRequest(
     body: Record<string, unknown>,
     remoteNodeId?: string,
-  ): { ok: boolean; accepted?: boolean; nodeId?: string; name?: string; relayUrl?: string | null; error?: string } {
+  ): { ok: boolean; accepted?: boolean; nodeId?: string; name?: string; relayUrl?: string | null; directAddrs?: string[]; error?: string } {
     const rawFromInput =
       typeof body.fromNodeId === "string" && body.fromNodeId.trim()
         ? body.fromNodeId.trim()
@@ -281,12 +292,17 @@ export class P2pSyncCoordinator {
       typeof body.fromRelayUrl === "string" && body.fromRelayUrl.trim()
         ? body.fromRelayUrl.trim()
         : parsedInput.relayUrl;
+    const fromDirectAddrs = Array.isArray(body.fromDirectAddrs)
+      ? body.fromDirectAddrs
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : parsedInput.directAddrs;
     const fromName =
       typeof body.fromName === "string" && body.fromName.trim()
         ? body.fromName.trim()
         : (parsedInput.name || "P2P 好友");
     const note = typeof body.note === "string" ? body.note.trim() : "";
-    const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, fromRelayUrl);
+    const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, fromRelayUrl, fromDirectAddrs);
 
     this.p2p?.registerPeer(`iroh://${rawId}`);
 
@@ -309,7 +325,7 @@ export class P2pSyncCoordinator {
         snap.friends.push(friend);
       } else {
         friend.status = "online";
-        friend.irohNodeId = mergeRelayIntoNodeId(friend.irohNodeId || `iroh://${rawId}`, fromRelayUrl);
+        friend.irohNodeId = mergeRelayIntoNodeId(friend.irohNodeId || `iroh://${rawId}`, fromRelayUrl, fromDirectAddrs);
         if (fromName && (!friend.name || friend.name === "新联系人" || friend.name === "P2P 好友")) {
           friend.name = fromName;
         }
@@ -347,7 +363,7 @@ export class P2pSyncCoordinator {
         const msg: Message = {
           id: dedupMsgId,
           threadId: friend.dmThreadId,
-          role: "user",
+          role: "bot",
           senderUserId: friend.id,
           senderName: fromName,
           kind: "text",
@@ -363,12 +379,14 @@ export class P2pSyncCoordinator {
         helpers.emitMessage(msg);
       }
 
+      const p2pStatus = this.p2p?.getStatus();
       return {
         ok: true,
         accepted: true,
         nodeId: snap.me.irohNodeId,
         name: snap.me.name,
-        relayUrl: this.p2p?.getStatus().relayUrl ?? null,
+        relayUrl: p2pStatus?.relayUrl ?? null,
+        directAddrs: p2pStatus?.directAddrs ?? [],
       };
     });
   }
@@ -393,6 +411,7 @@ export class P2pSyncCoordinator {
         fromNodeId: snap.me.irohNodeId,
         fromName: snap.me.name,
         fromRelayUrl: status.relayUrl,
+        fromDirectAddrs: status.directAddrs,
         note: friend.note,
       },
       {
@@ -411,12 +430,17 @@ export class P2pSyncCoordinator {
         typeof res.response.relayUrl === "string" && res.response.relayUrl.trim()
           ? res.response.relayUrl.trim()
           : null;
+      const remoteDirectAddrs = Array.isArray(res.response.directAddrs)
+        ? res.response.directAddrs
+            .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+            .map((a) => a.trim())
+        : null;
       this.store.mutate("p2p_friend_request_ack", (s) => {
         const target = s.friends.find((f) => f.id === friend.id);
         if (!target) return;
         target.status = "online";
-        if (remoteRelayUrl) {
-          target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl);
+        if (remoteRelayUrl || (remoteDirectAddrs && remoteDirectAddrs.length > 0)) {
+          target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl, remoteDirectAddrs);
         }
         if (remoteName && (!target.name || target.name === "新联系人")) {
           target.name = remoteName;
@@ -528,6 +552,8 @@ export class P2pSyncCoordinator {
     const snap = this.store.getSnapshot();
     const fromNodeId = snap.me.irohNodeId || "iroh://local";
     const senderBot = message.senderBotId ? snap.bots.find((b) => b.id === message.senderBotId) : undefined;
+    const thread = snap.threads.find((t) => t.id === threadId);
+    const threadKind: "friend_dm" | "group" = groupId || thread?.kind === "group" ? "group" : "friend_dm";
     const unsigned: Omit<P2pMessageEnvelope, "signature"> = {
       version: 1,
       envelopeId: makeId("env"),
@@ -535,6 +561,7 @@ export class P2pSyncCoordinator {
       fromUserId: snap.me.id,
       fromName: snap.me.name,
       threadId,
+      threadKind,
       groupId: groupId ?? null,
       message,
       botProfile: senderBot ? toBotProfile(senderBot) : null,
@@ -590,6 +617,16 @@ export class P2pSyncCoordinator {
     opts?: { peerNodeIds?: string[]; peerUrls?: Record<string, string>; timeoutMs?: number },
   ): Promise<PushResult> {
     const snap = this.store.getSnapshot();
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (thread?.kind === "bot_dm") {
+      return {
+        ok: true,
+        envelopeId: "",
+        attempted: 0,
+        delivered: 0,
+        results: [],
+      };
+    }
     const group = snap.groups.find((g) => g.threadId === threadId);
     const envelope = this.buildSignedEnvelope(threadId, message, group?.id ?? null);
     this.seenMessageIds.add(message.id);
@@ -644,6 +681,9 @@ export class P2pSyncCoordinator {
     if (!msg || typeof msg.id !== "string" || !msg.id.trim()) {
       return { ok: false, deduplicated: false, error: "Invalid P2P envelope: missing message.id" };
     }
+    if ((envelope.threadKind as string | undefined) === "bot_dm") {
+      return { ok: false, deduplicated: false, error: "Rejected non-shared thread envelope" };
+    }
     const fromNodeId = String(envelope.fromNodeId || "iroh://peer");
     this.p2p?.registerPeer(fromNodeId);
     const cursor = this.ensureCursor(fromNodeId);
@@ -671,107 +711,129 @@ export class P2pSyncCoordinator {
 
       let targetThreadId: string | undefined;
 
-      if (envelope.groupId) {
-        const grp = snap.groups.find((g) => g.id === envelope.groupId);
-        if (grp && snap.threads.some((t) => t.id === grp.threadId)) {
-          targetThreadId = grp.threadId;
+      if (envelope.groupId || envelope.threadKind === "group") {
+        const grp = envelope.groupId
+          ? snap.groups.find((g) => g.id === envelope.groupId)
+          : envelope.threadId
+            ? snap.groups.find((g) => g.threadId === envelope.threadId)
+            : undefined;
+        if (!grp || !snap.threads.some((t) => t.id === grp.threadId && t.kind === "group")) {
+          return { ok: false, deduplicated: false, error: "Rejected non-shared thread envelope" };
         }
-      }
-
-      if (!targetThreadId && envelope.threadId) {
-        const existingThread = snap.threads.find((t) => t.id === envelope.threadId);
-        if (existingThread && existingThread.kind !== "friend_dm") {
-          targetThreadId = existingThread.id;
-        }
-      }
-
-      const isFriendDmEnvelope =
-        !targetThreadId &&
-        !envelope.groupId &&
-        (!envelope.threadId || envelope.threadId.startsWith("thr_dm_") || Boolean(friend));
-
-      if (isFriendDmEnvelope) {
-        const now = Date.now();
-        if (!friend && fromRawId) {
-          const newId = makeId("fr");
-          const dmThreadId = `thr_dm_${newId}`;
-          const friendName = envelope.fromName || msg.senderName || parsedFrom.name || "P2P 好友";
-          friend = {
-            id: newId,
-            name: friendName,
-            note: "",
-            avatarUrl: null,
-            irohNodeId: mergeRelayIntoNodeId(`iroh://${fromRawId}`, parsedFrom.relayUrl),
-            status: "online",
-            dmThreadId,
-            addedAt: now,
-          };
-          snap.friends.push(friend);
-        } else if (friend) {
-          friend.status = "online";
-          if (parsedFrom.relayUrl) {
-            friend.irohNodeId = mergeRelayIntoNodeId(friend.irohNodeId || `iroh://${fromRawId}`, parsedFrom.relayUrl);
+        targetThreadId = grp.threadId;
+      } else {
+        if (envelope.threadId) {
+          const existingThread = snap.threads.find((t) => t.id === envelope.threadId);
+          if (existingThread?.kind === "bot_dm") {
+            return { ok: false, deduplicated: false, error: "Rejected non-shared thread envelope" };
+          }
+          if (existingThread?.kind === "group") {
+            targetThreadId = existingThread.id;
           }
         }
 
-        if (friend) {
-          let dmThread = snap.threads.find((t) => t.id === friend!.dmThreadId);
-          if (!dmThread) {
-            dmThread = {
-              id: friend.dmThreadId,
-              kind: "friend_dm",
-              targetId: friend.id,
-              title: friend.name,
-              subtitle: friend.note,
-              pinned: false,
-              hidden: false,
-              unreadCount: 0,
-              lastMessagePreview: "",
-              lastMessageAt: now,
+        const isFriendDmEnvelope =
+          !targetThreadId &&
+          (envelope.threadKind === "friend_dm" ||
+            Boolean(friend) ||
+            (Boolean(envelope.threadId?.startsWith("thr_dm_")) && Boolean(fromRawId)));
+
+        if (isFriendDmEnvelope) {
+          const now = Date.now();
+          if (!friend && fromRawId) {
+            const newId = makeId("fr");
+            const dmThreadId = `thr_dm_${newId}`;
+            const friendName = envelope.fromName || msg.senderName || parsedFrom.name || "P2P 好友";
+            friend = {
+              id: newId,
+              name: friendName,
+              note: "",
+              avatarUrl: null,
+              irohNodeId: mergeRelayIntoNodeId(`iroh://${fromRawId}`, parsedFrom.relayUrl, parsedFrom.directAddrs),
+              status: "online",
+              dmThreadId,
+              addedAt: now,
             };
-            snap.threads.push(dmThread);
+            snap.friends.push(friend);
+          } else if (friend) {
+            friend.status = "online";
+            if (parsedFrom.relayUrl || parsedFrom.directAddrs.length > 0) {
+              friend.irohNodeId = mergeRelayIntoNodeId(
+                friend.irohNodeId || `iroh://${fromRawId}`,
+                parsedFrom.relayUrl,
+                parsedFrom.directAddrs,
+              );
+            }
           }
-          targetThreadId = dmThread.id;
+
+          if (friend) {
+            let dmThread = snap.threads.find((t) => t.id === friend!.dmThreadId);
+            if (!dmThread) {
+              dmThread = {
+                id: friend.dmThreadId,
+                kind: "friend_dm",
+                targetId: friend.id,
+                title: friend.name,
+                subtitle: friend.note,
+                pinned: false,
+                hidden: false,
+                unreadCount: 0,
+                lastMessagePreview: "",
+                lastMessageAt: now,
+              };
+              snap.threads.push(dmThread);
+            }
+            targetThreadId = dmThread.id;
+          }
         }
       }
 
-      if (!targetThreadId && envelope.threadId && snap.threads.some((t) => t.id === envelope.threadId)) {
-        targetThreadId = envelope.threadId;
-      }
-      if (!targetThreadId) {
-        targetThreadId = snap.threads[0]?.id ?? "thr_grp_3pace_dev";
+      const resolvedThread = targetThreadId ? snap.threads.find((t) => t.id === targetThreadId) : undefined;
+      if (!resolvedThread || (resolvedThread.kind !== "friend_dm" && resolvedThread.kind !== "group")) {
+        return { ok: false, deduplicated: false, error: "Rejected non-shared thread envelope" };
       }
 
       if (envelope.botProfile) {
         this.mergeRemoteBotProfileIntoSnapshot(snap, envelope.botProfile);
       }
 
+      const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+      const isFromRemotePeer = !myRawId || !fromRawId || fromRawId !== myRawId;
+      const normalizedRole: Message["role"] =
+        msg.role === "user" && isFromRemotePeer && msg.senderUserId !== snap.me.id ? "bot" : msg.role;
+
       const normalized: Message = {
         ...msg,
-        threadId: targetThreadId,
+        threadId: resolvedThread.id,
+        role: normalizedRole,
+        senderUserId:
+          normalizedRole !== "user" && !msg.senderBotId
+            ? (friend?.id ?? msg.senderUserId ?? fromNodeId)
+            : msg.senderUserId,
         senderName: msg.senderName || envelope.fromName || friend?.name || "P2P Peer",
         createdAt: typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : Date.now(),
       };
 
-      const threadMsgs = (snap.messagesByThread[targetThreadId] ??= []);
+      const threadMsgs = (snap.messagesByThread[resolvedThread.id] ??= []);
       if (threadMsgs.some((m) => m.id === normalized.id)) {
-        return { ok: true, deduplicated: true, threadId: targetThreadId, message: normalized };
+        return { ok: true, deduplicated: true, threadId: resolvedThread.id, message: normalized };
       }
 
       threadMsgs.push(normalized);
       threadMsgs.sort((a, b) => a.createdAt - b.createdAt);
 
-      const thread = snap.threads.find((t) => t.id === targetThreadId);
-      if (thread) {
-        thread.hidden = false;
-        thread.unreadCount += 1;
-        thread.lastMessagePreview = normalized.text || thread.lastMessagePreview;
-        thread.lastMessageAt = Math.max(thread.lastMessageAt, normalized.createdAt);
-      }
+      resolvedThread.hidden = false;
+      resolvedThread.unreadCount += 1;
+      resolvedThread.lastMessagePreview = normalized.text || resolvedThread.lastMessagePreview;
+      resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, normalized.createdAt);
 
       helpers.emitMessage(normalized);
-      return { ok: true, deduplicated: false, threadId: targetThreadId, message: normalized };
+      return { ok: true, deduplicated: false, threadId: resolvedThread.id, message: normalized };
     });
+
+    if (!result.ok) {
+      return result;
+    }
 
     this.seenMessageIds.add(msg.id);
     if (result.deduplicated) {
@@ -815,13 +877,62 @@ export class P2pSyncCoordinator {
     opts?: { fromNodeId?: string; threadIds?: string[]; limit?: number },
   ): PullExportPayload {
     const snap = this.store.getSnapshot();
+    const myNodeId = snap.me.irohNodeId || "iroh://local";
+    const emptyPayload = (): PullExportPayload => ({
+      ok: true,
+      fromNodeId: myNodeId,
+      serverTime: Date.now(),
+      messages: [],
+      botProfiles: [],
+    });
+
+    const rawFromNodeId = typeof opts?.fromNodeId === "string" ? opts.fromNodeId.trim() : "";
+    if (!rawFromNodeId) {
+      // Unauthenticated pull without node identity: never export bot_dm, friend_dm, or group messages
+      return emptyPayload();
+    }
+
+    const fromRawId = normalizeRawNodeId(rawFromNodeId);
+    const friend = fromRawId
+      ? snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === fromRawId)
+      : snap.friends.find((f) => f.irohNodeId === rawFromNodeId);
+
+    if (!friend) {
+      return emptyPayload();
+    }
+
+    const permittedThreadIds = new Set<string>();
+    if (friend.dmThreadId) {
+      const dmThread = snap.threads.find((t) => t.id === friend.dmThreadId);
+      if (!dmThread || dmThread.kind === "friend_dm") {
+        permittedThreadIds.add(friend.dmThreadId);
+      }
+    }
+
+    const sharedGroups = snap.groups.filter((g) => g.memberFriendIds.includes(friend.id));
+    const permittedBotIds = new Set<string>();
+    for (const grp of sharedGroups) {
+      if (grp.threadId) {
+        const grpThread = snap.threads.find((t) => t.id === grp.threadId);
+        if (!grpThread || grpThread.kind === "group") {
+          permittedThreadIds.add(grp.threadId);
+        }
+      }
+      for (const botId of grp.memberBotIds) {
+        permittedBotIds.add(botId);
+      }
+    }
+
+    const requestedThreads = opts?.threadIds && opts.threadIds.length > 0 ? new Set(opts.threadIds) : null;
     const limit = Math.max(1, Math.min(500, opts?.limit ?? 200));
-    const allowedThreads = opts?.threadIds && opts.threadIds.length > 0 ? new Set(opts.threadIds) : null;
 
     const collected: Array<{ threadId: string; groupId: string | null; msg: Message }> = [];
     for (const [threadId, msgs] of Object.entries(snap.messagesByThread)) {
-      if (allowedThreads && !allowedThreads.has(threadId)) continue;
-      const group = snap.groups.find((g) => g.threadId === threadId);
+      if (!permittedThreadIds.has(threadId)) continue;
+      if (requestedThreads && !requestedThreads.has(threadId)) continue;
+      const thread = snap.threads.find((t) => t.id === threadId);
+      if (thread?.kind === "bot_dm") continue;
+      const group = sharedGroups.find((g) => g.threadId === threadId);
       for (const msg of msgs) {
         if (msg.createdAt > sinceTs) {
           collected.push({ threadId, groupId: group?.id ?? null, msg });
@@ -832,11 +943,11 @@ export class P2pSyncCoordinator {
     collected.sort((a, b) => a.msg.createdAt - b.msg.createdAt);
     const sliced = collected.slice(0, limit);
     const envelopes = sliced.map((item) => this.buildSignedEnvelope(item.threadId, item.msg, item.groupId));
-    const botProfiles = snap.bots.map(toBotProfile);
+    const botProfiles = snap.bots.filter((b) => permittedBotIds.has(b.id)).map(toBotProfile);
 
     return {
       ok: true,
-      fromNodeId: snap.me.irohNodeId || "iroh://local",
+      fromNodeId: myNodeId,
       serverTime: Date.now(),
       messages: envelopes,
       botProfiles,

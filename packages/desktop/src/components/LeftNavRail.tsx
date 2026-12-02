@@ -86,6 +86,140 @@ function hasLiveQuotaWindow(q: EngineQuotaReading | undefined): boolean {
   return Boolean(q.fiveHourAvailable || q.sevenDayAvailable || (q.modelQuotas && q.modelQuotas.length > 0));
 }
 
+function isEngineConnected(eng: EngineAccountStatus): boolean {
+  if (eng.available || eng.apiKeyConfigured) return true;
+  if (hasLiveQuotaWindow(extractEffectiveQuota(eng))) return true;
+  return Boolean(
+    eng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured || hasLiveQuotaWindow(a.quota)),
+  );
+}
+
+function inferModelFamily(eng: EngineAccountStatus): ModelFamily {
+  const key = `${eng.engine} ${eng.label}`.toLowerCase();
+  if (key.includes("claude") || key.includes("anthropic")) return "claude";
+  if (key.includes("gemini") || key.includes("antigravity")) return "gemini";
+  return "gpt";
+}
+
+interface QuotaRow {
+  id: string;
+  label: string;
+  sublabel?: string;
+  family: ModelFamily;
+  available: boolean;
+  hasRealBars: boolean;
+  summaryText: string;
+  leftBarPct: number | null;
+  rightBarPct: number | null;
+  isLow: boolean;
+  tooltip: string;
+}
+
+function buildQuotaRow(
+  id: string,
+  label: string,
+  family: ModelFamily,
+  matched: EngineAccountStatus[],
+  sublabel?: string,
+): QuotaRow {
+  const available = matched.some((e) => e.available);
+
+  const candidatesWithQuota = matched.map((eng) => ({
+    eng,
+    quota: extractEffectiveQuota(eng),
+  }));
+
+  const chosen =
+    candidatesWithQuota.find((c) => c.eng.available && hasLiveQuotaWindow(c.quota)) ??
+    candidatesWithQuota.find((c) => hasLiveQuotaWindow(c.quota)) ??
+    candidatesWithQuota.find((c) => c.eng.available && c.quota) ??
+    candidatesWithQuota[0];
+
+  const q = chosen?.quota;
+  const fiveHourLeft = q?.fiveHourAvailable
+    ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
+    : null;
+  const sevenDayLeft = q?.sevenDayAvailable
+    ? clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct)
+    : null;
+
+  const modelQuotas = q?.modelQuotas ?? [];
+  const modelAvgLeft =
+    modelQuotas.length > 0
+      ? clampPct(modelQuotas.reduce((sum, item) => sum + item.leftPct, 0) / modelQuotas.length)
+      : null;
+
+  const tokensToday = candidatesWithQuota.reduce(
+    (maxTok, c) => Math.max(maxTok, c.quota?.tokensToday ?? 0),
+    0,
+  );
+
+  const hasRealBars = fiveHourLeft !== null || sevenDayLeft !== null || modelAvgLeft !== null;
+
+  let summaryText: string;
+  if (!available && !hasRealBars) {
+    summaryText = "已配置";
+  } else if (fiveHourLeft !== null && sevenDayLeft !== null) {
+    summaryText = `5h ${fiveHourLeft}% · 7天 ${sevenDayLeft}%`;
+  } else if (fiveHourLeft !== null) {
+    summaryText = `5h ${fiveHourLeft}%`;
+  } else if (sevenDayLeft !== null) {
+    summaryText = `7天 ${sevenDayLeft}%`;
+  } else if (modelAvgLeft !== null) {
+    summaryText = `余 ${modelAvgLeft}%`;
+  } else if (tokensToday > 0) {
+    summaryText =
+      tokensToday >= 1000
+        ? `今日 ${(tokensToday / 1000).toFixed(1)}k tok`
+        : `今日 ${tokensToday} tok`;
+  } else {
+    summaryText = "已就绪";
+  }
+
+  const leftBarPct =
+    fiveHourLeft !== null
+      ? fiveHourLeft
+      : sevenDayLeft === null && modelQuotas.length > 0
+        ? clampPct(modelQuotas[0]!.leftPct)
+        : null;
+
+  const rightBarPct =
+    sevenDayLeft !== null
+      ? sevenDayLeft
+      : fiveHourLeft === null && modelQuotas.length > 0
+        ? modelQuotas.length > 1
+          ? clampPct(modelQuotas[1]!.leftPct)
+          : modelAvgLeft
+        : null;
+
+  const isLow =
+    (fiveHourLeft !== null && fiveHourLeft < 20) ||
+    (sevenDayLeft !== null && sevenDayLeft < 20) ||
+    (modelAvgLeft !== null && modelAvgLeft < 20) ||
+    q?.status === "warning" ||
+    q?.status === "rerouted";
+
+  const tooltip = formatResetTooltip(
+    sublabel ? `${label} (${sublabel})` : label,
+    available,
+    q,
+  );
+
+  return {
+    id,
+    label,
+    sublabel,
+    family,
+    available,
+    hasRealBars,
+    summaryText,
+    leftBarPct,
+    rightBarPct,
+    isLow,
+    tooltip,
+  };
+}
+
 function formatResetTooltip(
   label: string,
   available: boolean,
@@ -138,8 +272,6 @@ export function LeftNavRail() {
     sidebarCollapsed,
     setSidebarCollapsed,
     setSettingsOpen,
-    mobilePreviewOpen,
-    setMobilePreviewOpen,
   } = useAppState();
 
   const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -234,109 +366,35 @@ export function LeftNavRail() {
     };
   }, [menuOpen]);
 
-  const quotaRows = useMemo(() => {
-    return UNIFIED_QUOTA_PROVIDERS.map((spec) => {
-      const matched = spec.matchEngines
-        .map((engId) => engines.find((e) => e.engine === engId))
-        .filter((e): e is EngineAccountStatus => Boolean(e));
+  const connectedQuotaRows = useMemo<QuotaRow[]>(() => {
+    const rows: QuotaRow[] = [];
+    const coveredEngines = new Set<string>();
 
-      const available = matched.some((e) => e.available);
-
-      const candidatesWithQuota = matched.map((eng) => ({
-        eng,
-        quota: extractEffectiveQuota(eng),
-      }));
-
-      const chosen =
-        candidatesWithQuota.find((c) => c.eng.available && hasLiveQuotaWindow(c.quota)) ??
-        candidatesWithQuota.find((c) => hasLiveQuotaWindow(c.quota)) ??
-        candidatesWithQuota.find((c) => c.eng.available && c.quota) ??
-        candidatesWithQuota[0];
-
-      const q = chosen?.quota;
-      const fiveHourLeft = q?.fiveHourAvailable
-        ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
-        : null;
-      const sevenDayLeft = q?.sevenDayAvailable
-        ? clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct)
-        : null;
-
-      const modelQuotas = q?.modelQuotas ?? [];
-      const modelAvgLeft =
-        modelQuotas.length > 0
-          ? clampPct(modelQuotas.reduce((sum, item) => sum + item.leftPct, 0) / modelQuotas.length)
-          : null;
-
-      const tokensToday = candidatesWithQuota.reduce(
-        (maxTok, c) => Math.max(maxTok, c.quota?.tokensToday ?? 0),
-        0,
-      );
-
-      const hasRealBars = fiveHourLeft !== null || sevenDayLeft !== null || modelAvgLeft !== null;
-
-      let summaryText: string;
-      if (!available && !hasRealBars) {
-        summaryText = "未连接";
-      } else if (fiveHourLeft !== null && sevenDayLeft !== null) {
-        summaryText = `5h ${fiveHourLeft}% · 7天 ${sevenDayLeft}%`;
-      } else if (fiveHourLeft !== null) {
-        summaryText = `5h ${fiveHourLeft}%`;
-      } else if (sevenDayLeft !== null) {
-        summaryText = `7天 ${sevenDayLeft}%`;
-      } else if (modelAvgLeft !== null) {
-        summaryText = `余 ${modelAvgLeft}%`;
-      } else if (tokensToday > 0) {
-        summaryText =
-          tokensToday >= 1000
-            ? `今日 ${(tokensToday / 1000).toFixed(1)}k tok`
-            : `今日 ${tokensToday} tok`;
-      } else {
-        summaryText = "已就绪";
+    for (const spec of UNIFIED_QUOTA_PROVIDERS) {
+      for (const engId of spec.matchEngines) {
+        coveredEngines.add(engId);
       }
 
-      const leftBarPct =
-        fiveHourLeft !== null
-          ? fiveHourLeft
-          : sevenDayLeft === null && modelQuotas.length > 0
-            ? clampPct(modelQuotas[0]!.leftPct)
-            : null;
+      const connectedMatched = spec.matchEngines
+        .map((engId) => engines.find((e) => e.engine === engId))
+        .filter((e): e is EngineAccountStatus => Boolean(e && isEngineConnected(e)));
 
-      const rightBarPct =
-        sevenDayLeft !== null
-          ? sevenDayLeft
-          : fiveHourLeft === null && modelQuotas.length > 0
-            ? modelQuotas.length > 1
-              ? clampPct(modelQuotas[1]!.leftPct)
-              : modelAvgLeft
-            : null;
+      if (connectedMatched.length === 0) continue;
 
-      const isLow =
-        (fiveHourLeft !== null && fiveHourLeft < 20) ||
-        (sevenDayLeft !== null && sevenDayLeft < 20) ||
-        (modelAvgLeft !== null && modelAvgLeft < 20) ||
-        q?.status === "warning" ||
-        q?.status === "rerouted";
+      const label =
+        spec.id === "codex" && connectedMatched.every((e) => e.engine === "openai")
+          ? connectedMatched[0]?.label || "OpenAI"
+          : spec.label;
 
-      const tooltip = formatResetTooltip(
-        spec.sublabel ? `${spec.label} (${spec.sublabel})` : spec.label,
-        available,
-        q,
-      );
+      rows.push(buildQuotaRow(spec.id, label, spec.family, connectedMatched, spec.sublabel));
+    }
 
-      return {
-        id: spec.id,
-        label: spec.label,
-        sublabel: spec.sublabel,
-        family: spec.family,
-        available,
-        hasRealBars,
-        summaryText,
-        leftBarPct,
-        rightBarPct,
-        isLow,
-        tooltip,
-      };
-    });
+    for (const eng of engines) {
+      if (coveredEngines.has(eng.engine) || !isEngineConnected(eng)) continue;
+      rows.push(buildQuotaRow(eng.engine, eng.label || eng.engine, inferModelFamily(eng), [eng]));
+    }
+
+    return rows;
   }, [engines]);
 
   const showRailTip = (el: HTMLElement, label: string, shortcut?: string) => {
@@ -406,29 +464,8 @@ export function LeftNavRail() {
         })}
       </div>
 
-      {/* Bottom utilities: mobile preview + personal avatar */}
+      {/* Bottom utilities: personal avatar */}
       <div className="app-no-drag mt-auto flex flex-col items-center gap-2.5">
-        <button
-          type="button"
-          aria-label="手机预览"
-          onMouseEnter={(e) =>
-            showRailTip(e.currentTarget, mobilePreviewOpen ? "关闭手机预览" : "打开手机预览")
-          }
-          onMouseLeave={() => setHoveredTip(null)}
-          onClick={() => {
-            setHoveredTip(null);
-            setMobilePreviewOpen(!mobilePreviewOpen);
-          }}
-          className={cn(
-            "tp-press flex h-[34px] w-[34px] items-center justify-center rounded-[11px] border-0 cursor-pointer outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 transition-all duration-150",
-            mobilePreviewOpen
-              ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)] shadow-[var(--shadow-xs)]"
-              : "bg-transparent text-[var(--ink-tertiary)] hover:bg-black/[0.065] hover:text-[var(--ink-primary)] dark:hover:bg-white/[0.09]",
-          )}
-        >
-          <Smartphone size={16.5} strokeWidth={mobilePreviewOpen ? 1.95 : 1.65} />
-        </button>
-
         <button
           ref={avatarBtnRef}
           type="button"
@@ -510,7 +547,7 @@ export function LeftNavRail() {
                 zIndex: 9500,
               }}
             >
-              {/* Top: Unified 3-Row Local Engine Quota (Claude · Codex · Antigravity) */}
+              {/* Top: Dynamic Connected Local Engine Quotas */}
               <div
                 className="flex flex-col gap-2 px-3 pt-2.5 pb-2.5"
                 style={{ background: "var(--bg-elevated)" }}
@@ -531,100 +568,121 @@ export function LeftNavRail() {
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  {quotaRows.map((row) => (
+                  {connectedQuotaRows.length === 0 ? (
                     <div
-                      key={row.id}
-                      title={row.tooltip}
-                      className="flex flex-col gap-1 rounded-[7px] px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      className="flex items-center justify-between gap-2 rounded-[7px] px-1 py-1"
+                      style={{ fontSize: 11.5 }}
                     >
-                      {/* Row Line 1: Dot + Family Icon + Provider Name | Compact Tabular Quota */}
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
+                      <span style={{ color: "var(--ink-muted)" }}>暂未连接模型引擎</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          closeAndRun(() =>
+                            window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } })),
+                          )
+                        }
+                        className="shrink-0 border-0 bg-transparent p-0 cursor-pointer hover:underline outline-none focus:outline-none"
+                        style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}
+                      >
+                        前往设置连接
+                      </button>
+                    </div>
+                  ) : (
+                    connectedQuotaRows.map((row) => (
+                      <div
+                        key={row.id}
+                        title={row.tooltip}
+                        className="flex flex-col gap-1 rounded-[7px] px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        {/* Row Line 1: Dot + Family Icon + Provider Name | Compact Tabular Quota */}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{
+                                background: !row.available
+                                  ? "var(--edge-strong)"
+                                  : row.isLow
+                                    ? "var(--status-warning)"
+                                    : "var(--status-online)",
+                              }}
+                            />
+                            <ModelFamilyIcon family={row.family} size={11.5} />
+                            <span
+                              className="truncate"
+                              style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-primary)" }}
+                            >
+                              {row.label}
+                            </span>
+                            {row.sublabel ? (
+                              <span
+                                className="shrink-0 text-[10px]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                {row.sublabel}
+                              </span>
+                            ) : null}
+                          </div>
+
                           <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            className="tp-tabular shrink-0 whitespace-nowrap"
                             style={{
-                              background: !row.available
-                                ? "var(--edge-strong)"
+                              fontSize: 10.5,
+                              color: !row.available
+                                ? "var(--ink-muted)"
                                 : row.isLow
                                   ? "var(--status-warning)"
-                                  : "var(--status-online)",
+                                  : "var(--ink-tertiary)",
+                              fontWeight: row.isLow ? 550 : 440,
                             }}
-                          />
-                          <ModelFamilyIcon family={row.family} size={11.5} />
-                          <span
-                            className="truncate"
-                            style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-primary)" }}
                           >
-                            {row.label}
+                            {row.summaryText}
                           </span>
-                          {row.sublabel ? (
-                            <span
-                              className="shrink-0 text-[10px]"
-                              style={{ color: "var(--ink-muted)" }}
+                        </div>
+
+                        {/* Row Line 2: Ultra-slim 2.5px dual micro-bars ONLY when real window/model quotas exist */}
+                        {row.hasRealBars ? (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div
+                              className="h-[2.5px] w-full overflow-hidden rounded-full"
+                              style={{ background: "var(--bg-subtle)" }}
                             >
-                              {row.sublabel}
-                            </span>
-                          ) : null}
-                        </div>
+                              {row.leftBarPct !== null ? (
+                                <div
+                                  className="h-full rounded-full transition-all duration-300"
+                                  style={{
+                                    width: `${row.leftBarPct}%`,
+                                    background:
+                                      row.leftBarPct < 20
+                                        ? "var(--status-warning)"
+                                        : "var(--ink-primary)",
+                                  }}
+                                />
+                              ) : null}
+                            </div>
 
-                        <span
-                          className="tp-tabular shrink-0 whitespace-nowrap"
-                          style={{
-                            fontSize: 10.5,
-                            color: !row.available
-                              ? "var(--ink-muted)"
-                              : row.isLow
-                                ? "var(--status-warning)"
-                                : "var(--ink-tertiary)",
-                            fontWeight: row.isLow ? 550 : 440,
-                          }}
-                        >
-                          {row.summaryText}
-                        </span>
+                            <div
+                              className="h-[2.5px] w-full overflow-hidden rounded-full"
+                              style={{ background: "var(--bg-subtle)" }}
+                            >
+                              {row.rightBarPct !== null ? (
+                                <div
+                                  className="h-full rounded-full transition-all duration-300"
+                                  style={{
+                                    width: `${row.rightBarPct}%`,
+                                    background:
+                                      row.rightBarPct < 20
+                                        ? "var(--status-warning)"
+                                        : "var(--ink-secondary)",
+                                  }}
+                                />
+                              ) : null}
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
-
-                      {/* Row Line 2: Ultra-slim 2.5px dual micro-bars ONLY when real window/model quotas exist */}
-                      {row.hasRealBars ? (
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <div
-                            className="h-[2.5px] w-full overflow-hidden rounded-full"
-                            style={{ background: "var(--bg-subtle)" }}
-                          >
-                            {row.leftBarPct !== null ? (
-                              <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${row.leftBarPct}%`,
-                                  background:
-                                    row.leftBarPct < 20
-                                      ? "var(--status-warning)"
-                                      : "var(--ink-primary)",
-                                }}
-                              />
-                            ) : null}
-                          </div>
-
-                          <div
-                            className="h-[2.5px] w-full overflow-hidden rounded-full"
-                            style={{ background: "var(--bg-subtle)" }}
-                          >
-                            {row.rightBarPct !== null ? (
-                              <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${row.rightBarPct}%`,
-                                  background:
-                                    row.rightBarPct < 20
-                                      ? "var(--status-warning)"
-                                      : "var(--ink-secondary)",
-                                }}
-                              />
-                            ) : null}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
               </div>
 
@@ -696,16 +754,6 @@ export function LeftNavRail() {
                     <Sun size={14} strokeWidth={1.65} style={{ color: "var(--ink-tertiary)" }} />
                   )}
                   <span>{theme === "light" ? "深色模式" : "浅色模式"}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => closeAndRun(() => setMobilePreviewOpen(!mobilePreviewOpen))}
-                  className="tp-row flex items-center gap-2.5 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
-                  style={{ fontSize: 13, color: "var(--ink-primary)" }}
-                >
-                  <Smartphone size={14} strokeWidth={1.65} style={{ color: "var(--ink-tertiary)" }} />
-                  <span>{mobilePreviewOpen ? "关闭手机预览" : "手机预览"}</span>
                 </button>
 
                 <div className="my-1" style={{ height: 0.5, background: "var(--edge-hairline)" }} />

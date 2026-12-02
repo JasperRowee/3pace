@@ -1,7 +1,6 @@
 import { MobileApp } from "@3pace/mobile";
 import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
 import { Suspense, lazy, useEffect, useMemo } from "react";
-import { MobilePreviewModal } from "./components/MobilePreviewModal.tsx";
 import { PanelLeft } from "lucide-react";
 import { AppSidebar } from "./components/AppSidebar.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
@@ -26,8 +25,6 @@ export function App() {
     setActiveSection,
     commandPaletteOpen,
     setCommandPaletteOpen,
-    mobilePreviewOpen,
-    setMobilePreviewOpen,
     setSettingsOpen,
     openThread,
     openDocInWorkspace,
@@ -95,12 +92,6 @@ export function App() {
         onSelect: toggleTheme,
       },
       {
-        id: "act-mobile",
-        group: "快捷操作",
-        title: mobilePreviewOpen ? "关闭手机预览" : "打开手机预览",
-        onSelect: () => setMobilePreviewOpen(!mobilePreviewOpen),
-      },
-      {
         id: "act-routines",
         group: "快捷操作",
         title: "打开定时任务",
@@ -127,12 +118,10 @@ export function App() {
     snapshot.mountedFolders,
     snapshot.miniApps,
     theme,
-    mobilePreviewOpen,
     openThread,
     openDocInWorkspace,
     openMiniApp,
     toggleTheme,
-    setMobilePreviewOpen,
     setActiveSection,
     setSettingsOpen,
   ]);
@@ -203,7 +192,6 @@ export function App() {
       ) : null}
 
       <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} items={paletteItems} />
-      <MobilePreviewModal />
       <SettingsModal />
     </div>
   );

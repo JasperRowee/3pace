@@ -1,6 +1,7 @@
 import type {
   ActionCardPayload,
   BotCallPolicy,
+  ChatAttachment,
   DefaultResponderMode,
   FileContextCapsule,
   LocalFileNode,
@@ -14,7 +15,12 @@ export interface MobileApiClient {
     threadId: string,
     text: string,
     contextCapsule?: FileContextCapsule | null,
+    attachments?: ChatAttachment[],
   ) => Promise<boolean>;
+  stopThread: (threadId: string, botId?: string) => Promise<boolean>;
+  uploadAttachment: (file: File) => Promise<ChatAttachment | null>;
+  lookupP2pProfile: (irohNodeId: string) => Promise<{ name?: string; avatarUrl?: string | null; online?: boolean } | null>;
+  updateMe: (patch: { name?: string; avatarUrl?: string | null }) => Promise<boolean>;
   updateThreadFlags: (
     threadId: string,
     patch: { hidden?: boolean; pinned?: boolean; markRead?: boolean },
@@ -90,10 +96,67 @@ export function createMobileApi(
   return {
     baseUrl: base,
 
-    async sendMessage(threadId, text, contextCapsule) {
+    async sendMessage(threadId, text, contextCapsule, attachments) {
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
-        body: JSON.stringify({ text, contextCapsule: contextCapsule ?? null }),
+        body: JSON.stringify({
+          text,
+          contextCapsule: contextCapsule ?? null,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async stopThread(threadId, botId) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/stop`, {
+        method: "POST",
+        body: JSON.stringify(botId ? { botId } : {}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async uploadAttachment(file) {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      }).catch(() => "");
+      if (!dataBase64) return null;
+      const res = await requestJson<{ ok?: boolean; attachment?: ChatAttachment }>(`${base}/api/attachments`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: file.name,
+          mimeType: file.type || "application/octet-stream",
+          dataBase64,
+        }),
+      });
+      return res.ok && res.data?.attachment ? res.data.attachment : null;
+    },
+
+    async lookupP2pProfile(irohNodeId) {
+      const res = await requestJson<{
+        ok?: boolean;
+        profile?: { name?: string; avatarUrl?: string | null };
+        name?: string;
+        avatarUrl?: string | null;
+        online?: boolean;
+      }>(`${base}/api/p2p/profile/lookup`, {
+        method: "POST",
+        body: JSON.stringify({ irohNodeId }),
+      });
+      if (!res.ok || !res.data) return null;
+      const p = res.data.profile ?? res.data;
+      return { name: p.name, avatarUrl: p.avatarUrl ?? null, online: res.data.online };
+    },
+
+    async updateMe(patch) {
+      const res = await requestJson(`${base}/api/me`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
       });
       await refresh();
       return res.ok;

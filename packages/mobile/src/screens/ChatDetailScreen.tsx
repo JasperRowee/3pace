@@ -3,6 +3,7 @@ import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
   Bot,
+  ChatAttachment,
   FileContextCapsule,
   Message,
   ReviewDiffItem,
@@ -205,7 +206,7 @@ export function ChatDetailScreen({
   ).length;
   const inspectorBadge = pendingDiffCount + activeTaskCount;
 
-  const handleSend = async (text: string, capsule: FileContextCapsule | null) => {
+  const handleSend = async (text: string, capsule: FileContextCapsule | null, attachments?: ChatAttachment[]) => {
     const optimistic: Message = {
       id: `local-${Date.now()}`,
       threadId: thread.id,
@@ -215,14 +216,34 @@ export function ChatDetailScreen({
       kind: "text",
       text,
       contextCapsule: capsule,
+      attachments,
       createdAt: Date.now(),
     };
     onAppendLocalMessage(optimistic);
     requestAnimationFrame(() => {
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
     });
-    await api.sendMessage(thread.id, text, capsule);
+    await api.sendMessage(thread.id, text, capsule, attachments);
   };
+
+  const mentionCandidates = useMemo(() => {
+    const bots = (targetGroup ? groupBots : targetBot ? [targetBot] : []).map((b) => ({
+      id: `bot-${b.id}`,
+      name: b.name,
+      subtitle: b.model || "AI",
+    }));
+    const friends = (targetGroup
+      ? snapshot.friends.filter((f) => targetGroup.memberFriendIds.includes(f.id))
+      : targetFriend
+        ? [targetFriend]
+        : []
+    ).map((f) => ({
+      id: `friend-${f.id}`,
+      name: f.name,
+      subtitle: "好友",
+    }));
+    return [...bots, ...friends];
+  }, [targetGroup, groupBots, targetBot, snapshot.friends, targetFriend]);
 
   const handleResolveCard = async (
     cardId: string,
@@ -415,6 +436,7 @@ export function ChatDetailScreen({
           <ChatMessageItem
             key={msg.id}
             msg={msg}
+            apiBase={api.baseUrl}
             botMap={botMap}
             fallbackBot={targetBot}
             skills={snapshot.skills}
@@ -437,12 +459,14 @@ export function ChatDetailScreen({
         threadTitle={thread.title}
         contextHint={contextHint}
         docs={snapshot.docs}
+        mentionCandidates={mentionCandidates}
         isBotBusy={isBotBusy}
         stopping={stopping}
         pickerOpenExternal={composerPickerOpen}
         onPickerOpenChange={setComposerPickerOpen}
+        onUploadAttachment={(file) => api.uploadAttachment(file)}
         onStop={() => void handleStopGeneration()}
-        onSend={(text, cap) => void handleSend(text, cap)}
+        onSend={(text, cap, atts) => void handleSend(text, cap, atts)}
       />
 
       {inspectorOpen && (

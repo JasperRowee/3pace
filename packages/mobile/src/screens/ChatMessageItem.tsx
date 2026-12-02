@@ -2,18 +2,226 @@ import React, { useState } from "react";
 import type {
   ActionCardPayload,
   Bot,
+  ChatAttachment,
   FileContextCapsule,
   Message,
   SkillItem,
 } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
-import { Check, Download, FileCode2, FileSpreadsheet, FileText } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Square, Wrench, X } from "lucide-react";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import { MobileActionCard } from "./MobileActionCard.tsx";
 
+const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
+const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
+
+interface RecordedToolCall {
+  id: string;
+  name: string;
+  summary?: string;
+  status: "running" | "done";
+}
+
+function parseBotMessagePresentation(msg: Message): {
+  toolCalls: RecordedToolCall[];
+  bodyText: string;
+  isStopped: boolean;
+} {
+  const rawText = msg.text ?? "";
+  const recorded = Array.isArray((msg as Message & { toolCalls?: RecordedToolCall[] }).toolCalls)
+    ? ((msg as Message & { toolCalls?: RecordedToolCall[] }).toolCalls ?? []).filter(
+        (item): item is RecordedToolCall => Boolean(item && typeof item.name === "string" && item.name.trim()),
+      )
+    : [];
+
+  let strippedText = rawText;
+  let digestToolCalls: RecordedToolCall[] = [];
+  const digestMatch = rawText.match(DIGEST_TOOLS_HEADER_RE);
+  if (digestMatch) {
+    strippedText = rawText.slice(digestMatch[0].length);
+    const names = (digestMatch[1] ?? "")
+      .split(/[,，/·•|]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    digestToolCalls = names.map((name, idx) => ({
+      id: `digest-${idx}-${name}`,
+      name,
+      summary: `已调用 ${name}`,
+      status: "done",
+    }));
+  }
+
+  const trimmed = strippedText.trim();
+  let isStopped = false;
+  let bodyText = strippedText;
+  if (trimmed === STOPPED_GENERATION_MARKER) {
+    isStopped = true;
+    bodyText = "";
+  } else if (trimmed.endsWith(STOPPED_GENERATION_MARKER)) {
+    isStopped = true;
+    bodyText = trimmed.slice(0, -STOPPED_GENERATION_MARKER.length).trimEnd();
+  }
+
+  return {
+    toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
+    bodyText,
+    isStopped,
+  };
+}
+
+function MobileToolCallCapsule({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (toolCalls.length === 0) return null;
+
+  const runningTool = [...toolCalls].reverse().find((t) => t.status === "running");
+  const uniqueNames = Array.from(new Set(toolCalls.map((t) => t.name.trim()).filter(Boolean)));
+  const previewNames =
+    uniqueNames.length <= 3
+      ? uniqueNames.join(" / ")
+      : `${uniqueNames.slice(0, 3).join(" / ")} +${uniqueNames.length - 3}`;
+  const label = runningTool
+    ? runningTool.summary?.startsWith("正在")
+      ? runningTool.summary
+      : `正在调用工具: ${runningTool.name}…`
+    : `已调用 ${toolCalls.length} 个工具${previewNames ? ` · ${previewNames}` : ""}`;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", maxWidth: "100%" }}>
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 6,
+          maxWidth: "100%",
+          padding: "5px 10px",
+          borderRadius: 999,
+          border: "1px solid var(--m-border)",
+          background: "var(--m-subtle)",
+          color: "var(--m-ink-2)",
+          fontSize: 11.5,
+          fontWeight: 550,
+          cursor: "pointer",
+        }}
+      >
+        {runningTool ? (
+          <span style={{ width: 6, height: 6, borderRadius: 999, background: "#16A34A", flexShrink: 0 }} />
+        ) : (
+          <Wrench size={11} style={{ opacity: 0.72, flexShrink: 0 }} />
+        )}
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
+        {expanded ? <ChevronDown size={12} style={{ flexShrink: 0 }} /> : <ChevronRight size={12} style={{ flexShrink: 0 }} />}
+      </button>
+
+      {expanded && (
+        <div
+          style={{
+            marginTop: 6,
+            padding: "8px 11px",
+            borderRadius: 12,
+            border: "1px solid var(--m-border)",
+            background: "var(--m-card-soft)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+            width: "100%",
+            maxWidth: 320,
+          }}
+        >
+          {toolCalls.map((step) => (
+            <div key={step.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
+              <span style={{ color: step.status === "running" ? "#D97706" : "#16A34A", fontWeight: 700 }}>
+                {step.status === "running" ? "●" : "✓"}
+              </span>
+              <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--m-ink)" }}>{step.name}</span>
+              {step.summary && (
+                <span style={{ color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {step.summary}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MobileAttachmentsStrip({
+  attachments,
+  apiBase = "",
+  onPreview,
+}: {
+  attachments: ChatAttachment[];
+  apiBase?: string;
+  onPreview: (url: string) => void;
+}) {
+  const resolveUrl = (u: string) =>
+    u.startsWith("http://") || u.startsWith("https://") || u.startsWith("data:")
+      ? u
+      : `${apiBase.replace(/\/+$/, "")}${u.startsWith("/") ? u : `/${u}`}`;
+
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxWidth: "100%" }}>
+      {attachments.map((att) => {
+        const fullUrl = resolveUrl(att.url);
+        if (att.kind === "image") {
+          return (
+            <button
+              key={att.id}
+              type="button"
+              onClick={() => onPreview(fullUrl)}
+              style={{ border: "none", padding: 0, background: "transparent", cursor: "pointer" }}
+            >
+              <img
+                src={fullUrl}
+                alt={att.name}
+                style={{
+                  maxWidth: 200,
+                  maxHeight: 200,
+                  borderRadius: 14,
+                  objectFit: "cover",
+                  border: "1px solid var(--m-border)",
+                  display: "block",
+                }}
+              />
+            </button>
+          );
+        }
+        return (
+          <a
+            key={att.id}
+            href={fullUrl}
+            target="_blank"
+            rel="noreferrer"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 10px",
+              borderRadius: 11,
+              border: "1px solid var(--m-border)",
+              background: "var(--m-card-soft)",
+              color: "var(--m-ink)",
+              fontSize: 12,
+              textDecoration: "none",
+              maxWidth: 240,
+            }}
+          >
+            <FileText size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface ChatMessageItemProps {
   msg: Message;
+  apiBase?: string;
   botMap: Map<string, Bot>;
   fallbackBot?: Bot;
   skills: SkillItem[];
@@ -91,6 +299,7 @@ function capsulePrefix(kind: FileContextCapsule["targetKind"]) {
 
 export function ChatMessageItem({
   msg,
+  apiBase = "",
   botMap,
   fallbackBot,
   skills,
@@ -106,6 +315,7 @@ export function ChatMessageItem({
   onOpenCapsule,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   if (msg.role === "system") {
     return (
@@ -146,10 +356,55 @@ export function ChatMessageItem({
             </span>
           </button>
         )}
-        <div className="tp-msg-bubble-user">{msg.text}</div>
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div style={{ marginBottom: msg.text ? 6 : 0 }}>
+            <MobileAttachmentsStrip attachments={msg.attachments} apiBase={apiBase} onPreview={setLightboxUrl} />
+          </div>
+        )}
+        {msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>}
+        {lightboxUrl && (
+          <div
+            onClick={() => setLightboxUrl(null)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: 999,
+              background: "rgba(0,0,0,0.88)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 16,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              style={{
+                position: "fixed",
+                top: "calc(var(--tp-safe-top, 44px) + 12px)",
+                right: 16,
+                width: 36,
+                height: 36,
+                borderRadius: 999,
+                border: "none",
+                background: "rgba(255,255,255,0.18)",
+                color: "#fff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <X size={18} />
+            </button>
+            <img src={lightboxUrl} alt="" style={{ maxWidth: "100%", maxHeight: "88vh", borderRadius: 10 }} />
+          </div>
+        )}
       </div>
     );
   }
+
+  const presentation = parseBotMessagePresentation(msg);
 
   const senderBot = msg.senderBotId ? botMap.get(msg.senderBotId) : fallbackBot;
   const card: ActionCardPayload | null = msg.actionCard
@@ -216,11 +471,78 @@ export function ChatMessageItem({
           )}
         </div>
 
+        {/* v0.1.4 Tool-Call Capsule */}
+        {presentation.toolCalls.length > 0 && <MobileToolCallCapsule toolCalls={presentation.toolCalls} />}
+
+        {/* v0.1.4 / v0.1.5 Attachments */}
+        {msg.attachments && msg.attachments.length > 0 && (
+          <MobileAttachmentsStrip attachments={msg.attachments} apiBase={apiBase} onPreview={setLightboxUrl} />
+        )}
+
         {/* Bubble-Free Clean Prose Directly on Pure #FFFFFF Canvas */}
-        {msg.text && (
+        {presentation.bodyText && (
           <div className="tp-msg-prose-bot">
-            {renderBotProse(msg.text)}
+            {renderBotProse(presentation.bodyText)}
             {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
+          </div>
+        )}
+
+        {/* v0.1.4 Distinct Stopped Pill */}
+        {presentation.isStopped && (
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "4px 10px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              color: "var(--m-ink-3)",
+              fontSize: 11.5,
+              fontWeight: 550,
+            }}
+          >
+            <Square size={10} fill="currentColor" />
+            <span>已手动停止生成</span>
+          </div>
+        )}
+
+        {lightboxUrl && (
+          <div
+            onClick={() => setLightboxUrl(null)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: 999,
+              background: "rgba(0,0,0,0.88)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 16,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              style={{
+                position: "fixed",
+                top: "calc(var(--tp-safe-top, 44px) + 12px)",
+                right: 16,
+                width: 36,
+                height: 36,
+                borderRadius: 999,
+                border: "none",
+                background: "rgba(255,255,255,0.18)",
+                color: "#fff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <X size={18} />
+            </button>
+            <img src={lightboxUrl} alt="" style={{ maxWidth: "100%", maxHeight: "88vh", borderRadius: 10 }} />
           </div>
         )}
 

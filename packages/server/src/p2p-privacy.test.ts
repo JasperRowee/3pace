@@ -5,6 +5,12 @@ import type { Bot, Friend, Group, Message } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ThreePaceStore } from "./db.ts";
 import { P2pSyncCoordinator, type P2pMessageEnvelope } from "./p2p/sync.ts";
+import {
+  listMobilePushDevices,
+  notifyPairedMobiles,
+  redactPushToken,
+  registerMobilePushDevice,
+} from "./runtime/push-notify.ts";
 
 describe("P2P privacy isolation and envelope handling", () => {
   let tmpDir: string;
@@ -710,5 +716,92 @@ describe("P2P privacy isolation and envelope handling", () => {
       (i) => i.kind === "friend_removed" && i.fromName === "Alice",
     );
     expect(friendRemovedInbox).toBeDefined();
+  });
+
+  it("mobile push dispatcher sends ONLY { pushToken, kind, threadId } (zero plaintext), removes 410 stale devices, and redacts tokens", async () => {
+    expect(() =>
+      registerMobilePushDevice(
+        {
+          deviceId: "bad-http",
+          pushToken: "tok_1234567890",
+          gatewayUrl: "http://insecure.example.com",
+        },
+        tmpDir,
+      ),
+    ).toThrow(/gatewayUrl/i);
+
+    expect(() =>
+      registerMobilePushDevice(
+        {
+          deviceId: "bad-token",
+          pushToken: "   ",
+          gatewayUrl: "https://push.example.com",
+        },
+        tmpDir,
+      ),
+    ).toThrow(/pushToken/i);
+
+    const activeToken = "apns_live_token_abcdef123456";
+    const staleToken = "apns_stale_token_999999deadbe";
+
+    registerMobilePushDevice(
+      {
+        deviceId: "ios-active",
+        deviceName: "Sen iPhone",
+        pushToken: activeToken,
+        gatewayUrl: "https://push.3pace.example/",
+      },
+      tmpDir,
+    );
+    registerMobilePushDevice(
+      {
+        deviceId: "ios-stale",
+        deviceName: "Old iPhone",
+        pushToken: staleToken,
+        gatewayUrl: "http://127.0.0.1:19999/",
+      },
+      tmpDir,
+    );
+
+    expect(redactPushToken(activeToken)).toBe("...123456");
+    expect(redactPushToken(activeToken)).not.toContain("apns_live_token");
+
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      calls.push({ url, body });
+      if (body.pushToken === staleToken) {
+        return new Response(null, { status: 410 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const res = await notifyPairedMobiles(
+      { kind: "message", threadId: "thr_dm_fr_b" },
+      { baseDir: tmpDir, fetchImpl: mockFetch },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.attempted).toBe(2);
+    expect(res.delivered).toBe(1);
+    expect(res.removedStale).toBe(1);
+    expect(calls).toHaveLength(2);
+
+    for (const call of calls) {
+      expect(call.url).toMatch(/\/v1\/push$/);
+      expect(Object.keys(call.body).sort()).toEqual(["kind", "pushToken", "threadId"]);
+      expect(call.body.kind).toBe("message");
+      expect(call.body.threadId).toBe("thr_dm_fr_b");
+      expect(call.body.text).toBeUndefined();
+      expect(call.body.message).toBeUndefined();
+      expect(call.body.title).toBeUndefined();
+    }
+
+    // Stale 410 device must be automatically removed; active device remains with lastPushedAt
+    const remaining = listMobilePushDevices(tmpDir);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.deviceId).toBe("ios-active");
+    expect(typeof remaining[0]!.lastPushedAt).toBe("number");
   });
 });

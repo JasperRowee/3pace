@@ -32,6 +32,13 @@ import { registerP2pAndMiniAppRoutes } from "./routes-p2p-miniapp.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
+import {
+  listMobilePushDevices,
+  notifyPairedMobiles,
+  redactPushToken,
+  registerMobilePushDevice,
+  removeMobilePushDevice,
+} from "./runtime/push-notify.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { getSystemPermissionsStatus, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
@@ -170,6 +177,15 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
 
+      if (method === "GET" && pathname === "/api/mobile/push/status") {
+        const devices = listMobilePushDevices(store.dataDir).map((d) => ({
+          ...d,
+          pushToken: redactPushToken(d.pushToken),
+        }));
+        sendJson(res, 200, { ok: true, devices });
+        return;
+      }
+
       if (method === "GET") {
         const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname);
         if (extGet.handled) return sendJson(res, extGet.status ?? 200, extGet.payload);
@@ -228,6 +244,33 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       if (composioMut.handled) return sendJson(res, composioMut.status ?? 200, composioMut.payload);
       const p2pMut = await p2pMiniApp.handleMutation(method, pathname, body, matchPath);
       if (p2pMut.handled) return sendJson(res, p2pMut.status ?? 200, p2pMut.payload);
+
+      if (method === "POST" && pathname === "/api/mobile/push/register") {
+        const device = registerMobilePushDevice(
+          {
+            deviceId: String(body.deviceId ?? ""),
+            deviceName: typeof body.deviceName === "string" ? body.deviceName : undefined,
+            pushToken: String(body.pushToken ?? ""),
+            gatewayUrl: String(body.gatewayUrl ?? ""),
+          },
+          store.dataDir,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          device: { ...device, pushToken: redactPushToken(device.pushToken) },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/mobile/push/test") {
+        const pushRes = await notifyPairedMobiles({ kind: "test" }, { baseDir: store.dataDir });
+        sendJson(res, 200, pushRes);
+        return;
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/mobile/push/:deviceId"))) {
+        const removed = removeMobilePushDevice(params.deviceId!, store.dataDir);
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
 
       if (method === "POST" && pathname === "/api/p2p/profile") {
         sendJson(res, 200, p2pMiniApp.sync.getLocalProfilePayload());

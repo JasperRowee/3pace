@@ -26,6 +26,7 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
+import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 
@@ -979,6 +980,10 @@ export function postThreadMessage(
     };
   });
 
+  if ("actionCard" in tx.response && tx.response.actionCard) {
+    void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+  }
+
   for (const deferred of tx.deferredAiList) {
     const aiUserMsg: Message =
       deferred.effectivePrompt !== deferred.userMsg.text
@@ -1420,6 +1425,10 @@ export function pickMessageForBot(
       deferred: null,
     };
   });
+
+  if ("actionCard" in tx.response && tx.response.actionCard) {
+    void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+  }
 
   if (tx.deferred) {
     const { bot, targetMsg, isGroup } = tx.deferred;

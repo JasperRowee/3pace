@@ -5,6 +5,7 @@ import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, M
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
 const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -658,7 +659,8 @@ export class P2pSyncCoordinator {
 
     this.p2p?.registerPeer(`iroh://${rawId}`);
 
-    return this.store.mutate("p2p_friend_request_received", (snap) => {
+    let addedInboxItem = false;
+    const outcome = this.store.mutate("p2p_friend_request_received", (snap) => {
       const now = Date.now();
       const p2pStatus = this.p2p?.getStatus();
       const existingFriend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
@@ -722,6 +724,7 @@ export class P2pSyncCoordinator {
           createdAt: now,
         };
         inbox.unshift(item);
+        addedInboxItem = true;
       }
 
       const prevMeta = this.pendingRequestMeta.get(item.id) ?? this.pendingRequestMeta.get(rawId);
@@ -745,6 +748,12 @@ export class P2pSyncCoordinator {
         directAddrs: p2pStatus?.directAddrs ?? [],
       };
     });
+
+    if (addedInboxItem) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
+    }
+
+    return outcome;
   }
 
   public async respondInboxItem(
@@ -1064,7 +1073,7 @@ export class P2pSyncCoordinator {
       return { ok: false, error: "Invalid friend-remove: missing fromNodeId" };
     }
 
-    return this.store.mutate("p2p_friend_remove_received", (snap, helpers) => {
+    const outcome = this.store.mutate("p2p_friend_remove_received", (snap, helpers) => {
       const friend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
       if (!friend) {
         return { ok: true, removed: false };
@@ -1114,6 +1123,12 @@ export class P2pSyncCoordinator {
 
       return { ok: true, removed: true, friendId: friend.id };
     });
+
+    if (outcome.removed) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
+    }
+
+    return outcome;
   }
 
   public async sendFriendRequest(
@@ -1340,7 +1355,8 @@ export class P2pSyncCoordinator {
 
     this.p2p?.registerPeer(`iroh://${rawId}`);
 
-    return this.store.mutate("p2p_group_invite_received", (snap, helpers) => {
+    let addedInboxItem = false;
+    const outcome = this.store.mutate("p2p_group_invite_received", (snap, helpers) => {
       const now = Date.now();
 
       // 1. Upsert inviter as a known Friend
@@ -1566,6 +1582,7 @@ export class P2pSyncCoordinator {
           read: false,
           createdAt: now,
         });
+        addedInboxItem = true;
       }
 
       // 7. Append deduplicated welcome message & emit SSE update
@@ -1604,6 +1621,12 @@ export class P2pSyncCoordinator {
         syncedMiniAppsCount,
       };
     });
+
+    if (addedInboxItem) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
+    }
+
+    return outcome;
   }
 
   public async sendGroupRemove(
@@ -1742,6 +1765,10 @@ export class P2pSyncCoordinator {
 
     if (outcome.shouldForgetPeer && rawFromInput) {
       this.forgetPeer(rawFromInput);
+    }
+
+    if (outcome.removed) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
     }
 
     return { ok: outcome.ok, removed: outcome.removed, groupId: outcome.groupId };
@@ -2360,6 +2387,7 @@ export class P2pSyncCoordinator {
       cursor.receivedCount += 1;
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, result.message?.createdAt ?? Date.now());
       cursor.lastError = null;
+      void notifyPairedMobiles({ kind: "message", threadId: result.threadId }, { baseDir: this.store.dataDir }).catch(() => {});
     }
     return result;
   }

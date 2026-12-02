@@ -447,8 +447,8 @@ export function RightDock({
 
   return (
     <aside
-      className="flex h-full w-full flex-col overflow-hidden"
-      style={{ background: "var(--bg-panel)" }}
+      className="flex h-full w-full flex-col overflow-hidden bg-white"
+      style={{ background: "#FFFFFF", borderLeft: "0.5px solid #EFEFEF" }}
     >
       {/* TOP WORKSPACE SECTION (4 Bot-Readable Tools + Inline Live Preview) */}
       <div className={upperSectionClass}>

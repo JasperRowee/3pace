@@ -1653,35 +1653,8 @@ export function ChatStream({
 
           <button
             type="button"
-            aria-label="概览与成员"
-            title="概览与成员"
-            onClick={() => openRoomSection("overview")}
-            className={cn("tp-icon-btn tp-icon-btn-md", roomPanelOpen && "tp-is-active")}
-          >
-            {project || !group ? (
-              <FolderOpen size={16} strokeWidth={1.7} />
-            ) : (
-              <Users size={16} strokeWidth={1.7} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            aria-label="对话菜单"
-            title="更多操作"
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setThreadMoreMenu({ x: r.right - 188, y: r.bottom + 6 });
-            }}
-            className="tp-icon-btn tp-icon-btn-md"
-          >
-            <MoreHorizontal size={16} strokeWidth={1.75} />
-          </button>
-
-          <button
-            type="button"
-            aria-label={dockOpen ? "收起右侧工作台" : "展开右侧工作台"}
-            title={dockOpen ? "收起右侧工作台" : "展开右侧工作台"}
+            aria-label={dockOpen ? "收起任务栏" : "展开任务栏"}
+            title={dockOpen ? "收起任务栏" : "展开任务栏"}
             onClick={onToggleDock}
             className={cn("tp-icon-btn tp-icon-btn-md relative", dockOpen && "tp-is-active")}
           >

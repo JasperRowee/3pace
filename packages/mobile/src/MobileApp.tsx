@@ -154,7 +154,7 @@ export function MobileApp({
           />
         )}
         {activeTab === "me" && (
-          <MeTab snapshot={snapshot} theme={theme} onToggleTheme={onToggleTheme} onRefresh={onRefresh} />
+          <MeTab snapshot={snapshot} api={api} theme={theme} onToggleTheme={onToggleTheme} onRefresh={onRefresh} />
         )}
       </div>
 

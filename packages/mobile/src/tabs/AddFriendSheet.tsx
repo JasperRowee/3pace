@@ -3,14 +3,34 @@ import { Check, Copy, QrCode, X } from "lucide-react";
 
 export interface AddFriendSheetProps {
   myIrohNodeId: string;
+  onLookupProfile?: (irohNodeId: string) => Promise<{ name?: string; avatarUrl?: string | null; online?: boolean } | null>;
   onAdd: (name: string, irohNodeId: string) => void;
   onClose: () => void;
 }
 
-export function AddFriendSheet({ myIrohNodeId, onAdd, onClose }: AddFriendSheetProps) {
+export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }: AddFriendSheetProps) {
   const [friendName, setFriendName] = useState("");
   const [friendIrohId, setFriendIrohId] = useState("");
   const [copied, setCopied] = useState(false);
+  const [lookingUp, setLookingUp] = useState(false);
+  const [lookupHint, setLookupHint] = useState<string | null>(null);
+
+  const handleNodeChange = (nextVal: string) => {
+    setFriendIrohId(nextVal);
+    setLookupHint(null);
+    const cleaned = nextVal.trim().replace(/^iroh:\/\//i, "");
+    if (onLookupProfile && cleaned.length >= 24) {
+      setLookingUp(true);
+      void onLookupProfile(cleaned)
+        .then((res) => {
+          if (res?.name) {
+            setFriendName((prev) => prev.trim() || res.name || "");
+            setLookupHint(`已找到节点：${res.name}${res.online ? " · 在线" : ""}`);
+          }
+        })
+        .finally(() => setLookingUp(false));
+    }
+  };
 
   const normalizedMyIroh = myIrohNodeId.startsWith("iroh://") ? myIrohNodeId : `iroh://${myIrohNodeId}`;
 
@@ -111,8 +131,8 @@ export function AddFriendSheet({ myIrohNodeId, onAdd, onClose }: AddFriendSheetP
           />
           <input
             value={friendIrohId}
-            onChange={(e) => setFriendIrohId(e.target.value)}
-            placeholder="对方 iroh:// 节点公钥地址"
+            onChange={(e) => handleNodeChange(e.target.value)}
+            placeholder="对方 iroh:// 节点公钥地址（粘贴自动识别）"
             style={{
               height: 44,
               borderRadius: 13,
@@ -125,6 +145,11 @@ export function AddFriendSheet({ myIrohNodeId, onAdd, onClose }: AddFriendSheetP
               outline: "none",
             }}
           />
+          {(lookingUp || lookupHint) && (
+            <div style={{ fontSize: 12, color: lookupHint ? "#16A34A" : "var(--m-ink-3)", paddingLeft: 4 }}>
+              {lookingUp ? "正在查询对方 P2P 资料…" : lookupHint}
+            </div>
+          )}
 
           <button
             type="button"

@@ -370,6 +370,7 @@ export function ContactsTab({
       {addFriendOpen && (
         <AddFriendSheet
           myIrohNodeId={snapshot.me.irohNodeId}
+          onLookupProfile={(nodeId) => api.lookupP2pProfile(nodeId)}
           onAdd={(name, nodeId) => void handleCreateFriend(name, nodeId)}
           onClose={() => setAddFriendOpen(false)}
         />

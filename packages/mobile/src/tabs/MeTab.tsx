@@ -1,11 +1,14 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import type { AppBootstrapSnapshot } from "@3pace/shared";
-import { Check, Copy, Cpu, Laptop, Moon, RefreshCw, Smartphone, Sun } from "lucide-react";
+import { PersonAvatar } from "@3pace/ui";
+import { Camera, Check, Copy, Cpu, Laptop, Moon, Pencil, RefreshCw, Server, Smartphone, Sun } from "lucide-react";
+import type { MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
 
 export interface MeTabProps {
   snapshot: AppBootstrapSnapshot;
+  api?: MobileApiClient;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onRefresh: () => Promise<void>;
@@ -16,9 +19,53 @@ function normalizeRatePercent(rate: number): number {
   return Math.round(rate);
 }
 
-export function MeTab({ snapshot, theme, onToggleTheme, onRefresh }: MeTabProps) {
+export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabProps) {
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [nameDraft, setNameDraft] = useState(snapshot.me.name);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasNativeIosBridge = Boolean(
+    typeof window !== "undefined" &&
+      (window as unknown as { webkit?: { messageHandlers?: { threePace?: { postMessage?: (m: unknown) => void } } } })
+        .webkit?.messageHandlers?.threePace,
+  );
+
+  const openNativeHostSetup = () => {
+    const wk = (window as unknown as {
+      webkit?: { messageHandlers?: { threePace?: { postMessage?: (m: unknown) => void } } };
+    }).webkit;
+    wk?.messageHandlers?.threePace?.postMessage?.({ action: "openHostSetup" });
+  };
+
+  const handleSaveName = async () => {
+    const trimmed = nameDraft.trim();
+    if (!trimmed || !api) return;
+    setSavingProfile(true);
+    try {
+      await api.updateMe({ name: trimmed });
+      setEditingProfile(false);
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !api) return;
+    setSavingProfile(true);
+    try {
+      const att = await api.uploadAttachment(file);
+      if (att?.url) {
+        await api.updateMe({ avatarUrl: att.url });
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const pairedMac = snapshot.me.pairedDevices.find((d) => d.platform === "mac");
   const macHostName = pairedMac?.name ?? snapshot.bots[0]?.ownerDeviceName ?? "Sen's MacBook Pro";
@@ -79,10 +126,120 @@ export function MeTab({ snapshot, theme, onToggleTheme, onRefresh }: MeTabProps)
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <div>
-              <div style={{ fontSize: 20, fontWeight: 750, letterSpacing: "-0.02em" }}>{snapshot.me.name}</div>
-              <div style={{ fontSize: 12.5, color: "rgba(255,255,255,0.65)", marginTop: 3 }}>
-                {snapshot.me.deviceName} · {macOnline ? `已直连 ${macHostName}` : `等待连接 ${macHostName}`}
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: 1 }}>
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: "none" }}
+                onChange={(e) => void handleAvatarUpload(e)}
+              />
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                title="更换真实头像"
+                style={{
+                  position: "relative",
+                  border: "none",
+                  padding: 0,
+                  background: "transparent",
+                  cursor: "pointer",
+                  flexShrink: 0,
+                }}
+              >
+                <PersonAvatar
+                  name={snapshot.me.name}
+                  avatarUrl={snapshot.me.avatarUrl}
+                  size={48}
+                  online={snapshot.me.p2pOnline}
+                />
+                <span
+                  style={{
+                    position: "absolute",
+                    right: -2,
+                    bottom: -2,
+                    width: 18,
+                    height: 18,
+                    borderRadius: 999,
+                    background: "rgba(255,255,255,0.92)",
+                    color: "#0B0D0E",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Camera size={10} />
+                </span>
+              </button>
+
+              <div style={{ minWidth: 0, flex: 1 }}>
+                {editingProfile ? (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                      style={{
+                        height: 30,
+                        borderRadius: 8,
+                        border: "1px solid rgba(255,255,255,0.28)",
+                        background: "rgba(255,255,255,0.12)",
+                        color: "#FFFFFF",
+                        padding: "0 8px",
+                        fontSize: 14,
+                        fontWeight: 600,
+                        width: 130,
+                        outline: "none",
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={savingProfile}
+                      onClick={() => void handleSaveName()}
+                      style={{
+                        height: 28,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: "#FFFFFF",
+                        color: "#0B0D0E",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: "pointer",
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={{ fontSize: 19, fontWeight: 750, letterSpacing: "-0.02em", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {snapshot.me.name}
+                    </div>
+                    {api && (
+                      <button
+                        type="button"
+                        aria-label="编辑昵称"
+                        onClick={() => {
+                          setNameDraft(snapshot.me.name);
+                          setEditingProfile(true);
+                        }}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          color: "rgba(255,255,255,0.65)",
+                          padding: 2,
+                          display: "inline-flex",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div style={{ fontSize: 12, color: "rgba(255,255,255,0.65)", marginTop: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {snapshot.me.deviceName} · {macOnline ? `已直连 ${macHostName}` : `等待连接 ${macHostName}`}
+                </div>
               </div>
             </div>
             <span
@@ -95,11 +252,36 @@ export function MeTab({ snapshot, theme, onToggleTheme, onRefresh }: MeTabProps)
                 fontWeight: 600,
                 display: "inline-flex",
                 alignItems: "center",
+                flexShrink: 0,
               }}
             >
               {snapshot.me.p2pOnline ? "Iroh 在线" : "离线"}
             </span>
           </div>
+
+          {hasNativeIosBridge && (
+            <button
+              type="button"
+              onClick={openNativeHostSetup}
+              className="tp-tap"
+              style={{
+                height: 36,
+                borderRadius: 12,
+                border: "1px solid rgba(255,255,255,0.14)",
+                background: "rgba(255,255,255,0.08)",
+                color: "#FFFFFF",
+                fontSize: 12.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+              }}
+            >
+              <Server size={13} />
+              <span>切换电脑宿主机地址（局域网 / Tailscale）</span>
+            </button>
+          )}
 
           <div
             style={{

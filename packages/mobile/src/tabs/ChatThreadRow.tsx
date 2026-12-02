@@ -16,6 +16,21 @@ export interface ChatThreadRowProps {
   onHide: () => void;
 }
 
+function formatCleanPreview(raw: string): string {
+  let text = (raw ?? "").trim();
+  if (!text) return "点击开始对话";
+  if (/^\[digest\]/i.test(text)) {
+    const nl = text.indexOf("\n");
+    if (nl >= 0) {
+      text = text.slice(nl + 1).trim();
+      if (!text) return "使用了工具";
+    } else {
+      return "使用了工具";
+    }
+  }
+  return text.replace(/\*\*/g, "").replace(/`/g, "");
+}
+
 export function ChatThreadRow({
   thread,
   bot,
@@ -123,7 +138,7 @@ export function ChatThreadRow({
               >
                 {bot?.busy && bot.currentActivity
                   ? `执行中 · ${bot.currentActivity}`
-                  : thread.lastMessagePreview || "点击开始对话"}
+                  : formatCleanPreview(thread.lastMessagePreview)}
               </span>
               {thread.unreadCount > 0 && (
                 <span

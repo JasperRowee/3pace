@@ -1,17 +1,25 @@
-import React, { useEffect, useRef, useState } from "react";
-import type { DocItem, FileContextCapsule } from "@3pace/shared";
-import { ArrowUp, FileCode2, FileSpreadsheet, FileText, Mic, Paperclip, Plus, Square, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { ChatAttachment, DocItem, FileContextCapsule } from "@3pace/shared";
+import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Mic, Paperclip, Plus, Square, X } from "lucide-react";
+
+export interface MentionCandidate {
+  id: string;
+  name: string;
+  subtitle: string;
+}
 
 export interface ChatComposerBarProps {
   threadTitle: string;
   contextHint?: string;
   docs: DocItem[];
+  mentionCandidates?: MentionCandidate[];
   isBotBusy?: boolean;
   stopping?: boolean;
   pickerOpenExternal?: boolean;
   onPickerOpenChange?: (open: boolean) => void;
+  onUploadAttachment?: (file: File) => Promise<ChatAttachment | null>;
   onStop?: () => void;
-  onSend: (text: string, capsule: FileContextCapsule | null) => void;
+  onSend: (text: string, capsule: FileContextCapsule | null, attachments?: ChatAttachment[]) => void;
 }
 
 function kindMeta(kind: DocItem["kind"] | FileContextCapsule["targetKind"]) {
@@ -24,18 +32,23 @@ export function ChatComposerBar({
   threadTitle,
   contextHint = "本地端到端加密",
   docs,
+  mentionCandidates = [],
   isBotBusy = false,
   stopping = false,
   pickerOpenExternal,
   onPickerOpenChange,
+  onUploadAttachment,
   onStop,
   onSend,
 }: ChatComposerBarProps) {
   const [draft, setDraft] = useState("");
   const [internalPickerOpen, setInternalPickerOpen] = useState(false);
   const [attachedCapsule, setAttachedCapsule] = useState<FileContextCapsule | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
   const setPickerOpen = (next: boolean) => {
@@ -50,14 +63,46 @@ export function ChatComposerBar({
     el.style.height = `${Math.min(108, Math.max(24, el.scrollHeight))}px`;
   }, [draft]);
 
-  const hasText = draft.trim().length > 0;
+  const mentionMatch = useMemo(() => {
+    if (mentionCandidates.length === 0) return null;
+    const m = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+    if (!m) return null;
+    const query = (m[1] ?? "").toLowerCase();
+    const list = mentionCandidates.filter((c) => !query || c.name.toLowerCase().includes(query));
+    return list.length > 0 ? { query, list } : null;
+  }, [draft, mentionCandidates]);
+
+  const insertCanonicalMention = (name: string) => {
+    setDraft((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, `$1@${name} `));
+    textareaRef.current?.focus();
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (!onUploadAttachment || files.length === 0) return;
+    setUploading(true);
+    try {
+      for (const f of files) {
+        const uploaded = await onUploadAttachment(f);
+        if (uploaded) {
+          setPendingAttachments((prev) => [...prev, uploaded]);
+        }
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const hasText = draft.trim().length > 0 || pendingAttachments.length > 0;
 
   const submit = () => {
     const text = draft.trim();
-    if (!text) return;
-    onSend(text, attachedCapsule);
+    if (!text && pendingAttachments.length === 0) return;
+    onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined);
     setDraft("");
     setAttachedCapsule(null);
+    setPendingAttachments([]);
   };
 
   const toggleVoiceHint = () => {
@@ -153,8 +198,92 @@ export function ChatComposerBar({
         </div>
       )}
 
+      {/* v0.1.3 / v0.1.4 Canonical @Mention Picker */}
+      {mentionMatch && (
+        <div
+          style={{
+            margin: "0 12px 6px",
+            display: "flex",
+            gap: 6,
+            overflowX: "auto",
+            padding: "2px 2px 4px",
+          }}
+        >
+          {mentionMatch.list.slice(0, 8).map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => insertCanonicalMention(c.name)}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                height: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+                cursor: "pointer",
+              }}
+            >
+              <span>@{c.name}</span>
+              <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", fontWeight: 500 }}>{c.subtitle}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Floating Rounded Composer Card (border-radius: 22px) */}
       <div className="tp-composer-card">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/*,.pdf,.txt,.md,.json,.csv,.zip,.ts,.tsx,.js,.py"
+          style={{ display: "none" }}
+          onChange={(e) => void handleFileChange(e)}
+        />
+
+        {/* Pending Uploaded Attachments Strip */}
+        {(pendingAttachments.length > 0 || uploading) && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {uploading && (
+              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", padding: "2px 6px" }}>正在上传附件…</span>
+            )}
+            {pendingAttachments.map((att) => (
+              <span
+                key={att.id}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 26,
+                  padding: "0 8px 0 10px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                  maxWidth: 180,
+                }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", padding: 0, display: "inline-flex", cursor: "pointer" }}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {/* Top Slot: Detachable Context Pill ("关于 文档 · 标题 ×") */}
         {attachedCapsule && attachedMeta && (
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -270,6 +399,30 @@ export function ChatComposerBar({
               <Paperclip size={15} strokeWidth={1.8} />
             </button>
 
+            {onUploadAttachment && (
+              <button
+                type="button"
+                aria-label="发送图片或文件"
+                onClick={() => fileInputRef.current?.click()}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink-3)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 0,
+                  cursor: "pointer",
+                  flexShrink: 0,
+                }}
+              >
+                <ImagePlus size={15} strokeWidth={1.8} />
+              </button>
+            )}
+
             <button
               type="button"
               aria-label="语音输入"
@@ -305,28 +458,29 @@ export function ChatComposerBar({
             </span>
           </div>
 
-          {isBotBusy && !hasText ? (
-            <button
-              type="button"
-              aria-label="停止生成"
-              disabled={stopping}
-              onClick={onStop}
-              className="tp-tap"
-              style={{
-                width: 34,
-                minWidth: 34,
-                height: 34,
-                minHeight: 34,
-                borderRadius: 999,
-                border: "none",
-                background: "var(--m-capsule-bg)",
-                color: "var(--m-capsule-ink)",
-                flexShrink: 0,
-              }}
-            >
-              <Square size={12} fill="currentColor" />
-            </button>
-          ) : (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {isBotBusy && (
+              <button
+                type="button"
+                aria-label="停止生成"
+                disabled={stopping}
+                onClick={onStop}
+                className="tp-tap"
+                style={{
+                  width: 34,
+                  minWidth: 34,
+                  height: 34,
+                  minHeight: 34,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "#DC2626",
+                  color: "#FFFFFF",
+                  flexShrink: 0,
+                }}
+              >
+                <Square size={12} fill="currentColor" />
+              </button>
+            )}
             <button
               type="button"
               aria-label="发送消息"
@@ -347,7 +501,7 @@ export function ChatComposerBar({
             >
               <ArrowUp size={16} strokeWidth={2.3} />
             </button>
-          )}
+          </div>
         </div>
       </div>
     </div>

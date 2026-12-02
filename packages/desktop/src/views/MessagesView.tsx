@@ -165,7 +165,30 @@ export function MessagesView() {
         onConsumeInsert={consumePendingInsert}
       />
 
-      {dockOpen ? (
+      {roomDetailOpen ? (
+        <SplitPane
+          side="right"
+          width={dockWidth}
+          minWidth={RAIL_MIN_W}
+          maxWidth={RAIL_MAX_W}
+          onWidthChange={handleWidthChange}
+        >
+          <div
+            aria-label="侧边栏"
+            className="h-full w-full bg-white"
+            style={{ borderLeft: "0.5px solid #EAEAEA" }}
+          >
+            <RoomDetailSidebar
+              section={detailSection}
+              onSectionChange={setDetailSection}
+              onClose={() => setRoomDetailOpen(false)}
+              onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
+              onMentionBot={handleMentionBot}
+              onInsertIntoComposer={handleInsertIntoComposer}
+            />
+          </div>
+        </SplitPane>
+      ) : dockOpen ? (
         <SplitPane
           side="right"
           width={dockWidth}
@@ -185,39 +208,6 @@ export function MessagesView() {
             onInsertIntoComposer={handleInsertIntoComposer}
           />
         </SplitPane>
-      ) : null}
-
-      {/* Independent Overlay「群详情」Drawer covering the right dock */}
-      {roomDetailOpen ? (
-        <>
-          <div
-            aria-hidden="true"
-            onClick={() => setRoomDetailOpen(false)}
-            className="absolute inset-0 z-[29] bg-black/[0.04]"
-          />
-          <aside
-            aria-label="群详情"
-            className="border-l border-[#EAEAEA] bg-white shadow-[-8px_0_24px_rgba(0,0,0,0.08)]"
-            style={{
-              position: "absolute",
-              top: 0,
-              right: 0,
-              bottom: 0,
-              zIndex: 30,
-              width: 392,
-              maxWidth: "92vw",
-            }}
-          >
-            <RoomDetailSidebar
-              section={detailSection}
-              onSectionChange={setDetailSection}
-              onClose={() => setRoomDetailOpen(false)}
-              onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
-              onMentionBot={handleMentionBot}
-              onInsertIntoComposer={handleInsertIntoComposer}
-            />
-          </aside>
-        </>
       ) : null}
     </div>
   );

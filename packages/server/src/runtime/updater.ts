@@ -101,6 +101,7 @@ interface GitHubReleaseAsset {
   name?: unknown;
   browser_download_url?: unknown;
   size?: unknown;
+  digest?: unknown;
 }
 
 const DEFAULT_BASE_DIR = path.join(os.homedir(), ".3pace");
@@ -277,6 +278,7 @@ interface NormalizedAsset {
   name: string;
   downloadUrl: string;
   size?: number;
+  digest?: string;
 }
 
 function pickPlatformAsset(
@@ -404,7 +406,7 @@ async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null
     const rawAssets = Array.isArray(obj.assets) ? (obj.assets as GitHubReleaseAsset[]) : [];
     const normalizedAssets: NormalizedAsset[] = rawAssets
       .filter(
-        (a): a is { name: string; browser_download_url: string; size?: number } =>
+        (a): a is { name: string; browser_download_url: string; size?: number; digest?: unknown } =>
           typeof a.name === "string" &&
           a.name.trim().length > 0 &&
           typeof a.browser_download_url === "string" &&
@@ -414,6 +416,7 @@ async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null
         name: a.name.trim(),
         downloadUrl: a.browser_download_url.trim(),
         size: typeof a.size === "number" ? a.size : undefined,
+        digest: typeof a.digest === "string" && a.digest.trim().length > 0 ? a.digest.trim() : undefined,
       }));
 
     const picked = pickPlatformAsset(normalizedAssets);
@@ -423,7 +426,12 @@ async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null
       "";
     if (!downloadUrl) return null;
 
-    const sha256 = picked ? await fetchExpectedSha256(normalizedAssets, picked.name) : undefined;
+    const rawDigest = picked?.digest
+      ? picked.digest.replace(/^sha256:/i, "").trim().toLowerCase()
+      : "";
+    const digestSha256 = /^[0-9a-f]{64}$/.test(rawDigest) ? rawDigest : undefined;
+    const sha256 =
+      digestSha256 ?? (picked ? await fetchExpectedSha256(normalizedAssets, picked.name) : undefined);
 
     return {
       version: obj.tag_name.trim().replace(/^v/i, ""),
@@ -839,8 +847,9 @@ export async function startInstallerDownload(options?: {
   }
 
   const baseDir = options?.baseDir ?? DEFAULT_BASE_DIR;
+  const isCacheStale = !cachedLatestRelease || !lastCheckedAt || Date.now() - lastCheckedAt > 5_000;
   let release = cachedLatestRelease;
-  if (!release || !release.downloadUrl) {
+  if (isCacheStale || !release?.downloadUrl) {
     const check = await checkForUpdates(baseDir);
     release = check.latestRelease;
   }

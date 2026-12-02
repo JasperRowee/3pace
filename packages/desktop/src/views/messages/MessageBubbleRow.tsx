@@ -1,12 +1,13 @@
 import type {
   Bot,
   ChatAttachment,
+  Friend,
   Message,
   ReviewDiffItem,
   SkillItem,
   SkillSharePayload,
 } from "@3pace/shared";
-import { ActionCardView, BotAvatar, Button, ContextCapsuleChip, cn } from "@3pace/ui";
+import { ActionCardView, BotAvatar, Button, ContextCapsuleChip, PersonAvatar, cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
@@ -22,13 +23,14 @@ import {
   Pin,
   PinOff,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   Undo2,
   Volume2,
   Wrench,
 } from "lucide-react";
-import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
@@ -42,6 +44,8 @@ export interface MessageBubbleRowProps {
   msg: Message;
   quoted?: Message;
   bot?: Bot;
+  friends?: Friend[];
+  groupBots?: Bot[];
   skills: SkillItem[];
   reviewDiffs?: ReviewDiffItem[];
   isSearchMatch?: boolean;
@@ -49,6 +53,7 @@ export interface MessageBubbleRowProps {
   isFlashHighlighted?: boolean;
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
+  onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
   onResolveCard: (
     cardId: string,
     decision: "approved_once" | "approved_always" | "denied" | "signed_in",
@@ -713,6 +718,8 @@ export function MessageBubbleRow({
   msg,
   quoted,
   bot,
+  friends,
+  groupBots,
   skills,
   reviewDiffs,
   isSearchMatch = false,
@@ -720,6 +727,7 @@ export function MessageBubbleRow({
   isFlashHighlighted = false,
   onReply,
   onTogglePin,
+  onPickBot,
   onResolveCard,
   onResolveReview,
   onPreviewDiff,
@@ -732,13 +740,59 @@ export function MessageBubbleRow({
   const [editDraft, setEditDraft] = useState(msg.text);
   const [busyAction, setBusyAction] = useState(false);
   const [lightboxAttachment, setLightboxAttachment] = useState<ChatAttachment | null>(null);
+  const [pickOpen, setPickOpen] = useState(false);
+  const [pickingBotId, setPickingBotId] = useState<string | null>(null);
+  const pickPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const speakingMessageId = useSyncExternalStore(subscribeTts, getSpeakingMessageId);
   const isSpeaking = speakingMessageId === msg.id;
   const ttsSupported = isTtsSupported();
 
+  useEffect(() => {
+    if (!pickOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (pickPopoverRef.current?.contains(e.target as Node | null)) return;
+      setPickOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPickOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [pickOpen]);
+
+  const rawMsg = msg as Message & {
+    isRemoteFriend?: boolean;
+    senderFriendId?: string | null;
+    senderAvatarUrl?: string | null;
+  };
+
+  const isRemoteHuman = Boolean(
+    rawMsg.isRemoteFriend ||
+      rawMsg.senderFriendId ||
+      (!msg.senderBotId && msg.role !== "user" && msg.role !== "system"),
+  );
+
+  const matchedFriend = useMemo(() => {
+    if (!isRemoteHuman || !friends || friends.length === 0) return undefined;
+    if (rawMsg.senderFriendId) {
+      const byId = friends.find((f) => f.id === rawMsg.senderFriendId);
+      if (byId) return byId;
+    }
+    if (msg.senderName) {
+      const needle = msg.senderName.trim().toLowerCase();
+      const byName = friends.find((f) => f.name.trim().toLowerCase() === needle);
+      if (byName) return byName;
+    }
+    return undefined;
+  }, [isRemoteHuman, friends, rawMsg.senderFriendId, msg.senderName]);
+
   const matchedDiffs = useMemo(() => {
-    if (!reviewDiffs || reviewDiffs.length === 0 || msg.role !== "bot") return [];
+    if (!reviewDiffs || reviewDiffs.length === 0 || msg.role !== "bot" || isRemoteHuman) return [];
     const explicitIds = new Set(msg.reviewDiffIds ?? []);
     return reviewDiffs.filter((rev) => {
       if (explicitIds.has(rev.id)) return true;
@@ -747,7 +801,7 @@ export function MessageBubbleRow({
       }
       return false;
     });
-  }, [reviewDiffs, msg.role, msg.reviewDiffIds, msg.senderBotId, msg.createdAt]);
+  }, [reviewDiffs, msg.role, isRemoteHuman, msg.reviewDiffIds, msg.senderBotId, msg.createdAt]);
 
   if (msg.role === "system") {
     return (
@@ -825,14 +879,85 @@ export function MessageBubbleRow({
 
   const tools = (
     <>
+      {groupBots && groupBots.length > 0 && onPickBot ? (
+        <div ref={pickPopoverRef} className="relative flex items-center">
+          <button
+            type="button"
+            aria-label="唤醒成员"
+            title="唤醒群内 AI 成员响应此消息"
+            disabled={busyAction || Boolean(pickingBotId)}
+            onClick={() => setPickOpen((v) => !v)}
+            className={cn(
+              "tp-press inline-flex h-[26px] items-center gap-1 rounded-full border-0 px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
+              pickOpen
+                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            <Sparkles size={12.5} className="shrink-0" />
+            <span>唤醒成员</span>
+          </button>
+
+          {pickOpen ? (
+            <div
+              role="menu"
+              aria-label="选择要唤醒的 AI 成员"
+              className={cn(
+                "tp-popover absolute bottom-full z-40 mb-1.5 w-[196px] overflow-hidden rounded-[12px] p-1",
+                msg.role === "user" ? "right-0" : "left-0",
+              )}
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div
+                className="px-2 py-1 text-[10.5px] font-medium"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                选择成员响应此消息
+              </div>
+              <div className="max-h-[210px] overflow-y-auto">
+                {groupBots.map((gb) => (
+                  <button
+                    key={gb.id}
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(pickingBotId)}
+                    onClick={async () => {
+                      setPickingBotId(gb.id);
+                      try {
+                        await onPickBot(msg.id, gb.id);
+                        setPickOpen(false);
+                      } finally {
+                        setPickingBotId(null);
+                      }
+                    }}
+                    className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px]"
+                  >
+                    <BotAvatar bot={gb} size={18} staticOnly />
+                    <span className="min-w-0 flex-1 truncate font-medium text-[var(--ink-primary)]">
+                      {gb.name}
+                    </span>
+                    {gb.busy ? (
+                      <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">忙碌</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <Tool label="回复" onClick={() => onReply(msg)}>
         <CornerUpLeft size={13.5} />
       </Tool>
-      {msg.role === "bot" ? (
+      {msg.role === "bot" && !isRemoteHuman ? (
         <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
           <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
         </Tool>
-      ) : (
+      ) : msg.role === "user" ? (
         <Tool
           label="编辑重发"
           disabled={busyAction}
@@ -843,7 +968,7 @@ export function MessageBubbleRow({
         >
           <Pencil size={13} />
         </Tool>
-      )}
+      ) : null}
       <Tool label={copied ? "已复制" : "复制"} onClick={handleCopy}>
         {copied ? <Check size={13.5} /> : <Copy size={13.5} />}
       </Tool>
@@ -863,6 +988,8 @@ export function MessageBubbleRow({
       </Tool>
     </>
   );
+
+  const keepToolsVisible = isSpeaking || pickOpen;
 
   if (msg.role === "user") {
     return (
@@ -886,7 +1013,12 @@ export function MessageBubbleRow({
         {attachments.length > 0 ? (
           <div className="flex w-full items-center justify-end gap-1.5">
             {isSyntheticAttachmentText && !editing ? (
-              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+              <div
+                className={cn(
+                  "flex items-center gap-0.5 transition-opacity",
+                  keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                )}
+              >
                 {tools}
               </div>
             ) : null}
@@ -944,7 +1076,7 @@ export function MessageBubbleRow({
             <div
               className={cn(
                 "flex items-center gap-0.5 transition-opacity",
-                isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
               )}
             >
               {tools}
@@ -976,7 +1108,10 @@ export function MessageBubbleRow({
     );
   }
 
-  const name = msg.senderName ?? bot?.name ?? "AI";
+  const name =
+    msg.senderName ?? (isRemoteHuman ? matchedFriend?.name ?? "好友" : bot?.name ?? "AI");
+  const remoteAvatarUrl = rawMsg.senderAvatarUrl || matchedFriend?.avatarUrl || undefined;
+  const remoteFriendId = matchedFriend?.id ?? rawMsg.senderFriendId ?? null;
   const { toolCalls, bodyText, isStopped } = parseBotMessagePresentation(msg);
   const hasTextBody = Boolean(bodyText.trim()) && !isSyntheticAttachmentText;
   const hasBody = hasTextBody || (msg.workflowSteps?.length ?? 0) > 0;
@@ -999,7 +1134,29 @@ export function MessageBubbleRow({
 
       <div className="flex items-end gap-2">
         <div className="shrink-0" style={{ width: AVATAR }}>
-          <BotAvatar bot={bot ?? { id: msg.senderBotId ?? msg.id, name }} size={AVATAR} />
+          {isRemoteHuman ? (
+            remoteFriendId ? (
+              <button
+                type="button"
+                aria-label={`查看 ${name} 的好友资料`}
+                title={`查看 ${name} 的好友资料`}
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent("3pace:open-profile", {
+                      detail: { mode: "friend", friendId: remoteFriendId },
+                    }),
+                  )
+                }
+                className="tp-press block rounded-full border-0 bg-transparent p-0 cursor-pointer"
+              >
+                <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={AVATAR} />
+              </button>
+            ) : (
+              <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={AVATAR} />
+            )
+          ) : (
+            <BotAvatar bot={bot ?? { id: msg.senderBotId ?? msg.id, name }} size={AVATAR} />
+          )}
         </div>
         <div className="flex min-w-0 max-w-[calc(100%-36px)] flex-col items-start gap-2">
           {toolCalls.length > 0 ? <ToolCallCapsule toolCalls={toolCalls} /> : null}
@@ -1017,7 +1174,7 @@ export function MessageBubbleRow({
                 <div
                   className={cn(
                     "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                    isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                    keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
                   )}
                   style={{
                     background: "var(--bg-elevated)",
@@ -1074,7 +1231,7 @@ export function MessageBubbleRow({
               <div
                 className={cn(
                   "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                  isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                  keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
                 )}
                 style={{
                   background: "var(--bg-elevated)",
@@ -1094,7 +1251,7 @@ export function MessageBubbleRow({
                 <div
                   className={cn(
                     "flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                    isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                    keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
                   )}
                   style={{
                     background: "var(--bg-elevated)",

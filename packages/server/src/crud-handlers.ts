@@ -1,4 +1,4 @@
-import type { AppBootstrapSnapshot, Bot, BotSlashCommand, Friend, Group, Project, ProjectNormDoc } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Bot, BotSlashCommand, Friend, Group, Project, ProjectNormDoc, UserProfile } from "@3pace/shared";
 import { handleAssetAndStudioMutations } from "./crud-studio.ts";
 import { type ThreePaceStore, buildDefaultProjectNormDocs } from "./db.ts";
 import { makeId } from "./permissions.ts";
@@ -83,6 +83,29 @@ function sanitizeSlashCommands(raw?: BotSlashCommand[]): BotSlashCommand[] {
 export function handleEntityMutations(store: ThreePaceStore) {
   return {
     ...handleAssetAndStudioMutations(store),
+
+    patchMe(body: Partial<UserProfile>) {
+      return store.mutate("me_patched", (snap) => {
+        if (typeof body.name === "string" && body.name.trim()) {
+          snap.me.name = body.name.trim();
+        }
+        if (typeof body.bio === "string") {
+          snap.me.bio = body.bio.trim();
+        }
+        if (body.avatarUrl === null || typeof body.avatarUrl === "string") {
+          snap.me.avatarUrl = typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
+        }
+        if (body.presence === "online" || body.presence === "focus" || body.presence === "busy") {
+          snap.me.presence = body.presence;
+        }
+        if (Array.isArray(body.publicBotIds)) {
+          snap.me.publicBotIds = [
+            ...new Set(body.publicBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
+          ];
+        }
+        return { ok: true, me: snap.me };
+      });
+    },
 
     patchThread(threadId: string, body: { pinned?: boolean; hidden?: boolean; markRead?: boolean; unreadCount?: number }) {
       return store.mutate("thread_patched", (snap) => {

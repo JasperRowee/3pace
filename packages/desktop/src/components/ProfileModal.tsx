@@ -1,0 +1,721 @@
+import type { Friend, UserProfile } from "@3pace/shared";
+import { BotAvatar, Button, Modal, cn } from "@3pace/ui";
+import { Camera, Check, Copy, FolderKanban, MessageSquare, Trash2, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi, type UserPresence } from "../lib/api.ts";
+import { useAppState } from "../state/AppStateContext.tsx";
+
+export type OpenProfileEventDetail =
+  | { mode: "me" }
+  | { mode: "friend"; friendId: string };
+
+export function openProfileModal(detail: OpenProfileEventDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<OpenProfileEventDetail>("3pace:open-profile", { detail }));
+}
+
+type UserProfileExt = UserProfile & {
+  bio?: string;
+  presence?: UserPresence;
+  publicBotIds?: string[];
+};
+
+type FriendExt = Friend & {
+  bio?: string;
+  presence?: UserPresence;
+  removedByPeer?: boolean;
+};
+
+const PRESENCE_OPTIONS: Array<{ value: UserPresence; label: string; dot: string }> = [
+  { value: "online", label: "在线", dot: "var(--status-online)" },
+  { value: "focus", label: "专注中", dot: "var(--status-warning)" },
+  { value: "busy", label: "忙碌", dot: "var(--status-danger)" },
+];
+
+function truncateNodeId(id: string): string {
+  if (id.length <= 32) return id;
+  return `${id.slice(0, 18)}…${id.slice(-10)}`;
+}
+
+/** Resize & center-crop an image file to a compact 256×256 WebP/JPEG dataUrl (~15–30KB) for fast P2P sync. */
+async function resizeAvatarFile(file: File, targetSize = 256): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法读取所选图片"));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("画布初始化失败");
+
+    const srcSide = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    const sx = Math.max(0, Math.floor(((img.naturalWidth || img.width) - srcSide) / 2));
+    const sy = Math.max(0, Math.floor(((img.naturalHeight || img.height) - srcSide) / 2));
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetSize, targetSize);
+    ctx.drawImage(img, sx, sy, srcSide, srcSide, 0, 0, targetSize, targetSize);
+
+    const webp = canvas.toDataURL("image/webp", 0.82);
+    if (webp.startsWith("data:image/webp")) {
+      return webp;
+    }
+    return canvas.toDataURL("image/jpeg", 0.82);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function AvatarCircle({
+  name,
+  avatarUrl,
+  size = 68,
+  presence,
+}: {
+  name: string;
+  avatarUrl?: string | null;
+  size?: number;
+  presence?: UserPresence | "offline" | "removed";
+}) {
+  const initials = (name || "?").trim().slice(0, 2).toUpperCase() || "?";
+  const dotColor =
+    presence === "online"
+      ? "var(--status-online)"
+      : presence === "focus"
+        ? "var(--status-warning)"
+        : presence === "busy"
+          ? "var(--status-danger)"
+          : presence === "offline"
+            ? "var(--ink-muted)"
+            : null;
+
+  return (
+    <span className="relative inline-flex shrink-0" style={{ width: size, height: size }}>
+      {avatarUrl ? (
+        <img
+          src={avatarUrl}
+          alt={name}
+          className="h-full w-full rounded-full object-cover"
+          style={{ border: "0.5px solid var(--edge-hairline)" }}
+        />
+      ) : (
+        <span
+          className="flex h-full w-full items-center justify-center rounded-full"
+          style={{
+            background: "var(--bg-raised)",
+            color: "var(--ink-secondary)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: Math.round(size * 0.34),
+            fontWeight: 600,
+            letterSpacing: "-0.02em",
+          }}
+        >
+          {initials}
+        </span>
+      )}
+      {dotColor ? (
+        <span
+          className="absolute right-0.5 bottom-0.5 h-3.5 w-3.5 rounded-full"
+          style={{
+            background: dotColor,
+            border: "2.5px solid var(--bg-elevated)",
+          }}
+        />
+      ) : null}
+    </span>
+  );
+}
+
+export interface ProfileModalProps {
+  open: boolean;
+  mode: "me" | "friend";
+  friendId?: string | null;
+  onClose: () => void;
+}
+
+export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProps) {
+  const { snapshot, refreshSnapshot, openThread } = useAppState();
+  const me = snapshot.me as UserProfileExt;
+
+  const friend = useMemo<FriendExt | null>(() => {
+    if (mode !== "friend" || !friendId) return null;
+    return (snapshot.friends.find((f) => f.id === friendId) as FriendExt | undefined) ?? null;
+  }, [mode, friendId, snapshot.friends]);
+
+  // Resident bots available for public card showcase
+  const residentBots = useMemo(() => {
+    const filtered = snapshot.bots.filter((b) => {
+      const ext = b as { exclusiveProjectId?: string | null; exclusiveGroupId?: string | null };
+      return !ext.exclusiveProjectId && !ext.exclusiveGroupId;
+    });
+    return filtered.length > 0 ? filtered : snapshot.bots;
+  }, [snapshot.bots]);
+
+  // Editable state for "me" mode
+  const [name, setName] = useState("");
+  const [bio, setBio] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [presence, setPresence] = useState<UserPresence>("online");
+  const [publicBotIds, setPublicBotIds] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [myShareCard, setMyShareCard] = useState("");
+  const [copiedCard, setCopiedCard] = useState(false);
+
+  // Friend remove state
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSaveError(null);
+    setConfirmRemove(false);
+    setCopiedCard(false);
+
+    if (mode === "me") {
+      setName(me.name || "");
+      setBio(me.bio || "");
+      setAvatarUrl(me.avatarUrl ?? null);
+      setPresence(me.presence ?? "online");
+      setPublicBotIds(Array.isArray(me.publicBotIds) ? me.publicBotIds : []);
+
+      let cancelled = false;
+      const apiOrigin =
+        typeof window !== "undefined" && window.location.protocol === "file:"
+          ? "http://127.0.0.1:19300"
+          : "";
+      void fetch(`${apiOrigin}/api/p2p/status`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { shareCard?: string; nodeId?: string } | null) => {
+          if (!cancelled && data) {
+            setMyShareCard(data.shareCard || data.nodeId || "");
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [open, mode, me.name, me.bio, me.avatarUrl, me.presence, me.publicBotIds]);
+
+  const sharedGroups = useMemo(() => {
+    if (!friend) return [];
+    return snapshot.groups.filter((g) => g.memberFriendIds.includes(friend.id));
+  }, [friend, snapshot.groups]);
+
+  const sharedProjects = useMemo(() => {
+    if (!friend) return [];
+    return snapshot.projects.filter((p) => p.memberFriendIds.includes(friend.id));
+  }, [friend, snapshot.projects]);
+
+  const handleAvatarPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setSaveError(null);
+    try {
+      const resized = await resizeAvatarFile(file, 256);
+      setAvatarUrl(resized);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "头像处理失败");
+    }
+  };
+
+  const togglePublicBot = (botId: string) => {
+    setPublicBotIds((prev) =>
+      prev.includes(botId) ? prev.filter((id) => id !== botId) : [...prev, botId],
+    );
+  };
+
+  const handleCopyNodeCard = async (value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedCard(true);
+      window.setTimeout(() => setCopiedCard(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setSaveError("请输入昵称");
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const res = await desktopApi.updateMyProfile({
+        name: trimmedName,
+        bio: bio.trim(),
+        avatarUrl,
+        presence,
+        publicBotIds,
+      });
+      if (!res.ok) {
+        setSaveError(res.error || "保存失败，请稍后重试");
+        return;
+      }
+      await refreshSnapshot();
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemoveFriend = async () => {
+    if (!friend) return;
+    if (!confirmRemove) {
+      setConfirmRemove(true);
+      return;
+    }
+    setRemoving(true);
+    try {
+      const ok = await desktopApi.deleteFriend(friend.id);
+      if (ok) {
+        await refreshSnapshot();
+        onClose();
+      }
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  if (mode === "friend") {
+    const isRemoved = Boolean(friend?.removedByPeer || (friend?.status as string) === "removed");
+    const statusBadge = !friend
+      ? null
+      : isRemoved
+        ? { label: "已解除好友", bg: "var(--bg-subtle)", color: "var(--ink-tertiary)", dot: "var(--ink-muted)" }
+        : friend.status === "online"
+          ? {
+              label:
+                friend.presence === "focus"
+                  ? "专注中"
+                  : friend.presence === "busy"
+                    ? "忙碌"
+                    : "在线",
+              bg: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+              color: "var(--status-online)",
+              dot:
+                friend.presence === "focus"
+                  ? "var(--status-warning)"
+                  : friend.presence === "busy"
+                    ? "var(--status-danger)"
+                    : "var(--status-online)",
+            }
+          : friend.status === "pending_out"
+            ? { label: "等待验证", bg: "var(--bg-subtle)", color: "var(--ink-secondary)", dot: "var(--status-warning)" }
+            : friend.status === "pending_in"
+              ? { label: "好友申请中", bg: "var(--bg-subtle)", color: "var(--ink-secondary)", dot: "var(--status-warning)" }
+              : { label: "离线", bg: "var(--bg-subtle)", color: "var(--ink-tertiary)", dot: "var(--ink-muted)" };
+
+    return (
+      <Modal
+        open={open}
+        onClose={onClose}
+        title="好友名片"
+        widthClass="max-w-[460px]"
+        footer={
+          friend ? (
+            <div className="flex w-full items-center justify-between gap-2">
+              <Button
+                variant={confirmRemove ? "danger" : "ghost"}
+                onClick={() => void handleRemoveFriend()}
+                disabled={removing}
+              >
+                <Trash2 size={13.5} />
+                {removing ? "移除中…" : confirmRemove ? "确认移除好友" : "移除好友"}
+              </Button>
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" onClick={onClose}>
+                  关闭
+                </Button>
+                {friend.dmThreadId && !isRemoved ? (
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      openThread(friend.dmThreadId);
+                      onClose();
+                    }}
+                  >
+                    <MessageSquare size={13.5} />
+                    发消息
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <Button variant="ghost" onClick={onClose}>
+              关闭
+            </Button>
+          )
+        }
+      >
+        {!friend ? (
+          <div className="py-8 text-center" style={{ fontSize: 13.5, color: "var(--ink-tertiary)" }}>
+            未找到该好友信息
+          </div>
+        ) : (
+          <div className="flex flex-col gap-5">
+            {/* Header identity */}
+            <div className="flex items-center gap-4">
+              <AvatarCircle
+                name={friend.name}
+                avatarUrl={friend.avatarUrl}
+                size={68}
+                presence={
+                  isRemoved
+                    ? "removed"
+                    : friend.status === "online"
+                      ? friend.presence ?? "online"
+                      : "offline"
+                }
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="truncate" style={{ fontSize: 18, fontWeight: 620, color: "var(--ink-primary)" }}>
+                    {friend.name}
+                  </div>
+                  {statusBadge ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 560,
+                        background: statusBadge.bg,
+                        color: statusBadge.color,
+                      }}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full" style={{ background: statusBadge.dot }} />
+                      {statusBadge.label}
+                    </span>
+                  ) : null}
+                </div>
+                <p
+                  className="mt-1.5"
+                  style={{
+                    fontSize: 13,
+                    lineHeight: 1.5,
+                    color: friend.bio || friend.note ? "var(--ink-secondary)" : "var(--ink-muted)",
+                  }}
+                >
+                  {friend.bio || friend.note || "对方暂未填写个人简介"}
+                </p>
+              </div>
+            </div>
+
+            {/* Node ID card */}
+            {friend.irohNodeId ? (
+              <div
+                className="flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5"
+                style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="min-w-0">
+                  <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>节点名片</div>
+                  <div
+                    className="font-mono-code truncate"
+                    style={{ fontSize: 12, color: "var(--ink-primary)", marginTop: 1 }}
+                    title={friend.irohNodeId}
+                  >
+                    {truncateNodeId(friend.irohNodeId)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyNodeCard(friend.irohNodeId)}
+                  className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+                >
+                  {copiedCard ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedCard ? "已复制" : "复制"}
+                </button>
+              </div>
+            ) : null}
+
+            {/* Shared groups & projects */}
+            <div className="flex flex-col gap-3">
+              <div>
+                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                  <Users size={13} />
+                  <span>共同群聊（{sharedGroups.length}）</span>
+                </div>
+                {sharedGroups.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>暂无共同群聊</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {sharedGroups.map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          openThread(g.threadId);
+                          onClose();
+                        }}
+                        className="tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 cursor-pointer"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 520,
+                          background: "var(--bg-panel)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        <Users size={11.5} style={{ color: "var(--ink-tertiary)" }} />
+                        <span>{g.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                  <FolderKanban size={13} />
+                  <span>共同项目（{sharedProjects.length}）</span>
+                </div>
+                {sharedProjects.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>暂无共同项目</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {sharedProjects.map((p) => (
+                      <span
+                        key={p.id}
+                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 520,
+                          background: "var(--bg-panel)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        <FolderKanban size={11.5} style={{ color: "var(--ink-tertiary)" }} />
+                        <span>{p.name}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+    );
+  }
+
+  // My Profile ("me") mode
+  const effectiveNodeCard = myShareCard || me.irohNodeId || "iroh://local";
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="我的主页与名片"
+      subtitle="你的头像、昵称与在线状态会通过 P2P 自动同步给好友。"
+      widthClass="max-w-[500px]"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button variant="primary" onClick={() => void handleSaveProfile()} disabled={saving || !name.trim()}>
+            {saving ? "保存中…" : "保存资料"}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        {/* Clickable avatar + upload picker */}
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="group relative rounded-full border-0 bg-transparent p-0 cursor-pointer outline-none"
+            title="点击更换头像"
+          >
+            <AvatarCircle name={name || me.name || "我"} avatarUrl={avatarUrl} size={72} presence={presence} />
+            <span
+              className="absolute inset-0 flex items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100"
+              style={{ background: "rgba(0, 0, 0, 0.45)", color: "#ffffff" }}
+            >
+              <Camera size={18} />
+            </span>
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            className="hidden"
+            onChange={(e) => void handleAvatarPicked(e)}
+          />
+
+          <div className="flex flex-col items-start gap-1.5">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="tp-btn tp-btn-secondary tp-btn-xs"
+              >
+                <Camera size={12} />
+                更换头像
+              </button>
+              {avatarUrl ? (
+                <button
+                  type="button"
+                  onClick={() => setAvatarUrl(null)}
+                  className="border-0 bg-transparent px-1.5 py-1 cursor-pointer hover:underline"
+                  style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                >
+                  恢复默认
+                </button>
+              ) : null}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              自动压缩为 256×256 轻量化头像，秒级同步给所有好友。
+            </div>
+          </div>
+        </div>
+
+        {/* Name */}
+        <div>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+            昵称
+          </label>
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="你的名字"
+            className="tp-input w-full"
+          />
+        </div>
+
+        {/* Bio */}
+        <div>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+            个人简介 / 签名
+          </label>
+          <textarea
+            rows={2}
+            value={bio}
+            onChange={(e) => setBio(e.target.value)}
+            placeholder="一句话介绍你正在做的事，好友查看名片时可见"
+            className="tp-input w-full resize-none"
+            style={{ lineHeight: 1.5 }}
+          />
+        </div>
+
+        {/* Presence */}
+        <div>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+            在线状态
+          </label>
+          <div className="flex items-center gap-2">
+            {PRESENCE_OPTIONS.map((opt) => {
+              const selected = presence === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setPresence(opt.value)}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 cursor-pointer transition-colors",
+                  )}
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: selected ? 600 : 480,
+                    background: selected ? "var(--ink-primary)" : "var(--bg-panel)",
+                    color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                    border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span className="h-2 w-2 rounded-full" style={{ background: opt.dot }} />
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* My Node Card */}
+        <div
+          className="flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5"
+          style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="min-w-0">
+            <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>我的节点名片</div>
+            <div
+              className="font-mono-code truncate"
+              style={{ fontSize: 12, color: "var(--ink-primary)", marginTop: 1 }}
+              title={effectiveNodeCard}
+            >
+              {truncateNodeId(effectiveNodeCard)}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyNodeCard(effectiveNodeCard)}
+            className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+          >
+            {copiedCard ? <Check size={12} /> : <Copy size={12} />}
+            {copiedCard ? "已复制" : "复制节点名片"}
+          </button>
+        </div>
+
+        {/* Public Resident Bots */}
+        {residentBots.length > 0 ? (
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                对外展示主力 Bot（可选）
+              </span>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                已选 {publicBotIds.length} 个
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {residentBots.map((bot) => {
+                const selected = publicBotIds.includes(bot.id);
+                return (
+                  <button
+                    key={bot.id}
+                    type="button"
+                    onClick={() => togglePublicBot(bot.id)}
+                    className="tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 cursor-pointer transition-colors"
+                    style={{
+                      fontSize: 12,
+                      fontWeight: selected ? 600 : 480,
+                      background: selected ? "var(--ink-primary)" : "var(--bg-panel)",
+                      color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                      border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <BotAvatar bot={bot} size={16} />
+                    <span>{bot.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {saveError ? (
+          <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{saveError}</div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}

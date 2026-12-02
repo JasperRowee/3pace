@@ -1251,12 +1251,27 @@ export function RoomDetailSidebar({
                     <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
                       默认响应机制
                     </span>
-                    <SelectMenu
-                      value={responderValue}
-                      onChange={handleResponderChange}
-                      options={responderOptions}
-                      className="w-full"
-                    />
+                    {group.memberFriendIds.length > 0 ? (
+                      <div
+                        className="rounded-[10px] px-3 py-2"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 12,
+                          lineHeight: 1.5,
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        多人共享群已关闭默认回复人 · 需要 AI 协助时请 @指定成员 或点击消息「唤醒成员」
+                      </div>
+                    ) : (
+                      <SelectMenu
+                        value={responderValue}
+                        onChange={handleResponderChange}
+                        options={responderOptions}
+                        className="w-full"
+                      />
+                    )}
                   </div>
 
                   {/* AI Bot Members */}

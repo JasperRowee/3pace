@@ -380,11 +380,67 @@ export const desktopApi = {
   deleteGroup: (groupId: string) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }).then((r) => r.ok),
 
-  addFriend: (payload: { name: string; irohNodeId: string; note?: string }) =>
-    reqJson("/api/friends", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
+  addFriend: (payload: {
+    name: string;
+    irohNodeId: string;
+    note?: string;
+    greeting?: string;
+    avatarUrl?: string | null;
+    bio?: string;
+  }) => reqJson("/api/friends", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
 
   deleteFriend: (friendId: string) =>
     reqJson(`/api/friends/${encodeURIComponent(friendId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async lookupPeerProfile(nodeId: string): Promise<PeerProfileLookupResult> {
+    const res = await reqJson<PeerProfileLookupResult>("/api/p2p/profile/lookup", {
+      method: "POST",
+      body: JSON.stringify({ nodeId }),
+    });
+    if (res.data) return res.data;
+    return { ok: false, online: false, error: res.status ? `查询失败 (HTTP ${res.status})` : "无法连接本机服务" };
+  },
+
+  async updateMyProfile(payload: UpdateMyProfilePayload): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>("/api/me", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    return { ok: Boolean(res.ok && (res.data?.ok ?? true)), error: res.data?.error };
+  },
+
+  async respondInboxItem(
+    id: string,
+    action: "accept" | "ignore" | "read",
+  ): Promise<{ ok: boolean; threadId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; threadId?: string; error?: string }>(
+      `/api/inbox/${encodeURIComponent(id)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      threadId: res.data?.threadId,
+      error: res.data?.error,
+    };
+  },
+
+  markAllInboxRead: () =>
+    reqJson<{ ok?: boolean }>("/api/inbox/mark-all-read", {
+      method: "POST",
+      body: "{}",
+    }).then((r) => r.ok),
+
+  pickMessageForBot: (threadId: string, messageId: string, botId: string) =>
+    reqJson<{ ok?: boolean }>(
+      `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/pick`,
+      {
+        method: "POST",
+        body: JSON.stringify({ botId }),
+      },
+    ).then((r) => r.ok),
 
   createProject: (payload: {
     name: string;
@@ -921,4 +977,68 @@ export interface P2pSyncStatusClient {
   deliveredCount: number;
   receivedCount: number;
   deduplicatedCount: number;
+}
+
+export type UserPresence = "online" | "focus" | "busy";
+
+export interface PeerProfileData {
+  nodeId?: string;
+  irohNodeId?: string;
+  name?: string;
+  bio?: string;
+  avatarUrl?: string | null;
+  presence?: UserPresence;
+  publicBots?: Array<{ id: string; name: string; title?: string; avatarUrl?: string | null }>;
+}
+
+export interface PeerProfileLookupResult {
+  ok: boolean;
+  online?: boolean;
+  reachable?: boolean;
+  profile?: PeerProfileData | null;
+  error?: string;
+}
+
+export interface UpdateMyProfilePayload {
+  name?: string;
+  bio?: string;
+  avatarUrl?: string | null;
+  presence?: UserPresence;
+  publicBotIds?: string[];
+}
+
+export type InboxItemKind =
+  | "friend_request"
+  | "group_invite"
+  | "resource_shared"
+  | "friend_removed"
+  | "group_removed";
+
+export interface InboxItemClient {
+  id: string;
+  kind: InboxItemKind;
+  status?: "pending" | "accepted" | "ignored" | "read";
+  read?: boolean;
+  createdAt: number;
+  fromNodeId?: string;
+  fromFriendId?: string;
+  fromName?: string;
+  fromAvatarUrl?: string | null;
+  greeting?: string;
+  groupId?: string;
+  groupName?: string;
+  threadId?: string;
+  projectName?: string;
+  docId?: string;
+  docTitle?: string;
+  miniAppId?: string;
+  miniAppName?: string;
+  resourceKind?: "doc" | "mini_app" | "project" | "folder";
+  resourceId?: string;
+  resourceTitle?: string;
+  summary?: string;
+  syncedProjectCount?: number;
+  syncedDocCount?: number;
+  syncedMiniAppCount?: number;
+  message?: string;
 }

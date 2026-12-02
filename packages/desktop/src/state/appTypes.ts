@@ -15,7 +15,7 @@ import type {
   SkillItem,
 } from "@3pace/shared";
 
-export type NavSection = "messages" | "contacts" | "docs" | "apps" | "routines" | "modellab" | "studio";
+export type NavSection = "messages" | "inbox" | "contacts" | "docs" | "apps" | "routines" | "modellab" | "studio";
 export type ThemeMode = "light" | "dark";
 
 export interface SelectedLocalFile {

@@ -1,14 +1,16 @@
 import { MobileApp } from "@3pace/mobile";
 import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
-import { Suspense, lazy, useEffect, useMemo } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { PanelLeft } from "lucide-react";
 import { AppSidebar } from "./components/AppSidebar.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
+import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { useAppState } from "./state/AppStateContext.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
 
+const InboxView = lazy(() => import("./views/InboxView.tsx").then((m) => ({ default: m.InboxView })));
 const ContactsView = lazy(() => import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })));
 const DocsWorkspaceView = lazy(() => import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView })));
 const MiniAppsView = lazy(() => import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView })));
@@ -34,6 +36,12 @@ export function App() {
     loading,
     serverConnected,
   } = useAppState();
+
+  const [profileModal, setProfileModal] = useState<{
+    open: boolean;
+    mode: "me" | "friend";
+    friendId: string | null;
+  }>({ open: false, mode: "me", friendId: null });
 
   const isStandaloneMobile = useMemo(() => {
     if (typeof window === "undefined") return false;
@@ -86,6 +94,18 @@ export function App() {
 
     list.push(
       {
+        id: "act-inbox",
+        group: "快捷操作",
+        title: "打开收件箱",
+        onSelect: () => setActiveSection("inbox"),
+      },
+      {
+        id: "act-profile",
+        group: "快捷操作",
+        title: "我的主页 / 名片",
+        onSelect: () => setProfileModal({ open: true, mode: "me", friendId: null }),
+      },
+      {
         id: "act-theme",
         group: "快捷操作",
         title: theme === "light" ? "切换到深色模式" : "切换到浅色模式",
@@ -137,6 +157,19 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [sidebarCollapsed, setSidebarCollapsed]);
 
+  useEffect(() => {
+    const onOpenProfile = (e: Event) => {
+      const detail = (e as CustomEvent<OpenProfileEventDetail | undefined>).detail;
+      if (detail?.mode === "friend" && detail.friendId) {
+        setProfileModal({ open: true, mode: "friend", friendId: detail.friendId });
+      } else {
+        setProfileModal({ open: true, mode: "me", friendId: null });
+      }
+    };
+    window.addEventListener("3pace:open-profile", onOpenProfile);
+    return () => window.removeEventListener("3pace:open-profile", onOpenProfile);
+  }, []);
+
   if (isStandaloneMobile) {
     return (
       <div className="h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
@@ -157,6 +190,7 @@ export function App() {
       <main className="flex flex-1 min-w-0 h-full overflow-hidden">
         {activeSection === "messages" ? <MessagesView /> : null}
         <Suspense fallback={null}>
+          {activeSection === "inbox" ? <InboxView /> : null}
           {activeSection === "contacts" ? <ContactsView /> : null}
           {activeSection === "docs" ? <DocsWorkspaceView /> : null}
           {activeSection === "apps" ? <MiniAppsView /> : null}
@@ -193,6 +227,12 @@ export function App() {
 
       <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} items={paletteItems} />
       <SettingsModal />
+      <ProfileModal
+        open={profileModal.open}
+        mode={profileModal.mode}
+        friendId={profileModal.friendId}
+        onClose={() => setProfileModal((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }

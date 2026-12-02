@@ -6,6 +6,7 @@ import type {
   EngineAccountStatus,
   FileContextCapsule,
   Friend,
+  Group,
   GroupRecipientRouting,
   Message,
   ReviewDiffItem,
@@ -237,9 +238,11 @@ export function ChatStream({
     resolveReview,
     openDocInWorkspace,
     openMiniApp,
+    openThread,
     refreshSnapshot,
     updateGroup,
     updateBot,
+    updateThreadFlags,
   } = useAppState();
 
   const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
@@ -270,6 +273,7 @@ export function ChatStream({
 
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatItem[]>([]);
   const [stopping, setStopping] = useState(false);
+  const [deletingRemovedThread, setDeletingRemovedThread] = useState(false);
   const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
   const [voiceHint, setVoiceHint] = useState<string | null>(null);
 
@@ -437,6 +441,17 @@ export function ChatStream({
 
   const group = thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined;
   const dmBot = thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined;
+  const dmFriend = thread?.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined;
+
+  const isRemovedFriendDm = Boolean(
+    thread?.kind === "friend_dm" &&
+      (dmFriend as (Friend & { removedByPeer?: boolean }) | undefined)?.removedByPeer,
+  );
+  const isRemovedGroup = Boolean(
+    thread?.kind === "group" &&
+      (group as (Group & { removedByPeer?: boolean }) | undefined)?.removedByPeer,
+  );
+  const isRemovedByPeer = isRemovedFriendDm || isRemovedGroup;
 
   const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
   const project = useMemo(
@@ -1383,6 +1398,49 @@ export function ChatStream({
     }
   };
 
+  const handlePickBot = async (messageId: string, botId: string) => {
+    const apiWithPick = desktopApi as typeof desktopApi & {
+      pickMessageForBot?: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
+    };
+    if (typeof apiWithPick.pickMessageForBot === "function") {
+      await apiWithPick.pickMessageForBot(thread.id, messageId, botId);
+    } else {
+      const origin =
+        typeof window !== "undefined" && window.location.protocol === "file:"
+          ? "http://127.0.0.1:19300"
+          : "";
+      await fetch(
+        `${origin}/api/threads/${encodeURIComponent(thread.id)}/messages/${encodeURIComponent(messageId)}/pick`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ botId }),
+        },
+      );
+    }
+    await refreshSnapshot();
+  };
+
+  const handleDeleteRemovedThread = async () => {
+    if (deletingRemovedThread) return;
+    setDeletingRemovedThread(true);
+    try {
+      if (isRemovedGroup && group) {
+        await desktopApi.deleteGroup(group.id);
+      } else {
+        await desktopApi.clearOrCompactThread(thread.id, "clear");
+        await updateThreadFlags(thread.id, { hidden: true });
+      }
+      await refreshSnapshot();
+      const fallback = snapshot.threads.find((t) => t.id !== thread.id && !t.hidden);
+      if (fallback) {
+        openThread(fallback.id);
+      }
+    } finally {
+      setDeletingRemovedThread(false);
+    }
+  };
+
   const handleSelectThinkingPreset = async (presetId: string | null) => {
     if (group) {
       await updateGroup(group.id, { thinkingPresetId: presetId ?? "none" });
@@ -1696,6 +1754,8 @@ export function ChatStream({
               msg={msg}
               quoted={msg.replyToId ? messages.find((m) => m.id === msg.replyToId) : undefined}
               bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+              friends={snapshot.friends}
+              groupBots={group && !isRemovedByPeer ? memberBots : undefined}
               skills={snapshot.skills}
               reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
               isSearchMatch={searchMatchSet.has(msg.id)}
@@ -1706,6 +1766,7 @@ export function ChatStream({
                 inputRef.current?.focus();
               }}
               onTogglePin={(m) => void togglePinMessage(thread.id, m.id, !m.pinned)}
+              onPickBot={group && !isRemovedByPeer ? handlePickBot : undefined}
               onResolveCard={(cardId, decision) => void resolveActionCard(cardId, decision)}
               onResolveReview={(reviewId, decision) => void resolveReview(reviewId, decision)}
               onPreviewDiff={(rev) =>
@@ -1726,9 +1787,37 @@ export function ChatStream({
       {/* Composer Footer */}
       <footer className="shrink-0 pb-4">
         <div className={COLUMN}>
-          {isAssistant ? <NeedsYouStack /> : null}
+          {isRemovedByPeer ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] px-4 py-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              <span
+                className="min-w-0 flex-1 text-[13px]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                {isRemovedGroup && group
+                  ? `你已被移出群聊「${group.name}」`
+                  : "对方已与你解除好友关系"}
+              </span>
+              <button
+                type="button"
+                disabled={deletingRemovedThread}
+                onClick={() => void handleDeleteRemovedThread()}
+                className="tp-btn tp-btn-secondary tp-btn-sm shrink-0"
+              >
+                {deletingRemovedThread ? "删除中…" : "删除会话"}
+              </button>
+            </div>
+          ) : (
+            <>
+              {isAssistant ? <NeedsYouStack /> : null}
 
-          {/* Queued Messages Strip */}
+              {/* Queued Messages Strip */}
           {threadQueuedMessages.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1.5">
               {threadQueuedMessages.map((qItem) => (
@@ -2205,6 +2294,8 @@ export function ChatStream({
               </button>
             </div>
           </div>
+            </>
+          )}
         </div>
       </footer>
 

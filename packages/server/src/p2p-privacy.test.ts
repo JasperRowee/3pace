@@ -323,12 +323,18 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(res.message?.role).not.toBe("user");
     expect(res.message?.role).toBe("bot");
     expect(res.message?.senderName).toBe("Friend B");
+    expect(res.message?.isRemoteFriend).toBe(true);
+    expect(res.message?.senderFriendId).toBe(friendB.id);
+    expect(res.message?.senderBotId).toBeUndefined();
 
     const stored = store.getSnapshot().messagesByThread[friendB.dmThreadId] ?? [];
     const saved = stored.find((m) => m.id === "msg_from_friend_b_1");
     expect(saved).toBeDefined();
     expect(saved?.role).not.toBe("user");
     expect(saved?.role).toBe("bot");
+    expect(saved?.isRemoteFriend).toBe(true);
+    expect(saved?.senderFriendId).toBe(friendB.id);
+    expect(saved?.senderBotId).toBeUndefined();
   });
 
   it("rejects bot_dm envelopes and unknown group envelopes without dumping into threads[0]", () => {
@@ -457,6 +463,37 @@ describe("P2P privacy isolation and envelope handling", () => {
           avatarColor: "emerald",
         },
       ],
+      docs: [
+        {
+          id: "doc_shared_launch_1",
+          title: "发布检查清单",
+          kind: "doc" as const,
+          ownerId: "user_yaki",
+          ownerName: "Yaki",
+          projectId: "proj_p2p_launch",
+          groupId: "grp_p2p_launch",
+          visibility: "shared" as const,
+          grants: [],
+          content: "# Launch Checklist\n- Build DMG\n- Verify Iroh",
+          createdBy: "person" as const,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      miniApps: [
+        {
+          id: "app_shared_launch_1",
+          name: "发布看板",
+          description: "共享发布状态页",
+          kind: "url" as const,
+          url: "https://status.example.com",
+          projectId: "proj_p2p_launch",
+          readDefaultAllow: true,
+          writeRequiresConfirmCard: true,
+          sessionSignedIn: true,
+          updatedAt: now,
+        },
+      ],
     };
 
     const res = sync.handleIncomingGroupInvite(invitePayload, inviterNodeId);
@@ -476,6 +513,24 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(createdProj?.normDocs?.length).toBe(2);
     expect(createdProj?.normDocs?.[0]?.slot).toBe("项目记忆");
     expect(createdProj?.normDocs?.[1]?.slot).toBe("设计规范");
+
+    const syncedDoc = snap.docs.find((d) => d.id === "doc_shared_launch_1");
+    expect(syncedDoc).toBeDefined();
+    expect(syncedDoc?.title).toBe("发布检查清单");
+    expect(syncedDoc?.projectId).toBe("proj_p2p_launch");
+
+    const syncedApp = snap.miniApps.find((a) => a.id === "app_shared_launch_1");
+    expect(syncedApp).toBeDefined();
+    expect(syncedApp?.name).toBe("发布看板");
+    expect(syncedApp?.projectId).toBe("proj_p2p_launch");
+    expect(syncedApp?.sessionSignedIn).toBe(false);
+
+    const inviteInboxItem = (snap.inbox ?? []).find(
+      (item) => item.kind === "group_invite" && item.groupId === "grp_p2p_launch",
+    );
+    expect(inviteInboxItem).toBeDefined();
+    expect(inviteInboxItem?.syncedSummary).toContain("1 份文档");
+    expect(inviteInboxItem?.syncedSummary).toContain("1 个应用");
 
     const createdGrp = snap.groups.find((g) => g.id === "grp_p2p_launch");
     expect(createdGrp).toBeDefined();
@@ -499,15 +554,26 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(res2.ok).toBe(true);
     expect((store.getSnapshot().messagesByThread["thr_grp_p2p_launch"] ?? []).length).toBe(1);
 
-    // Group remove cleanly detaches sender from memberFriendIds
+    // Group remove sets removedByPeer = true, preserves history, appends system notice, and adds inbox item
     const remRes = sync.handleIncomingGroupRemove(
-      { fromNodeId: inviterNodeId, groupId: "grp_p2p_launch" },
+      { fromNodeId: inviterNodeId, fromName: "Yaki", groupId: "grp_p2p_launch" },
       inviterNodeId,
     );
     expect(remRes.ok).toBe(true);
     expect(remRes.removed).toBe(true);
-    const grpAfterRemove = store.getSnapshot().groups.find((g) => g.id === "grp_p2p_launch");
+    const snapAfterRemove = store.getSnapshot();
+    const grpAfterRemove = snapAfterRemove.groups.find((g) => g.id === "grp_p2p_launch");
+    expect(grpAfterRemove).toBeDefined();
     expect(grpAfterRemove?.memberFriendIds).not.toContain(inviterFriend!.id);
+    expect(grpAfterRemove?.removedByPeer).toBe(true);
+    expect(typeof grpAfterRemove?.removedAt).toBe("number");
+    const msgsAfterRemove = snapAfterRemove.messagesByThread["thr_grp_p2p_launch"] ?? [];
+    expect(msgsAfterRemove.some((m) => m.text === "Yaki 邀请你加入了群聊「产品发布群」")).toBe(true);
+    expect(msgsAfterRemove.some((m) => m.role === "system" && m.text === "你已被移出群聊「产品发布群」")).toBe(true);
+    const grpRemovedInbox = (snapAfterRemove.inbox ?? []).find(
+      (item) => item.kind === "group_removed" && item.groupId === "grp_p2p_launch",
+    );
+    expect(grpRemovedInbox).toBeDefined();
   });
 
   it("delivers small P2P image attachments inline via base64 and hydrates them on the receiver", () => {
@@ -567,5 +633,82 @@ describe("P2P privacy isolation and envelope handling", () => {
       peerStore.close();
       fs.rmSync(peerDir, { recursive: true, force: true });
     }
+  });
+
+  it("formal friend-request creates a pending InboxItem, accept creates Friend + DM thread, and friend-remove marks removedByPeer preserving history", async () => {
+    const aliceNodeId = "iroh://alice-new-peer-8888?relay=https%3A%2F%2Frelay.example.com&name=Alice";
+    const reqRes = sync.handleIncomingFriendRequest(
+      {
+        fromNodeId: aliceNodeId,
+        fromName: "Alice",
+        fromBio: "Product Designer",
+        fromAvatarUrl: "data:image/png;base64,AAAA",
+        greeting: "你好，我是 Alice！",
+      },
+      aliceNodeId,
+    );
+    expect(reqRes.ok).toBe(true);
+    expect(reqRes.pending).toBe(true);
+    expect(reqRes.inboxId).toBeDefined();
+
+    // Duplicate request from same sender deduplicates pending inbox item
+    const reqRes2 = sync.handleIncomingFriendRequest(
+      {
+        fromNodeId: aliceNodeId,
+        fromName: "Alice",
+        greeting: "再次打招呼",
+      },
+      aliceNodeId,
+    );
+    expect(reqRes2.ok).toBe(true);
+    expect(reqRes2.inboxId).toBe(reqRes.inboxId);
+
+    const snapPending = store.getSnapshot();
+    expect(snapPending.friends.some((f) => f.name === "Alice")).toBe(false);
+    const pendingItems = (snapPending.inbox ?? []).filter((i) => i.kind === "friend_request" && i.status === "pending");
+    expect(pendingItems).toHaveLength(1);
+    expect(pendingItems[0]!.fromName).toBe("Alice");
+    expect(pendingItems[0]!.fromAvatarUrl).toBe("data:image/png;base64,AAAA");
+    expect(pendingItems[0]!.greeting).toBe("再次打招呼");
+
+    // Accepting creates Friend + DM thread and marks inbox item accepted & read
+    const accRes = await sync.respondInboxItem(reqRes.inboxId!, "accept");
+    expect(accRes.ok).toBe(true);
+    expect(accRes.friend).toBeDefined();
+    expect(accRes.threadId).toBeDefined();
+
+    const snapAccepted = store.getSnapshot();
+    const aliceFriend = snapAccepted.friends.find((f) => f.name === "Alice");
+    expect(aliceFriend).toBeDefined();
+    expect(aliceFriend?.status).toBe("online");
+    expect(aliceFriend?.bio).toBe("Product Designer");
+    expect(aliceFriend?.avatarUrl).toBe("data:image/png;base64,AAAA");
+    expect(snapAccepted.threads.some((t) => t.id === aliceFriend!.dmThreadId && t.kind === "friend_dm")).toBe(true);
+    const updatedInboxItem = (snapAccepted.inbox ?? []).find((i) => i.id === reqRes.inboxId);
+    expect(updatedInboxItem?.status).toBe("accepted");
+    expect(updatedInboxItem?.read).toBe(true);
+
+    // Receiving friend-remove preserves Friend & DM history, sets removedByPeer = true, appends system notice, and adds inbox notice
+    const prevMsgCount = (snapAccepted.messagesByThread[aliceFriend!.dmThreadId] ?? []).length;
+    const remRes = sync.handleIncomingFriendRemove({ fromNodeId: aliceNodeId, fromName: "Alice" }, aliceNodeId);
+    expect(remRes.ok).toBe(true);
+    expect(remRes.removed).toBe(true);
+
+    const snapRemoved = store.getSnapshot();
+    const aliceAfterRemove = snapRemoved.friends.find((f) => f.id === aliceFriend!.id);
+    expect(aliceAfterRemove).toBeDefined();
+    expect(aliceAfterRemove?.removedByPeer).toBe(true);
+    expect(typeof aliceAfterRemove?.removedAt).toBe("number");
+    expect(aliceAfterRemove?.status).toBe("offline");
+
+    const dmMsgs = snapRemoved.messagesByThread[aliceFriend!.dmThreadId] ?? [];
+    expect(dmMsgs.length).toBe(prevMsgCount + 1);
+    expect(dmMsgs[dmMsgs.length - 1]!.role).toBe("system");
+    expect(dmMsgs[dmMsgs.length - 1]!.text).toBe("对方已与你解除好友关系");
+
+    const friendRemovedInbox = (snapRemoved.inbox ?? []).find(
+      (i) => i.kind === "friend_removed" && i.fromName === "Alice",
+    );
+    expect(friendRemovedInbox).toBeDefined();
   });
 });

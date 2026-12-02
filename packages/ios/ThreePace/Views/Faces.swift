@@ -1,20 +1,24 @@
 import SwiftUI
 import WebKit
 
-/// A bot's mascot, drawn by the server from the same self-hosted engine the desktop uses (GET /api/avatar.svg).
-/// The body is drawn past its box so it fills `size`, as on the desktop.
+/// A bot's mascot rendered from the desktop's self-hosted avatar engine (`GET /api/avatar.svg`),
+/// with optional animated presence ring when the bot is actively working (`queued` / `starting` / `thinking`).
 struct BotFace: View {
     @EnvironmentObject private var store: AppStore
     var seed: String
     var shape: String?
     var color: String?
     var size: CGFloat
+    var working: Bool = false
 
-    init(bot: Bot?, size: CGFloat) {
+    @State private var pulse = false
+
+    init(bot: Bot?, size: CGFloat, showWorkingRing: Bool = false) {
         self.seed = bot?.id ?? "bot"
         self.shape = bot?.avatarShape
         self.color = bot?.avatarColor
         self.size = size
+        self.working = showWorkingRing && (bot?.isWorking == true)
     }
 
     init(seed: String, shape: String?, color: String?, size: CGFloat) {
@@ -22,19 +26,30 @@ struct BotFace: View {
         self.shape = shape
         self.color = color
         self.size = size
+        self.working = false
     }
 
     var body: some View {
         let drawn = (size * 1.32).rounded()
-        SVGView(url: store.avatarURL(seed: seed, shape: shape, color: color, size: Int(drawn)))
-            .frame(width: drawn, height: drawn)
-            .frame(width: size, height: size)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        ZStack {
+            if working {
+                Circle()
+                    .stroke(Theme.online.opacity(pulse ? 0.25 : 0.75), lineWidth: 2)
+                    .frame(width: size + 6, height: size + 6)
+                    .scaleEffect(pulse ? 1.08 : 0.98)
+                    .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: pulse)
+                    .onAppear { pulse = true }
+            }
+            SVGView(url: store.avatarURL(seed: seed, shape: shape, color: color, size: Int(drawn)))
+                .frame(width: drawn, height: drawn)
+                .frame(width: size, height: size)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
-/// A group: its first bots overlapping, back to front.
+/// A group: its first bots overlapping cleanly, back to front.
 struct GroupFace: View {
     var bots: [Bot]
     var size: CGFloat
@@ -43,8 +58,8 @@ struct GroupFace: View {
         let shown = Array(bots.prefix(3))
         ZStack {
             if shown.isEmpty {
-                RoundedRectangle(cornerRadius: size * 0.32).fill(Theme.raised)
-                Image(systemName: "person.2").font(.system(size: size * 0.4)).foregroundStyle(Theme.ink3)
+                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous).fill(Theme.raised)
+                Image(systemName: "person.2.fill").font(.system(size: size * 0.38)).foregroundStyle(Theme.ink3)
             } else if shown.count == 1 {
                 BotFace(bot: shown[0], size: size)
             } else {
@@ -65,24 +80,25 @@ struct GroupFace: View {
     }
 }
 
-/// A person: initials on a quiet squircle.
+/// A person: crisp initials on a quiet squircle with live online indicator.
 struct PersonFace: View {
     var name: String
     var size: CGFloat
     var online = false
+    var inverted = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-            .fill(Theme.raised)
+            .fill(inverted ? Theme.accent : Theme.raised)
             .frame(width: size, height: size)
             .overlay(
                 Text(String(name.trimmingCharacters(in: .whitespaces).prefix(2)).uppercased())
-                    .font(.system(size: size * 0.36, weight: .medium))
-                    .foregroundStyle(Theme.ink2)
+                    .font(.system(size: size * 0.35, weight: .semibold))
+                    .foregroundStyle(inverted ? Theme.accentInk : Theme.ink2)
             )
             .overlay(alignment: .bottomTrailing) {
                 if online {
-                    Circle().fill(Color.green).frame(width: size * 0.24, height: size * 0.24)
+                    Circle().fill(Theme.online).frame(width: size * 0.24, height: size * 0.24)
                         .overlay(Circle().stroke(Theme.canvas, lineWidth: 2))
                         .offset(x: 1, y: 1)
                 }
@@ -90,25 +106,29 @@ struct PersonFace: View {
     }
 }
 
-/// The face of any chat.
+/// The face of any chat thread.
 struct ThreadFace: View {
     @EnvironmentObject private var store: AppStore
     var thread: ThreadSummary
     var size: CGFloat
+    var showWorkingRing: Bool = false
 
     var body: some View {
         if let snap = store.snapshot {
             switch thread.kind {
-            case "group": GroupFace(bots: snap.memberBots(of: thread), size: size)
-            case "bot_dm": BotFace(bot: snap.bot(thread.targetId), size: size)
+            case "group":
+                GroupFace(bots: snap.memberBots(of: thread), size: size)
+            case "bot_dm":
+                BotFace(bot: snap.bot(thread.targetId), size: size, showWorkingRing: showWorkingRing)
             default:
-                PersonFace(name: snap.friend(for: thread)?.name ?? thread.title, size: size, online: snap.friend(for: thread)?.status == "online")
+                let f = snap.friend(for: thread)
+                PersonFace(name: f?.name ?? thread.title, size: size, online: f?.status == "online")
             }
         }
     }
 }
 
-/// A transparent, non-interactive web view that shows one SVG. Web views share one process pool.
+/// Lightweight transparent WKWebView sharing a single process pool for crisp vector avatars.
 private struct SVGView: UIViewRepresentable {
     var url: URL
     private static let pool = WKProcessPool()
@@ -127,7 +147,7 @@ private struct SVGView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
-        if view.url == nil || view.accessibilityIdentifier != url.absoluteString { load(url, into: view) }
+        if view.accessibilityIdentifier != url.absoluteString { load(url, into: view) }
     }
 
     private func load(_ url: URL, into view: WKWebView) {

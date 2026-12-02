@@ -1,4 +1,4 @@
-import type { AiEngineId, EngineAccountStatus, EngineQuotaReading, ModelFamily } from "@3pace/shared";
+import type { AiEngineId, AppBootstrapSnapshot, EngineAccountStatus, EngineQuotaReading, ModelFamily } from "@3pace/shared";
 import { PersonAvatar, cn } from "@3pace/ui";
 import {
   ArrowUpCircle,
@@ -8,6 +8,7 @@ import {
   FileText,
   FlaskConical,
   LayoutGrid,
+  Mail,
   MessageSquare,
   Moon,
   Puzzle,
@@ -15,11 +16,12 @@ import {
   Settings,
   Smartphone,
   Sun,
+  User,
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { desktopApi } from "../lib/api.ts";
+import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
 import { ModelFamilyIcon } from "../views/messages/ComposerControls.tsx";
 
@@ -30,6 +32,7 @@ const RAIL_ITEMS: Array<{
   Icon: typeof MessageSquare;
 }> = [
   { id: "messages", label: "消息", Icon: MessageSquare },
+  { id: "inbox", label: "收件箱", Icon: Mail },
   { id: "docs", label: "文档与代码", Icon: FileText },
   { id: "apps", label: "小程序", Icon: LayoutGrid },
   { id: "routines", label: "定时任务", Icon: Clock },
@@ -287,6 +290,10 @@ export function LeftNavRail() {
 
   const p2pOnline = (snapshot.me.p2pOnline || Boolean(p2pStatus?.online)) && serverConnected;
   const waitingCount = snapshot.needsYou.length;
+  const inboxUnreadCount = useMemo(() => {
+    const inbox = (snapshot as AppBootstrapSnapshot & { inbox?: InboxItemClient[] }).inbox ?? [];
+    return inbox.filter((item) => !item.read || item.status === "pending").length;
+  }, [snapshot]);
   const menuOpen = Boolean(popoverPos);
 
   const fetchP2pStatus = useCallback(async () => {
@@ -458,6 +465,21 @@ export function LeftNavRail() {
                   className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
                   style={{ background: active ? "var(--bg-canvas)" : "var(--ink-primary)" }}
                 />
+              ) : null}
+              {id === "inbox" && inboxUnreadCount > 0 ? (
+                <span
+                  className="tp-tabular absolute top-0.5 right-0.5 flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1"
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 650,
+                    lineHeight: 1,
+                    background: active ? "var(--bg-canvas)" : "var(--ink-primary)",
+                    color: active ? "var(--ink-primary)" : "var(--bg-canvas)",
+                    border: "1.5px solid var(--bg-panel)",
+                  }}
+                >
+                  {inboxUnreadCount > 9 ? "9+" : inboxUnreadCount}
+                </span>
               ) : null}
             </button>
           );
@@ -717,6 +739,20 @@ export function LeftNavRail() {
                     />
                   </button>
                 ) : null}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    closeAndRun(() =>
+                      window.dispatchEvent(new CustomEvent("3pace:open-profile", { detail: { mode: "me" } })),
+                    )
+                  }
+                  className="tp-row flex items-center gap-2.5 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
+                  style={{ fontSize: 13, color: "var(--ink-primary)" }}
+                >
+                  <User size={14} strokeWidth={1.65} style={{ color: "var(--ink-tertiary)" }} />
+                  <span>我的主页 / 名片</span>
+                </button>
 
                 <button
                   type="button"

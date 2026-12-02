@@ -8,6 +8,7 @@ import { saveUploadedAttachment, serveAttachmentFile } from "./attachments.ts";
 import {
   clearOrCompactThread,
   deleteThreadMessage,
+  pickMessageForBot,
   postThreadMessage,
   resolveActionCard,
   resolveReviewDiff,
@@ -164,6 +165,11 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
 
+      if (method === "GET" && pathname === "/api/p2p/profile") {
+        sendJson(res, 200, p2pMiniApp.sync.getLocalProfilePayload());
+        return;
+      }
+
       if (method === "GET") {
         const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname);
         if (extGet.handled) return sendJson(res, extGet.status ?? 200, extGet.payload);
@@ -223,26 +229,107 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       const p2pMut = await p2pMiniApp.handleMutation(method, pathname, body, matchPath);
       if (p2pMut.handled) return sendJson(res, p2pMut.status ?? 200, p2pMut.payload);
 
+      if (method === "POST" && pathname === "/api/p2p/profile") {
+        sendJson(res, 200, p2pMiniApp.sync.getLocalProfilePayload());
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/profile/lookup") {
+        const nodeCard = String(body.nodeCard ?? body.nodeId ?? body.shareCard ?? "").trim();
+        const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
+        const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
+        const lookedUp = await p2pMiniApp.sync.lookupPeerProfile(nodeCard, { peerUrl, timeoutMs });
+        sendJson(res, 200, lookedUp);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/friend-request") {
+        const out = p2pMiniApp.sync.handleIncomingFriendRequest(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/friend-accept") {
+        const out = p2pMiniApp.sync.handleIncomingFriendAccept(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/friend-remove") {
+        const out = p2pMiniApp.sync.handleIncomingFriendRemove(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/group-invite") {
+        const out = p2pMiniApp.sync.handleIncomingGroupInvite(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/group-remove") {
+        const out = p2pMiniApp.sync.handleIncomingGroupRemove(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/sync/doc") {
+        const out = p2pMiniApp.sync.handleIncomingDocSync(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/mark-all-read") {
+        sendJson(res, 200, p2pMiniApp.sync.markAllInboxRead());
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/inbox/:id/respond"))) {
+        const rawAction = String(body.action ?? "read").trim();
+        const action: "accept" | "ignore" | "read" =
+          rawAction === "accept" || rawAction === "ignore" ? rawAction : "read";
+        const out = await p2pMiniApp.sync.respondInboxItem(params.id!, action);
+        sendJson(res, out.ok ? 200 : 404, out);
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/me") {
+        sendJson(res, 200, crud.patchMe(body));
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/attachments") {
         sendJson(res, 200, saveUploadedAttachment(store, body));
         return;
       }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages"))) {
-        const result = postThreadMessage(store, params.threadId!, normalizeMessagePostBody(body));
-        if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
-          void p2pMiniApp.sync.pushMessageToPeers(params.threadId!, result.message).catch(() => {});
+        const threadId = params.threadId!;
+        if (isThreadRemovedByPeer(store, threadId)) {
+          sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法继续发送消息" });
+          return;
+        }
+        const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
+        const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
+        if (result.ok && result.message && (thread?.kind === "friend_dm" || thread?.kind === "group")) {
+          void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
         }
         sendJson(res, 200, result);
         return;
       }
       if (method === "POST" && pathname === "/api/messages" && typeof body.threadId === "string" && body.threadId.trim()) {
         const threadId = body.threadId.trim();
+        if (isThreadRemovedByPeer(store, threadId)) {
+          sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法继续发送消息" });
+          return;
+        }
         const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
-        if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
+        const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
+        if (result.ok && result.message && (thread?.kind === "friend_dm" || thread?.kind === "group")) {
           void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
         }
         sendJson(res, 200, result);
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId/pick"))) {
+        const botId = String(body.botId ?? "").trim();
+        if (!botId) {
+          sendJson(res, 400, { ok: false, error: "Missing botId" });
+          return;
+        }
+        sendJson(res, 200, pickMessageForBot(store, params.threadId!, params.messageId!, botId));
         return;
       }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId"))) {
@@ -294,13 +381,18 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
 
       if (method === "POST" && pathname === "/api/friends") {
         const created = crud.createFriend(body);
+        const greeting = typeof body.greeting === "string" ? body.greeting : undefined;
         const p2pDelivery = await p2pMiniApp.sync
-          .sendFriendRequest(created.friend, { timeoutMs: 3_500 })
+          .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting })
           .catch((e) => ({ ok: false, error: String(e) }));
         return sendJson(res, 200, { ...created, p2pDelivery });
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/friends/:friendId"))) return sendJson(res, 200, crud.patchFriend(params.friendId!, body));
       if (method === "DELETE" && (params = matchPath(pathname, "/api/friends/:friendId"))) {
+        const existingFriend = store.getSnapshot().friends.find((f) => f.id === params!.friendId);
+        if (existingFriend) {
+          await p2pMiniApp.sync.sendFriendRemove(existingFriend, { timeoutMs: 3_000 }).catch(() => {});
+        }
         const deleted = crud.deleteFriend(params.friendId!);
         if (deleted.irohNodeId) {
           p2pMiniApp.sync.forgetPeer(deleted.irohNodeId);
@@ -342,7 +434,13 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.deleteBot(params.botId!));
 
       if (method === "POST" && pathname === "/api/docs") return sendJson(res, 200, crud.createDoc(body));
-      if (method === "PATCH" && (params = matchPath(pathname, "/api/docs/:docId"))) return sendJson(res, 200, crud.patchDoc(params.docId!, body));
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/docs/:docId"))) {
+        const patched = crud.patchDoc(params.docId!, body);
+        if (patched.ok && "doc" in patched && patched.doc) {
+          void p2pMiniApp.sync.pushDocUpdate(patched.doc).catch(() => {});
+        }
+        return sendJson(res, 200, patched);
+      }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/docs/:docId"))) return sendJson(res, 200, crud.deleteDoc(params.docId!));
 
       if (method === "POST" && pathname === "/api/folders") return sendJson(res, 200, crud.createFolder(body));
@@ -510,6 +608,21 @@ function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typ
     ...(body as unknown as Parameters<typeof postThreadMessage>[2]),
     replyToId,
   };
+}
+
+function isThreadRemovedByPeer(store: ThreePaceStore, threadId: string): boolean {
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return false;
+  if (thread.kind === "friend_dm") {
+    const friend = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === threadId);
+    return friend?.removedByPeer === true;
+  }
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    return group?.removedByPeer === true;
+  }
+  return false;
 }
 
 function pathDirname(p: string): string {

@@ -244,7 +244,7 @@ export class IrohP2pEngine {
       const payload = JSON.stringify({ path: reqPath, body });
       await bi.send.writeAll(Array.from(Buffer.from(payload, "utf8")));
       await bi.send.finish();
-      const respBytes = await bi.recv.readToEnd(4 * 1024 * 1024);
+      const respBytes = await bi.recv.readToEnd(16 * 1024 * 1024);
       const respText = Buffer.from(respBytes).toString("utf8").trim();
       const parsed = respText ? (JSON.parse(respText) as Record<string, unknown>) : { ok: true };
       return { ok: true, response: parsed };
@@ -334,7 +334,7 @@ export class IrohP2pEngine {
 
   private async handleBiStream(bi: IrohBiStreamLike, remoteNodeId: string): Promise<void> {
     try {
-      const bytes = await bi.recv.readToEnd(1024 * 1024);
+      const bytes = await bi.recv.readToEnd(16 * 1024 * 1024);
       const text = Buffer.from(bytes).toString("utf8").trim();
       const req = text ? (JSON.parse(text) as { path?: string; body?: Record<string, unknown> }) : {};
       const reqPath = req.path || "/api/p2p/ping";

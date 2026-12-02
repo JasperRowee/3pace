@@ -979,7 +979,10 @@ export function FriendInspector({
   };
 
   const statusMeta = FRIEND_STATUS_META[friend.status ?? "online"] ?? FRIEND_STATUS_META.online;
-  const isOnline = (friend.status ?? "online") === "online";
+  const friendExt = friend as Friend & { bio?: string | null; removedByPeer?: boolean };
+  const isRemovedByPeer = Boolean(friendExt.removedByPeer);
+  const friendBio = friendExt.bio?.trim() || "";
+  const isOnline = !isRemovedByPeer && (friend.status ?? "online") === "online";
 
   return (
     <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
@@ -993,9 +996,18 @@ export function FriendInspector({
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
               <span style={{ fontSize: 18.5, fontWeight: 650 }}>{friend.name || "未命名好友"}</span>
-              <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+              {isRemovedByPeer ? (
+                <Badge tone="danger">已解除好友</Badge>
+              ) : (
+                <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+              )}
             </div>
-            <div className="mt-1" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+            {friendBio ? (
+              <div className="mt-1" style={{ fontSize: 13, color: "var(--ink-secondary)" }}>
+                {friendBio}
+              </div>
+            ) : null}
+            <div className={friendBio ? "mt-0.5" : "mt-1"} style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
               {friend.note || "端到端加密直连联系人 · 无中心服务器留存记录"}
             </div>
           </div>

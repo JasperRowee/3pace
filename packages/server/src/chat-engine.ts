@@ -1309,3 +1309,141 @@ export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mo
     return { ok: true, mode, remaining: snap.messagesByThread[threadId]!.length };
   });
 }
+
+export function pickMessageForBot(
+  store: ThreePaceStore,
+  threadId: string,
+  messageId: string,
+  botId: string,
+) {
+  const settings = loadUserSettings(store);
+
+  const tx = store.mutate("message_picked_for_bot", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) throw new Error(`Thread not found: ${threadId}`);
+
+    const targetMsg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === messageId);
+    if (!targetMsg) throw new Error(`Message not found: ${messageId}`);
+
+    const bot = snap.bots.find((b) => b.id === botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+
+    const isGroup = thread.kind === "group";
+    const callerUserId = targetMsg.senderUserId || snap.me.id;
+    const botPerm = checkBotCallPermission({
+      bot,
+      callerUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: isGroup,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+
+    if (!botPerm.allowed) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId,
+        bot,
+        kind: "permission_confirm",
+        surface: botPerm.surface,
+        targetName: bot.name,
+        actionSummary: botPerm.reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: thread.projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: "chat",
+          summary: botPerm.reason,
+        },
+      });
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          botMessages: [cardRes.message],
+          actionCard: cardRes.card,
+        },
+        deferred: null,
+      };
+    }
+
+    if (process.env.THREE_PACE_TEST_MODE !== "1") {
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          botMessages: [] as Message[],
+        },
+        deferred: {
+          bot: structuredClone(bot),
+          targetMsg: structuredClone(targetMsg),
+          isGroup,
+        },
+      };
+    }
+
+    const replyText = `${bot.name} 收到指定消息（${targetMsg.text.slice(0, 60)}），已完成针对性回复。`;
+    const replyMsg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: "bot",
+      senderBotId: bot.id,
+      senderName: bot.name,
+      kind: "text",
+      text: replyText,
+      replyToId: messageId,
+      contextCapsule: targetMsg.contextCapsule ?? null,
+      createdAt: Date.now(),
+    };
+    (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+    thread.hidden = false;
+    thread.lastMessagePreview = replyText;
+    thread.lastMessageAt = replyMsg.createdAt;
+    helpers.emitMessage(replyMsg);
+
+    return {
+      response: {
+        ok: true,
+        botId: bot.id,
+        messageId,
+        replyToId: messageId,
+        explicitBotId: bot.id,
+        botMessages: [replyMsg],
+      },
+      deferred: null,
+    };
+  });
+
+  if (tx.deferred) {
+    const { bot, targetMsg, isGroup } = tx.deferred;
+    let immediatePlaceholder: Message | null = null;
+    enqueueBotTurn(store, bot.id, threadId, () =>
+      runQueuedBotAiTurn(
+        store,
+        {
+          threadId,
+          bot,
+          userMsg: { ...targetMsg, id: messageId },
+          isGroup,
+          contextCapsule: targetMsg.contextCapsule ?? null,
+          allowConcurrentInThread: true,
+        },
+        (placeholder) => {
+          immediatePlaceholder = placeholder;
+        },
+      ),
+    );
+    if (immediatePlaceholder) {
+      tx.response.botMessages.push(immediatePlaceholder);
+    }
+  }
+
+  return tx.response;
+}

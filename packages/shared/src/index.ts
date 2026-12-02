@@ -37,7 +37,62 @@ export interface MiniAppAutomation {
   lastSummary?: string;
 }
 
+export type InboxItemKind =
+  | "friend_request"
+  | "group_invite"
+  | "resource_shared"
+  | "friend_removed"
+  | "group_removed";
+
+export type InboxItemStatus = "pending" | "accepted" | "ignored" | "info";
+
+export interface InboxItem {
+  id: string;
+  kind: InboxItemKind;
+  title: string;
+  body: string;
+  fromNodeId: string;
+  fromName: string;
+  fromAvatarUrl?: string | null;
+  greeting?: string;
+  groupId?: string | null;
+  projectId?: string | null;
+  docId?: string | null;
+  miniAppId?: string | null;
+  syncedSummary?: string;
+  status: InboxItemStatus;
+  read: boolean;
+  createdAt: number;
+}
+
 declare module "./models.ts" {
+  interface UserProfile {
+    bio?: string;
+    presence?: "online" | "focus" | "busy";
+    publicBotIds?: string[];
+  }
+
+  interface Friend {
+    bio?: string;
+    removedByPeer?: boolean;
+    removedAt?: number;
+  }
+
+  interface Group {
+    removedByPeer?: boolean;
+    removedAt?: number;
+  }
+
+  interface Message {
+    senderFriendId?: string;
+    senderAvatarUrl?: string | null;
+    isRemoteFriend?: boolean;
+  }
+
+  interface AppBootstrapSnapshot {
+    inbox?: InboxItem[];
+  }
+
   interface MiniAppItem {
     projectId?: string | null;
     appKind?: MiniAppKind;

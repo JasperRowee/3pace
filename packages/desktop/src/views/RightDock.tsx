@@ -345,56 +345,11 @@ export function RightDock({
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ background: "var(--bg-panel)" }}
     >
-      {/* TOP COMPACT ACTION BAR ONLY: File · Terminal · Web · 群详情 + Collapse */}
-      <div
-        className="app-drag-region flex h-[48px] shrink-0 items-center justify-between gap-1.5 px-2.5 pt-1"
-        style={{ borderBottom: "1px solid var(--edge-hairline)" }}
-      >
-        <div className="app-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-          {quickActions.map((item) => {
-            const Icon = item.icon;
-            const isActive = activePanel === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={item.title}
-                onClick={() => {
-                  if (item.id === "web") clearWebPulse();
-                  onTogglePanel(item.id);
-                }}
-                className="tp-press inline-flex h-[27px] shrink-0 items-center gap-1 rounded-[7px] px-2 transition-colors"
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: isActive ? 580 : 480,
-                  background: isActive ? "var(--ink-primary)" : "var(--bg-elevated)",
-                  color: isActive ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                  border: isActive
-                    ? "1px solid var(--ink-primary)"
-                    : "1px solid var(--edge-hairline)",
-                  boxShadow: isActive ? "var(--shadow-xs)" : "none",
-                }}
-              >
-                <Icon size={12} strokeWidth={1.85} className="shrink-0" />
-                <span>{item.label}</span>
-                {item.dot ? (
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{
-                      background: isActive
-                        ? "var(--bg-canvas)"
-                        : item.dotTone === "online"
-                          ? "var(--status-online)"
-                          : item.dotTone === "warning"
-                            ? "var(--status-warning)"
-                            : "var(--ink-primary)",
-                    }}
-                  />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
+      {/* Clean Minimal Header */}
+      <div className="app-drag-region flex shrink-0 items-center justify-between px-3.5 py-2.5">
+        <span className="text-[12px] font-medium tracking-[0.01em] text-[#6B7280]">
+          工作区
+        </span>
 
         {onClose ? (
           <button
@@ -402,19 +357,64 @@ export function RightDock({
             aria-label="收起右侧任务栏"
             title="收起右侧任务栏"
             onClick={onClose}
-            className="app-no-drag tp-icon-btn tp-icon-btn-sm shrink-0"
+            className="app-no-drag inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
           >
-            <X size={14.5} strokeWidth={1.8} />
+            <X size={14} strokeWidth={1.75} />
           </button>
         ) : null}
       </div>
 
-      {/* MAIN BODY (~90%+ height): Dedicated entirely to 任务列表 & 待我拍板 */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div
-          className="flex h-[38px] shrink-0 items-center justify-between px-3"
-          style={{ borderBottom: "1px solid var(--edge-hairline)" }}
-        >
+      {/* Lightweight 2×2 Quick Action Tile Grid (no borders, no horizontal scrollbar) */}
+      <div className="app-no-drag grid shrink-0 grid-cols-2 gap-1.5 px-3 pb-3">
+        {quickActions.map((item) => {
+          const Icon = item.icon;
+          const isActive = activePanel === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              title={item.title}
+              onClick={() => {
+                if (item.id === "web") clearWebPulse();
+                onTogglePanel(item.id);
+              }}
+              className={`tp-press flex h-[34px] min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-[9px] border-0 px-2.5 text-[12px] font-medium outline-none transition-colors focus:outline-none ${
+                isActive
+                  ? "bg-[#111315] text-white"
+                  : "bg-[#F6F7F9] text-[#374151] hover:bg-[#ECEEF2] hover:text-[#111315]"
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Icon
+                  size={13.5}
+                  strokeWidth={1.75}
+                  className={`shrink-0 ${isActive ? "text-white/90" : "text-[#6B7280]"}`}
+                />
+                <span className="truncate leading-none">{item.label}</span>
+              </span>
+
+              {item.dot ? (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{
+                    background: isActive
+                      ? "#FFFFFF"
+                      : item.dotTone === "online"
+                        ? "var(--status-online)"
+                        : item.dotTone === "warning"
+                          ? "var(--status-warning)"
+                          : "#111315",
+                  }}
+                />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* MAIN BODY: Hairline divider + breathing room before 任务列表 & 待我拍板 */}
+      <div className="flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF] pt-1.5">
+        <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[#EFEFEF] px-3.5">
           <div className="flex items-center gap-4">
             <button
               type="button"
@@ -425,12 +425,9 @@ export function RightDock({
               <span>任务列表</span>
               {totalTaskCount > 0 ? (
                 <span
-                  className="tp-tabular inline-flex items-center gap-1 rounded-full px-1.5 py-0"
+                  className="tp-tabular inline-flex items-center gap-1 rounded-full bg-[#F2F3F5] px-1.5 py-0 text-[10.5px]"
                   style={{
-                    fontSize: 10.5,
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    color: runningTaskCount > 0 ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                    color: runningTaskCount > 0 ? "#111315" : "#86909C",
                   }}
                 >
                   {runningTaskCount > 0 ? (
@@ -454,14 +451,7 @@ export function RightDock({
             >
               <span>待我拍板</span>
               {pendingApprovalCount > 0 ? (
-                <span
-                  className="tp-tabular rounded-full px-1.5 py-0"
-                  style={{
-                    fontSize: 10.5,
-                    background: "var(--ink-primary)",
-                    color: "var(--bg-canvas)",
-                  }}
-                >
+                <span className="tp-tabular rounded-full bg-[#111315] px-1.5 py-0 text-[10.5px] text-white">
                   {pendingApprovalCount}
                 </span>
               ) : null}
@@ -469,7 +459,7 @@ export function RightDock({
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
           {lowerTab === "tasks" ? (
             <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
           ) : null}

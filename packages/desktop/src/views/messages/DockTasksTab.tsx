@@ -58,8 +58,7 @@ function TaskStatusIndicator({ status }: { status: TaskLineItem["status"] }) {
   if (status === "running") {
     return (
       <span
-        className="h-2 w-2 shrink-0 rounded-full animate-pulse"
-        style={{ background: "var(--status-online)" }}
+        className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
         title="进行中"
       />
     );
@@ -68,17 +67,15 @@ function TaskStatusIndicator({ status }: { status: TaskLineItem["status"] }) {
     return (
       <CheckCircle2
         size={13.5}
-        strokeWidth={2.1}
-        className="shrink-0"
-        style={{ color: "var(--status-online)" }}
+        strokeWidth={1.85}
+        className="shrink-0 text-emerald-600/75"
       />
     );
   }
   if (status === "waiting_user") {
     return (
       <span
-        className="h-2 w-2 shrink-0 rounded-full"
-        style={{ background: "var(--status-warning)" }}
+        className="h-2 w-2 shrink-0 rounded-full bg-amber-500/85"
         title="等待确认"
       />
     );
@@ -86,9 +83,8 @@ function TaskStatusIndicator({ status }: { status: TaskLineItem["status"] }) {
   return (
     <AlertCircle
       size={13.5}
-      strokeWidth={2}
-      className="shrink-0"
-      style={{ color: "var(--status-danger)" }}
+      strokeWidth={1.85}
+      className="shrink-0 text-rose-500/80"
     />
   );
 }
@@ -97,39 +93,35 @@ function StepStatusIcon({ status }: { status: TaskLineItem["steps"][number]["sta
   if (status === "done") {
     return (
       <CheckCircle2
-        size={13}
-        strokeWidth={2}
-        className="shrink-0"
-        style={{ color: "var(--status-online)" }}
+        size={12.5}
+        strokeWidth={1.85}
+        className="shrink-0 text-emerald-600/70"
       />
     );
   }
   if (status === "running") {
     return (
       <Loader2
-        size={13}
-        strokeWidth={2}
-        className="shrink-0 animate-spin"
-        style={{ color: "var(--ink-primary)" }}
+        size={12.5}
+        strokeWidth={1.9}
+        className="shrink-0 animate-spin text-[#1F2329]"
       />
     );
   }
   if (status === "blocked") {
     return (
       <AlertCircle
-        size={13}
-        strokeWidth={2}
-        className="shrink-0"
-        style={{ color: "var(--status-warning)" }}
+        size={12.5}
+        strokeWidth={1.85}
+        className="shrink-0 text-amber-500/85"
       />
     );
   }
   return (
     <Circle
-      size={12.5}
-      strokeWidth={1.7}
-      className="shrink-0"
-      style={{ color: "var(--ink-muted)" }}
+      size={12}
+      strokeWidth={1.65}
+      className="shrink-0 text-[#B0B7C3]"
     />
   );
 }
@@ -259,49 +251,9 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
 
   return (
     <div className="flex flex-col gap-2.5">
-      {/* Top Summary & Filter Strip */}
-      <div className="flex flex-col gap-1.5 px-0.5">
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <span
-            className="tp-tabular text-[11px]"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            进行中 {stats.runningCount} · 已完成 {stats.doneCount} · 共 {stats.totalCount}
-          </span>
-
-          {hasOtherThreadTasks ? (
-            <div
-              className="inline-flex items-center gap-0.5 rounded-[7px] p-0.5"
-              style={{ background: "var(--bg-subtle)" }}
-            >
-              {(
-                [
-                  { id: "thread" as const, label: "本会话" },
-                  { id: "all" as const, label: "全部会话" },
-                ]
-              ).map((sc) => {
-                const active = effectiveScope === sc.id;
-                return (
-                  <button
-                    key={sc.id}
-                    type="button"
-                    onClick={() => setScopeOverride(sc.id)}
-                    className={cn(
-                      "h-5 rounded-[5px] border-0 px-1.5 text-[10.5px] cursor-pointer outline-none focus:outline-none transition-colors",
-                      active
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {sc.label}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-
-        <div className="flex items-center gap-1">
+      {/* Single Clean Compact Filter Row */}
+      <div className="flex items-center justify-between gap-2 px-0.5">
+        <div className="flex min-w-0 items-center gap-0.5">
           {(
             [
               { id: "all" as const, label: "全部", count: stats.totalCount },
@@ -316,31 +268,61 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
                 type="button"
                 onClick={() => setStatusFilter(pill.id)}
                 className={cn(
-                  "tp-press inline-flex h-6 items-center gap-1 rounded-full border-0 px-2.5 text-[11px] cursor-pointer outline-none focus:outline-none transition-colors",
+                  "inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[11.5px] outline-none transition-colors focus:outline-none",
                   active
-                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                    : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    ? "bg-[#F0F1F4] font-medium text-[#111315]"
+                    : "bg-transparent font-normal text-[#6B7280] hover:bg-[#F6F7F9] hover:text-[#1F2329]",
                 )}
               >
                 <span>{pill.label}</span>
-                <span className="tp-tabular opacity-75">{pill.count}</span>
+                <span
+                  className={cn(
+                    "tp-tabular text-[11px]",
+                    active ? "text-[#4B5563]" : "text-[#9CA3AF]",
+                  )}
+                >
+                  {pill.count}
+                </span>
               </button>
             );
           })}
         </div>
+
+        {hasOtherThreadTasks ? (
+          <div className="inline-flex shrink-0 items-center rounded-[7px] bg-[#F3F4F6] p-0.5">
+            {(
+              [
+                { id: "thread" as const, label: "本会话" },
+                { id: "all" as const, label: "全部" },
+              ]
+            ).map((sc) => {
+              const active = effectiveScope === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => setScopeOverride(sc.id)}
+                  className={cn(
+                    "h-[20px] cursor-pointer rounded-[5px] border-0 px-1.5 text-[10.5px] outline-none transition-colors focus:outline-none",
+                    active
+                      ? "bg-white font-medium text-[#111315] shadow-[0_1px_2px_rgba(0,0,0,0.05)]"
+                      : "bg-transparent text-[#6B7280] hover:text-[#1F2329]",
+                  )}
+                >
+                  {sc.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
       {filteredTasks.length === 0 ? (
         <div
-          className="flex min-h-[88px] items-center justify-center rounded-[11px] px-3 py-5 text-center text-[11.5px]"
-          style={{
-            background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
-            border: "0.5px dashed var(--edge-hairline)",
-            color: "var(--ink-tertiary)",
-          }}
+          className="flex min-h-[88px] items-center justify-center rounded-[10px] border border-dashed border-[#E5E7EB] bg-white/60 px-3 py-5 text-center text-[11.5px] text-[#86909C]"
         >
           {effectiveScope === "thread" && threadTasks.length === 0 && hasOtherThreadTasks
-            ? "当前会话暂无任务，点击右上角「全部会话」可查看历史记录"
+            ? "当前会话暂无任务，点击右上角「全部」可查看历史记录"
             : statusFilter === "running"
               ? "当前没有进行中的任务"
               : "暂无符合筛选条件的任务记录"}
@@ -388,17 +370,17 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
             const isOtherThread = task.threadId !== threadId;
             const otherThreadName = isOtherThread ? threadTitleById.get(task.threadId) : undefined;
             const relTime = formatRelativeTime(task.completedAt ?? task.updatedAt ?? task.createdAt);
+            const isActiveTask = task.status === "running" || task.status === "waiting_user";
 
             return (
               <div
                 key={task.id}
-                className="flex flex-col overflow-hidden rounded-[12px] transition-colors"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: isHighlighted
-                    ? "1px solid var(--edge-strong)"
-                    : "0.5px solid var(--edge-hairline)",
-                }}
+                className={cn(
+                  "flex flex-col overflow-hidden rounded-[10px] border bg-white shadow-none transition-colors",
+                  isHighlighted
+                    ? "border-[#C8CDD5]"
+                    : "border-[#EFEFEF] hover:border-[#DCDFE4]",
+                )}
               >
                 {/* Clickable Task Summary Row */}
                 <button
@@ -408,88 +390,77 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
                     setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }));
                   }}
                   className={cn(
-                    "flex w-full flex-col gap-1.5 border-0 bg-transparent px-3 py-2.5 text-left outline-none focus:outline-none transition-colors",
-                    hasDetails ? "cursor-pointer hover:bg-[var(--bg-hover)]" : "cursor-default",
+                    "flex w-full flex-col gap-2 border-0 bg-transparent px-3 py-2.5 text-left outline-none transition-colors focus:outline-none",
+                    hasDetails ? "cursor-pointer hover:bg-[#FAFBFD]" : "cursor-default",
                   )}
                 >
                   {/* Line 1: Status Dot/Icon + Title + Completion Ratio */}
                   <div className="flex w-full items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <TaskStatusIndicator status={task.status} />
-                      <span
-                        className="truncate"
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: task.status === "running" ? 600 : 550,
-                          color: "var(--ink-primary)",
-                        }}
-                      >
+                      <span className="truncate text-[12.5px] font-medium leading-[1.45] -tracking-[0.005em] text-[#1F2329]">
                         {task.title}
                       </span>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
                       <span
-                        className="tp-tabular"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 520,
-                          color:
-                            task.status === "done"
-                              ? "var(--status-online)"
-                              : task.status === "waiting_user"
-                                ? "var(--status-warning)"
-                                : "var(--ink-tertiary)",
-                        }}
+                        className={cn(
+                          "tp-tabular text-[11px] font-normal",
+                          task.status === "done"
+                            ? "text-emerald-600/75"
+                            : task.status === "waiting_user"
+                              ? "text-amber-600/85"
+                              : task.status === "running"
+                                ? "font-medium text-[#1F2329]"
+                                : "text-[#86909C]",
+                        )}
                       >
                         {ratioText}
                       </span>
                       {totalSteps > 0 && pct > 0 && pct < 100 ? (
-                        <span
-                          className="tp-tabular text-[10.5px]"
-                          style={{ color: "var(--ink-muted)" }}
-                        >
+                        <span className="tp-tabular text-[10.5px] text-[#9CA3AF]">
                           ({pct}%)
                         </span>
                       ) : null}
                       {hasDetails ? (
                         isExpanded ? (
-                          <ChevronDown size={12} style={{ color: "var(--ink-muted)" }} />
+                          <ChevronDown size={12} className="text-[#9CA3AF]" />
                         ) : (
-                          <ChevronRight size={12} style={{ color: "var(--ink-muted)" }} />
+                          <ChevronRight size={12} className="text-[#9CA3AF]" />
                         )
                       ) : null}
                     </div>
                   </div>
 
-                  {/* Ultra-slim 3px Completion Progress Bar */}
+                  {/* Delicate Hairline Progress Bar (2px calm for done, 3px active for in-progress) */}
                   {showProgressBar ? (
                     <div
-                      className="h-[3px] w-full overflow-hidden rounded-full"
-                      style={{ background: "var(--bg-subtle)" }}
+                      className={cn(
+                        "w-full overflow-hidden rounded-full bg-[#ECEEF2]",
+                        isActiveTask ? "h-[3px]" : "h-[2px]",
+                      )}
                     >
                       <div
-                        className="h-full rounded-full transition-all duration-300"
-                        style={{
-                          width: `${Math.max(pct, task.status === "running" ? 8 : 0)}%`,
-                          background:
-                            task.status === "done"
-                              ? "var(--status-online)"
+                        className={cn(
+                          "h-full rounded-full transition-all duration-300",
+                          task.status === "done"
+                            ? "bg-emerald-500/55"
+                            : task.status === "running"
+                              ? "bg-[#111315] animate-pulse"
                               : task.status === "waiting_user"
-                                ? "var(--status-warning)"
-                                : task.status === "failed"
-                                  ? "var(--status-danger)"
-                                  : "var(--ink-primary)",
+                                ? "bg-amber-500/80"
+                                : "bg-rose-500/75",
+                        )}
+                        style={{
+                          width: `${Math.max(pct, task.status === "running" ? 12 : 0)}%`,
                         }}
                       />
                     </div>
                   ) : null}
 
                   {/* Subtitle: Lead Bot Mini Avatar + Name + Optional Thread + Relative Time */}
-                  <div
-                    className="flex w-full items-center justify-between gap-2 pt-0.5 text-[11px]"
-                    style={{ color: "var(--ink-tertiary)" }}
-                  >
+                  <div className="flex w-full items-center justify-between gap-2 text-[11px] text-[#86909C]">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <BotAvatar
                         bot={leadBot ?? { id: task.leadBotId || task.id, name: "AI" }}
@@ -498,13 +469,13 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
                       />
                       <span className="truncate">{leadBot?.name ?? "AI 助手"}</span>
                       {otherThreadName ? (
-                        <span className="max-w-[96px] truncate text-[var(--ink-muted)]">
+                        <span className="max-w-[96px] truncate text-[#A0A8B3]">
                           · {otherThreadName}
                         </span>
                       ) : null}
                     </span>
 
-                    <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                    <span className="tp-tabular shrink-0 text-[10.5px] text-[#9CA3AF]">
                       {relTime}
                     </span>
                   </div>
@@ -512,10 +483,7 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
 
                 {/* Expandable Step-by-Step Checklist & Subagents */}
                 {hasDetails && isExpanded ? (
-                  <div
-                    className="flex flex-col gap-2 px-3 pt-2 pb-2.5"
-                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                  >
+                  <div className="flex flex-col gap-2 border-t border-[#F2F3F5] px-3 pt-2 pb-2.5">
                     {task.steps.length > 0 ? (
                       <div className="flex flex-col gap-1.5">
                         {task.steps.map((st) => {
@@ -525,32 +493,26 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
                           return (
                             <div
                               key={st.id}
-                              className="flex items-center justify-between gap-2 py-0.5"
-                              style={{ fontSize: 11.5 }}
+                              className="flex items-center justify-between gap-2 py-0.5 text-[11.5px]"
                             >
                               <div className="flex min-w-0 items-center gap-2">
                                 <StepStatusIcon status={st.status} />
                                 <span
-                                  className="truncate"
-                                  style={{
-                                    color:
-                                      st.status === "done"
-                                        ? "var(--ink-tertiary)"
-                                        : st.status === "running"
-                                          ? "var(--ink-primary)"
-                                          : "var(--ink-secondary)",
-                                    fontWeight: st.status === "running" ? 550 : 400,
-                                  }}
+                                  className={cn(
+                                    "truncate",
+                                    st.status === "done"
+                                      ? "font-normal text-[#86909C]"
+                                      : st.status === "running"
+                                        ? "font-medium text-[#1F2329]"
+                                        : "font-normal text-[#4B5563]",
+                                  )}
                                 >
                                   {st.title}
                                 </span>
                               </div>
 
                               {st.assigneeName ? (
-                                <span
-                                  className="flex shrink-0 items-center gap-1"
-                                  style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}
-                                >
+                                <span className="flex shrink-0 items-center gap-1 text-[10.5px] text-[#86909C]">
                                   {stepBot ? <BotAvatar bot={stepBot} size={13} staticOnly /> : null}
                                   <span>{st.assigneeName}</span>
                                 </span>
@@ -563,15 +525,12 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
 
                     {task.subagents.length > 0 ? (
                       <div
-                        className="flex flex-col gap-1.5 pt-1.5"
-                        style={{
-                          borderTop:
-                            task.steps.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                        }}
+                        className={cn(
+                          "flex flex-col gap-1.5 pt-1.5",
+                          task.steps.length > 0 ? "border-t border-[#F2F3F5]" : undefined,
+                        )}
                       >
-                        <span
-                          style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-tertiary)" }}
-                        >
+                        <span className="text-[10.5px] font-medium text-[#86909C]">
                           协作子代理 ({task.subagents.length})
                         </span>
                         {task.subagents.map((sub) => {
@@ -579,44 +538,26 @@ export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
                           return (
                             <div
                               key={sub.id}
-                              className="flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5"
-                              style={{
-                                background: "var(--bg-panel)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
+                              className="flex flex-col gap-1 rounded-[8px] border border-[#EFEFEF] bg-[#FAFBFD] px-2.5 py-1.5"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex min-w-0 items-center gap-1.5">
                                   {sub.status === "running" ? (
                                     <Loader2
                                       size={11}
-                                      className="shrink-0 animate-spin"
-                                      style={{ color: "var(--status-online)" }}
+                                      className="shrink-0 animate-spin text-emerald-600/80"
                                     />
                                   ) : subBot ? (
                                     <BotAvatar bot={subBot} size={14} staticOnly />
                                   ) : null}
-                                  <span
-                                    className="truncate"
-                                    style={{
-                                      fontSize: 11.5,
-                                      fontWeight: 550,
-                                      color: "var(--ink-primary)",
-                                    }}
-                                  >
+                                  <span className="truncate text-[11.5px] font-medium text-[#1F2329]">
                                     {sub.role}
                                   </span>
                                 </div>
                                 <SubagentStatusBadge status={sub.status} />
                               </div>
                               {sub.summary ? (
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: "var(--ink-tertiary)",
-                                    lineHeight: 1.45,
-                                  }}
-                                >
+                                <div className="text-[11px] leading-[1.45] text-[#86909C]">
                                   {sub.summary}
                                 </div>
                               ) : null}

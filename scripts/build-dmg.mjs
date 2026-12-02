@@ -135,24 +135,52 @@ await esbuild.build({
   },
 });
 
+const TARGET_ARCH = ARCH;
+
 // Copy native @number0/iroh (+ platform binary) into Contents/Resources/app/node_modules/@number0
 const irohDestDir = path.join(appDir, "node_modules/@number0");
-let copiedIroh = false;
+const platPkgName = `iroh-darwin-${TARGET_ARCH}`;
+const platPkgFullName = `@number0/${platPkgName}`;
+fs.mkdirSync(irohDestDir, { recursive: true });
+
+let irohPkgPath = null;
+let irohDir = null;
 try {
   const serverReq = createRequire(path.join(REPO_ROOT, "packages/server/package.json"));
-  const irohPkgPath = serverReq.resolve("@number0/iroh/package.json");
-  const irohDir = path.dirname(irohPkgPath);
-  const irohScopeDir = path.dirname(irohDir); // .../@number0
-  fs.mkdirSync(irohDestDir, { recursive: true });
-  fs.cpSync(irohDir, path.join(irohDestDir, "iroh"), { recursive: true, dereference: true });
-  // Copy matching platform binary (e.g. @number0/iroh-darwin-arm64 or @number0/iroh-darwin-x64)
-  const platPkgName = `iroh-darwin-${TARGET_ARCH}`;
+  irohPkgPath = serverReq.resolve("@number0/iroh/package.json");
+  irohDir = path.dirname(irohPkgPath);
+} catch {
+  const nativeIrohDir = path.join(REPO_ROOT, "dist-native/p2p/node_modules/@number0/iroh");
+  if (fs.existsSync(path.join(nativeIrohDir, "package.json"))) {
+    irohDir = nativeIrohDir;
+    irohPkgPath = path.join(nativeIrohDir, "package.json");
+  }
+}
+
+if (!irohDir || !fs.existsSync(irohDir)) {
+  throw new Error(
+    `[build-dmg] Failed to locate @number0/iroh from packages/server/package.json or dist-native/p2p/node_modules/@number0/iroh`,
+  );
+}
+fs.cpSync(irohDir, path.join(irohDestDir, "iroh"), { recursive: true, dereference: true });
+
+let platPkgDir = null;
+// 1. Primary: resolve platform binary package from @number0/iroh/package.json (works with pnpm v9/v10/npm hoisting)
+if (irohPkgPath) {
+  try {
+    const irohReq = createRequire(irohPkgPath);
+    platPkgDir = path.dirname(irohReq.resolve(`${platPkgFullName}/package.json`));
+  } catch {
+    // Fall through to directory scans
+  }
+}
+// 2. Fallback: sibling directory, pnpm store scan, and dist-native
+if (!platPkgDir || !fs.existsSync(platPkgDir)) {
   const candidatePlatDirs = [
-    path.join(irohScopeDir, platPkgName),
+    path.join(path.dirname(irohDir), platPkgName),
     path.resolve(irohDir, "..", platPkgName),
-    path.resolve(irohDir, "../../..", `@number0+${platPkgName}*`, "node_modules/@number0", platPkgName),
+    path.join(REPO_ROOT, "dist-native/p2p/node_modules/@number0", platPkgName),
   ];
-  // Also search node_modules/.pnpm for the exact platform binary
   const pnpmDir = path.join(REPO_ROOT, "node_modules/.pnpm");
   if (fs.existsSync(pnpmDir)) {
     for (const entry of fs.readdirSync(pnpmDir)) {
@@ -163,21 +191,20 @@ try {
   }
   for (const cand of candidatePlatDirs) {
     if (fs.existsSync(cand)) {
-      fs.cpSync(cand, path.join(irohDestDir, platPkgName), { recursive: true, dereference: true });
+      platPkgDir = cand;
       break;
     }
   }
-  copiedIroh = true;
-} catch {
-  // Fallback to dist-native if present
 }
-if (!copiedIroh) {
-  const nativeIrohSrc = path.join(REPO_ROOT, "dist-native/p2p/node_modules/@number0");
-  if (fs.existsSync(nativeIrohSrc)) {
-    fs.mkdirSync(irohDestDir, { recursive: true });
-    fs.cpSync(nativeIrohSrc, irohDestDir, { recursive: true, dereference: true });
-  }
+
+if (!platPkgDir || !fs.existsSync(platPkgDir)) {
+  throw new Error(
+    `[build-dmg] Failed to locate native platform package ${platPkgFullName} for TARGET_ARCH=${TARGET_ARCH}`,
+  );
 }
+fs.cpSync(platPkgDir, path.join(irohDestDir, platPkgName), { recursive: true, dereference: true });
+console.log(`[build-dmg] Bundled @number0/iroh from ${irohDir}`);
+console.log(`[build-dmg] Bundled ${platPkgFullName} from ${platPkgDir}`);
 
 fs.writeFileSync(
   path.join(appDir, "package.json"),
@@ -191,6 +218,40 @@ fs.writeFileSync(
 
 // 6. Ad-hoc sign the app bundle
 execFileSync("codesign", ["--force", "--deep", "--sign", "-", APP_DEST], { stdio: "inherit" });
+
+// 6b. Mandatory pre-DMG verification of bundled @number0/iroh native addon
+const bundledPlatDir = path.join(irohDestDir, platPkgName);
+const bundledNodeFiles = fs.existsSync(bundledPlatDir)
+  ? fs.readdirSync(bundledPlatDir).filter((f) => f.endsWith(".node"))
+  : [];
+if (bundledNodeFiles.length === 0) {
+  throw new Error(
+    `[build-dmg] Verification failed: no .node native binary found in ${bundledPlatDir}`,
+  );
+}
+console.log(
+  `[build-dmg] Verified native binary in ${bundledPlatDir}: ${bundledNodeFiles.join(", ")}`,
+);
+
+if (TARGET_ARCH === process.arch) {
+  try {
+    execFileSync(
+      newBin,
+      [
+        "-e",
+        `const { createRequire } = require("node:module"); const req = createRequire(${JSON.stringify(serverBundleOut)}); const iroh = req("@number0/iroh"); if (!iroh || !iroh.Endpoint) throw new Error("@number0/iroh loaded without Endpoint export"); console.log("[build-dmg] Electron runtime require(\\"@number0/iroh\\") verified OK");`,
+      ],
+      {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        stdio: "inherit",
+      },
+    );
+  } catch (err) {
+    throw new Error(
+      `[build-dmg] Verification failed: Electron binary could not load @number0/iroh from ${serverBundleOut}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 // 7. Create /Applications symlink inside dmg-root for drag-and-drop installation
 const appsLink = path.join(DMG_ROOT, "Applications");

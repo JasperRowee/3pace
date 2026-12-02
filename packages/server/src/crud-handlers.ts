@@ -200,6 +200,56 @@ export function handleEntityMutations(store: ThreePaceStore) {
       });
     },
 
+    deleteProject(projectId: string) {
+      return store.mutate("project_deleted", (snap) => {
+        const project = snap.projects.find((p) => p.id === projectId);
+        if (!project) throw new Error(`Project not found: ${projectId}`);
+        snap.projects = snap.projects.filter((p) => p.id !== projectId);
+
+        for (const group of snap.groups ?? []) {
+          if (group.projectId === projectId) {
+            group.projectId = null;
+          }
+        }
+        for (const thread of snap.threads ?? []) {
+          if (thread.projectId === projectId) {
+            thread.projectId = null;
+            thread.projectName = null;
+          }
+        }
+        for (const bot of snap.bots ?? []) {
+          if (bot.exclusiveProjectId === projectId) {
+            bot.exclusiveProjectId = null;
+          }
+        }
+        for (const doc of snap.docs ?? []) {
+          if (doc.projectId === projectId) {
+            doc.projectId = null;
+          }
+          if (Array.isArray(doc.grants)) {
+            doc.grants = doc.grants.filter((g) => !(g.targetKind === "project" && g.targetId === projectId));
+          }
+        }
+        for (const app of snap.miniApps ?? []) {
+          if (app.projectId === projectId) {
+            app.projectId = null;
+          }
+        }
+        for (const folder of snap.mountedFolders ?? []) {
+          if (folder.projectId === projectId) {
+            folder.projectId = null;
+          }
+        }
+        for (const routine of snap.routines ?? []) {
+          if (routine.projectId === projectId) {
+            routine.projectId = null;
+          }
+        }
+
+        return { ok: true, deletedId: projectId };
+      });
+    },
+
     createFriend(body: Partial<Friend>) {
       return store.mutate("friend_created", (snap) => {
         const now = Date.now();
@@ -251,6 +301,13 @@ export function handleEntityMutations(store: ThreePaceStore) {
           delete snap.messagesByThread[tid];
         }
         snap.needsYou = snap.needsYou.filter((n) => !removedThreadIds.has(n.threadId));
+        snap.taskLines = (snap.taskLines ?? []).filter((t) => !removedThreadIds.has(t.threadId));
+        snap.reviewDiffs = (snap.reviewDiffs ?? []).filter((r) => !removedThreadIds.has(r.threadId));
+        for (const doc of snap.docs ?? []) {
+          if (Array.isArray(doc.grants)) {
+            doc.grants = doc.grants.filter((g) => !(g.targetKind === "friend" && g.targetId === friendId));
+          }
+        }
         for (const group of snap.groups) {
           group.memberFriendIds = group.memberFriendIds.filter((id) => id !== friendId);
         }
@@ -262,7 +319,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
             bot.callPolicy.allowedCallers = bot.callPolicy.allowedCallers.filter((id) => id !== friendId);
           }
         }
-        return { ok: true, deletedId: friendId };
+        return { ok: true, deletedId: friendId, irohNodeId: friend.irohNodeId };
       });
     },
 
@@ -362,6 +419,34 @@ export function handleEntityMutations(store: ThreePaceStore) {
           delete snap.messagesByThread[tid];
         }
         snap.needsYou = snap.needsYou.filter((n) => !removedThreadIds.has(n.threadId));
+        snap.taskLines = (snap.taskLines ?? []).filter((t) => !removedThreadIds.has(t.threadId));
+        snap.reviewDiffs = (snap.reviewDiffs ?? []).filter((r) => !removedThreadIds.has(r.threadId));
+        for (const doc of snap.docs ?? []) {
+          if (doc.groupId === groupId) {
+            doc.groupId = null;
+          }
+          if (Array.isArray(doc.grants)) {
+            doc.grants = doc.grants.filter((g) => !((g.targetKind as string) === "group" && g.targetId === groupId));
+          }
+        }
+        for (const app of snap.miniApps ?? []) {
+          if (Array.isArray(app.automations)) {
+            for (const auto of app.automations) {
+              if (auto.targetThreadId && removedThreadIds.has(auto.targetThreadId)) {
+                auto.targetThreadId = undefined;
+              }
+            }
+          }
+        }
+        for (const routine of snap.routines ?? []) {
+          if (routine.targetGroupId === groupId) {
+            routine.targetGroupId = null;
+          }
+          const rWithThread = routine as typeof routine & { targetThreadId?: string | null };
+          if (rWithThread.targetThreadId && removedThreadIds.has(rWithThread.targetThreadId)) {
+            rWithThread.targetThreadId = null;
+          }
+        }
         return { ok: true, deletedId: groupId };
       });
     },
@@ -511,10 +596,16 @@ export function handleEntityMutations(store: ThreePaceStore) {
             project.memberBotIds = project.memberBotIds.filter((id) => id !== botId);
           }
         }
+        for (const app of snap.miniApps ?? []) {
+          if (Array.isArray(app.permissions?.allowedBotIds)) {
+            app.permissions.allowedBotIds = app.permissions.allowedBotIds.filter((id) => id !== botId);
+          }
+        }
         snap.routines = snap.routines.filter((r) => r.botId !== botId);
+        snap.taskLines = (snap.taskLines ?? []).filter((t) => !removedThreadIds.has(t.threadId));
         snap.needsYou = snap.needsYou.filter((n) => n.botId !== botId && !removedThreadIds.has(n.threadId));
         if (snap.me.assistantBotId === botId) {
-          snap.me.assistantBotId = snap.bots[0]?.id ?? null;
+          snap.me.assistantBotId = null;
         }
         return { ok: true, deletedId: botId };
       });

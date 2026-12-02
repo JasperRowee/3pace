@@ -392,6 +392,9 @@ export const desktopApi = {
   patchProject: (projectId: string, patch: Partial<Project>) =>
     reqJson(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
+  deleteProject: (projectId: string) =>
+    reqJson(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }).then((r) => r.ok),
+
   createBot: (payload: Partial<Bot> & { name: string; title: string }) =>
     reqJson("/api/bots", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
 

@@ -320,6 +320,12 @@ type AiBrandKind =
   | "meta"
   | "mistral"
   | "perplexity"
+  | "nvidia"
+  | "cohere"
+  | "amazon"
+  | "bytedance"
+  | "tencent"
+  | "baidu"
   | "other";
 
 function resolveAiBrandIdentity(
@@ -348,7 +354,7 @@ function resolveAiBrandIdentity(
     return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: vendor?.trim() || "Alibaba" };
   }
   if (/(kimi|moonshot)/.test(hay)) {
-    return { kind: "kimi", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Moonshot" };
+    return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: vendor?.trim() || "Moonshot" };
   }
   if (/(grok|xai)/.test(hay)) {
     return { kind: "grok", brandLogoSlug: null, vendorLabel: vendor?.trim() || "xAI" };
@@ -357,7 +363,7 @@ function resolveAiBrandIdentity(
     return { kind: "zhipu", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Zhipu" };
   }
   if (hay.includes("minimax")) {
-    return { kind: "minimax", brandLogoSlug: null, vendorLabel: vendor?.trim() || "MiniMax" };
+    return { kind: "minimax", brandLogoSlug: "minimax", vendorLabel: vendor?.trim() || "MiniMax" };
   }
   if (/(stepfun|\bstep[-_\s]?\d)/.test(hay)) {
     return { kind: "stepfun", brandLogoSlug: null, vendorLabel: vendor?.trim() || "StepFun" };
@@ -371,6 +377,24 @@ function resolveAiBrandIdentity(
   if (hay.includes("perplexity")) {
     return { kind: "perplexity", brandLogoSlug: "perplexity", vendorLabel: vendor?.trim() || "Perplexity" };
   }
+  if (/(nvidia|nemotron)/.test(hay)) {
+    return { kind: "nvidia", brandLogoSlug: "nvidia", vendorLabel: vendor?.trim() || "NVIDIA" };
+  }
+  if (/(cohere|command[-_\s]?[ra])/.test(hay)) {
+    return { kind: "cohere", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Cohere" };
+  }
+  if (/(amazon|\bnova\b|bedrock)/.test(hay)) {
+    return { kind: "amazon", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Amazon" };
+  }
+  if (/(bytedance|doubao|\bseed[-_\s]?\d)/.test(hay)) {
+    return { kind: "bytedance", brandLogoSlug: "bytedance", vendorLabel: vendor?.trim() || "ByteDance" };
+  }
+  if (/(hunyuan|tencent)/.test(hay)) {
+    return { kind: "tencent", brandLogoSlug: "tencenthy", vendorLabel: vendor?.trim() || "Tencent" };
+  }
+  if (/(baidu|ernie)/.test(hay)) {
+    return { kind: "baidu", brandLogoSlug: "baidu", vendorLabel: vendor?.trim() || "Baidu" };
+  }
   return {
     kind: "other",
     brandLogoSlug: vendor?.trim() || model || "ai",
@@ -378,15 +402,14 @@ function resolveAiBrandIdentity(
   };
 }
 
-const OPENAI_ROTATIONS = [0, 60, 120, 180, 240, 300] as const;
-
 /**
  * Official AI Lab Brand Logo:
  * - Delegates directly to `./studio/BrandLogo.tsx` for supported simple-icons brands
- *   (`claude`, `deepseek`, `qwen`, `meta`, `mistralai`, `perplexity`, etc.)
+ *   (`claude`, `deepseek`, `qwen`, `kimi`, `minimax`, `meta`, `mistralai`, `perplexity`,
+ *   `nvidia`, `bytedance`, `tencenthy`, `baidu`, etc.)
  * - Renders authentic official multi-color / brand-color vector marks for labs absent
- *   from simple-icons v14+ (`OpenAI`, `Google Gemini`, `Moonshot/Kimi`, `xAI/Grok`,
- *   `Zhipu/GLM`, `MiniMax`, `StepFun`).
+ *   from simple-icons (`OpenAI`, `Google Gemini`, `Google`, `xAI/Grok`, `Zhipu/GLM`,
+ *   `Cohere`, `Amazon Nova`, `StepFun`).
  */
 function ModelBrandLogo({
   model,
@@ -442,18 +465,15 @@ function ModelBrandLogo({
       title={identity.vendorLabel}
     >
       {identity.kind === "openai" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          {OPENAI_ROTATIONS.map((deg) => (
-            <path
-              key={deg}
-              d="M12 9.4L15.64 7.3A2.35 2.35 0 0 1 17.99 11.37L14.25 13.53"
-              stroke="#10A37F"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              transform={`rotate(${deg} 12 12)`}
-            />
-          ))}
+        <svg
+          width={iconPx}
+          height={iconPx}
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          aria-hidden="true"
+          style={{ color: "#111315" }}
+        >
+          <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
         </svg>
       ) : identity.kind === "gemini" ? (
         <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -504,14 +524,6 @@ function ModelBrandLogo({
           />
           <path d="M5.2 19L19 5.2" stroke="#111315" strokeWidth="2.2" strokeLinecap="round" />
         </svg>
-      ) : identity.kind === "kimi" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            fill="#111315"
-            d="M14.8 3.6a8.6 8.6 0 1 0 5.6 14.5 7.1 7.1 0 0 1-5.6-14.5Z"
-          />
-          <circle cx="16.9" cy="7.3" r="2.45" fill="#1677FF" />
-        </svg>
       ) : identity.kind === "zhipu" ? (
         <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <rect x="3.5" y="3.5" width="17" height="17" rx="4.5" fill="#2563EB" />
@@ -523,18 +535,28 @@ function ModelBrandLogo({
             strokeLinejoin="round"
           />
         </svg>
-      ) : identity.kind === "minimax" ? (
+      ) : identity.kind === "cohere" ? (
         <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id={`mm_${gradId}`} x1="3" y1="6" x2="21" y2="18" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#FF3B5C" />
-              <stop offset="100%" stopColor="#FF7A3D" />
-            </linearGradient>
-          </defs>
+          <rect x="3.2" y="4.8" width="13.2" height="6.2" rx="3.1" fill="#39594D" />
+          <rect x="7.6" y="13" width="13.2" height="6.2" rx="3.1" fill="#D18EE2" />
+          <circle cx="19" cy="7.9" r="2.2" fill="#FF7759" />
+        </svg>
+      ) : identity.kind === "amazon" ? (
+        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path
-            d="M3.5 16.5V9.8a2.6 2.6 0 0 1 5.1-.6l1.3 4.1 1.4-5.2a2.5 2.5 0 0 1 4.8 0l1.3 4.8 3.1-3.9v7.5"
-            stroke={`url(#mm_${gradId})`}
-            strokeWidth="2.25"
+            d="M12 3.2c.4 3.5 3.1 6.2 6.6 6.6-3.5.4-6.2 3.1-6.6 6.6-.4-3.5-3.1-6.2-6.6-6.6 3.5-.4 6.2-3.1 6.6-6.6Z"
+            fill="#232F3E"
+          />
+          <path
+            d="M4.8 18.2c2.8 1.9 6.6 2.6 10.6 1.7 1.6-.4 3-.9 4.1-1.6"
+            stroke="#FF9900"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+          />
+          <path
+            d="M17.5 16.9l2.4.7-.9 2.3"
+            stroke="#FF9900"
+            strokeWidth="1.9"
             strokeLinecap="round"
             strokeLinejoin="round"
           />

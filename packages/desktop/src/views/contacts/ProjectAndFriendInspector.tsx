@@ -103,9 +103,11 @@ function SimpleMarkdownPreview({ markdown }: { markdown: string }) {
 export function ProjectInspector({
   project,
   onInspectBot,
+  onDeleted,
 }: {
   project: Project;
   onInspectBot?: (botId: string) => void;
+  onDeleted?: () => void;
 }) {
   const { snapshot, updateProject, updateBot, updateGroup, openThread, refreshSnapshot } = useAppState();
   const [projMd, setProjMd] = useState(project.sharedMarkdown ?? "");
@@ -114,6 +116,8 @@ export function ProjectInspector({
   const [mdSaved, setMdSaved] = useState(false);
   const [memberQuery, setMemberQuery] = useState("");
   const [affiliationBusyId, setAffiliationBusyId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   // New project group modal state
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -125,6 +129,8 @@ export function ProjectInspector({
     setMdSaved(false);
     setMdExpanded(false);
     setMdMode("preview");
+    setConfirmDelete(false);
+    setDeleting(false);
   }, [project.id, project.sharedMarkdown]);
 
   const projectGroups = useMemo(
@@ -241,6 +247,21 @@ export function ProjectInspector({
     }
   };
 
+  const handleDeleteProject = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await desktopApi.deleteProject(project.id);
+      if (ok) {
+        onDeleted?.();
+        await refreshSnapshot();
+      }
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(false);
+    }
+  };
+
   const mdDirty = projMd !== (project.sharedMarkdown ?? "");
 
   return (
@@ -261,17 +282,50 @@ export function ProjectInspector({
             </p>
           </div>
 
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => {
-              setNewGroupName(`${project.name} 协同群`);
-              setCreateGroupOpen(true);
+          <div className="flex flex-wrap items-center gap-2">
+            {confirmDelete ? (
+              <>
+                <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
+                  取消
+                </Button>
+                <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteProject()}>
+                  <Trash2 size={13} />
+                  {deleting ? "删除中…" : "确认删除"}
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
+                <Trash2 size={13} /> 删除项目
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setNewGroupName(`${project.name} 协同群`);
+                setCreateGroupOpen(true);
+              }}
+            >
+              <Plus size={13.5} /> 新建项目群聊
+            </Button>
+          </div>
+        </div>
+
+        {confirmDelete ? (
+          <div
+            className="flex items-center justify-between gap-3 rounded-[10px] px-3.5 py-2"
+            style={{
+              background: "color-mix(in srgb, var(--status-danger, #ef4444) 8%, transparent)",
+              border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 24%, transparent)",
+              fontSize: 12,
+              color: "var(--ink-secondary)",
             }}
           >
-            <Plus size={13.5} /> 新建项目群聊
-          </Button>
-        </div>
+            <span>
+              删除项目「{project.name}」后，项目专属机器人会自动转为全局常驻，关联群聊的聊天记录会保留。
+            </span>
+          </div>
+        ) : null}
 
         {/* Associated Groups Pills */}
         <div

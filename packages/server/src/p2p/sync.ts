@@ -206,6 +206,22 @@ export class P2pSyncCoordinator {
     }
   }
 
+  public forgetPeer(nodeId: string): void {
+    const trimmed = (nodeId || "").trim();
+    if (!trimmed) return;
+    const targetRaw = normalizeRawNodeId(trimmed);
+    for (const key of Array.from(this.cursors.keys())) {
+      if (key === trimmed || (targetRaw && normalizeRawNodeId(key) === targetRaw)) {
+        this.cursors.delete(key);
+      }
+    }
+    for (const key of Array.from(this.peerUrls.keys())) {
+      if (key === trimmed || (targetRaw && normalizeRawNodeId(key) === targetRaw)) {
+        this.peerUrls.delete(key);
+      }
+    }
+  }
+
   private hydrateSeenMessages(): void {
     const snap = this.store.getSnapshot();
     for (const msgs of Object.values(snap.messagesByThread)) {

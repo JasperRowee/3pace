@@ -162,13 +162,20 @@ export class IrohP2pEngine {
       let iroh: IrohModuleLike;
       try {
         iroh = req("@number0/iroh") as IrohModuleLike;
-      } catch {
+      } catch (primaryErr) {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
         const irohPath = path.resolve(import.meta.dirname, "../../../../dist-native/p2p/node_modules/@number0/iroh/index.js");
         if (!fs.existsSync(irohPath)) {
-          this.lastError = `Iroh native module not found (@number0/iroh and ${irohPath})`;
+          this.lastError = `Failed to load @number0/iroh (${primaryMsg}); fallback not found at ${irohPath}`;
           return;
         }
-        iroh = req(irohPath) as IrohModuleLike;
+        try {
+          iroh = req(irohPath) as IrohModuleLike;
+        } catch (fallbackErr) {
+          const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          this.lastError = `Failed to load @number0/iroh (${primaryMsg}); fallback at ${irohPath} failed (${fallbackMsg})`;
+          return;
+        }
       }
       this.irohMod = iroh;
       const keyBytes = this.loadOrCreateSecretKey(iroh);

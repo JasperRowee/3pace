@@ -274,6 +274,7 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
 
       if (method === "POST" && pathname === "/api/projects") return sendJson(res, 200, crud.createProject(body));
       if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.patchProject(params.projectId!, body));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.deleteProject(params.projectId!));
 
       if (method === "POST" && pathname === "/api/friends") {
         const created = crud.createFriend(body);
@@ -283,7 +284,13 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return sendJson(res, 200, { ...created, p2pDelivery });
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/friends/:friendId"))) return sendJson(res, 200, crud.patchFriend(params.friendId!, body));
-      if (method === "DELETE" && (params = matchPath(pathname, "/api/friends/:friendId"))) return sendJson(res, 200, crud.deleteFriend(params.friendId!));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/friends/:friendId"))) {
+        const deleted = crud.deleteFriend(params.friendId!);
+        if (deleted.irohNodeId) {
+          p2pMiniApp.sync.forgetPeer(deleted.irohNodeId);
+        }
+        return sendJson(res, 200, deleted);
+      }
 
       if (method === "POST" && pathname === "/api/groups") return sendJson(res, 200, crud.createGroup(body));
       if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId"))) return sendJson(res, 200, crud.patchGroup(params.groupId!, body));

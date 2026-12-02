@@ -1,22 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  ActionCardPayload,
-  AppBootstrapSnapshot,
-  Bot,
-  BotSlashCommand,
-  CoreWorkflowRhythm,
-  DiscussionChannelState,
-  FileContextCapsule,
-  Friend,
-  Group,
-  GroupRecipientRouting,
-  Message,
-  ReviewDiffItem,
-  TaskLineItem,
+import {
+  type ActionCardPayload,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type BotSlashCommand,
+  type CoreWorkflowRhythm,
+  type DiscussionChannelState,
+  type FileContextCapsule,
+  type Friend,
+  type Group,
+  type GroupRecipientRouting,
+  type Message,
+  type ReviewDiffItem,
+  type SkillItem,
+  type TaskLineItem,
+  compileSkillForModel,
 } from "@3pace/shared";
 import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
-import { isThreadAiRunActive, startThreadAiRun, stopThreadAiRun } from "./ai/runner.ts";
+import { type TurnCompleteInfo, isThreadAiRunActive, startThreadAiRun, stopThreadAiRun } from "./ai/runner.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
   checkBotCallPermission,
@@ -167,6 +169,187 @@ function findMentionedHumanFriend(
     .filter((f) => f.name.trim().length > 0)
     .sort((a, b) => b.name.length - a.name.length);
   return sortedAll.find((f) => lower.includes(`@${f.name.trim().toLowerCase()}`)) ?? null;
+}
+
+export const MAX_BOT_HANDOFF_HOPS = 4;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isAsciiWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[A-Za-z0-9_]/.test(ch));
+}
+
+export function extractInvokedSkills(
+  snap: AppBootstrapSnapshot,
+  text: string,
+): { skills: SkillItem[]; cleanedText: string } {
+  const raw = (text ?? "").trim();
+  if (!raw || !raw.includes("/")) return { skills: [], cleanedText: text };
+
+  const installed = (snap.skills ?? [])
+    .filter((s) => s.installed && typeof s.slug === "string" && s.slug.trim().length > 0)
+    .sort((a, b) => b.slug.trim().length - a.slug.trim().length);
+  if (installed.length === 0) return { skills: [], cleanedText: text };
+
+  const claimedRanges: Array<{ start: number; end: number }> = [];
+  const hits: Array<{ skill: SkillItem; index: number; start: number; end: number }> = [];
+
+  const isClaimed = (start: number, end: number) =>
+    claimedRanges.some((r) => start < r.end && end > r.start);
+
+  for (const skill of installed) {
+    const slug = skill.slug.trim();
+    const slugPattern = escapeRegExp(slug);
+    const re = new RegExp(
+      `(?:^|\\s)(\\/(?:skill:)?${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
+      "gi",
+    );
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw)) !== null) {
+      const token = match[1] ?? "";
+      const tokenStart = match.index + match[0].indexOf(token);
+      const tokenEnd = tokenStart + token.length;
+      if (isClaimed(tokenStart, tokenEnd)) continue;
+      claimedRanges.push({ start: tokenStart, end: tokenEnd });
+      hits.push({ skill, index: tokenStart, start: tokenStart, end: tokenEnd });
+      break;
+    }
+
+    // Also match `/@BotName <slug>` syntax when `<slug>` is an installed skill
+    const slashBotSkillRe = new RegExp(
+      `^\\/@[^\\s/]+\\s+(\\/?${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
+      "i",
+    );
+    const botSkillMatch = slashBotSkillRe.exec(raw);
+    if (botSkillMatch && botSkillMatch[1]) {
+      const token = botSkillMatch[1];
+      const tokenStart = botSkillMatch[0].length - token.length;
+      const tokenEnd = tokenStart + token.length;
+      if (!isClaimed(tokenStart, tokenEnd)) {
+        claimedRanges.push({ start: tokenStart, end: tokenEnd });
+        hits.push({ skill, index: tokenStart, start: tokenStart, end: tokenEnd });
+      }
+    }
+  }
+
+  if (hits.length === 0) return { skills: [], cleanedText: text };
+
+  hits.sort((a, b) => a.index - b.index);
+  const seenIds = new Set<string>();
+  const skills: SkillItem[] = [];
+  for (const h of hits) {
+    if (!seenIds.has(h.skill.id)) {
+      seenIds.add(h.skill.id);
+      skills.push(h.skill);
+    }
+  }
+
+  // Build cleanedText by stripping matched skill tokens cleanly
+  const sortedDesc = [...hits].sort((a, b) => b.start - a.start);
+  let cleaned = raw;
+  for (const h of sortedDesc) {
+    cleaned = `${cleaned.slice(0, h.start)} ${cleaned.slice(h.end)}`;
+  }
+  cleaned = cleaned.replace(/\s+/g, " ").trim();
+  return { skills, cleanedText: cleaned || raw };
+}
+
+export function buildInvokedSkillsPromptPrefix(skills: SkillItem[], bot: Bot): string {
+  if (!skills.length) return "";
+  const blocks: string[] = [];
+  for (const skill of skills) {
+    const compiled =
+      compileSkillForModel(skill, bot.model, bot.engine).trim() ||
+      (typeof skill.contentMd === "string" ? skill.contentMd.trim() : "") ||
+      (typeof skill.description === "string" ? skill.description.trim() : "");
+    if (!compiled) continue;
+    blocks.push(`### ${skill.name} (/${skill.slug})\n${compiled}`);
+  }
+  if (blocks.length === 0) return "";
+  return `[Manually Invoked Skills — Follow these instructions strictly]\n${blocks.join("\n\n")}`;
+}
+
+function findBotMentionSpans(
+  candidates: Bot[],
+  normalizedText: string,
+): Array<{ bot: Bot; start: number; end: number }> {
+  const lower = normalizedText.toLowerCase();
+  const sorted = [...candidates]
+    .filter((b) => b.name.trim().length > 0)
+    .sort((a, b) => b.name.trim().length - a.name.trim().length);
+
+  const claimed: Array<{ start: number; end: number }> = [];
+  const firstByBot = new Map<string, { bot: Bot; start: number; end: number }>();
+
+  for (const bot of sorted) {
+    const nameLower = bot.name.trim().toLowerCase();
+    const needle = `@${nameLower}`;
+    const endsWithAscii = isAsciiWordChar(nameLower[nameLower.length - 1]);
+    let searchFrom = 0;
+    while (searchFrom < lower.length) {
+      const idx = lower.indexOf(needle, searchFrom);
+      if (idx < 0) break;
+      const end = idx + needle.length;
+      const prevChar = idx > 0 ? normalizedText[idx - 1] : undefined;
+      const nextChar = end < normalizedText.length ? normalizedText[end] : undefined;
+      const validBefore = !isAsciiWordChar(prevChar);
+      const validAfter = !endsWithAscii || !isAsciiWordChar(nextChar);
+      const overlaps = claimed.some((r) => idx < r.end && end > r.start);
+      if (validBefore && validAfter && !overlaps) {
+        claimed.push({ start: idx, end });
+        if (!firstByBot.has(bot.id)) {
+          firstByBot.set(bot.id, { bot, start: idx, end });
+        }
+        break;
+      }
+      searchFrom = idx + 1;
+    }
+  }
+
+  return Array.from(firstByBot.values()).sort((a, b) => a.start - b.start);
+}
+
+export function extractBotHandoffTargets(
+  snap: AppBootstrapSnapshot,
+  group: Group | null | undefined,
+  speakerBotId: string,
+  replyText: string,
+): Bot[] {
+  if (!group || !replyText || !replyText.includes("@")) return [];
+  const normalized = normalizeRepeatedMentions(replyText);
+  const candidates = snap.bots.filter(
+    (b) => group.memberBotIds.includes(b.id) && b.id !== speakerBotId && b.name.trim().length > 0,
+  );
+  if (candidates.length === 0) return [];
+  return findBotMentionSpans(candidates, normalized).map((span) => span.bot);
+}
+
+export function extractPerBotTaskInstructions(
+  replyText: string,
+  targets: Bot[],
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (targets.length === 0) return out;
+  const normalized = normalizeRepeatedMentions(replyText);
+  const spans = findBotMentionSpans(targets, normalized);
+  for (let i = 0; i < spans.length; i += 1) {
+    const cur = spans[i]!;
+    const nextStart = i + 1 < spans.length ? spans[i + 1]!.start : normalized.length;
+    const rawSlice = normalized
+      .slice(cur.end, nextStart)
+      .replace(/^[\s:：\-—，,、]+/, "")
+      .replace(/(?:\r?\n)+\s*(?:\d+[.、)）]|[-*•])\s*$/, "")
+      .trim();
+    out.set(cur.bot.id, rawSlice || replyText.trim());
+  }
+  for (const t of targets) {
+    if (!out.has(t.id)) {
+      out.set(t.id, replyText.trim());
+    }
+  }
+  return out;
 }
 
 export interface PickRespondingBotOptions {
@@ -591,6 +774,291 @@ function makeFallbackCardBot(snap: AppBootstrapSnapshot, card: ActionCardPayload
   };
 }
 
+export interface PostThreadExecOptions {
+  customRunner?: (ctx: {
+    bot: Bot;
+    threadId: string;
+    signal: AbortSignal;
+    onDelta: (delta: string) => void;
+    userPrompt: string;
+    systemContext: string;
+  }) => Promise<string>;
+}
+
+interface HandoffChainContext {
+  handoffDepth: number;
+  visitedBotIds: Set<string>;
+  senderUserId: string;
+  contextCapsule?: FileContextCapsule | null;
+  isDispatchMode: boolean;
+  dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"];
+  leadBotId: string;
+  parentTaskLineId?: string | null;
+  customRunner?: PostThreadExecOptions["customRunner"];
+}
+
+function scheduleBotTurnWithHandoff(
+  store: ThreePaceStore,
+  threadId: string,
+  bot: Bot,
+  userMsg: Message,
+  runOpts: {
+    isGroup: boolean;
+    allowConcurrentInThread: boolean;
+    taskLineId?: string | null;
+    taskStepId?: string | null;
+  },
+  chain: HandoffChainContext,
+): Message | null {
+  let immediatePlaceholder: Message | null = null;
+  const boundCustomRunner = chain.customRunner
+    ? (ctx: { signal: AbortSignal; onDelta: (delta: string) => void; userPrompt: string; systemContext: string }) =>
+        chain.customRunner!({ ...ctx, bot, threadId })
+    : undefined;
+
+  enqueueBotTurn(store, bot.id, threadId, () =>
+    runQueuedBotAiTurn(
+      store,
+      {
+        threadId,
+        bot,
+        userMsg,
+        isGroup: runOpts.isGroup,
+        contextCapsule: chain.contextCapsule ?? null,
+        allowConcurrentInThread: runOpts.allowConcurrentInThread,
+        taskLineId: runOpts.taskLineId ?? null,
+        taskStepId: runOpts.taskStepId ?? null,
+        customRunner: boundCustomRunner,
+        onTurnComplete: (info: TurnCompleteInfo) => {
+          handleBotTurnCompleteHandoff(store, info, chain);
+        },
+      },
+      (placeholder) => {
+        immediatePlaceholder = placeholder;
+      },
+    ),
+  );
+  return immediatePlaceholder;
+}
+
+function handleBotTurnCompleteHandoff(
+  store: ThreePaceStore,
+  info: TurnCompleteInfo,
+  chain: HandoffChainContext,
+): void {
+  if (info.aborted) return;
+  if (chain.handoffDepth >= MAX_BOT_HANDOFF_HOPS) return;
+  if (chain.isDispatchMode && chain.dispatchStrategy === "arena") return;
+
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === info.threadId);
+  if (!thread || thread.kind !== "group") return;
+  const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === info.threadId);
+  if (!group) return;
+
+  const rawTargets = extractBotHandoffTargets(snap, group, info.bot.id, info.finalText);
+  if (rawTargets.length === 0) return;
+
+  const settings = loadUserSettings(store);
+  const eligibleTargets: Bot[] = [];
+  for (const target of rawTargets) {
+    if (chain.visitedBotIds.has(target.id)) continue;
+    const perm = checkBotCallPermission({
+      bot: target,
+      callerUserId: chain.senderUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: true,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+    if (perm.allowed) {
+      eligibleTargets.push(target);
+    }
+  }
+  if (eligibleTargets.length === 0) return;
+
+  const parentTlId = chain.parentTaskLineId ?? info.taskLineId ?? null;
+  const isParallelOrPoolLeadDispatch =
+    chain.isDispatchMode &&
+    (chain.dispatchStrategy === "parallel" || chain.dispatchStrategy === "pool") &&
+    info.bot.id === chain.leadBotId &&
+    eligibleTargets.length >= 2;
+
+  if (isParallelOrPoolLeadDispatch) {
+    const taskMap = extractPerBotTaskInstructions(info.finalText, eligibleTargets);
+    const stepByBotId = new Map<string, string>();
+    const now = Date.now();
+    let effectiveParentTlId = parentTlId;
+
+    store.mutate("dispatch_subtasks_assigned", (draft) => {
+      draft.taskLines ??= [];
+      let tl = effectiveParentTlId
+        ? draft.taskLines.find((t) => t.id === effectiveParentTlId)
+        : undefined;
+      if (!tl) {
+        effectiveParentTlId = makeId("tl");
+        tl = {
+          id: effectiveParentTlId,
+          threadId: info.threadId,
+          title: `${info.bot.name} 派单协同`,
+          status: "running",
+          leadBotId: info.bot.id,
+          steps: [
+            {
+              id: makeId("st"),
+              title: `${info.bot.name} 拆解并派发子任务`,
+              status: "done",
+              assigneeName: info.bot.name,
+            },
+          ],
+          subagents: [],
+          progressPct: 0,
+          createdAt: now,
+          completedAt: null,
+          source: "live",
+          updatedAt: now,
+        };
+        draft.taskLines.unshift(tl);
+      }
+
+      for (const target of eligibleTargets) {
+        const subInstruction = taskMap.get(target.id) || info.finalText;
+        const stepId = makeId("st");
+        stepByBotId.set(target.id, stepId);
+        tl.steps.push({
+          id: stepId,
+          title: `${target.name}: ${subInstruction.replace(/\s+/g, " ").slice(0, 44)}`,
+          status: "pending",
+          assigneeName: target.name,
+        });
+        tl.subagents.push({
+          id: makeId("sub"),
+          role: target.title || target.name,
+          botId: target.id,
+          status: "running",
+          summary: subInstruction.replace(/\s+/g, " ").slice(0, 80),
+          startedAt: now,
+        });
+      }
+
+      const doneSteps = tl.steps.filter((s) => s.status === "done").length;
+      const totalSteps = tl.steps.length;
+      tl.status = "running";
+      tl.completedAt = null;
+      tl.progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
+      tl.updatedAt = now;
+    });
+
+    const nextVisited = new Set<string>([
+      ...chain.visitedBotIds,
+      info.bot.id,
+      ...eligibleTargets.map((b) => b.id),
+    ]);
+
+    for (const target of eligibleTargets) {
+      const subInstruction = taskMap.get(target.id) || info.finalText;
+      const stepId = stepByBotId.get(target.id) ?? null;
+      const dispatchMsg: Message = {
+        id: info.botMessageId,
+        threadId: info.threadId,
+        role: "user",
+        senderUserId: chain.senderUserId,
+        senderName: info.bot.name,
+        kind: "text",
+        text: `[来自 @${info.bot.name} 的派单任务]\n你的子任务：${subInstruction}\n\n[主责完整交接]\n${info.finalText.slice(0, 2000)}`,
+        replyToId: info.botMessageId,
+        contextCapsule: chain.contextCapsule ?? null,
+        createdAt: Date.now(),
+      };
+      scheduleBotTurnWithHandoff(
+        store,
+        info.threadId,
+        structuredClone(target),
+        dispatchMsg,
+        {
+          isGroup: true,
+          allowConcurrentInThread: true,
+          taskLineId: effectiveParentTlId,
+          taskStepId: stepId,
+        },
+        {
+          ...chain,
+          handoffDepth: chain.handoffDepth + 1,
+          visitedBotIds: new Set(nextVisited),
+          parentTaskLineId: effectiveParentTlId,
+        },
+      );
+    }
+    return;
+  }
+
+  // Standard Bot-to-Bot @Handoff relay to the first unvisited eligible target
+  const nextBot = eligibleTargets[0]!;
+  const now = Date.now();
+  let handoffStepId: string | null = null;
+  if (parentTlId) {
+    store.mutate("bot_handoff_step_added", (draft) => {
+      const tl = (draft.taskLines ?? []).find((t) => t.id === parentTlId);
+      if (!tl) return;
+      const stepId = makeId("st");
+      handoffStepId = stepId;
+      tl.steps.push({
+        id: stepId,
+        title: `交接给 ${nextBot.name}`,
+        status: "pending",
+        assigneeName: nextBot.name,
+      });
+      tl.subagents.push({
+        id: makeId("sub"),
+        role: `交接响应 · ${nextBot.title || nextBot.name}`,
+        botId: nextBot.id,
+        status: "running",
+        summary: info.finalText.replace(/\s+/g, " ").slice(0, 80),
+        startedAt: now,
+      });
+      const doneSteps = tl.steps.filter((s) => s.status === "done").length;
+      const totalSteps = tl.steps.length;
+      tl.status = "running";
+      tl.completedAt = null;
+      tl.progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
+      tl.updatedAt = now;
+    });
+  }
+
+  const nextVisited = new Set<string>([...chain.visitedBotIds, info.bot.id, nextBot.id]);
+  const handoffMsg: Message = {
+    id: info.botMessageId,
+    threadId: info.threadId,
+    role: "user",
+    senderUserId: chain.senderUserId,
+    senderName: info.bot.name,
+    kind: "text",
+    text: `[来自 @${info.bot.name} 的交接]\n${info.finalText}`,
+    replyToId: info.botMessageId,
+    contextCapsule: chain.contextCapsule ?? null,
+    createdAt: now,
+  };
+
+  scheduleBotTurnWithHandoff(
+    store,
+    info.threadId,
+    structuredClone(nextBot),
+    handoffMsg,
+    {
+      isGroup: true,
+      allowConcurrentInThread: true,
+      taskLineId: parentTlId,
+      taskStepId: handoffStepId,
+    },
+    {
+      ...chain,
+      handoffDepth: chain.handoffDepth + 1,
+      visitedBotIds: nextVisited,
+      parentTaskLineId: parentTlId,
+    },
+  );
+}
+
 export function postThreadMessage(
   store: ThreePaceStore,
   threadId: string,
@@ -609,6 +1077,7 @@ export function postThreadMessage(
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
   },
+  execOpts?: PostThreadExecOptions,
 ) {
   const settings = loadUserSettings(store);
 
@@ -866,21 +1335,39 @@ export function postThreadMessage(
       effectivePrompt = `[Orchestrated Workflow: ${activeWorkflow.name}]\n${stepLines}\n\n当前步骤指令（第 1 步 · ${firstStep.title}）：${firstStep.instruction}\n${handoffNote}\n\n[用户请求]\n${effectivePrompt}`;
     }
 
+    const invokedSkillsResult = extractInvokedSkills(snap, body.text);
+    const invokedSkills = invokedSkillsResult.skills;
+
+    const isDispatchMode = !isReadOnlyDiscussion && activeRhythm?.workMode === "dispatch";
+    const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] = activeRhythm?.dispatchStrategy ?? "auto";
+    const isArenaDispatch = isDispatchMode && dispatchStrategy === "arena";
+    const isLeadDispatchMode =
+      isDispatchMode && (dispatchStrategy === "parallel" || dispatchStrategy === "pool");
+
     const promptPrefixes: string[] = [];
     if (isReadOnlyDiscussion && effectiveDiscussion) {
       promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion));
     } else if (activeRhythm) {
       promptPrefixes.push(buildCoreRhythmDirective(activeRhythm));
+      if (isLeadDispatchMode && isGroup && group) {
+        const peerBots = snap.bots.filter(
+          (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
+        );
+        if (peerBots.length > 0) {
+          promptPrefixes.push(
+            `[可派单群成员]\n${peerBots.map((p) => `@${p.name}（${p.title}）`).join("、")}\n如需拆分并发子任务，请在回复中按「@成员名：具体子任务」逐项指派，系统会自动并发调度这些成员执行。`,
+          );
+        }
+      }
     }
     if (promptPrefixes.length > 0) {
       effectivePrompt = `${promptPrefixes.join("\n\n")}\n\n[用户消息]\n${effectivePrompt}`;
     }
 
-    // Parallel read-only discussion in groups with >=2 member bots
+    // Parallel read-only discussion OR true dispatch "arena" mode in groups with >=2 member bots
     let respondingBots: Bot[] = [bot];
     if (
-      isReadOnlyDiscussion &&
-      effectiveDiscussion?.style === "parallel" &&
+      ((isReadOnlyDiscussion && effectiveDiscussion?.style === "parallel") || isArenaDispatch) &&
       isGroup &&
       group &&
       !body.targetBotId &&
@@ -910,7 +1397,40 @@ export function postThreadMessage(
       }
     }
 
-    if (process.env.THREE_PACE_TEST_MODE !== "1") {
+    const useRealAsyncRun = process.env.THREE_PACE_TEST_MODE !== "1" || Boolean(execOpts?.customRunner);
+
+    if (isArenaDispatch && respondingBots.length >= 2 && !createdTaskLine) {
+      createdTaskLine = {
+        id: makeId("tl"),
+        threadId,
+        title: `盲选对比 · ${body.text.replace(/\s+/g, " ").trim().slice(0, 32)}`,
+        status: useRealAsyncRun ? "running" : "done",
+        leadBotId: bot.id,
+        steps: respondingBots.map((rb) => ({
+          id: makeId("st"),
+          title: `${rb.name} 独立作答`,
+          status: useRealAsyncRun ? "pending" : "done",
+          assigneeName: rb.name,
+        })),
+        subagents: respondingBots.slice(1).map((rb) => ({
+          id: makeId("sub"),
+          role: rb.title || rb.name,
+          botId: rb.id,
+          status: useRealAsyncRun ? "running" : "done",
+          summary: `盲选独立候选 · ${rb.name}`,
+          startedAt: now,
+        })),
+        progressPct: useRealAsyncRun ? 0 : 100,
+        createdAt: now,
+        completedAt: useRealAsyncRun ? null : now,
+        source: "live",
+        updatedAt: now,
+      };
+      snap.taskLines.unshift(createdTaskLine);
+    }
+
+    if (useRealAsyncRun) {
+      const initialVisitedIds = respondingBots.map((rb) => rb.id);
       return {
         response: {
           ok: true,
@@ -920,13 +1440,30 @@ export function postThreadMessage(
           reviewDiff: null,
           ...(createdTaskLine ? { taskLine: createdTaskLine } : {}),
         },
-        deferredAiList: respondingBots.map((rb) => ({
-          bot: structuredClone(rb),
-          userMsg,
-          effectivePrompt,
-          isGroup,
-          allowConcurrentInThread: respondingBots.length > 1,
-        })),
+        deferredAiList: respondingBots.map((rb, idx) => {
+          const skillPrefix = buildInvokedSkillsPromptPrefix(invokedSkills, rb);
+          const promptForBot = skillPrefix ? `${skillPrefix}\n\n${effectivePrompt}` : effectivePrompt;
+          const assignedStepId =
+            createdTaskLine && isArenaDispatch
+              ? (createdTaskLine.steps[idx]?.id ?? null)
+              : createdTaskLine && idx === 0
+                ? (createdTaskLine.steps[0]?.id ?? null)
+                : null;
+          return {
+            bot: structuredClone(rb),
+            userMsg,
+            effectivePrompt: promptForBot,
+            isGroup,
+            allowConcurrentInThread: respondingBots.length > 1 || isGroup,
+            taskLineId: createdTaskLine?.id ?? null,
+            taskStepId: assignedStepId,
+            senderUserId,
+            isDispatchMode,
+            dispatchStrategy,
+            leadBotId: bot.id,
+            initialVisitedIds,
+          };
+        }),
       };
     }
 
@@ -934,6 +1471,10 @@ export function postThreadMessage(
     const capsuleHint = capsuleDoc ? `已读取关联资产《${capsuleDoc.title}》。` : "";
     const privHint = !isGroup && botPerm.effectiveMemory?.ownerPrivate ? "（私聊上下文已就绪）" : "";
     const cmdHint = matchedSlash ? `已触发指令 /${matchedSlash.command}（${effectivePrompt.slice(0, 80)}）。` : "";
+    const skillHint =
+      invokedSkills.length > 0
+        ? `已调用技能 ${invokedSkills.map((s) => `/${s.slug}（${s.name}）`).join("、")}。`
+        : "";
     const wfHint = activeWorkflow
       ? `已按编排工作流《${activeWorkflow.name}》启动第 1 步「${activeWorkflow.steps[0]!.title}」。`
       : "";
@@ -947,7 +1488,7 @@ export function postThreadMessage(
       const rBot = respondingBots[idx]!;
       const replyText = isReadOnlyDiscussion
         ? `${rBot.name} ${projHint}${discHint}${capsuleHint}基于当前上下文给出只读分析结论（不执行任何写入或文件变更）。`
-        : `${rBot.name} 收到${projHint}：${rhythmHint}${wfHint}${cmdHint}${capsuleHint}${privHint}我已结合当前上下文完成核对，如需修改表格对齐或写入后台可随时直接指示。`;
+        : `${rBot.name} 收到${projHint}：${rhythmHint}${wfHint}${cmdHint}${skillHint}${capsuleHint}${privHint}我已结合当前上下文完成核对，如需修改表格对齐或写入后台可随时直接指示。`;
       const replyMsg: Message = {
         id: makeId("msg"),
         threadId,
@@ -989,22 +1530,28 @@ export function postThreadMessage(
       deferred.effectivePrompt !== deferred.userMsg.text
         ? { ...deferred.userMsg, text: deferred.effectivePrompt }
         : deferred.userMsg;
-    let immediatePlaceholder: Message | null = null;
-    enqueueBotTurn(store, deferred.bot.id, threadId, () =>
-      runQueuedBotAiTurn(
-        store,
-        {
-          threadId,
-          bot: deferred.bot,
-          userMsg: aiUserMsg,
-          isGroup: deferred.isGroup,
-          contextCapsule: body.contextCapsule ?? null,
-          allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
-        },
-        (placeholder) => {
-          immediatePlaceholder = placeholder;
-        },
-      ),
+    const immediatePlaceholder = scheduleBotTurnWithHandoff(
+      store,
+      threadId,
+      deferred.bot,
+      aiUserMsg,
+      {
+        isGroup: deferred.isGroup,
+        allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
+        taskLineId: deferred.taskLineId,
+        taskStepId: deferred.taskStepId,
+      },
+      {
+        handoffDepth: 0,
+        visitedBotIds: new Set(deferred.initialVisitedIds),
+        senderUserId: deferred.senderUserId,
+        contextCapsule: body.contextCapsule ?? null,
+        isDispatchMode: deferred.isDispatchMode,
+        dispatchStrategy: deferred.dispatchStrategy,
+        leadBotId: deferred.leadBotId,
+        parentTaskLineId: deferred.taskLineId,
+        customRunner: execOpts?.customRunner,
+      },
     );
     if (immediatePlaceholder) {
       tx.response.botMessages.push(immediatePlaceholder);

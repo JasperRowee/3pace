@@ -1,9 +1,12 @@
 import type { ProjectContentPolicy } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, Switch, cn } from "@3pace/ui";
 import { Check, ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import type { CreateFormProps } from "./CreateBotForm.tsx";
+
+const CRISP_INPUT_CLS =
+  "w-full rounded-[10px] border border-[#E5E7EB] bg-white px-3 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none transition-colors focus:border-[#111315] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)] [.dark_&]:focus:border-[var(--ink-primary)]";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -98,7 +101,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="例如：3pace 桌面端、品牌官网重构"
-          className="tp-input w-full"
+          className={cn(CRISP_INPUT_CLS, "h-10 text-[13.5px]")}
         />
       </div>
 
@@ -111,12 +114,12 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="一句话说明目标与交付范围（选填）"
-          className="tp-input w-full"
+          className={cn(CRISP_INPUT_CLS, "h-10 text-[13.5px]")}
         />
       </div>
 
       {/* Initial friends */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>初始成员（拉好友）</span>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberFriendIds.length}</span>
@@ -132,15 +135,14 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
                   key={f.id}
                   type="button"
                   onClick={() => toggleFriend(f.id)}
-                  className="tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors"
-                  style={{
-                    background: selected ? "var(--accent)" : "var(--bg-canvas)",
-                    color: selected ? "var(--accent-ink)" : "var(--ink-primary)",
-                    border: selected ? "0.5px solid var(--accent)" : "0.5px solid var(--edge-strong)",
-                    fontSize: 12.5,
-                  }}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
                 >
-                  <PersonAvatar name={f.name} size={20} />
+                  <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={20} />
                   <span>{f.name}</span>
                   {selected ? <Check size={12} strokeWidth={2.4} /> : null}
                 </button>
@@ -151,7 +153,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
       </div>
 
       {/* Project bots */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberBotIds.length}</span>
@@ -167,13 +169,12 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
                   key={b.id}
                   type="button"
                   onClick={() => toggleBot(b.id)}
-                  className="tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors"
-                  style={{
-                    background: selected ? "var(--accent)" : "var(--bg-canvas)",
-                    color: selected ? "var(--accent-ink)" : "var(--ink-primary)",
-                    border: selected ? "0.5px solid var(--accent)" : "0.5px solid var(--edge-strong)",
-                    fontSize: 12.5,
-                  }}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
                 >
                   <BotAvatar bot={b} size={20} staticOnly />
                   <span>{b.name}</span>
@@ -186,10 +187,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
       </div>
 
       {/* Collapsible shared markdown & policy */}
-      <div
-        className="rounded-[14px] p-3"
-        style={{ background: "var(--bg-canvas)", border: "0.5px solid var(--edge-hairline)" }}
-      >
+      <div className="rounded-[12px] border border-[#EBECEF] bg-white p-3 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
         <button
           type="button"
           onClick={() => setRulesExpanded((v) => !v)}
@@ -204,16 +202,15 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
         </button>
 
         {rulesExpanded ? (
-          <div className="mt-3 flex flex-col gap-3">
+          <div className="mt-3 flex flex-col gap-3 border-t border-[#EBECEF] pt-3 [.dark_&]:border-[var(--edge-hairline)]">
             <textarea
               rows={4}
               value={sharedMarkdown}
               onChange={(e) => setSharedMarkdown(e.target.value)}
               placeholder="# 项目共享规范&#10;- 约定术语、代码风格与交付标准"
-              className="tp-textarea font-mono-code w-full"
-              style={{ fontSize: 12, lineHeight: 1.55 }}
+              className={cn(CRISP_INPUT_CLS, "font-mono-code resize-y py-2.5 text-[12px] leading-[1.55]")}
             />
-            <div className="flex flex-col gap-2 pt-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+            <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-2.5 [.dark_&]:border-[var(--edge-hairline)]">
               <div className="flex items-center justify-between py-1">
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>允许成员编辑共享文档</div>

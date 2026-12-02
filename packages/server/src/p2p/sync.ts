@@ -228,6 +228,54 @@ export interface P2pGroupInvitePayload {
   miniApps?: Partial<MiniAppItem>[];
 }
 
+export interface P2pProjectInvitePayload {
+  inviter: {
+    nodeId: string;
+    name: string;
+    avatarUrl?: string | null;
+    relayUrl: string | null;
+    directAddrs: string[];
+  };
+  project: {
+    id: string;
+    name: string;
+    description: string;
+    sharedMarkdown: string;
+    normDocs?: ProjectNormDoc[];
+    botIds?: string[];
+  };
+  groups: Array<{
+    id: string;
+    name: string;
+    threadId: string;
+    projectId?: string | null;
+    memberBotIds: string[];
+    normDocs?: ProjectNormDoc[];
+  }>;
+  botProfiles: P2pBotProfile[];
+  docs?: Partial<DocItem>[];
+  miniApps?: Partial<MiniAppItem>[];
+}
+
+export interface P2pProjectRemovePayload {
+  fromNodeId: string;
+  fromName?: string;
+  projectId: string;
+  projectName?: string;
+  groupIds?: string[];
+}
+
+export interface P2pProfileUpdatePayload {
+  fromNodeId: string;
+  name: string;
+  bio: string;
+  avatarUrl: string | null;
+  presence: "online" | "focus" | "busy";
+  relayUrl: string | null;
+  directAddrs: string[];
+  updatedAt: number;
+}
+
 function sanitizeDocForP2p(doc: DocItem): Partial<DocItem> {
   return {
     id: doc.id,
@@ -517,6 +565,15 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/group-remove") {
         return this.handleIncomingGroupRemove(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/project-invite") {
+        return this.handleIncomingProjectInvite(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/project-remove") {
+        return this.handleIncomingProjectRemove(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/profile-update") {
+        return this.handleIncomingProfileUpdate(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/doc") {
         return this.handleIncomingDocSync(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -1772,6 +1829,740 @@ export class P2pSyncCoordinator {
     }
 
     return { ok: outcome.ok, removed: outcome.removed, groupId: outcome.groupId };
+  }
+
+  public async sendProjectInvite(
+    project: Project,
+    targetFriendIds?: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const projectGroups = snap.groups.filter((g) => g.projectId === project.id);
+    const projectGroupIdSet = new Set(projectGroups.map((g) => g.id));
+
+    const sharedBotIdSet = new Set<string>([
+      ...(project.botIds ?? []),
+      ...(project.memberBotIds ?? []),
+      ...projectGroups.flatMap((g) => g.memberBotIds),
+    ]);
+
+    const sharedDocs = snap.docs
+      .filter(
+        (d) =>
+          d.projectId === project.id ||
+          (d.groupId && projectGroupIdSet.has(d.groupId)) ||
+          (Array.isArray(d.grants) &&
+            d.grants.some(
+              (g) =>
+                (g.targetKind === "project" && g.targetId === project.id) ||
+                ((g.targetKind as string) === "group" && projectGroupIdSet.has(g.targetId)),
+            )),
+      )
+      .map(sanitizeDocForP2p);
+
+    const sharedMiniApps = snap.miniApps
+      .filter((a) => a.projectId === project.id)
+      .map(sanitizeMiniAppForP2p);
+
+    const payload: P2pProjectInvitePayload = {
+      inviter: {
+        nodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+        name: snap.me.name,
+        avatarUrl: snap.me.avatarUrl ?? null,
+        relayUrl: status?.relayUrl ?? null,
+        directAddrs: status?.directAddrs ?? [],
+      },
+      project: {
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        sharedMarkdown: project.sharedMarkdown,
+        ...(Array.isArray(project.normDocs) ? { normDocs: project.normDocs } : {}),
+        botIds: Array.from(sharedBotIdSet),
+      },
+      groups: projectGroups.map((g) => ({
+        id: g.id,
+        name: g.name,
+        threadId: g.threadId,
+        projectId: project.id,
+        memberBotIds: [...g.memberBotIds],
+        ...(Array.isArray(g.normDocs) ? { normDocs: g.normDocs } : {}),
+      })),
+      botProfiles: snap.bots.filter((b) => sharedBotIdSet.has(b.id)).map(toBotProfile),
+      ...(sharedDocs.length > 0 ? { docs: sharedDocs } : {}),
+      ...(sharedMiniApps.length > 0 ? { miniApps: sharedMiniApps } : {}),
+    };
+
+    const friendIdList =
+      targetFriendIds && targetFriendIds.length > 0 ? targetFriendIds : project.memberFriendIds;
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of friendIdList) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer) continue;
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/project-invite",
+        payload as unknown as Record<string, unknown>,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 6_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        cursor.lastError = null;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        cursor.lastError = res.error ?? "Project invite delivery failed";
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingProjectInvite(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    projectId?: string;
+    groupIds?: string[];
+    syncedDocsCount?: number;
+    syncedMiniAppsCount?: number;
+    error?: string;
+  } {
+    const rawInviter = (body.inviter && typeof body.inviter === "object" ? body.inviter : {}) as Record<string, unknown>;
+    const rawProject = (body.project && typeof body.project === "object" ? body.project : null) as Record<string, unknown> | null;
+    const rawGroups = Array.isArray(body.groups) ? (body.groups as Array<Record<string, unknown>>) : [];
+    const rawBotProfiles = Array.isArray(body.botProfiles) ? (body.botProfiles as P2pBotProfile[]) : [];
+
+    const projId = typeof rawProject?.id === "string" ? rawProject.id.trim() : "";
+    const projName = typeof rawProject?.name === "string" ? rawProject.name.trim() : "";
+    if (!rawProject || !projId || !projName) {
+      return { ok: false, error: "Invalid project-invite: missing project.id or project.name" };
+    }
+
+    const rawFromInput =
+      typeof rawInviter.nodeId === "string" && rawInviter.nodeId.trim()
+        ? rawInviter.nodeId.trim()
+        : (remoteNodeId ?? "");
+    const parsedInput = parsePeerCard(rawFromInput);
+    const rawId = parsedInput.rawNodeId || normalizeRawNodeId(remoteNodeId);
+    if (!rawId) {
+      return { ok: false, error: "Invalid project-invite: missing inviter nodeId" };
+    }
+
+    const inviterRelayUrl =
+      typeof rawInviter.relayUrl === "string" && rawInviter.relayUrl.trim()
+        ? rawInviter.relayUrl.trim()
+        : parsedInput.relayUrl;
+    const inviterDirectAddrs = Array.isArray(rawInviter.directAddrs)
+      ? rawInviter.directAddrs
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : parsedInput.directAddrs;
+    const inviterName =
+      typeof rawInviter.name === "string" && rawInviter.name.trim()
+        ? rawInviter.name.trim()
+        : (parsedInput.name || "P2P 好友");
+    const inviterAvatarUrl =
+      typeof rawInviter.avatarUrl === "string" && rawInviter.avatarUrl.trim()
+        ? rawInviter.avatarUrl.trim()
+        : null;
+    const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, inviterRelayUrl, inviterDirectAddrs);
+
+    this.p2p?.registerPeer(`iroh://${rawId}`);
+
+    let addedInboxItem = false;
+    const outcome = this.store.mutate("p2p_project_invite_received", (snap, helpers) => {
+      const now = Date.now();
+
+      // 1. Upsert inviter as known Friend
+      let friend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
+      if (!friend) {
+        const id = makeId("fr");
+        const dmThreadId = `thr_dm_${id}`;
+        friend = {
+          id,
+          name: inviterName,
+          note: "",
+          avatarUrl: inviterAvatarUrl,
+          irohNodeId: storedNodeId,
+          status: "online",
+          dmThreadId,
+          addedAt: now,
+        };
+        snap.friends.push(friend);
+        if (!snap.threads.some((t) => t.id === dmThreadId)) {
+          snap.threads.push({
+            id: dmThreadId,
+            kind: "friend_dm",
+            targetId: friend.id,
+            title: friend.name,
+            subtitle: "",
+            pinned: false,
+            hidden: false,
+            unreadCount: 0,
+            lastMessagePreview: "已添加好友",
+            lastMessageAt: now,
+          });
+        }
+        snap.messagesByThread[dmThreadId] ??= [];
+      } else {
+        friend.status = "online";
+        friend.irohNodeId = mergeRelayIntoNodeId(
+          friend.irohNodeId || `iroh://${rawId}`,
+          inviterRelayUrl,
+          inviterDirectAddrs,
+        );
+        if (inviterAvatarUrl) friend.avatarUrl = inviterAvatarUrl;
+        if (inviterName && (!friend.name || friend.name === "新联系人" || friend.name === "P2P 好友")) {
+          friend.name = inviterName;
+        }
+      }
+
+      // 2. Merge shared botProfiles
+      for (const profile of rawBotProfiles) {
+        if (profile && typeof profile.id === "string" && profile.id.trim()) {
+          this.mergeRemoteBotProfileIntoSnapshot(snap, profile);
+        }
+      }
+
+      // Collect all shared bot IDs across project & groups
+      const incomingBotIds = new Set<string>();
+      if (Array.isArray(rawProject.botIds)) {
+        for (const bid of rawProject.botIds) {
+          if (typeof bid === "string" && bid.trim()) incomingBotIds.add(bid.trim());
+        }
+      }
+      for (const p of rawBotProfiles) {
+        if (p && typeof p.id === "string" && p.id.trim()) incomingBotIds.add(p.id.trim());
+      }
+      for (const rawGrp of rawGroups) {
+        if (rawGrp && Array.isArray(rawGrp.memberBotIds)) {
+          for (const bid of rawGrp.memberBotIds) {
+            if (typeof bid === "string" && bid.trim()) incomingBotIds.add(bid.trim());
+          }
+        }
+      }
+
+      // 3. Upsert Project (metadata + sharedMarkdown + normDocs)
+      const projDesc = typeof rawProject.description === "string" ? rawProject.description : "";
+      const projSharedMd = typeof rawProject.sharedMarkdown === "string" ? rawProject.sharedMarkdown : "";
+      const incomingNorms = Array.isArray(rawProject.normDocs)
+        ? sanitizeIncomingNormDocs(rawProject.normDocs, projId, now)
+        : undefined;
+
+      let project = snap.projects.find((p) => p.id === projId);
+      if (project) {
+        project.name = projName;
+        project.description = projDesc;
+        project.sharedMarkdown = projSharedMd;
+        if (incomingNorms) project.normDocs = incomingNorms;
+        if (!project.memberFriendIds.includes(friend.id)) {
+          project.memberFriendIds.push(friend.id);
+        }
+        const mergedBots = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? []), ...incomingBotIds])];
+        project.botIds = mergedBots;
+        project.memberBotIds = mergedBots;
+        project.updatedAt = now;
+      } else {
+        const mergedBots = Array.from(incomingBotIds);
+        project = {
+          id: projId,
+          name: projName,
+          description: projDesc,
+          sharedMarkdown: projSharedMd,
+          ...(incomingNorms ? { normDocs: incomingNorms } : {}),
+          memberFriendIds: [friend.id],
+          botIds: mergedBots,
+          memberBotIds: mergedBots,
+          contentPolicy: { ...DEFAULT_INCOMING_PROJECT_POLICY },
+          createdAt: now,
+          updatedAt: now,
+        };
+        snap.projects.push(project);
+      }
+
+      // 4. Upsert all Project Groups & Group Threads
+      const syncedGroupIds: string[] = [];
+      for (const rawGrp of rawGroups) {
+        if (!rawGrp || typeof rawGrp !== "object") continue;
+        const grpId = typeof rawGrp.id === "string" ? rawGrp.id.trim() : "";
+        const grpName = typeof rawGrp.name === "string" ? rawGrp.name.trim() : "";
+        if (!grpId || !grpName) continue;
+
+        const grpThreadId =
+          typeof rawGrp.threadId === "string" && rawGrp.threadId.trim()
+            ? rawGrp.threadId.trim()
+            : `thr_${grpId}`;
+        const grpBots = Array.isArray(rawGrp.memberBotIds)
+          ? [...new Set(rawGrp.memberBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
+          : [];
+        const grpNorms = Array.isArray(rawGrp.normDocs)
+          ? sanitizeIncomingNormDocs(rawGrp.normDocs, grpId, now)
+          : undefined;
+
+        let group = snap.groups.find((g) => g.id === grpId || g.threadId === grpThreadId);
+        if (group) {
+          group.name = grpName;
+          group.projectId = project.id;
+          group.removedByPeer = false;
+          group.removedAt = undefined;
+          if (!group.memberFriendIds.includes(friend.id)) {
+            group.memberFriendIds.push(friend.id);
+          }
+          group.memberBotIds = [...new Set([...group.memberBotIds, ...grpBots])];
+          if (grpNorms) group.normDocs = grpNorms;
+        } else {
+          group = {
+            id: grpId,
+            name: grpName,
+            projectId: project.id,
+            memberFriendIds: [friend.id],
+            memberBotIds: grpBots,
+            defaultResponder: { kind: "auto" },
+            recipientRouting: "auto",
+            workflowMode: "chat",
+            ...(grpNorms ? { normDocs: grpNorms } : {}),
+            threadId: grpThreadId,
+            createdAt: now,
+          };
+          snap.groups.push(group);
+        }
+        syncedGroupIds.push(group.id);
+
+        let thread = snap.threads.find((t) => t.id === group!.threadId);
+        if (!thread) {
+          thread = {
+            id: group.threadId,
+            kind: "group",
+            targetId: group.id,
+            title: group.name,
+            projectId: project.id,
+            projectName: project.name,
+            pinned: false,
+            hidden: false,
+            unreadCount: 0,
+            lastMessagePreview: "",
+            lastMessageAt: now,
+          };
+          snap.threads.unshift(thread);
+        } else {
+          thread.kind = "group";
+          thread.targetId = group.id;
+          thread.title = group.name;
+          thread.projectId = project.id;
+          thread.projectName = project.name;
+        }
+
+        const threadMsgs = (snap.messagesByThread[group.threadId] ??= []);
+        const welcomeText = `${inviterName} 邀请你加入项目「${project.name}」的群聊「${group.name}」`;
+        const dedupMsgId = `msg_prj_inv_${project.id}_${group.id}_${rawId.slice(0, 12)}`;
+        if (!threadMsgs.some((m) => m.id === dedupMsgId || m.text === welcomeText)) {
+          const msg: Message = {
+            id: dedupMsgId,
+            threadId: group.threadId,
+            role: "system",
+            senderUserId: friend.id,
+            senderName: inviterName,
+            kind: "text",
+            text: welcomeText,
+            createdAt: now,
+          };
+          threadMsgs.push(msg);
+          this.seenMessageIds.add(msg.id);
+          thread.hidden = false;
+          thread.unreadCount += 1;
+          thread.lastMessagePreview = welcomeText;
+          thread.lastMessageAt = now;
+          helpers.emitMessage(msg);
+        }
+      }
+
+      // 5. Upsert shared project Docs/Sheets & sanitized MiniApps
+      const rawDocs = Array.isArray(body.docs) ? body.docs : [];
+      let syncedDocsCount = 0;
+      for (const rawDoc of rawDocs) {
+        if (upsertIncomingDocIntoSnapshot(snap, rawDoc, project.id, null, now)) {
+          syncedDocsCount += 1;
+        }
+      }
+
+      const rawMiniApps = Array.isArray(body.miniApps) ? body.miniApps : [];
+      let syncedMiniAppsCount = 0;
+      for (const rawApp of rawMiniApps) {
+        if (upsertIncomingMiniAppIntoSnapshot(snap, rawApp, project.id, now)) {
+          syncedMiniAppsCount += 1;
+        }
+      }
+
+      const summaryParts: string[] = [];
+      if (syncedGroupIds.length > 0) summaryParts.push(`${syncedGroupIds.length} 个群聊`);
+      if (syncedDocsCount > 0) summaryParts.push(`${syncedDocsCount} 份文档`);
+      if (syncedMiniAppsCount > 0) summaryParts.push(`${syncedMiniAppsCount} 个应用`);
+      const syncedSummary =
+        summaryParts.length > 0
+          ? `已同步项目「${project.name}」（${summaryParts.join("、")}）`
+          : `已受邀加入项目「${project.name}」`;
+
+      // 6. Create/deduplicate project invite InboxItem
+      const inbox = (snap.inbox ??= []);
+      const existingNotice = inbox.find(
+        (entry) =>
+          entry.kind === "group_invite" &&
+          entry.projectId === project!.id &&
+          entry.title === `受邀加入项目「${project!.name}」` &&
+          normalizeRawNodeId(entry.fromNodeId) === rawId,
+      );
+      if (existingNotice) {
+        existingNotice.syncedSummary = syncedSummary;
+        existingNotice.body = syncedSummary;
+        existingNotice.createdAt = now;
+      } else {
+        inbox.unshift({
+          id: makeId("inb"),
+          kind: "group_invite",
+          title: `受邀加入项目「${project.name}」`,
+          body: syncedSummary,
+          fromNodeId: storedNodeId,
+          fromName: inviterName,
+          fromAvatarUrl: friend.avatarUrl ?? null,
+          groupId: syncedGroupIds[0] ?? null,
+          projectId: project.id,
+          syncedSummary,
+          status: "info",
+          read: false,
+          createdAt: now,
+        });
+        addedInboxItem = true;
+      }
+
+      return {
+        ok: true,
+        projectId: project.id,
+        groupIds: syncedGroupIds,
+        syncedDocsCount,
+        syncedMiniAppsCount,
+      };
+    });
+
+    if (addedInboxItem) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
+    }
+
+    return outcome;
+  }
+
+  public async sendProjectRemove(
+    project: Pick<Project, "id" | "name">,
+    removedFriendIds: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const projectGroupIds = snap.groups
+      .filter((g) => g.projectId === project.id)
+      .map((g) => g.id);
+
+    const payload: P2pProjectRemovePayload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      fromName: snap.me.name,
+      projectId: project.id,
+      projectName: project.name,
+      groupIds: projectGroupIds,
+    };
+
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of removedFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      const nodeId = friend?.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!friend || !nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/project-remove",
+        payload as unknown as Record<string, unknown>,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 6_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingProjectRemove(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; removed?: boolean; projectId?: string; affectedGroupIds?: string[]; error?: string } {
+    const projectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    if (!projectId) {
+      return { ok: false, error: "Invalid project-remove: missing projectId" };
+    }
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    const incomingGroupIds = new Set(
+      Array.isArray(body.groupIds)
+        ? body.groupIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+        : [],
+    );
+
+    const outcome = this.store.mutate("p2p_project_remove_received", (snap, helpers) => {
+      const project = snap.projects.find((p) => p.id === projectId);
+      const affectedGroups = snap.groups.filter(
+        (g) => g.projectId === projectId || incomingGroupIds.has(g.id),
+      );
+      if (!project && affectedGroups.length === 0) {
+        return { ok: true, removed: false, projectId, affectedGroupIds: [] as string[] };
+      }
+
+      const senderFriend = rawId
+        ? snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId)
+        : undefined;
+      const now = Date.now();
+      const projectName =
+        project?.name ||
+        (typeof body.projectName === "string" && body.projectName.trim() ? body.projectName.trim() : projectId);
+
+      if (project && senderFriend) {
+        project.memberFriendIds = project.memberFriendIds.filter((id) => id !== senderFriend.id);
+        project.updatedAt = now;
+      }
+
+      const affectedGroupIds: string[] = [];
+      for (const group of affectedGroups) {
+        if (senderFriend) {
+          group.memberFriendIds = group.memberFriendIds.filter((id) => id !== senderFriend.id);
+        } else {
+          group.memberFriendIds = [];
+        }
+        group.removedByPeer = true;
+        group.removedAt = now;
+        affectedGroupIds.push(group.id);
+
+        const thread = snap.threads.find((t) => t.id === group.threadId);
+        const noticeText = `你已被移出项目「${projectName}」（群聊「${group.name}」历史记录已保留）`;
+        const dedupMsgId = `msg_prj_rem_${projectId}_${group.id}_${(rawId || "peer").slice(0, 12)}`;
+        const threadMsgs = (snap.messagesByThread[group.threadId] ??= []);
+        if (!threadMsgs.some((m) => m.id === dedupMsgId || m.text === noticeText)) {
+          const msg: Message = {
+            id: dedupMsgId,
+            threadId: group.threadId,
+            role: "system",
+            kind: "text",
+            text: noticeText,
+            createdAt: now,
+          };
+          threadMsgs.push(msg);
+          this.seenMessageIds.add(msg.id);
+          if (thread) {
+            thread.lastMessagePreview = noticeText;
+            thread.lastMessageAt = now;
+          }
+          helpers.emitMessage(msg);
+        }
+      }
+
+      const fromName =
+        typeof body.fromName === "string" && body.fromName.trim()
+          ? body.fromName.trim()
+          : (senderFriend?.name ?? "项目管理员");
+      const inbox = (snap.inbox ??= []);
+      inbox.unshift({
+        id: makeId("inb"),
+        kind: "group_removed",
+        title: `已移出项目「${projectName}」`,
+        body: `你已被移出项目「${projectName}」，历史聊天记录与文档已保留。`,
+        fromNodeId: rawFromInput || remoteNodeId || "",
+        fromName,
+        fromAvatarUrl: senderFriend?.avatarUrl ?? null,
+        groupId: affectedGroupIds[0] ?? null,
+        projectId,
+        status: "info",
+        read: false,
+        createdAt: now,
+      });
+
+      return { ok: true, removed: true, projectId, affectedGroupIds };
+    });
+
+    if (outcome.removed) {
+      void notifyPairedMobiles({ kind: "inbox" }, { baseDir: this.store.dataDir }).catch(() => {});
+    }
+
+    return outcome;
+  }
+
+  public async broadcastProfileUpdate(
+    opts?: { timeoutMs?: number; friendIds?: string[] },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const payload: P2pProfileUpdatePayload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      name: snap.me.name,
+      bio: snap.me.bio ?? "",
+      avatarUrl: snap.me.avatarUrl ?? null,
+      presence: snap.me.presence ?? "online",
+      relayUrl: status?.relayUrl ?? null,
+      directAddrs: status?.directAddrs ?? [],
+      updatedAt: Date.now(),
+    };
+
+    const filterIds = opts?.friendIds && opts.friendIds.length > 0 ? new Set(opts.friendIds) : null;
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const friend of snap.friends) {
+      if (filterIds && !filterIds.has(friend.id)) continue;
+      if (friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const results = await Promise.all(
+      targets.map(async (target): Promise<PushPeerDeliveryResult> => {
+        const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+        const res = await this.sendPeerRequest(
+          target.peerNodeId,
+          "/api/p2p/profile-update",
+          payload as unknown as Record<string, unknown>,
+          { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 4_000 },
+        );
+        if (res.ok) {
+          cursor.lastError = null;
+          return { peerNodeId: target.peerNodeId, transport: res.transport, ok: true };
+        }
+        return { peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error };
+      }),
+    );
+
+    const delivered = results.filter((r) => r.ok).length;
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingProfileUpdate(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; updated?: boolean; friendId?: string; friend?: Friend; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : typeof body.nodeId === "string" && body.nodeId.trim()
+          ? body.nodeId.trim()
+          : (remoteNodeId ?? "");
+    const parsedInput = parsePeerCard(rawFromInput);
+    const rawId = parsedInput.rawNodeId || normalizeRawNodeId(remoteNodeId);
+    if (!rawId) {
+      return { ok: false, error: "Invalid profile-update: missing fromNodeId" };
+    }
+
+    const relayUrl =
+      typeof body.relayUrl === "string" && body.relayUrl.trim()
+        ? body.relayUrl.trim()
+        : parsedInput.relayUrl;
+    const directAddrs = Array.isArray(body.directAddrs)
+      ? body.directAddrs
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : parsedInput.directAddrs;
+
+    return this.store.mutate("p2p_profile_updated", (snap) => {
+      const friend = snap.friends.find(
+        (f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer,
+      );
+      if (!friend) {
+        return { ok: true, updated: false };
+      }
+
+      if (typeof body.name === "string" && body.name.trim()) {
+        friend.name = body.name.trim();
+        const dmThread = snap.threads.find((t) => t.id === friend.dmThreadId);
+        if (dmThread) {
+          dmThread.title = friend.name;
+        }
+      }
+      if (typeof body.bio === "string") {
+        friend.bio = body.bio.trim();
+      }
+      if (body.avatarUrl === null || typeof body.avatarUrl === "string") {
+        friend.avatarUrl =
+          typeof body.avatarUrl === "string" && body.avatarUrl.trim()
+            ? body.avatarUrl.trim()
+            : null;
+      }
+      if (body.presence === "online" || body.presence === "focus" || body.presence === "busy") {
+        friend.status = "online";
+      }
+      if (relayUrl || directAddrs.length > 0) {
+        friend.irohNodeId = mergeRelayIntoNodeId(
+          friend.irohNodeId || `iroh://${rawId}`,
+          relayUrl,
+          directAddrs,
+        );
+      }
+
+      return { ok: true, updated: true, friendId: friend.id, friend: structuredClone(friend) };
+    });
   }
 
   public async pushDocUpdate(

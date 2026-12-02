@@ -309,6 +309,21 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
+      if (method === "POST" && pathname === "/api/p2p/project-invite") {
+        const out = p2pMiniApp.sync.handleIncomingProjectInvite(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/project-remove") {
+        const out = p2pMiniApp.sync.handleIncomingProjectRemove(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/profile-update") {
+        const out = p2pMiniApp.sync.handleIncomingProfileUpdate(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
       if (method === "POST" && pathname === "/api/p2p/sync/doc") {
         const out = p2pMiniApp.sync.handleIncomingDocSync(body);
         sendJson(res, out.ok ? 200 : 400, out);
@@ -329,7 +344,9 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       }
 
       if (method === "PATCH" && pathname === "/api/me") {
-        sendJson(res, 200, crud.patchMe(body));
+        const updated = crud.patchMe(body);
+        void p2pMiniApp.sync.broadcastProfileUpdate().catch(() => {});
+        sendJson(res, 200, updated);
         return;
       }
 
@@ -418,8 +435,29 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
 
-      if (method === "POST" && pathname === "/api/projects") return sendJson(res, 200, crud.createProject(body));
-      if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.patchProject(params.projectId!, body));
+      if (method === "POST" && pathname === "/api/projects") {
+        const created = crud.createProject(body);
+        if (created.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(created.project).catch(() => {});
+        }
+        return sendJson(res, 200, created);
+      }
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId"))) {
+        const prevProject = store.getSnapshot().projects.find((p) => p.id === params!.projectId);
+        const prevMemberFriendIds = prevProject ? [...prevProject.memberFriendIds] : [];
+        const updated = crud.patchProject(params.projectId!, body);
+        const prevSet = new Set(prevMemberFriendIds);
+        const nextSet = new Set(updated.project.memberFriendIds);
+        const addedFriendIds = updated.project.memberFriendIds.filter((id) => !prevSet.has(id));
+        const removedFriendIds = prevMemberFriendIds.filter((id) => !nextSet.has(id));
+        if (addedFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(updated.project, addedFriendIds).catch(() => {});
+        }
+        if (removedFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectRemove(updated.project, removedFriendIds).catch(() => {});
+        }
+        return sendJson(res, 200, updated);
+      }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.deleteProject(params.projectId!));
 
       if (method === "POST" && pathname === "/api/friends") {

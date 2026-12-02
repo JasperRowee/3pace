@@ -364,19 +364,18 @@ function SkillShareCard({
 function QuotePill({ quoted, align }: { quoted: Message; align: "start" | "end" }) {
   return (
     <div
-      className="flex max-w-full items-center gap-1.5 truncate rounded-full px-3 py-1"
+      className="flex max-w-[260px] items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-1 text-[11.5px] leading-snug sm:max-w-[300px]"
       style={{
         alignSelf: align === "end" ? "flex-end" : "flex-start",
         background: "var(--bg-card)",
-        fontSize: 12.5,
         color: "var(--ink-tertiary)",
       }}
     >
-      <CornerUpLeft size={12} className="shrink-0" />
-      <span className="shrink-0" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+      <CornerUpLeft size={11.5} className="shrink-0" />
+      <span className="max-w-[96px] shrink-0 truncate" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
         {quoted.role === "user" ? "你" : (quoted.senderName ?? "消息")}
       </span>
-      <span className="truncate">{quoted.text}</span>
+      <span className="min-w-0 truncate">{quoted.text.replace(/\s+/g, " ")}</span>
     </div>
   );
 }
@@ -1127,7 +1126,7 @@ export function MessageBubbleRow({
         {msg.pinned ? <Pin size={11} style={{ color: "var(--ink-muted)" }} /> : null}
       </div>
       {quoted ? (
-        <div style={{ paddingLeft: GUTTER }} className="flex">
+        <div style={{ paddingLeft: GUTTER }} className="flex min-w-0 max-w-full">
           <QuotePill quoted={quoted} align="start" />
         </div>
       ) : null}

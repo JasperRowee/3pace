@@ -1,12 +1,12 @@
 import { SplitPane } from "@3pace/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatStream } from "./messages/ChatStream.tsx";
 import {
   RoomDetailSidebar,
   type RoomDetailSection,
 } from "./messages/RoomDetailSidebar.tsx";
 import {
-  RightDock,
+  FloatingTaskDock,
   type UpperDockTab,
   type WorkspaceToolKind,
 } from "./RightDock.tsx";
@@ -17,36 +17,42 @@ export interface FocusLiveSurfaceOpts {
   botId?: string | null;
 }
 
-const RAIL_MIN_W = 300;
-const RAIL_MAX_W = 520;
-const RAIL_DEFAULT_W = 348;
+const DETAIL_MIN_W = 340;
+const DETAIL_MAX_W = 720;
+const DETAIL_DEFAULT_W = 420;
 
-function mapSurfaceToTool(surface: UpperDockTab): WorkspaceToolKind {
+function mapSurfaceToTool(surface: UpperDockTab | WorkspaceToolKind): WorkspaceToolKind {
   switch (surface) {
     case "terminal":
       return "terminal";
     case "web":
+    case "browser":
       return "browser";
+    case "miniapp":
+      return "miniapp";
     case "file":
+    case "screen":
       return "screen";
   }
 }
 
 export function MessagesView() {
+  const chatWrapperRef = useRef<HTMLDivElement | null>(null);
+
   const [dockOpen, setDockOpen] = useState(() => {
-    if (typeof window === "undefined") return true;
-    return window.localStorage.getItem("3pace-dock-open") !== "false";
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("3pace-floating-task-open") === "true";
   });
 
-  const [dockWidth, setDockWidth] = useState(() => {
-    if (typeof window === "undefined") return RAIL_DEFAULT_W;
-    const saved = Number(window.localStorage.getItem("3pace-dock-width"));
-    return Number.isFinite(saved) && saved >= RAIL_MIN_W && saved <= RAIL_MAX_W
+  const [detailWidth, setDetailWidth] = useState(() => {
+    if (typeof window === "undefined") return DETAIL_DEFAULT_W;
+    const saved = Number(window.localStorage.getItem("3pace-detail-width"));
+    return Number.isFinite(saved) && saved >= DETAIL_MIN_W && saved <= DETAIL_MAX_W
       ? saved
-      : RAIL_DEFAULT_W;
+      : DETAIL_DEFAULT_W;
   });
 
-  const [activeTool, setActiveTool] = useState<WorkspaceToolKind | null>(null);
+  const [activeLiveTool, setActiveLiveTool] = useState<WorkspaceToolKind>("terminal");
   const [roomDetailOpen, setRoomDetailOpen] = useState(false);
   const [detailSection, setDetailSection] = useState<RoomDetailSection>("overview");
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
@@ -59,11 +65,12 @@ export function MessagesView() {
     mentionName?: string;
   } | null>(null);
 
-  // Close overlay Room Detail drawer on Escape
+  // Close Room Detail sidebar on Escape
   useEffect(() => {
     if (!roomDetailOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector(".tp-modal-backdrop")) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
       setRoomDetailOpen(false);
@@ -76,7 +83,7 @@ export function MessagesView() {
     setDockOpen((prev) => {
       const val = typeof next === "boolean" ? next : !prev;
       try {
-        window.localStorage.setItem("3pace-dock-open", String(val));
+        window.localStorage.setItem("3pace-floating-task-open", String(val));
       } catch {
         // ignore
       }
@@ -84,18 +91,14 @@ export function MessagesView() {
     });
   }, []);
 
-  const handleWidthChange = useCallback((w: number) => {
-    const clamped = Math.min(RAIL_MAX_W, Math.max(RAIL_MIN_W, w));
-    setDockWidth(clamped);
+  const handleDetailWidthChange = useCallback((w: number) => {
+    const clamped = Math.min(DETAIL_MAX_W, Math.max(DETAIL_MIN_W, w));
+    setDetailWidth(clamped);
     try {
-      window.localStorage.setItem("3pace-dock-width", String(clamped));
+      window.localStorage.setItem("3pace-detail-width", String(clamped));
     } catch {
       // ignore
     }
-  }, []);
-
-  const handleToggleTool = useCallback((tool: WorkspaceToolKind) => {
-    setActiveTool((prev) => (prev === tool ? null : tool));
   }, []);
 
   const handleInsertIntoComposer = useCallback((text: string) => {
@@ -118,14 +121,15 @@ export function MessagesView() {
   }, []);
 
   const handleFocusLiveSurface = useCallback(
-    (surface: UpperDockTab, opts?: FocusLiveSurfaceOpts) => {
-      setActiveTool(mapSurfaceToTool(surface));
+    (surface: UpperDockTab | WorkspaceToolKind, opts?: FocusLiveSurfaceOpts) => {
+      setActiveLiveTool(mapSurfaceToTool(surface));
       if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
       if (opts?.reviewId !== undefined) setFocusedReviewId(opts.reviewId);
       if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
-      toggleDock(true);
+      setDetailSection("live");
+      setRoomDetailOpen(true);
     },
-    [toggleDock],
+    [],
   );
 
   const handleOpenThreadInfo = useCallback((tab: RoomDetailSection) => {
@@ -141,37 +145,47 @@ export function MessagesView() {
     [],
   );
 
-  const handlePreviewDocInWorkspace = useCallback(
-    (docId: string) => {
-      setFocusedDocId(docId);
-      setFocusedReviewId(null);
-      setActiveTool("screen");
-      setRoomDetailOpen(false);
-      toggleDock(true);
-    },
-    [toggleDock],
-  );
+  const handlePreviewDocInWorkspace = useCallback((docId: string) => {
+    setFocusedDocId(docId);
+    setFocusedReviewId(null);
+    setActiveLiveTool("screen");
+    setDetailSection("live");
+    setRoomDetailOpen(true);
+  }, []);
 
   return (
     <div className="relative flex h-full w-full overflow-hidden">
-      <ChatStream
-        dockOpen={dockOpen}
-        roomPanelOpen={roomDetailOpen}
-        onToggleDock={() => toggleDock()}
-        onOpenRoomPanel={handleOpenRoomPanel}
-        onFocusLiveSurface={handleFocusLiveSurface}
-        onOpenThreadInfo={handleOpenThreadInfo}
-        pendingInsert={pendingInsert}
-        onConsumeInsert={consumePendingInsert}
-      />
+      <div
+        ref={chatWrapperRef}
+        className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        <ChatStream
+          dockOpen={dockOpen}
+          roomPanelOpen={roomDetailOpen}
+          onToggleDock={() => toggleDock()}
+          onOpenRoomPanel={handleOpenRoomPanel}
+          onFocusLiveSurface={handleFocusLiveSurface}
+          onOpenThreadInfo={handleOpenThreadInfo}
+          pendingInsert={pendingInsert}
+          onConsumeInsert={consumePendingInsert}
+        />
+
+        <FloatingTaskDock
+          open={dockOpen}
+          onOpenChange={toggleDock}
+          focusedBotId={focusedBotId}
+          onInsertIntoComposer={handleInsertIntoComposer}
+          containerRef={chatWrapperRef}
+        />
+      </div>
 
       {roomDetailOpen ? (
         <SplitPane
           side="right"
-          width={dockWidth}
-          minWidth={RAIL_MIN_W}
-          maxWidth={RAIL_MAX_W}
-          onWidthChange={handleWidthChange}
+          width={detailWidth}
+          minWidth={DETAIL_MIN_W}
+          maxWidth={DETAIL_MAX_W}
+          onWidthChange={handleDetailWidthChange}
         >
           <div
             aria-label="侧边栏"
@@ -185,28 +199,13 @@ export function MessagesView() {
               onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
               onMentionBot={handleMentionBot}
               onInsertIntoComposer={handleInsertIntoComposer}
+              activeLiveTool={activeLiveTool}
+              onChangeLiveTool={setActiveLiveTool}
+              focusedDocId={focusedDocId}
+              focusedReviewId={focusedReviewId}
+              onSelectFileFocus={handleSelectFileFocus}
             />
           </div>
-        </SplitPane>
-      ) : dockOpen ? (
-        <SplitPane
-          side="right"
-          width={dockWidth}
-          minWidth={RAIL_MIN_W}
-          maxWidth={RAIL_MAX_W}
-          onWidthChange={handleWidthChange}
-        >
-          <RightDock
-            activeTool={activeTool}
-            onToggleTool={handleToggleTool}
-            onSelectTool={setActiveTool}
-            focusedDocId={focusedDocId}
-            focusedReviewId={focusedReviewId}
-            onSelectFileFocus={handleSelectFileFocus}
-            focusedBotId={focusedBotId}
-            onClose={() => toggleDock(false)}
-            onInsertIntoComposer={handleInsertIntoComposer}
-          />
         </SplitPane>
       ) : null}
     </div>

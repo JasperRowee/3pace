@@ -1,13 +1,14 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type {
   ActionCardPayload,
   Bot,
   ChatAttachment,
   FileContextCapsule,
+  Friend,
   Message,
   SkillItem,
 } from "@3pace/shared";
-import { BotAvatar } from "@3pace/ui";
+import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Square, Wrench, X } from "lucide-react";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
@@ -68,6 +69,48 @@ function parseBotMessagePresentation(msg: Message): {
     bodyText,
     isStopped,
   };
+}
+
+function CompactReplyQuote({ quotedMsg, align = "left" }: { quotedMsg: Message; align?: "left" | "right" }) {
+  const sender =
+    quotedMsg.senderName ??
+    (quotedMsg.role === "user" ? "我" : quotedMsg.role === "bot" ? "AI" : "系统");
+  const preview = (quotedMsg.text ?? "")
+    .replace(DIGEST_TOOLS_HEADER_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const display = preview || (quotedMsg.attachments?.length ? `[附件] ${quotedMsg.attachments[0]?.name ?? ""}` : "引用消息");
+
+  return (
+    <div
+      style={{
+        maxWidth: 240,
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        padding: "2px 8px",
+        borderLeft: "2px solid var(--m-border-strong)",
+        borderRadius: 4,
+        background: "transparent",
+        color: "var(--m-ink-3)",
+        fontSize: 11.5,
+        lineHeight: 1.35,
+        alignSelf: align === "right" ? "flex-end" : "flex-start",
+        marginBottom: 2,
+      }}
+    >
+      <span
+        style={{
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        <span style={{ fontWeight: 600, color: "var(--m-ink-2)" }}>{sender}</span>
+        <span>：{display}</span>
+      </span>
+    </div>
+  );
 }
 
 function MobileToolCallCapsule({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
@@ -219,10 +262,62 @@ function MobileAttachmentsStrip({
   );
 }
 
+function InlineBotPickerStrip({
+  bots,
+  align = "left",
+  onSelect,
+}: {
+  bots: Bot[];
+  align?: "left" | "right";
+  onSelect: (bot: Bot) => void;
+}) {
+  return (
+    <div
+      className="tp-no-scrollbar"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: align === "right" ? "flex-end" : "flex-start",
+        flexWrap: "wrap",
+        gap: 6,
+        marginTop: 4,
+        maxWidth: "100%",
+      }}
+    >
+      {bots.map((b) => (
+        <button
+          key={b.id}
+          type="button"
+          onClick={() => onSelect(b)}
+          className="tp-tap"
+          style={{
+            height: 28,
+            minHeight: 28,
+            padding: "0 9px 0 5px",
+            borderRadius: 999,
+            border: "1px solid var(--m-border)",
+            background: "var(--m-surface)",
+            color: "var(--m-ink)",
+            fontSize: 11.5,
+            fontWeight: 550,
+            gap: 5,
+          }}
+        >
+          <BotAvatar bot={b} size={18} />
+          <span>{b.name}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export interface ChatMessageItemProps {
   msg: Message;
+  quotedMsg?: Message;
   apiBase?: string;
   botMap: Map<string, Bot>;
+  friends?: Friend[];
+  groupBots?: Bot[];
   fallbackBot?: Bot;
   skills: SkillItem[];
   cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
@@ -230,6 +325,8 @@ export interface ChatMessageItemProps {
   isSpeaking?: boolean;
   isStreaming?: boolean;
   isPinned?: boolean;
+  onReply?: (msg: Message) => void;
+  onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
   onToggleSpeak?: (msg: Message) => void;
   onTogglePin?: (msgId: string) => void;
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
@@ -299,8 +396,11 @@ function capsulePrefix(kind: FileContextCapsule["targetKind"]) {
 
 export function ChatMessageItem({
   msg,
+  quotedMsg,
   apiBase = "",
   botMap,
+  friends = [],
+  groupBots = [],
   fallbackBot,
   skills,
   cardStatusOverrides,
@@ -308,6 +408,8 @@ export function ChatMessageItem({
   isSpeaking = false,
   isStreaming = false,
   isPinned = false,
+  onReply,
+  onPickBot,
   onToggleSpeak,
   onTogglePin,
   onResolveCard,
@@ -316,6 +418,57 @@ export function ChatMessageItem({
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [pickOpen, setPickOpen] = useState(false);
+  const [pickedHint, setPickedHint] = useState<string | null>(null);
+
+  const isRemoteHuman = Boolean(
+    msg.isRemoteFriend ||
+      msg.senderFriendId ||
+      (!msg.senderBotId && msg.role !== "user" && msg.role !== "system"),
+  );
+
+  const matchedFriend = useMemo(() => {
+    if (!isRemoteHuman || friends.length === 0) return undefined;
+    if (msg.senderFriendId) {
+      const byId = friends.find((f) => f.id === msg.senderFriendId);
+      if (byId) return byId;
+    }
+    if (msg.senderName) {
+      const needle = msg.senderName.trim().toLowerCase();
+      return friends.find((f) => f.name.trim().toLowerCase() === needle);
+    }
+    return undefined;
+  }, [isRemoteHuman, friends, msg.senderFriendId, msg.senderName]);
+
+  const canPickBot = Boolean(onPickBot && groupBots.length > 0 && !msg.id.startsWith("local-"));
+
+  const handleCopy = async () => {
+    if (!msg.text) return;
+    try {
+      await navigator.clipboard.writeText(msg.text);
+    } catch {
+      // Ignore in restricted frames
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  const handleSelectPickBot = (bot: Bot) => {
+    setPickOpen(false);
+    setPickedHint(`已唤醒 ${bot.name}`);
+    window.setTimeout(() => setPickedHint(null), 1600);
+    void onPickBot?.(msg.id, bot.id);
+  };
+
+  const actionBtnStyle = (active = false): React.CSSProperties => ({
+    border: "none",
+    background: "transparent",
+    padding: 0,
+    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+    fontWeight: active ? 600 : 450,
+    fontSize: 11.5,
+    cursor: "pointer",
+  });
 
   if (msg.role === "system") {
     return (
@@ -330,6 +483,8 @@ export function ChatMessageItem({
     const CapIcon = capMeta?.Icon ?? FileText;
     return (
       <div className="tp-msg-row-user">
+        {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="right" />}
+
         {msg.contextCapsule && (
           <button
             type="button"
@@ -362,6 +517,51 @@ export function ChatMessageItem({
           </div>
         )}
         {msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>}
+
+        {(onReply || canPickBot || msg.text) && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 6,
+              marginTop: 4,
+              fontSize: 11.5,
+              color: "var(--m-ink-3)",
+            }}
+          >
+            {onReply && (
+              <button type="button" onClick={() => onReply(msg)} style={actionBtnStyle()}>
+                回复
+              </button>
+            )}
+            {canPickBot && (
+              <>
+                {onReply && <span>·</span>}
+                <button
+                  type="button"
+                  onClick={() => setPickOpen((v) => !v)}
+                  style={actionBtnStyle(pickOpen || Boolean(pickedHint))}
+                >
+                  {pickedHint ?? "选 AI"}
+                </button>
+              </>
+            )}
+            {msg.text && (
+              <>
+                {(onReply || canPickBot) && <span>·</span>}
+                <button type="button" onClick={() => void handleCopy()} style={actionBtnStyle(copied)}>
+                  {copied ? "已复制" : "复制"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {pickOpen && canPickBot && (
+          <InlineBotPickerStrip bots={groupBots} align="right" onSelect={handleSelectPickBot} />
+        )}
+
         {lightboxUrl && (
           <div
             onClick={() => setLightboxUrl(null)}
@@ -405,8 +605,12 @@ export function ChatMessageItem({
   }
 
   const presentation = parseBotMessagePresentation(msg);
+  const senderBot = !isRemoteHuman ? (msg.senderBotId ? botMap.get(msg.senderBotId) : fallbackBot) : undefined;
+  const senderDisplayName = isRemoteHuman
+    ? (matchedFriend?.name ?? msg.senderName ?? "好友")
+    : (msg.senderName ?? senderBot?.name ?? "AI");
+  const remoteAvatarUrl = msg.senderAvatarUrl ?? matchedFriend?.avatarUrl ?? null;
 
-  const senderBot = msg.senderBotId ? botMap.get(msg.senderBotId) : fallbackBot;
   const card: ActionCardPayload | null = msg.actionCard
     ? { ...msg.actionCard, status: cardStatusOverrides[msg.actionCard.id] ?? msg.actionCard.status }
     : null;
@@ -417,30 +621,28 @@ export function ChatMessageItem({
     : false;
   const effectivePinned = isPinned || Boolean(msg.pinned);
 
-  const handleCopy = async () => {
-    if (!msg.text) return;
-    try {
-      await navigator.clipboard.writeText(msg.text);
-    } catch {
-      // Ignore in restricted frames
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
-  };
-
   return (
     <div className="tp-msg-row-bot">
       <div style={{ paddingTop: 1, flexShrink: 0 }}>
-        <BotAvatar bot={senderBot} size={28} showBusyDot={isStreaming} />
+        {isRemoteHuman ? (
+          <PersonAvatar
+            name={senderDisplayName}
+            avatarUrl={remoteAvatarUrl}
+            size={28}
+            online={matchedFriend?.status === "online"}
+          />
+        ) : (
+          <BotAvatar bot={senderBot} size={28} showBusyDot={isStreaming} />
+        )}
       </div>
 
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
-        {/* Compact Bot Header Line */}
+        {/* Compact Header Line */}
         <div style={{ display: "flex", alignItems: "center", gap: 7, minHeight: 22, flexWrap: "wrap" }}>
           <span style={{ fontSize: 14, fontWeight: 700, color: "var(--m-ink)", letterSpacing: "-0.01em" }}>
-            {msg.senderName ?? senderBot?.name ?? "AI"}
+            {senderDisplayName}
           </span>
-          {senderBot?.engine && (
+          {!isRemoteHuman && senderBot?.engine && (
             <span
               style={{
                 fontSize: 10.5,
@@ -471,23 +673,28 @@ export function ChatMessageItem({
           )}
         </div>
 
-        {/* v0.1.4 Tool-Call Capsule */}
-        {presentation.toolCalls.length > 0 && <MobileToolCallCapsule toolCalls={presentation.toolCalls} />}
+        {/* Sleek Single-Line Reply Quote */}
+        {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="left" />}
 
-        {/* v0.1.4 / v0.1.5 Attachments */}
+        {/* Collapsible Tool-Call Capsule */}
+        {!isRemoteHuman && presentation.toolCalls.length > 0 && (
+          <MobileToolCallCapsule toolCalls={presentation.toolCalls} />
+        )}
+
+        {/* Attachments */}
         {msg.attachments && msg.attachments.length > 0 && (
           <MobileAttachmentsStrip attachments={msg.attachments} apiBase={apiBase} onPreview={setLightboxUrl} />
         )}
 
-        {/* Bubble-Free Clean Prose Directly on Pure #FFFFFF Canvas */}
+        {/* Bubble-Free Clean Prose */}
         {presentation.bodyText && (
           <div className="tp-msg-prose-bot">
-            {renderBotProse(presentation.bodyText)}
+            {isRemoteHuman ? presentation.bodyText : renderBotProse(presentation.bodyText)}
             {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
           </div>
         )}
 
-        {/* v0.1.4 Distinct Stopped Pill */}
+        {/* Distinct Stopped Pill */}
         {presentation.isStopped && (
           <div
             style={{
@@ -564,7 +771,7 @@ export function ChatMessageItem({
           </div>
         )}
 
-        {/* Crisp #FAFAFA Action Card */}
+        {/* Action Card */}
         {card && <MobileActionCard card={card} onResolve={(decision) => onResolveCard(card.id, decision)} />}
 
         {/* Skill Share Card */}
@@ -615,70 +822,74 @@ export function ChatMessageItem({
           </div>
         )}
 
-        {/* Quiet Subtle Action Strip Underneath (朗读 · 复制 · 置顶) */}
-        {!isStreaming && msg.text && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              marginTop: 1,
-              fontSize: 11.5,
-              color: "var(--m-ink-3)",
-            }}
-          >
-            {isTtsSupported() && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => (onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text))}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    padding: 0,
-                    color: isSpeaking ? "var(--m-ink)" : "var(--m-ink-3)",
-                    fontWeight: isSpeaking ? 600 : 450,
-                    fontSize: 11.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  {isSpeaking ? "停止朗读" : "朗读"}
-                </button>
-                <span>·</span>
-              </>
+        {/* Clean Action Strip: 回复 · 选 AI · 复制 · 置顶 · 朗读 */}
+        {!isStreaming && (msg.text || onReply || canPickBot) && (
+          <>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                marginTop: 1,
+                fontSize: 11.5,
+                color: "var(--m-ink-3)",
+              }}
+            >
+              {onReply && (
+                <>
+                  <button type="button" onClick={() => onReply(msg)} style={actionBtnStyle()}>
+                    回复
+                  </button>
+                  <span>·</span>
+                </>
+              )}
+
+              {canPickBot && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setPickOpen((v) => !v)}
+                    style={actionBtnStyle(pickOpen || Boolean(pickedHint))}
+                  >
+                    {pickedHint ?? "选 AI"}
+                  </button>
+                  <span>·</span>
+                </>
+              )}
+
+              <button type="button" onClick={() => void handleCopy()} style={actionBtnStyle(copied)}>
+                {copied ? "已复制" : "复制"}
+              </button>
+
+              <span>·</span>
+
+              <button
+                type="button"
+                onClick={() => onTogglePin?.(msg.id)}
+                style={actionBtnStyle(effectivePinned)}
+              >
+                {effectivePinned ? "取消置顶" : "置顶"}
+              </button>
+
+              {isTtsSupported() && msg.text && (
+                <>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={() => (onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text))}
+                    style={actionBtnStyle(isSpeaking)}
+                  >
+                    {isSpeaking ? "停止朗读" : "朗读"}
+                  </button>
+                </>
+              )}
+            </div>
+
+            {pickOpen && canPickBot && (
+              <InlineBotPickerStrip bots={groupBots} align="left" onSelect={handleSelectPickBot} />
             )}
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                color: copied ? "var(--m-ink)" : "var(--m-ink-3)",
-                fontWeight: copied ? 600 : 450,
-                fontSize: 11.5,
-                cursor: "pointer",
-              }}
-            >
-              {copied ? "已复制" : "复制"}
-            </button>
-            <span>·</span>
-            <button
-              type="button"
-              onClick={() => onTogglePin?.(msg.id)}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                color: effectivePinned ? "var(--m-ink)" : "var(--m-ink-3)",
-                fontWeight: effectivePinned ? 600 : 450,
-                fontSize: 11.5,
-                cursor: "pointer",
-              }}
-            >
-              {effectivePinned ? "取消置顶" : "置顶"}
-            </button>
-          </div>
+          </>
         )}
       </div>
     </div>

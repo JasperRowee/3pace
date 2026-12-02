@@ -1,38 +1,113 @@
-import React, { useState } from "react";
-import { Check, Copy, QrCode, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { PersonAvatar } from "@3pace/ui";
+import { Check, Copy, QrCode, Search, X } from "lucide-react";
+
+export interface LookedUpPeerProfile {
+  name?: string;
+  bio?: string;
+  avatarUrl?: string | null;
+  online?: boolean;
+  presence?: "online" | "focus" | "busy";
+  error?: string;
+}
 
 export interface AddFriendSheetProps {
   myIrohNodeId: string;
-  onLookupProfile?: (irohNodeId: string) => Promise<{ name?: string; avatarUrl?: string | null; online?: boolean } | null>;
-  onAdd: (name: string, irohNodeId: string) => void;
+  onLookupProfile?: (irohNodeId: string) => Promise<LookedUpPeerProfile | null>;
+  onAdd: (
+    name: string,
+    irohNodeId: string,
+    greeting?: string,
+    meta?: { avatarUrl?: string | null; bio?: string },
+  ) => void;
   onClose: () => void;
 }
 
-export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }: AddFriendSheetProps) {
-  const [friendName, setFriendName] = useState("");
+function cleanNodeInput(raw: string): string {
+  return raw.trim();
+}
+
+function deriveFallbackName(rawInput: string): string {
+  const cleaned = rawInput
+    .trim()
+    .replace(/^(iroh|3pace):\/\//i, "")
+    .split(/[?#/\s]/)[0] ?? "";
+  return cleaned.length > 0 ? `节点 ${cleaned.slice(0, 8)}` : "P2P 好友";
+}
+
+function normalizeNodeForSubmit(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return "";
+  // Preserve full share card URI if it carries query params/metadata, otherwise strip redundant iroh:// prefix
+  if (trimmed.includes("?")) return trimmed;
+  return trimmed.replace(/^iroh:\/\//i, "");
+}
+
+export function AddFriendSheet({
+  myIrohNodeId,
+  onLookupProfile,
+  onAdd,
+  onClose,
+}: AddFriendSheetProps) {
   const [friendIrohId, setFriendIrohId] = useState("");
+  const [greeting, setGreeting] = useState("");
   const [copied, setCopied] = useState(false);
   const [lookingUp, setLookingUp] = useState(false);
-  const [lookupHint, setLookupHint] = useState<string | null>(null);
+  const [lookupResult, setLookupResult] = useState<LookedUpPeerProfile | null>(null);
+  const [lookupAttempted, setLookupAttempted] = useState(false);
 
-  const handleNodeChange = (nextVal: string) => {
-    setFriendIrohId(nextVal);
-    setLookupHint(null);
-    const cleaned = nextVal.trim().replace(/^iroh:\/\//i, "");
-    if (onLookupProfile && cleaned.length >= 24) {
-      setLookingUp(true);
-      void onLookupProfile(cleaned)
-        .then((res) => {
-          if (res?.name) {
-            setFriendName((prev) => prev.trim() || res.name || "");
-            setLookupHint(`已找到节点：${res.name}${res.online ? " · 在线" : ""}`);
-          }
-        })
-        .finally(() => setLookingUp(false));
+  const reqSeqRef = useRef(0);
+  const debounceRef = useRef<number | null>(null);
+
+  const normalizedMyIroh = myIrohNodeId.startsWith("iroh://")
+    ? myIrohNodeId
+    : `iroh://${myIrohNodeId}`;
+
+  const runLookup = async (rawValue: string) => {
+    const cleaned = cleanNodeInput(rawValue);
+    if (!onLookupProfile || cleaned.length < 12) return;
+    const seq = ++reqSeqRef.current;
+    setLookingUp(true);
+    setLookupAttempted(true);
+    try {
+      const res = await onLookupProfile(cleaned);
+      if (seq !== reqSeqRef.current) return;
+      setLookupResult(res);
+    } catch {
+      if (seq !== reqSeqRef.current) return;
+      setLookupResult(null);
+    } finally {
+      if (seq === reqSeqRef.current) {
+        setLookingUp(false);
+      }
     }
   };
 
-  const normalizedMyIroh = myIrohNodeId.startsWith("iroh://") ? myIrohNodeId : `iroh://${myIrohNodeId}`;
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+      }
+    };
+  }, []);
+
+  const handleNodeChange = (nextVal: string) => {
+    setFriendIrohId(nextVal);
+    setLookupResult(null);
+    setLookupAttempted(false);
+
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+
+    const stripped = nextVal.trim().replace(/^(iroh|3pace):\/\//i, "");
+    if (onLookupProfile && stripped.length >= 24) {
+      debounceRef.current = window.setTimeout(() => {
+        void runLookup(nextVal);
+      }, 240);
+    }
+  };
 
   const copyMyIroh = async () => {
     try {
@@ -41,14 +116,19 @@ export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }
       // Ignore in restricted frames
     }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    window.setTimeout(() => setCopied(false), 1500);
   };
 
+  const canSubmit = friendIrohId.trim().length > 0;
+  const resolvedName = lookupResult?.name?.trim() || deriveFallbackName(friendIrohId);
+
   const handleSubmit = () => {
-    const name = friendName.trim();
-    if (!name) return;
-    const rawNode = friendIrohId.trim().replace(/^iroh:\/\//i, "") || `iroh-peer-${Date.now().toString(36)}`;
-    onAdd(name, rawNode);
+    const rawNode = normalizeNodeForSubmit(friendIrohId);
+    if (!rawNode) return;
+    onAdd(resolvedName, rawNode, greeting.trim() || undefined, {
+      avatarUrl: lookupResult?.avatarUrl ?? null,
+      bio: lookupResult?.bio,
+    });
     onClose();
   };
 
@@ -57,30 +137,71 @@ export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }
       <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
         <div
           className="tp-hairline-b"
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 16px 12px" }}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "14px 16px 12px",
+          }}
         >
-          <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>添加 P2P 好友</span>
+          <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
+            添加 P2P 好友
+          </span>
           <button
             type="button"
             className="tp-tap"
             onClick={onClose}
-            style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
+            aria-label="关闭"
+            style={{
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink-3)",
+              minWidth: 32,
+              minHeight: 32,
+            }}
           >
             <X size={18} />
           </button>
         </div>
 
-        <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div
+          className="tp-scroll-y"
+          style={{ padding: "14px 16px 18px", display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          {/* Copy my node card shortcut */}
           <div
-            className="tp-action-card"
-            style={{ flexDirection: "row", alignItems: "center", gap: 12 }}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              padding: "10px 12px",
+              borderRadius: 14,
+              border: "1px solid var(--m-border)",
+              background: "var(--m-surface)",
+            }}
           >
-            <QrCode size={34} strokeWidth={1.6} />
+            <span
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 10,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <QrCode size={17} strokeWidth={1.75} />
+            </span>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 12, fontWeight: 650 }}>我的永久 Iroh P2P 节点</div>
+              <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink)" }}>
+                复制我的节点名片
+              </div>
               <div
                 style={{
-                  fontSize: 11.5,
+                  fontSize: 11,
                   fontFamily: "var(--font-mono)",
                   color: "var(--m-ink-3)",
                   marginTop: 2,
@@ -99,14 +220,15 @@ export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }
               style={{
                 height: 30,
                 minHeight: 30,
-                padding: "0 12px",
+                padding: "0 11px",
                 borderRadius: 999,
                 border: "1px solid var(--m-border)",
-                background: "var(--m-surface)",
+                background: "var(--m-canvas)",
                 color: "var(--m-ink)",
                 fontSize: 12,
                 fontWeight: 600,
                 gap: 4,
+                flexShrink: 0,
               }}
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -114,60 +236,221 @@ export function AddFriendSheet({ myIrohNodeId, onLookupProfile, onAdd, onClose }
             </button>
           </div>
 
-          <input
-            value={friendName}
-            onChange={(e) => setFriendName(e.target.value)}
-            placeholder="好友备注姓名（如 Alex）"
-            style={{
-              height: 44,
-              borderRadius: 13,
-              padding: "0 14px",
-              border: "1px solid var(--m-border)",
-              background: "var(--m-card-soft)",
-              color: "var(--m-ink)",
-              fontSize: 14.5,
-              outline: "none",
-            }}
-          />
-          <input
-            value={friendIrohId}
-            onChange={(e) => handleNodeChange(e.target.value)}
-            placeholder="对方 iroh:// 节点公钥地址（粘贴自动识别）"
-            style={{
-              height: 44,
-              borderRadius: 13,
-              padding: "0 14px",
-              border: "1px solid var(--m-border)",
-              background: "var(--m-card-soft)",
-              color: "var(--m-ink)",
-              fontFamily: "var(--font-mono)",
-              fontSize: 12.5,
-              outline: "none",
-            }}
-          />
-          {(lookingUp || lookupHint) && (
-            <div style={{ fontSize: 12, color: lookupHint ? "#16A34A" : "var(--m-ink-3)", paddingLeft: 4 }}>
-              {lookingUp ? "正在查询对方 P2P 资料…" : lookupHint}
+          {/* Node ID input + lookup button */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--m-ink-2)",
+              }}
+            >
+              对方 Iroh 节点地址
+            </label>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                value={friendIrohId}
+                onChange={(e) => handleNodeChange(e.target.value)}
+                placeholder="粘贴对方 iroh:// 节点公钥或名片"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  height: 42,
+                  borderRadius: 12,
+                  padding: "0 12px",
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 12.5,
+                  outline: "none",
+                }}
+              />
+              {onLookupProfile && (
+                <button
+                  type="button"
+                  disabled={lookingUp || friendIrohId.trim().length < 12}
+                  onClick={() => void runLookup(friendIrohId)}
+                  className="tp-tap"
+                  style={{
+                    height: 42,
+                    minHeight: 42,
+                    padding: "0 12px",
+                    borderRadius: 12,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    gap: 5,
+                    flexShrink: 0,
+                    opacity: lookingUp || friendIrohId.trim().length < 12 ? 0.45 : 1,
+                  }}
+                >
+                  <Search size={13} />
+                  <span>{lookingUp ? "查询中" : "查询名片"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Lookup preview card */}
+          {lookingUp && (
+            <div
+              style={{
+                padding: "11px 12px",
+                borderRadius: 12,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+                fontSize: 12.5,
+                color: "var(--m-ink-3)",
+              }}
+            >
+              正在通过 Iroh P2P 查询对方名片…
             </div>
           )}
+
+          {!lookingUp && lookupResult?.name && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 11,
+                padding: "11px 12px",
+                borderRadius: 14,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+              }}
+            >
+              <PersonAvatar
+                name={lookupResult.name}
+                avatarUrl={lookupResult.avatarUrl}
+                size={40}
+                online={Boolean(lookupResult.online)}
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span
+                    style={{
+                      fontSize: 14.5,
+                      fontWeight: 650,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {lookupResult.name}
+                  </span>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: lookupResult.online ? "var(--status-online)" : "var(--m-ink-3)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        background: lookupResult.online ? "var(--status-online)" : "var(--m-ink-3)",
+                      }}
+                    />
+                    {lookupResult.online ? "在线" : "离线"}
+                  </span>
+                </div>
+                {lookupResult.bio ? (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--m-ink-3)",
+                      marginTop: 2,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {lookupResult.bio}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                    已自动获取对方公开资料
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!lookingUp && lookupAttempted && !lookupResult?.name && (
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 12,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+                fontSize: 12,
+                color: "var(--m-ink-3)",
+                lineHeight: 1.5,
+              }}
+            >
+              对方节点暂未在线或未返回公开名片，仍可直接发送好友请求（将暂以「{resolvedName}」记录，握手后自动同步昵称与头像）。
+            </div>
+          )}
+
+          {/* Optional greeting note */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--m-ink-2)",
+              }}
+            >
+              验证消息（可选）
+            </label>
+            <input
+              value={greeting}
+              onChange={(e) => setGreeting(e.target.value)}
+              placeholder="例如：我是 Sen，一起协作项目"
+              style={{
+                height: 42,
+                borderRadius: 12,
+                padding: "0 12px",
+                border: "1px solid var(--m-border)",
+                background: "var(--m-canvas)",
+                color: "var(--m-ink)",
+                fontSize: 14,
+                outline: "none",
+              }}
+            />
+          </div>
 
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={!friendName.trim()}
+            disabled={!canSubmit}
             className="tp-tap"
             style={{
               height: 44,
-              borderRadius: 999,
+              borderRadius: 12,
               border: "none",
               background: "var(--m-capsule-bg)",
               color: "var(--m-capsule-ink)",
               fontSize: 14.5,
               fontWeight: 650,
-              opacity: friendName.trim() ? 1 : 0.4,
+              marginTop: 2,
+              opacity: canSubmit ? 1 : 0.4,
             }}
           >
-            发送 P2P 好友握手请求
+            发送好友请求
           </button>
         </div>
       </div>

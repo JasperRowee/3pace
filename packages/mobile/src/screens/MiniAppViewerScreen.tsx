@@ -2,6 +2,7 @@ import React from "react";
 import type { MiniAppItem } from "@3pace/shared";
 import { ArrowLeft, CheckCircle2, Globe, ShieldCheck } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 
 export interface MiniAppViewerScreenProps {
   app: MiniAppItem;
@@ -27,7 +28,7 @@ export function MiniAppViewerScreen({
   };
 
   return (
-    <div className="tp-stack-screen">
+    <SwipeBackScreen onBack={onBack}>
       <div className="tp-safe-top tp-hairline-b" style={{ background: "var(--m-canvas)" }}>
         <div
           style={{
@@ -145,6 +146,6 @@ export function MiniAppViewerScreen({
           </div>
         )}
       </div>
-    </div>
+    </SwipeBackScreen>
   );
 }

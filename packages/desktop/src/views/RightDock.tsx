@@ -1,349 +1,52 @@
-import { Button } from "@3pace/ui";
+import { ChevronUp, GripHorizontal, ListChecks } from "lucide-react";
 import {
-  ChevronDown,
-  ChevronUp,
-  ExternalLink,
-  Globe,
-  LayoutGrid,
-  Monitor,
-  Terminal,
-  X,
-} from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 import { useAppState } from "../state/AppStateContext.tsx";
-import {
-  DockApprovalsTab,
-  DockFilesTab,
-  DockTasksTab,
-  DockTerminalTab,
-  DockWebTab,
-} from "./messages/DockTaskAndLive.tsx";
+import { DockApprovalsTab, DockTasksTab } from "./messages/DockTaskAndLive.tsx";
 
 export type UpperDockTab = "file" | "terminal" | "web";
 export type WorkspaceToolKind = "terminal" | "browser" | "miniapp" | "screen";
 export type LowerDockTab = "tasks" | "approvals";
 
-/* -------------------------------------------------------------------------- */
-/* Shared Live Indicators Hook                                                */
-/* -------------------------------------------------------------------------- */
+const ANCHOR_TOP = 58;
+const ANCHOR_RIGHT = 16;
+const EDGE_PAD = 12;
 
-function useDockIndicators(
-  activeTool: WorkspaceToolKind | null,
-  onAutoSwitchTool?: (next: WorkspaceToolKind) => void,
-) {
-  const { snapshot, activeThreadId, activeMiniAppId } = useAppState();
-  const [browserPulse, setBrowserPulse] = useState(false);
-  const [miniAppPulse, setMiniAppPulse] = useState(false);
+export interface FloatingTaskDockProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  focusedBotId?: string | null;
+  onInsertIntoComposer?: (text: string) => void;
+  containerRef?: RefObject<HTMLElement | null>;
+}
 
-  const prevRunningProcIdsRef = useRef<Set<string> | null>(null);
-  const prevPendingDiffIdsRef = useRef<Set<string> | null>(null);
-  const prevLastMsgIdRef = useRef<string | null>(null);
-  const prevMiniAppIdRef = useRef<string>(activeMiniAppId);
+export type RightDockProps = FloatingTaskDockProps;
+
+export function FloatingTaskDock({
+  open,
+  onOpenChange,
+  focusedBotId,
+  onInsertIntoComposer,
+  containerRef,
+}: FloatingTaskDockProps) {
+  const { snapshot, activeThreadId } = useAppState();
+  const [lowerTab, setLowerTab] = useState<LowerDockTab>("tasks");
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const offsetRef = useRef(offset);
+  offsetRef.current = offset;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
-  const group =
-    thread?.kind === "group"
-      ? snapshot.groups.find((g) => g.id === thread.targetId)
-      : undefined;
-  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
-
-  const runningProcs = useMemo(
-    () => snapshot.processes.filter((p) => p.status === "running"),
-    [snapshot.processes],
-  );
-
-  const threadRunningProcs = useMemo(
-    () =>
-      thread
-        ? runningProcs.filter((p) => !p.threadId || p.threadId === thread.id)
-        : runningProcs,
-    [runningProcs, thread],
-  );
-
-  const pendingDiffsForThread = useMemo(() => {
-    if (!thread) return [];
-    const direct = snapshot.reviewDiffs.filter(
-      (d) => d.threadId === thread.id && d.status === "pending",
-    );
-    return direct.length > 0
-      ? direct
-      : snapshot.reviewDiffs.filter((d) => d.status === "pending");
-  }, [snapshot.reviewDiffs, thread]);
-
-  const pendingDiffCount = pendingDiffsForThread.length;
-
-  useEffect(() => {
-    if (activeTool === "browser" && browserPulse) {
-      setBrowserPulse(false);
-    }
-  }, [activeTool, browserPulse]);
-
-  useEffect(() => {
-    if (activeTool === "miniapp" && miniAppPulse) {
-      setMiniAppPulse(false);
-    }
-  }, [activeTool, miniAppPulse]);
-
-  useEffect(() => {
-    const currIds = new Set(threadRunningProcs.map((p) => p.id));
-    if (prevRunningProcIdsRef.current !== null) {
-      let hasNewRunning = false;
-      for (const id of currIds) {
-        if (!prevRunningProcIdsRef.current.has(id)) {
-          hasNewRunning = true;
-          break;
-        }
-      }
-      if (hasNewRunning && activeTool) {
-        onAutoSwitchTool?.("terminal");
-      }
-    }
-    prevRunningProcIdsRef.current = currIds;
-  }, [threadRunningProcs, activeTool, onAutoSwitchTool]);
-
-  useEffect(() => {
-    const currDiffIds = new Set(pendingDiffsForThread.map((d) => d.id));
-    if (prevPendingDiffIdsRef.current !== null) {
-      let hasNewDiff = false;
-      for (const id of currDiffIds) {
-        if (!prevPendingDiffIdsRef.current.has(id)) {
-          hasNewDiff = true;
-          break;
-        }
-      }
-      if (hasNewDiff && activeTool) {
-        onAutoSwitchTool?.("screen");
-      }
-    }
-    prevPendingDiffIdsRef.current = currDiffIds;
-  }, [pendingDiffsForThread, activeTool, onAutoSwitchTool]);
-
-  useEffect(() => {
-    if (activeMiniAppId && activeMiniAppId !== prevMiniAppIdRef.current) {
-      prevMiniAppIdRef.current = activeMiniAppId;
-      if (activeTool) {
-        onAutoSwitchTool?.("miniapp");
-      } else {
-        setMiniAppPulse(true);
-        const timer = window.setTimeout(() => setMiniAppPulse(false), 4000);
-        return () => window.clearTimeout(timer);
-      }
-    }
-    prevMiniAppIdRef.current = activeMiniAppId;
-    return undefined;
-  }, [activeMiniAppId, activeTool, onAutoSwitchTool]);
-
-  const threadMessages = thread ? snapshot.messagesByThread[thread.id] ?? [] : [];
-  const lastMsg = threadMessages[threadMessages.length - 1];
-
-  useEffect(() => {
-    if (!lastMsg) return;
-    if (prevLastMsgIdRef.current && prevLastMsgIdRef.current !== lastMsg.id) {
-      const surface = lastMsg.actionCard?.surface;
-      if (surface === "browser") {
-        if (activeTool) {
-          onAutoSwitchTool?.("browser");
-        } else {
-          setBrowserPulse(true);
-        }
-      } else if (surface === "mini_app") {
-        if (activeTool) {
-          onAutoSwitchTool?.("miniapp");
-        } else {
-          setMiniAppPulse(true);
-        }
-      } else if (surface === "shell") {
-        if (activeTool) {
-          onAutoSwitchTool?.("terminal");
-        }
-      }
-    }
-    prevLastMsgIdRef.current = lastMsg.id;
-  }, [lastMsg, activeTool, onAutoSwitchTool]);
-
-  return {
-    snapshot,
-    thread,
-    group,
-    resolvedProjectId,
-    runningProcs,
-    pendingDiffCount,
-    browserPulse,
-    miniAppPulse,
-    clearBrowserPulse: () => setBrowserPulse(false),
-    clearMiniAppPulse: () => setMiniAppPulse(false),
-  };
-}
-
-/* -------------------------------------------------------------------------- */
-/* Inline MiniApp Preview (Bot-Readable Workspace Tool)                       */
-/* -------------------------------------------------------------------------- */
-
-function InlineMiniAppPreview() {
-  const { snapshot, activeMiniAppId, openMiniApp } = useAppState();
-  const [selectedId, setSelectedId] = useState<string>(activeMiniAppId || "");
-  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
-
-  useEffect(() => {
-    if (activeMiniAppId) {
-      setSelectedId(activeMiniAppId);
-    }
-  }, [activeMiniAppId]);
-
-  const chosen =
-    snapshot.miniApps.find((m) => m.id === selectedId) ??
-    snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
-    snapshot.miniApps[0];
-
-  const openExternal = (target: string) => {
-    if (window.threePace?.openExternal) {
-      void window.threePace.openExternal(target);
-    } else {
-      window.open(target, "_blank", "noopener,noreferrer");
-    }
-  };
-
-  if (snapshot.miniApps.length === 0) {
-    return (
-      <div
-        className="flex h-full min-h-[120px] items-center justify-center rounded-[10px] px-3 text-center text-[12px]"
-        style={{ background: "var(--bg-elevated)", color: "var(--ink-tertiary)" }}
-      >
-        暂无已挂载的小程序
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex h-full min-h-0 flex-col gap-2">
-      <div className="flex shrink-0 items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1">
-          {snapshot.miniApps.map((app) => {
-            const active = app.id === chosen?.id;
-            return (
-              <button
-                key={app.id}
-                type="button"
-                onClick={() => setSelectedId(app.id)}
-                className={`tp-chip${active ? " tp-is-active" : ""}`}
-                style={{ height: 22, fontSize: 11, padding: "0 8px" }}
-              >
-                {app.name}
-              </button>
-            );
-          })}
-        </div>
-        {chosen ? (
-          <Button size="xs" variant="ghost" onClick={() => openMiniApp(chosen.id)}>
-            全屏 <ExternalLink size={11} />
-          </Button>
-        ) : null}
-      </div>
-
-      <div
-        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[10px] p-2"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-      >
-        {chosen?.kind === "url" && chosen.url ? (
-          isElectron ? (
-            <webview
-              key={chosen.id}
-              src={chosen.url}
-              partition={`persist:3pace-app-${chosen.id}`}
-              allowpopups={true}
-              className="min-h-[160px] w-full flex-1 rounded-[7px] bg-white"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            />
-          ) : (
-            <div className="flex flex-col gap-1.5 p-1.5">
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{chosen.name}</div>
-              <div className="font-mono-code truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                {chosen.url}
-              </div>
-              {chosen.description ? (
-                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{chosen.description}</div>
-              ) : null}
-              <div className="pt-1">
-                <Button size="xs" variant="secondary" onClick={() => openExternal(chosen.url!)}>
-                  <ExternalLink size={11} /> 外部打开
-                </Button>
-              </div>
-            </div>
-          )
-        ) : chosen?.kind === "html" ? (
-          <iframe
-            title={chosen.name}
-            sandbox="allow-scripts allow-forms"
-            srcDoc={chosen.htmlContent ?? ""}
-            className="min-h-[160px] w-full flex-1 rounded-[7px] bg-white"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-          />
-        ) : (
-          <div className="p-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
-            暂无可展示的小程序画面
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* Permanent Right Rail (`RightDock`)                                         */
-/* -------------------------------------------------------------------------- */
-
-export interface RightDockProps {
-  activeTool: WorkspaceToolKind | null;
-  onToggleTool: (tool: WorkspaceToolKind) => void;
-  onSelectTool?: (tool: WorkspaceToolKind | null) => void;
-  focusedDocId?: string | null;
-  focusedReviewId?: string | null;
-  onSelectFileFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
-  focusedBotId?: string | null;
-  onClose?: () => void;
-  onInsertIntoComposer?: (text: string) => void;
-}
-
-const TOOL_PREVIEW_LABELS: Record<WorkspaceToolKind, string> = {
-  terminal: "终端 · 实时输出",
-  browser: "浏览器 · 实时页面",
-  miniapp: "小程序 · 实时视图",
-  screen: "屏幕 · 工作区实时视图",
-};
-
-export function RightDock({
-  activeTool,
-  onToggleTool,
-  onSelectTool,
-  focusedDocId,
-  focusedReviewId,
-  onSelectFileFocus,
-  focusedBotId,
-  onClose,
-  onInsertIntoComposer,
-}: RightDockProps) {
-  const [lowerTab, setLowerTab] = useState<LowerDockTab>("tasks");
-  const [tasksCollapsed, setTasksCollapsed] = useState(false);
-
-  const handleAutoSwitch = useCallback(
-    (next: WorkspaceToolKind) => {
-      onSelectTool?.(next);
-    },
-    [onSelectTool],
-  );
-
-  const {
-    snapshot,
-    thread,
-    group,
-    resolvedProjectId,
-    runningProcs,
-    pendingDiffCount,
-    browserPulse,
-    miniAppPulse,
-    clearBrowserPulse,
-    clearMiniAppPulse,
-  } = useDockIndicators(activeTool, handleAutoSwitch);
 
   const { runningTaskCount, totalTaskCount } = useMemo(() => {
     const threadScoped = thread
@@ -391,196 +94,194 @@ export function RightDock({
     }
   }, [hasThreadApproval]);
 
+  const clampOffset = useCallback(
+    (rawX: number, rawY: number) => {
+      const card = cardRef.current;
+      const container =
+        containerRef?.current ?? (card?.offsetParent as HTMLElement | null) ?? null;
+      if (!card || !container) {
+        return { x: rawX, y: rawY };
+      }
+
+      const containerW = container.clientWidth;
+      const containerH = container.clientHeight;
+      const cardW = card.offsetWidth;
+      const cardH = card.offsetHeight;
+
+      const baseLeft = containerW - ANCHOR_RIGHT - cardW;
+      const baseTop = ANCHOR_TOP;
+
+      const minX = EDGE_PAD - baseLeft;
+      const maxX = Math.max(EDGE_PAD, containerW - cardW - EDGE_PAD) - baseLeft;
+      const minY = EDGE_PAD - baseTop;
+      const maxY = Math.max(EDGE_PAD, containerH - cardH - EDGE_PAD) - baseTop;
+
+      const clampedX = minX <= maxX ? Math.min(maxX, Math.max(minX, rawX)) : 0;
+      const clampedY = minY <= maxY ? Math.min(maxY, Math.max(minY, rawY)) : 0;
+
+      return { x: Math.round(clampedX), y: Math.round(clampedY) };
+    },
+    [containerRef],
+  );
+
+  // Re-clamp drag position whenever container or card dimensions change
+  useEffect(() => {
+    if (!open) {
+      dragCleanupRef.current?.();
+      return;
+    }
+
+    const card = cardRef.current;
+    const container =
+      containerRef?.current ?? (card?.offsetParent as HTMLElement | null) ?? null;
+    if (!card || !container || typeof ResizeObserver === "undefined") return;
+
+    const reclamp = () => {
+      const curr = offsetRef.current;
+      if (curr.x === 0 && curr.y === 0) return;
+      const next = clampOffset(curr.x, curr.y);
+      if (next.x !== curr.x || next.y !== curr.y) {
+        setOffset(next);
+      }
+    };
+
+    const observer = new ResizeObserver(reclamp);
+    observer.observe(container);
+    observer.observe(card);
+    return () => observer.disconnect();
+  }, [open, containerRef, clampOffset]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, a, [role='button']")) return;
+
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origin = offsetRef.current;
+
+    setDragging(true);
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "grabbing";
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      setOffset(clampOffset(origin.x + dx, origin.y + dy));
+    };
+
+    const cleanup = () => {
+      setDragging(false);
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      dragCleanupRef.current = null;
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
   if (!thread) return null;
 
-  const workspaceTools: Array<{
-    id: WorkspaceToolKind;
-    label: string;
-    icon: typeof Terminal;
-    dot?: boolean;
-    dotTone?: "warning" | "online" | "ink";
-    title: string;
-  }> = [
-    {
-      id: "terminal",
-      label: "终端",
-      icon: Terminal,
-      dot: runningProcs.length > 0,
-      dotTone: "online",
-      title: "展开或收起终端实时预览",
-    },
-    {
-      id: "browser",
-      label: "浏览器",
-      icon: Globe,
-      dot: browserPulse,
-      dotTone: "ink",
-      title: "展开或收起浏览器实时预览",
-    },
-    {
-      id: "miniapp",
-      label: "小程序",
-      icon: LayoutGrid,
-      dot: miniAppPulse,
-      dotTone: "ink",
-      title: "展开或收起小程序实时预览",
-    },
-    {
-      id: "screen",
-      label: "屏幕",
-      icon: Monitor,
-      dot: pendingDiffCount > 0,
-      dotTone: "warning",
-      title: "展开或收起屏幕与工作区预览",
-    },
-  ];
+  if (!open) {
+    return (
+      <div className="app-no-drag pointer-events-auto absolute top-[58px] right-4 z-20">
+        <button
+          type="button"
+          onClick={() => {
+            if (pendingApprovalCount > 0 && hasThreadApproval) {
+              setLowerTab("approvals");
+            }
+            onOpenChange(true);
+          }}
+          aria-label="展开任务悬浮卡片"
+          title="展开任务与拍板列表"
+          className="tp-press inline-flex h-9 cursor-pointer items-center gap-2 rounded-full border border-[#EAEAEA] bg-white/95 px-3.5 text-[12.5px] font-medium text-[#111315] shadow-[0_4px_16px_rgba(0,0,0,0.06)] backdrop-blur-md outline-none transition-all hover:border-[#DCDCE0] hover:bg-white focus:outline-none"
+        >
+          {runningTaskCount > 0 ? (
+            <span
+              className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
+              aria-hidden="true"
+            />
+          ) : (
+            <ListChecks size={13.5} strokeWidth={1.85} className="shrink-0 text-[#6B7280]" />
+          )}
 
-  const upperSectionClass = activeTool
-    ? tasksCollapsed
-      ? "flex min-h-0 flex-1 flex-col overflow-hidden"
-      : "flex min-h-0 flex-[1.15] flex-col overflow-hidden"
-    : "flex shrink-0 flex-col";
+          <span className="leading-none">任务</span>
 
-  const lowerSectionClass = tasksCollapsed
-    ? "flex shrink-0 flex-col border-t border-[#EFEFEF]"
-    : "flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF]";
+          <span
+            className="tp-tabular inline-flex h-[18px] items-center rounded-full bg-[#F2F3F5] px-1.5 text-[11px] font-medium leading-none"
+            style={{ color: runningTaskCount > 0 ? "#111315" : "#6B7280" }}
+          >
+            {runningTaskCount > 0 ? `${runningTaskCount}/${totalTaskCount}` : totalTaskCount}
+          </span>
+
+          {pendingApprovalCount > 0 ? (
+            <span
+              title={`${pendingApprovalCount} 项待我拍板`}
+              className="tp-tabular inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#111315] px-1.5 text-[10.5px] font-medium leading-none text-white"
+            >
+              {pendingApprovalCount}
+            </span>
+          ) : null}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <aside
-      className="flex h-full w-full flex-col overflow-hidden bg-white"
-      style={{ background: "#FFFFFF", borderLeft: "0.5px solid #EFEFEF" }}
+      ref={cardRef}
+      aria-label="任务悬浮卡片"
+      className="app-no-drag pointer-events-auto absolute top-[58px] right-4 z-25 flex max-h-[68vh] w-[340px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-[16px] border border-[#EAEAEA] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.10)]"
+      style={{
+        background: "#FFFFFF",
+        transform: `translate3d(${offset.x}px, ${offset.y}px, 0)`,
+      }}
     >
-      {/* TOP WORKSPACE SECTION (4 Bot-Readable Tools + Inline Live Preview) */}
-      <div className={upperSectionClass}>
-        <div className="app-drag-region flex shrink-0 items-center justify-between px-3.5 py-2.5">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[12px] font-medium text-[#6B7280]">工作区</span>
-            <span className="rounded bg-[#F3F4F6] px-1.5 py-0.5 text-[10.5px] leading-none text-[#86909C]">
-              Bot 可读
-            </span>
-          </div>
+      {/* Draggable Header: Underline Tabs + Collapse Button */}
+      <div
+        onPointerDown={handleHeaderPointerDown}
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button")) return;
+          setOffset({ x: 0, y: 0 });
+        }}
+        title="按住拖动移动卡片，双击恢复默认位置"
+        className={`flex h-[42px] shrink-0 select-none items-center justify-between border-b border-[#EFEFEF] bg-white px-3.5 ${
+          dragging ? "cursor-grabbing" : "cursor-grab active:cursor-grabbing"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-3.5">
+          <GripHorizontal
+            size={13}
+            strokeWidth={1.75}
+            className="shrink-0 text-[#C9CDD4]"
+            aria-hidden="true"
+          />
 
-          {onClose ? (
-            <button
-              type="button"
-              aria-label="收起右侧工作区"
-              title="收起右侧工作区"
-              onClick={onClose}
-              className="app-no-drag inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
-            >
-              <X size={14} strokeWidth={1.75} />
-            </button>
-          ) : null}
-        </div>
-
-        {/* Crisp 2×2 Grid of ONLY 4 Bot-Readable Tools */}
-        <div className="app-no-drag grid shrink-0 grid-cols-2 gap-1.5 px-3 pb-2.5">
-          {workspaceTools.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTool === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={item.title}
-                onClick={() => {
-                  if (item.id === "browser") clearBrowserPulse();
-                  if (item.id === "miniapp") clearMiniAppPulse();
-                  onToggleTool(item.id);
-                }}
-                className={`tp-press flex h-[34px] min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-[9px] border-0 px-2.5 text-[12px] font-medium outline-none transition-colors focus:outline-none ${
-                  isActive
-                    ? "bg-[#111315] text-white"
-                    : "bg-[#F6F7F9] text-[#374151] hover:bg-[#ECEEF2] hover:text-[#111315]"
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Icon
-                    size={13.5}
-                    strokeWidth={1.75}
-                    className={`shrink-0 ${isActive ? "text-white/90" : "text-[#6B7280]"}`}
-                  />
-                  <span className="truncate leading-none">{item.label}</span>
-                </span>
-
-                {item.dot ? (
-                  <span
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{
-                      background: isActive
-                        ? "#FFFFFF"
-                        : item.dotTone === "online"
-                          ? "var(--status-online)"
-                          : item.dotTone === "warning"
-                            ? "var(--status-warning)"
-                            : "#111315",
-                    }}
-                  />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Inline Live Preview for the Active Tool */}
-        {activeTool ? (
-          <div className="flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF]">
-            <div className="flex h-[30px] shrink-0 items-center justify-between px-3.5">
-              <span className="truncate text-[11.5px] font-medium text-[#6B7280]">
-                {TOOL_PREVIEW_LABELS[activeTool]}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  if (onSelectTool) {
-                    onSelectTool(null);
-                  } else {
-                    onToggleTool(activeTool);
-                  }
-                }}
-                className="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
-              >
-                收起
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
-              {activeTool === "terminal" ? <DockTerminalTab threadId={thread.id} /> : null}
-              {activeTool === "browser" ? <DockWebTab /> : null}
-              {activeTool === "miniapp" ? <InlineMiniAppPreview /> : null}
-              {activeTool === "screen" ? (
-                <DockFilesTab
-                  threadId={thread.id}
-                  groupId={group?.id}
-                  projectId={resolvedProjectId}
-                  focusedDocId={focusedDocId}
-                  focusedReviewId={focusedReviewId}
-                  onSelectFocus={onSelectFileFocus}
-                />
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-      </div>
-
-      {/* BOTTOM TASK SECTION (任务列表 / 待我拍板 — Upward Collapsible) */}
-      <div className={lowerSectionClass}>
-        <div
-          className={`flex h-[38px] shrink-0 items-center justify-between px-3.5${
-            tasksCollapsed ? "" : " border-b border-[#EFEFEF]"
-          }`}
-        >
           <div className="flex items-center gap-4">
             <button
               type="button"
-              onClick={() => {
-                setLowerTab("tasks");
-                if (tasksCollapsed) setTasksCollapsed(false);
-              }}
+              onClick={() => setLowerTab("tasks")}
               className={`tp-tab flex items-center gap-1.5${
-                !tasksCollapsed && lowerTab === "tasks" ? " tp-is-active" : ""
+                lowerTab === "tasks" ? " tp-is-active" : ""
               }`}
-              style={{ height: 37, fontSize: 12.5 }}
+              style={{ height: 41, fontSize: 12.5 }}
             >
               <span>任务列表</span>
               {totalTaskCount > 0 ? (
@@ -592,8 +293,8 @@ export function RightDock({
                 >
                   {runningTaskCount > 0 ? (
                     <span
-                      className="h-1.5 w-1.5 rounded-full animate-pulse"
-                      style={{ background: "var(--status-online)" }}
+                      className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
+                      aria-hidden="true"
                     />
                   ) : null}
                   <span>
@@ -605,14 +306,11 @@ export function RightDock({
 
             <button
               type="button"
-              onClick={() => {
-                setLowerTab("approvals");
-                if (tasksCollapsed) setTasksCollapsed(false);
-              }}
+              onClick={() => setLowerTab("approvals")}
               className={`tp-tab flex items-center gap-1.5${
-                !tasksCollapsed && lowerTab === "approvals" ? " tp-is-active" : ""
+                lowerTab === "approvals" ? " tp-is-active" : ""
               }`}
-              style={{ height: 37, fontSize: 12.5 }}
+              style={{ height: 41, fontSize: 12.5 }}
             >
               <span>待我拍板</span>
               {pendingApprovalCount > 0 ? (
@@ -622,33 +320,30 @@ export function RightDock({
               ) : null}
             </button>
           </div>
-
-          <button
-            type="button"
-            aria-label={tasksCollapsed ? "展开任务栏" : "折叠任务栏"}
-            title={tasksCollapsed ? "展开任务栏" : "折叠任务栏"}
-            onClick={() => setTasksCollapsed((prev) => !prev)}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
-          >
-            {tasksCollapsed ? (
-              <ChevronDown size={14} strokeWidth={1.75} />
-            ) : (
-              <ChevronUp size={14} strokeWidth={1.75} />
-            )}
-          </button>
         </div>
 
-        {!tasksCollapsed ? (
-          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-            {lowerTab === "tasks" ? (
-              <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
-            ) : null}
-            {lowerTab === "approvals" ? (
-              <DockApprovalsTab threadId={thread.id} onInsertIntoComposer={onInsertIntoComposer} />
-            ) : null}
-          </div>
+        <button
+          type="button"
+          aria-label="收起任务卡片"
+          title="收起为悬浮胶囊"
+          onClick={() => onOpenChange(false)}
+          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#F3F4F6] hover:text-[#111315] focus:outline-none"
+        >
+          <ChevronUp size={15} strokeWidth={1.85} />
+        </button>
+      </div>
+
+      {/* Scrollable Body: Tasks / Approvals Only */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+        {lowerTab === "tasks" ? (
+          <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
+        ) : null}
+        {lowerTab === "approvals" ? (
+          <DockApprovalsTab threadId={thread.id} onInsertIntoComposer={onInsertIntoComposer} />
         ) : null}
       </div>
     </aside>
   );
 }
+
+export const RightDock = FloatingTaskDock;

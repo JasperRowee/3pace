@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
 import type { AiEngineId } from "@3pace/shared";
 
 export interface StreamRunHandle {
@@ -14,6 +15,9 @@ export type CliStreamEvent =
 export interface RunCliEngineOptions {
   model?: string;
   env?: Record<string, string>;
+  cwd?: string;
+  addDirs?: string[];
+  autoApprove?: boolean;
   imagePaths?: string[];
   resumeSessionId?: string;
   onStatus?: (statusText: string) => void;
@@ -61,11 +65,42 @@ function extractSessionId(evt: Record<string, unknown>): string | null {
   return null;
 }
 
+function formatStepStatus(step: unknown): string {
+  if (typeof step === "string" && step.trim()) {
+    return `正在执行：${step.trim().replace(/\s+/g, " ").slice(0, 40)}`;
+  }
+  const rec = asRecord(step);
+  const label = rec?.title ?? rec?.name ?? rec?.label ?? rec?.step;
+  if (typeof label === "string" && label.trim()) {
+    return `正在执行：${label.trim().replace(/\s+/g, " ").slice(0, 40)}`;
+  }
+  return "正在执行步骤…";
+}
+
+function formatGenericStatus(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/\s+/g, " ");
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === "ok" || lower === "done" || lower === "completed" || lower === "success" || lower === "idle") {
+    return null;
+  }
+  if (lower === "thinking" || lower === "thought" || lower === "reasoning") {
+    return "正在思考…";
+  }
+  if (lower === "in_progress" || lower === "running" || lower === "working" || lower === "processing") {
+    return "正在处理…";
+  }
+  return trimmed.slice(0, 60);
+}
+
 function extractBlockStatus(block: Record<string, unknown>): string | null {
   const type = typeof block.type === "string" ? block.type : "";
-  if (type === "thinking" || type === "reasoning") return "正在思考…";
-  if (type === "tool_use" || type === "tool_call") {
-    return formatToolStatus(block.name ?? block.tool_name ?? block.tool);
+  if (type === "thinking" || type === "reasoning" || type === "thought") return "正在思考…";
+  if (type === "tool_use" || type === "tool_call" || type === "function_call") {
+    return formatToolStatus(
+      block.name ?? block.tool_name ?? block.tool ?? asRecord(block.function)?.name,
+    );
   }
   if (type === "mcp_tool_call") {
     return formatToolStatus(block.tool ?? block.name ?? block.server);
@@ -78,6 +113,12 @@ function extractBlockStatus(block: Record<string, unknown>): string | null {
   }
   if (type === "web_search") {
     return "正在搜索网页…";
+  }
+  if (type === "step_start") {
+    return formatStepStatus(block.title ?? block.name ?? block.step ?? block);
+  }
+  if (type === "status") {
+    return formatGenericStatus(block.status ?? block.message ?? block.text ?? block.detail ?? block.label) ?? "正在处理…";
   }
   return null;
 }
@@ -190,6 +231,65 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
     }
 
     if (engine === "antigravity-acp" || engine === "antigravity") {
+      // Native agy CLI stream-json schema:
+      // {"event":"init","conversation_id":"...","init":{...}}
+      // {"event":"step_update","step_update":{"conversation_id":"...","state":"ACTIVE"|"DONE","step_type":"tool"|"agent_response"|"thinking","tool_name":"...","text_delta":"...","thinking_delta":"..."}}
+      // {"event":"result","result":{"conversation_id":"...","status":"SUCCESS","response":"..."}}
+      if (evt.event === "init") {
+        const initRec = asRecord(evt.init);
+        const initSid = extractSessionId(initRec ?? {});
+        if (initSid && !sessionId) {
+          events.push({ kind: "session", sessionId: initSid });
+        }
+        pushStatus("正在思考…");
+        return events;
+      }
+      if (evt.event === "step_update") {
+        const su = asRecord(evt.step_update);
+        if (!su) return events;
+        const suSid = extractSessionId(su);
+        if (suSid && !sessionId) {
+          events.push({ kind: "session", sessionId: suSid });
+        }
+        const stepType = typeof su.step_type === "string" ? su.step_type : "";
+        const state = typeof su.state === "string" ? su.state.toUpperCase() : "";
+        if (stepType === "tool" || typeof su.tool_name === "string") {
+          const toolInfo = asRecord(su.tool_info);
+          pushStatus(formatToolStatus(su.tool_name ?? toolInfo?.name));
+        } else if (
+          stepType === "thinking" ||
+          stepType === "thought" ||
+          typeof su.thinking_delta === "string" ||
+          typeof su.thought_delta === "string"
+        ) {
+          pushStatus("正在思考…");
+        } else if (stepType === "agent_response") {
+          if (typeof su.text_delta === "string" && su.text_delta) {
+            pushText(su.text_delta);
+          } else if (state === "ACTIVE") {
+            pushStatus("正在思考…");
+          }
+        }
+        return events;
+      }
+      if (evt.event === "result") {
+        const resRec = asRecord(evt.result);
+        if (resRec) {
+          const resSid = extractSessionId(resRec);
+          if (resSid && !sessionId) {
+            events.push({ kind: "session", sessionId: resSid });
+          }
+          if (typeof resRec.response === "string" && resRec.response) {
+            pushText(resRec.response);
+          } else if (typeof resRec.text === "string" && resRec.text) {
+            pushText(resRec.text);
+          }
+        } else if (typeof evt.result === "string" && evt.result) {
+          pushText(evt.result);
+        }
+        return events;
+      }
+
       if (evt.type === "stream_event") {
         const inner = asRecord(evt.event);
         if (inner?.type === "content_block_start") {
@@ -197,10 +297,17 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           if (cb) pushStatus(extractBlockStatus(cb));
         } else {
           const delta = asRecord(inner?.delta);
-          if (delta?.type === "thinking_delta" || typeof delta?.thinking === "string") {
+          if (
+            delta?.type === "thinking_delta" ||
+            delta?.type === "thought" ||
+            typeof delta?.thinking === "string" ||
+            typeof delta?.thought === "string"
+          ) {
             pushStatus("正在思考…");
           } else if (typeof delta?.text === "string") {
             pushText(delta.text);
+          } else if (inner) {
+            pushStatus(extractBlockStatus(inner));
           }
         }
         return events;
@@ -216,36 +323,100 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           return events;
         }
         const delta = asRecord(evt.delta);
-        if (delta?.type === "thinking_delta" || typeof delta?.thinking === "string") {
+        if (
+          delta?.type === "thinking_delta" ||
+          delta?.type === "thought" ||
+          typeof delta?.thinking === "string" ||
+          typeof delta?.thought === "string"
+        ) {
           pushStatus("正在思考…");
         } else if (typeof delta?.text === "string") {
           pushText(delta.text);
         }
         return events;
       }
-      if (evt.type === "assistant" && evt.message && typeof evt.message === "object") {
-        const content = (evt.message as { content?: unknown }).content;
+      if (evt.type === "thinking" || evt.type === "thought") {
+        pushStatus("正在思考…");
+        return events;
+      }
+      if (evt.type === "tool_call" || evt.type === "tool_use" || evt.type === "function_call") {
+        const nestedCall = asRecord(evt.tool_call) ?? asRecord(evt.tool_use) ?? asRecord(evt.function_call) ?? asRecord(evt.function);
+        pushStatus(
+          formatToolStatus(
+            evt.name ??
+              evt.tool_name ??
+              evt.tool ??
+              nestedCall?.name ??
+              nestedCall?.tool_name ??
+              nestedCall?.tool ??
+              asRecord(nestedCall?.function)?.name,
+          ),
+        );
+        return events;
+      }
+      if (evt.type === "step_start") {
+        pushStatus(formatStepStatus(evt.title ?? evt.name ?? evt.step ?? evt));
+        return events;
+      }
+      if (evt.type === "status") {
+        const dataRec = asRecord(evt.data);
+        pushStatus(
+          formatGenericStatus(
+            evt.status ?? evt.message ?? evt.text ?? evt.detail ?? evt.label ?? dataRec?.status ?? dataRec?.message,
+          ) ?? "正在处理…",
+        );
+        return events;
+      }
+      if (evt.type === "assistant" || evt.type === "message") {
+        const msgRec = asRecord(evt.message) ?? evt;
+        const msgStatus = formatGenericStatus(evt.status ?? msgRec.status);
+        if (msgStatus) {
+          pushStatus(msgStatus);
+        }
+        const content = msgRec.content;
         if (typeof content === "string") {
-          pushText(content);
+          if (evt.role === "status" || msgRec.role === "status" || evt.subtype === "status") {
+            pushStatus(formatGenericStatus(content) ?? content.slice(0, 60));
+          } else {
+            pushText(content);
+          }
         } else if (Array.isArray(content)) {
           let textParts = "";
           for (const part of content) {
             const block = asRecord(part);
             if (!block) continue;
-            if (typeof block.text === "string") {
+            const status = extractBlockStatus(block);
+            if (status) {
+              pushStatus(status);
+            } else if (typeof block.text === "string") {
               textParts += block.text;
-            } else {
-              const status = extractBlockStatus(block);
-              if (status) pushStatus(status);
             }
           }
           if (textParts) pushText(textParts);
+        } else if (evt.type === "message") {
+          if (typeof evt.message === "string" && evt.message.trim()) {
+            pushStatus(formatGenericStatus(evt.message) ?? evt.message.trim().slice(0, 60));
+          } else if (typeof evt.text === "string" && evt.text) {
+            if (evt.role === "status" || evt.subtype === "status") {
+              pushStatus(formatGenericStatus(evt.text) ?? evt.text.slice(0, 60));
+            } else {
+              pushText(evt.text);
+            }
+          }
         }
         return events;
       }
-      const toolCallObj = asRecord(evt.tool_call);
+      const toolCallObj = asRecord(evt.tool_call) ?? asRecord(evt.tool_use) ?? asRecord(evt.function_call);
       if (toolCallObj) {
-        pushStatus(formatToolStatus(toolCallObj.name ?? toolCallObj.tool_name));
+        pushStatus(
+          formatToolStatus(
+            toolCallObj.name ?? toolCallObj.tool_name ?? toolCallObj.tool ?? asRecord(toolCallObj.function)?.name,
+          ),
+        );
+        return events;
+      }
+      if (typeof evt.thinking === "string" || typeof evt.thought === "string") {
+        pushStatus("正在思考…");
         return events;
       }
       const topStatus = extractBlockStatus(evt);
@@ -264,6 +435,10 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       if (typeof evt.delta === "string") {
         pushText(evt.delta);
         return events;
+      }
+      const fallbackStatus = formatGenericStatus(evt.status ?? evt.detail);
+      if (fallbackStatus) {
+        pushStatus(fallbackStatus);
       }
       return events;
     }
@@ -285,21 +460,57 @@ export function parseCliLine(engine: AiEngineId, line: string): string {
 
 export type CliEngineId = "codex" | "claude" | "gemini" | "antigravity-acp" | "antigravity";
 
+function resolveExistingDir(rawDir?: string | null): string | undefined {
+  if (typeof rawDir !== "string") return undefined;
+  const trimmed = rawDir.trim();
+  if (!trimmed) return undefined;
+  try {
+    return fs.existsSync(trimmed) ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveExistingDirs(dirs?: string[]): string[] {
+  if (!Array.isArray(dirs) || dirs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    const valid = resolveExistingDir(raw);
+    if (valid && !seen.has(valid)) {
+      seen.add(valid);
+      out.push(valid);
+    }
+  }
+  return out;
+}
+
 export function buildCliEngineArgs(
   engine: CliEngineId,
   prompt: string,
-  options?: Pick<RunCliEngineOptions, "model" | "imagePaths" | "resumeSessionId">,
+  options?: Pick<RunCliEngineOptions, "model" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove">,
 ): string[] {
   const imageFlags = options?.imagePaths?.length ? options.imagePaths.flatMap((p) => ["-i", p]) : [];
   const resumeId = options?.resumeSessionId?.trim() || "";
+  const validCwd = resolveExistingDir(options?.cwd);
+  const validAddDirs = resolveExistingDirs(options?.addDirs);
 
   if (engine === "codex") {
+    const autoFlags =
+      options?.autoApprove !== false
+        ? ["--dangerously-bypass-approvals-and-sandbox"]
+        : ["-s", "workspace-write"];
+    const resumeAutoFlags =
+      options?.autoApprove !== false ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    const cwdFlags = validCwd ? ["-C", validCwd] : [];
+    const addDirFlags = validAddDirs.flatMap((dir) => ["--add-dir", dir]);
     if (resumeId) {
-      return ["exec", "resume", "--skip-git-repo-check", "--json", ...imageFlags, resumeId, prompt];
+      return ["exec", ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
     }
-    return ["exec", "--skip-git-repo-check", "--json", ...imageFlags, prompt];
+    return ["exec", "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
   }
   if (engine === "claude") {
+    const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
     return [
       "-p",
       prompt,
@@ -307,6 +518,9 @@ export function buildCliEngineArgs(
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      "--permission-mode",
+      permissionMode,
+      ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
     ];
   }
@@ -316,6 +530,8 @@ export function buildCliEngineArgs(
       prompt,
       "--output-format",
       "stream-json",
+      ...(options?.autoApprove !== false ? ["--dangerously-skip-permissions"] : []),
+      ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
       ...(options?.model ? ["--model", options.model] : []),
     ];
@@ -332,9 +548,11 @@ export async function runCliEngine(
   options?: RunCliEngineOptions,
 ): Promise<string> {
   const args = buildCliEngineArgs(engine, fullPrompt, options);
+  const validCwd = resolveExistingDir(options?.cwd);
 
   return new Promise<string>((resolve, reject) => {
     const child = spawn(binPath, args, {
+      ...(validCwd ? { cwd: validCwd } : {}),
       env: { ...process.env, NO_COLOR: "1", ...(options?.env ?? {}) },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -355,9 +573,18 @@ export async function runCliEngine(
         } else if (evt.kind === "status") {
           options?.onStatus?.(evt.statusText);
         } else if (evt.kind === "text") {
-          if (evt.text && !accumulated.endsWith(evt.text)) {
-            accumulated += evt.text;
-            onDelta(evt.text);
+          const trimmedAcc = accumulated.trim();
+          const trimmedEvt = evt.text.trim();
+          const isDuplicateFinal =
+            Boolean(trimmedAcc && trimmedEvt) &&
+            (trimmedAcc === trimmedEvt || trimmedAcc.endsWith(trimmedEvt));
+          if (evt.text && !accumulated.endsWith(evt.text) && !isDuplicateFinal) {
+            const chunk =
+              engine === "codex" && accumulated.length > 0 && !accumulated.endsWith("\n") && !evt.text.startsWith("\n")
+                ? `\n\n${evt.text}`
+                : evt.text;
+            accumulated += chunk;
+            onDelta(chunk);
           }
         }
       }

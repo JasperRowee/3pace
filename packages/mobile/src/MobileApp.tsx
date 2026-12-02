@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -82,12 +82,125 @@ export function MobileApp({
     setActiveTab("me");
   };
 
+  useEffect(() => {
+    if (embeddedPreview || typeof window === "undefined" || typeof document === "undefined") return;
+    const docEl = document.documentElement;
+    const isNativeKbManaged = () =>
+      getComputedStyle(docEl).getPropertyValue("--tp-native-kb-managed").trim() === "1";
+
+    let scrollResetTimer: number | null = null;
+    const resetScroll = () => {
+      window.scrollTo(0, 0);
+      docEl.scrollTop = 0;
+      if (document.body) document.body.scrollTop = 0;
+    };
+
+    const onFocusIn = () => {
+      resetScroll();
+      requestAnimationFrame(resetScroll);
+      if (scrollResetTimer !== null) window.clearTimeout(scrollResetTimer);
+      scrollResetTimer = window.setTimeout(resetScroll, 60);
+    };
+
+    window.addEventListener("focusin", onFocusIn, true);
+    window.addEventListener("resize", resetScroll);
+
+    const vv = window.visualViewport;
+    let managedByWeb = false;
+    let syncViewport: (() => void) | null = null;
+
+    if (vv && !isNativeKbManaged()) {
+      managedByWeb = true;
+      let lastWidth = window.innerWidth;
+      let baselineHeight = Math.max(window.innerHeight, Math.round(vv.height));
+
+      syncViewport = () => {
+        if (isNativeKbManaged()) {
+          resetScroll();
+          return;
+        }
+        const curWidth = window.innerWidth;
+        const curHeight = Math.round(vv.height);
+        if (Math.abs(curWidth - lastWidth) > 40) {
+          lastWidth = curWidth;
+          baselineHeight = Math.max(window.innerHeight, curHeight);
+        } else if (curHeight > baselineHeight) {
+          baselineHeight = curHeight;
+        }
+        docEl.style.setProperty("--tp-viewport-height", `${curHeight}px`);
+        const kbDelta = Math.max(window.innerHeight, baselineHeight) - curHeight;
+        if (kbDelta > 120) {
+          docEl.dataset.keyboardOpen = "1";
+        } else {
+          delete docEl.dataset.keyboardOpen;
+          baselineHeight = Math.max(window.innerHeight, curHeight);
+        }
+        resetScroll();
+      };
+
+      syncViewport();
+      vv.addEventListener("resize", syncViewport);
+      vv.addEventListener("scroll", syncViewport);
+      window.addEventListener("orientationchange", syncViewport);
+    }
+
+    return () => {
+      if (scrollResetTimer !== null) window.clearTimeout(scrollResetTimer);
+      window.removeEventListener("focusin", onFocusIn, true);
+      window.removeEventListener("resize", resetScroll);
+      if (vv && syncViewport) {
+        vv.removeEventListener("resize", syncViewport);
+        vv.removeEventListener("scroll", syncViewport);
+        window.removeEventListener("orientationchange", syncViewport);
+      }
+      if (managedByWeb && !isNativeKbManaged()) {
+        docEl.style.removeProperty("--tp-viewport-height");
+        delete docEl.dataset.keyboardOpen;
+      }
+    };
+  }, [embeddedPreview]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpenNotification = (e: Event) => {
+      const detail = (e as CustomEvent<{ kind?: string; threadId?: string } | undefined>).detail;
+      if (!detail) return;
+      void onRefresh();
+      if (typeof detail.threadId === "string" && detail.threadId.trim()) {
+        setActiveTab("chats");
+        setStack([{ kind: "thread", threadId: detail.threadId.trim() }]);
+        return;
+      }
+      if (detail.kind === "approval") {
+        setActiveTab("hub");
+        setStack([]);
+        return;
+      }
+      if (detail.kind === "inbox") {
+        setActiveTab("chats");
+        setStack([]);
+      }
+    };
+    window.addEventListener("3pace:open-notification", onOpenNotification);
+    return () => window.removeEventListener("3pace:open-notification", onOpenNotification);
+  }, [onRefresh]);
+
+  const needsYouCount = useMemo(
+    () => snapshot.needsYou.filter((n) => !n.actionCardId || !cardStatusOverrides[n.actionCardId]).length,
+    [snapshot.needsYou, cardStatusOverrides],
+  );
+
+  const unreadInboxCount = useMemo(
+    () => (snapshot.inbox ?? []).filter((i) => !i.read).length,
+    [snapshot.inbox],
+  );
+
   const totalUnread = useMemo(() => {
     const unread = snapshot.threads
       .filter((t) => !(hiddenOverrides[t.id] ?? t.hidden))
       .reduce((acc, t) => acc + t.unreadCount, 0);
-    return unread + snapshot.needsYou.length;
-  }, [snapshot.threads, snapshot.needsYou.length, hiddenOverrides]);
+    return unread + unreadInboxCount;
+  }, [snapshot.threads, hiddenOverrides, unreadInboxCount]);
 
   const activeThread =
     topScreen?.kind === "thread" ? snapshot.threads.find((t) => t.id === topScreen.threadId) : undefined;
@@ -161,6 +274,8 @@ export function MobileApp({
       <MobileTabBar
         activeTab={activeTab}
         totalUnread={totalUnread}
+        needsYouCount={needsYouCount}
+        hidden={stack.length > 0}
         onSelectTab={(tab) => {
           setStack([]);
           setActiveTab(tab);

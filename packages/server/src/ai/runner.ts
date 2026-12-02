@@ -1,7 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type AiEngineId, type AppBootstrapSnapshot, type Bot, type FileContextCapsule, type Message, compileSkillForModel } from "@3pace/shared";
+import {
+  type AiEngineId,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type FileContextCapsule,
+  type Group,
+  type Message,
+  type TaskLineItem,
+  compileSkillForModel,
+} from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
@@ -27,16 +36,141 @@ type MessageWithToolCalls = Message & {
   toolCalls?: RecordedToolCall[];
 };
 
+export interface TurnCompleteInfo {
+  threadId: string;
+  bot: Bot;
+  finalText: string;
+  botMessageId: string;
+  aborted: boolean;
+  taskLineId?: string | null;
+}
+
 interface ActiveRun extends StreamRunHandle {
   botId: string;
+  bot: Bot;
   messageId: string;
   userPrompt: string;
   streamedText: string;
   toolCalls: RecordedToolCall[];
+  taskLineId?: string | null;
+  taskStepId?: string | null;
+  onTurnComplete?: (info: TurnCompleteInfo) => void;
+  turnCompleteEmitted?: boolean;
   steered?: boolean;
 }
 
 const MAX_RECORDED_TOOL_CALLS = 50;
+const MAX_TASK_LINES = 60;
+
+export function resolveThreadExecutionWorkspace(
+  snap: AppBootstrapSnapshot,
+  threadId?: string,
+): { cwd: string; addDirs: string[] } {
+  const thread = threadId ? snap.threads.find((t) => t.id === threadId) : undefined;
+  const group = threadId
+    ? snap.groups.find((g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId))
+    : undefined;
+  const projectId = thread?.projectId ?? group?.projectId ?? null;
+
+  const isExistingDir = (dirPath?: string | null): dirPath is string => {
+    if (typeof dirPath !== "string" || !dirPath.trim()) return false;
+    try {
+      return fs.existsSync(dirPath.trim());
+    } catch {
+      return false;
+    }
+  };
+
+  const matchedMountedDirs = projectId
+    ? (snap.mountedFolders ?? [])
+        .filter((f) => f.projectId === projectId && isExistingDir(f.rootPath))
+        .map((f) => f.rootPath.trim())
+    : [];
+
+  const rawGroupWorkingDir = (group as (Group & { workingDir?: string | null }) | undefined)?.workingDir;
+  const validGroupWorkingDir = isExistingDir(rawGroupWorkingDir) ? rawGroupWorkingDir.trim() : undefined;
+
+  const cwd = matchedMountedDirs[0] ?? validGroupWorkingDir ?? os.homedir();
+  const addDirs = Array.from(
+    new Set([
+      ...matchedMountedDirs,
+      ...(validGroupWorkingDir ? [validGroupWorkingDir] : []),
+      cwd,
+    ]),
+  );
+  return { cwd, addDirs };
+}
+
+export function resolveBotAutoApprove(bot: Bot): boolean {
+  return Boolean(bot.callPolicy?.allowShellExecution || bot.callPolicy?.allowDocAndSheetWrite);
+}
+
+function emitTurnCompleteOnce(run: ActiveRun, info: TurnCompleteInfo): void {
+  if (run.turnCompleteEmitted) return;
+  run.turnCompleteEmitted = true;
+  if (!run.onTurnComplete) return;
+  try {
+    run.onTurnComplete(info);
+  } catch {
+    // Isolate caller hooks so runner cleanup never fails
+  }
+}
+
+function updateTaskLineOnCompletion(
+  snap: AppBootstrapSnapshot,
+  taskLineId: string | null | undefined,
+  taskStepId: string | null | undefined,
+  botId: string,
+  outcome: "done" | "failed",
+  now: number,
+  forceStatusFailed = false,
+): void {
+  if (!taskLineId) return;
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl) return;
+
+  const step =
+    (taskStepId ? tl.steps.find((s) => s.id === taskStepId) : undefined) ??
+    tl.steps.find((s) => s.status === "running");
+
+  if (outcome === "done") {
+    if (step) step.status = "done";
+    for (const sub of tl.subagents) {
+      if (sub.botId === botId && sub.status === "running") {
+        sub.status = "done";
+      }
+    }
+    const total = tl.steps.length;
+    const doneCount = tl.steps.filter((s) => s.status === "done").length;
+    const hasPendingOrRunning = tl.steps.some(
+      (s) => s.status === "running" || s.status === "pending" || s.status === "blocked",
+    );
+    const hasRunningSubagents = tl.subagents.some((sub) => sub.status === "running");
+    tl.progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 100;
+    if (!hasPendingOrRunning && !hasRunningSubagents) {
+      tl.status = "done";
+      tl.progressPct = 100;
+      tl.completedAt = now;
+    }
+    tl.updatedAt = now;
+    return;
+  }
+
+  if (step) step.status = "blocked";
+  for (const sub of tl.subagents) {
+    if (sub.botId === botId && sub.status === "running") {
+      sub.status = "failed";
+    }
+  }
+  const hasOtherRunning =
+    !forceStatusFailed &&
+    (tl.steps.some((s) => s.status === "running") || tl.subagents.some((sub) => sub.status === "running"));
+  if (!hasOtherRunning) {
+    tl.status = "failed";
+    tl.completedAt = now;
+  }
+  tl.updatedAt = now;
+}
 
 function parseToolStatus(statusText: string): { name: string; summary: string } | null {
   const clean = statusText.trim();
@@ -438,6 +572,9 @@ export async function runSinglePrompt(
     systemContext: string;
     userPrompt: string;
     threadId?: string;
+    cwd?: string;
+    addDirs?: string[];
+    autoApprove?: boolean;
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
     run?: StreamRunHandle;
@@ -450,11 +587,17 @@ export async function runSinglePrompt(
   const onDelta = opts.onDelta ?? (() => {});
   const settings = loadUserSettings(store);
   const fallbackSpec = parseFallbackSpec(settings.ai.fallbackModel);
+  const snapNow = store.getSnapshot();
+  const workspace = resolveThreadExecutionWorkspace(snapNow, opts.threadId);
+  const effectiveCwd = opts.cwd ?? workspace.cwd;
+  const effectiveAddDirs = opts.addDirs ?? workspace.addDirs;
+  const effectiveAutoApprove =
+    typeof opts.autoApprove === "boolean" ? opts.autoApprove : resolveBotAutoApprove(opts.bot);
 
   let effectiveSystemContext = opts.systemContext;
   const aboutMe = settings.profile.aboutMe?.trim();
   if (aboutMe && !effectiveSystemContext.includes("[About the User")) {
-    const userName = store.getSnapshot().me.name || "User";
+    const userName = snapNow.me.name || "User";
     effectiveSystemContext = `${effectiveSystemContext}\n\n[About the User (${userName})]\n${aboutMe}`;
   }
 
@@ -543,6 +686,9 @@ export async function runSinglePrompt(
         const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
           model: primaryModelForEng,
           env: cliEnv,
+          cwd: effectiveCwd,
+          addDirs: effectiveAddDirs,
+          autoApprove: effectiveAutoApprove,
           imagePaths: opts.imagePaths,
           resumeSessionId: existingSessionId,
           onStatus: opts.onStatus,
@@ -563,6 +709,9 @@ export async function runSinglePrompt(
       const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
         model: primaryModelForEng,
         env: cliEnv,
+        cwd: effectiveCwd,
+        addDirs: effectiveAddDirs,
+        autoApprove: effectiveAutoApprove,
         imagePaths: opts.imagePaths,
         onStatus: opts.onStatus,
         onSessionId,
@@ -584,6 +733,9 @@ export async function runSinglePrompt(
         const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
           model: fallbackSpec.model,
           env: cliEnv,
+          cwd: effectiveCwd,
+          addDirs: effectiveAddDirs,
+          autoApprove: effectiveAutoApprove,
           onStatus: opts.onStatus,
           onSessionId,
           onActivity: opts.onActivity,
@@ -632,6 +784,7 @@ export function stopThreadAiRun(store: ThreePaceStore, threadId: string): { ok: 
     terminateRunGracefully(existing);
 
     let finalText = "";
+    const now = Date.now();
     store.mutate("ai_run_stopped", (snap) => {
       const bot = snap.bots.find((b) => b.id === existing.botId);
       if (bot) {
@@ -651,8 +804,17 @@ export function stopThreadAiRun(store: ThreePaceStore, threadId: string): { ok: 
         }
         finalText = msg.text;
       }
+      updateTaskLineOnCompletion(snap, existing.taskLineId, existing.taskStepId, existing.botId, "failed", now, true);
     });
-    store.broadcast({ type: "stream_done", threadId, messageId: existing.messageId, botId: existing.botId, text: finalText, at: Date.now() });
+    store.broadcast({ type: "stream_done", threadId, messageId: existing.messageId, botId: existing.botId, text: finalText, at: now });
+    emitTurnCompleteOnce(existing, {
+      threadId,
+      bot: existing.bot,
+      finalText,
+      botMessageId: existing.messageId,
+      aborted: true,
+      taskLineId: existing.taskLineId ?? null,
+    });
   }
   return { ok: true, stopped: true };
 }
@@ -689,6 +851,7 @@ export function steerThreadAiRun(
   activeRuns.delete(threadId);
   terminateRunGracefully(prev);
 
+  const now = Date.now();
   const partial = prev.streamedText.trim();
   const finalPrevText = partial ? `${partial}\n\n（已根据你的新指令调整方向）` : "（已根据你的新指令调整方向）";
   store.mutate("ai_run_steered", (snap) => {
@@ -703,6 +866,7 @@ export function steerThreadAiRun(
       attachToolCallsSnapshot(msg, prev.toolCalls);
       msg.text = finalPrevText;
     }
+    updateTaskLineOnCompletion(snap, prev.taskLineId, prev.taskStepId, prev.botId, "done", now);
   });
   store.broadcast({
     type: "stream_done",
@@ -710,7 +874,15 @@ export function steerThreadAiRun(
     messageId: prev.messageId,
     botId: prev.botId,
     text: finalPrevText,
-    at: Date.now(),
+    at: now,
+  });
+  emitTurnCompleteOnce(prev, {
+    threadId,
+    bot: prev.bot,
+    finalText: finalPrevText,
+    botMessageId: prev.messageId,
+    aborted: true,
+    taskLineId: prev.taskLineId ?? null,
   });
 
   const partialSection = partial ? `\n\n[Partial Draft Before Steering]\n${partial.slice(0, 1200)}` : "";
@@ -726,12 +898,16 @@ export interface StartThreadAiRunParams {
   contextCapsule?: FileContextCapsule | null;
   timeoutMs?: number;
   allowConcurrentInThread?: boolean;
+  taskLineId?: string | null;
+  taskStepId?: string | null;
+  trackTaskLine?: boolean;
   customRunner?: (ctx: {
     signal: AbortSignal;
     onDelta: (delta: string) => void;
     userPrompt: string;
     systemContext: string;
   }) => Promise<string>;
+  onTurnComplete?: (info: TurnCompleteInfo) => void;
 }
 
 export function startThreadAiRun(
@@ -746,11 +922,15 @@ export function startThreadAiRun(
     ? `${params.threadId}::${params.bot.id}`
     : params.threadId;
 
+  const startedAt = Date.now();
   const placeholder: Message = {
     id: makeId("msg"), threadId: params.threadId, role: "bot", senderBotId: params.bot.id,
     senderName: params.bot.name, kind: "text", text: "", replyToId: params.userMsg.id,
-    contextCapsule: params.contextCapsule ?? null, createdAt: Date.now(),
+    contextCapsule: params.contextCapsule ?? null, createdAt: startedAt,
   };
+
+  let resolvedTaskLineId: string | null = null;
+  let resolvedTaskStepId: string | null = null;
 
   store.mutate("ai_run_started", (snap, helpers) => {
     const bot = snap.bots.find((b) => b.id === params.bot.id);
@@ -761,6 +941,73 @@ export function startThreadAiRun(
         ? `正在调整方向：${params.userMsg.text.slice(0, 24)}`
         : `正在响应：${params.userMsg.text.slice(0, 28)}`;
     }
+    if (params.trackTaskLine !== false) {
+      snap.taskLines ??= [];
+      const existingTl = params.taskLineId
+        ? snap.taskLines.find((t) => t.id === params.taskLineId)
+        : undefined;
+      if (existingTl) {
+        existingTl.status = "running";
+        existingTl.completedAt = null;
+        existingTl.updatedAt = startedAt;
+        const matchedStep =
+          (params.taskStepId ? existingTl.steps.find((s) => s.id === params.taskStepId) : undefined) ??
+          existingTl.steps.find((s) => s.assigneeName === params.bot.name && s.status !== "done") ??
+          existingTl.steps.find((s) => s.status === "pending");
+        if (matchedStep) {
+          matchedStep.status = "running";
+          resolvedTaskStepId = matchedStep.id;
+        } else {
+          resolvedTaskStepId = params.taskStepId ?? null;
+        }
+        const total = existingTl.steps.length;
+        const done = existingTl.steps.filter((s) => s.status === "done").length;
+        existingTl.progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
+        resolvedTaskLineId = existingTl.id;
+      } else {
+        const cleanTitle = params.userMsg.text
+          .replace(/^\[[^\]]+\][^\n]*\n*/gm, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 44);
+        const taskTitle = cleanTitle || `${params.bot.name} 处理请求`;
+        const newTlId = params.taskLineId || makeId("tl");
+        const newStepId = params.taskStepId || makeId("st");
+        const liveTaskLine: TaskLineItem = {
+          id: newTlId,
+          threadId: params.threadId,
+          title: taskTitle,
+          status: "running",
+          leadBotId: params.bot.id,
+          steps: [
+            {
+              id: newStepId,
+              title: `${params.bot.name} · ${taskTitle.slice(0, 32)}`,
+              status: "running",
+              assigneeName: params.bot.name,
+            },
+          ],
+          subagents: [],
+          progressPct: 0,
+          createdAt: startedAt,
+          completedAt: null,
+          source: "live",
+          updatedAt: startedAt,
+        };
+        snap.taskLines.unshift(liveTaskLine);
+        if (snap.taskLines.length > MAX_TASK_LINES) {
+          let overflow = snap.taskLines.length - MAX_TASK_LINES;
+          for (let i = snap.taskLines.length - 1; i >= 0 && overflow > 0; i -= 1) {
+            if (snap.taskLines[i]?.status !== "running") {
+              snap.taskLines.splice(i, 1);
+              overflow -= 1;
+            }
+          }
+        }
+        resolvedTaskLineId = newTlId;
+        resolvedTaskStepId = newStepId;
+      }
+    }
     (snap.messagesByThread[params.threadId] ??= []).push(placeholder);
     helpers.emitMessage(placeholder);
   });
@@ -768,13 +1015,16 @@ export function startThreadAiRun(
   const run: ActiveRun = {
     controller: new AbortController(),
     botId: params.bot.id,
+    bot: params.bot,
     messageId: placeholder.id,
     userPrompt: effectivePrompt,
     streamedText: "",
     toolCalls: [],
+    taskLineId: resolvedTaskLineId,
+    taskStepId: resolvedTaskStepId,
+    onTurnComplete: params.onTurnComplete,
   };
   activeRuns.set(runKey, run);
-  const startedAt = Date.now();
   const snapForCtx = store.getSnapshot();
   const systemContext = buildSystemContext(snapForCtx, params.threadId, params.bot, params.isGroup, params.contextCapsule, store);
 
@@ -981,7 +1231,9 @@ export function startThreadAiRun(
         const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
         let resolvedText = output;
 
-        store.mutate(runErr || timedOut ? "ai_run_failed" : "ai_run_completed", (snap) => {
+        const finishedAt = Date.now();
+        const isFailure = Boolean(runErr || timedOut);
+        store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap) => {
           const bot = snap.bots.find((b) => b.id === params.bot.id);
           if (bot) {
             bot.busy = false;
@@ -1008,9 +1260,17 @@ export function startThreadAiRun(
           const thread = snap.threads.find((t) => t.id === params.threadId);
           if (thread) {
             thread.lastMessagePreview = resolvedText.slice(0, 120);
-            thread.lastMessageAt = Date.now();
+            thread.lastMessageAt = finishedAt;
           }
-          if (!runErr && !timedOut) {
+          updateTaskLineOnCompletion(
+            snap,
+            run.taskLineId,
+            run.taskStepId,
+            params.bot.id,
+            isFailure ? "failed" : "done",
+            finishedAt,
+          );
+          if (!isFailure) {
             const modelEntry =
               snap.models.find((m) => m.engine === params.bot.engine && m.model === params.bot.model) ??
               snap.models.find((m) => m.engine === params.bot.engine);
@@ -1027,7 +1287,15 @@ export function startThreadAiRun(
           messageId: placeholder.id,
           botId: params.bot.id,
           text: resolvedText,
-          at: Date.now(),
+          at: finishedAt,
+        });
+        emitTurnCompleteOnce(run, {
+          threadId: params.threadId,
+          bot: params.bot,
+          finalText: resolvedText,
+          botMessageId: placeholder.id,
+          aborted: run.controller.signal.aborted || isFailure,
+          taskLineId: run.taskLineId ?? null,
         });
       }
     }

@@ -3,6 +3,7 @@ import type { CellAlign, DocItem, ProjectContentPolicy, SheetCell, SheetTab } fr
 import { IconButton } from "@3pace/ui";
 import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Lock } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { colIndexToLetter, evaluateSheetCell } from "../format.ts";
 
 export interface SheetMobileViewerProps {
@@ -89,7 +90,7 @@ export function SheetMobileViewer({
   const coordLabel = `${colIndexToLetter(sel.c)}${sel.r + 1}`;
 
   return (
-    <div className="tp-stack-screen">
+    <SwipeBackScreen onBack={onBack}>
       <div className="tp-safe-top tp-hairline-b" style={{ background: "var(--m-canvas)" }}>
         <div
           style={{
@@ -299,6 +300,6 @@ export function SheetMobileViewer({
           </tbody>
         </table>
       </div>
-    </div>
+    </SwipeBackScreen>
   );
 }

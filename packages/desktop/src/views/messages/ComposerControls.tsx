@@ -321,7 +321,7 @@ export function ModelFamilyIcon({
       viewBox="0 0 24 24"
       fill="currentColor"
       aria-hidden="true"
-      className={cn("shrink-0 text-[#111315] dark:text-[#f2f2f2]", className)}
+      className={cn("shrink-0", className ?? "text-[var(--ink-primary)]")}
     >
       <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
     </svg>
@@ -353,6 +353,34 @@ interface LiveFamilyQuotaState {
   antigravityConnected: boolean;
 }
 
+export function isEngineConnected(eng: EngineAccountStatus): boolean {
+  if (eng.available || eng.apiKeyConfigured) return true;
+  if (eng.accounts && eng.accounts.length > 0) {
+    const active = eng.activeAccountId
+      ? eng.accounts.find((a) => a.id === eng.activeAccountId)
+      : undefined;
+    if (active && (active.authenticated || active.apiKeyConfigured)) return true;
+    if (eng.accounts.some((a) => a.authenticated || a.apiKeyConfigured)) return true;
+  }
+  return false;
+}
+
+export function engineToModelFamily(engine: AiEngineId): ModelFamily {
+  if (engine === "claude") return "claude";
+  if (engine === "gemini" || engine === "antigravity" || engine === "antigravity-acp") return "gemini";
+  return "gpt";
+}
+
+export function resolveConnectedFamilies(engines: EngineAccountStatus[]): Set<ModelFamily> {
+  const connected = new Set<ModelFamily>();
+  for (const eng of engines) {
+    if (isEngineConnected(eng)) {
+      connected.add(engineToModelFamily(eng.engine));
+    }
+  }
+  return connected;
+}
+
 function resolveLiveFamilyQuotaState(
   family: ModelFamily,
   liveEngines: EngineAccountStatus[],
@@ -370,10 +398,11 @@ function resolveLiveFamilyQuotaState(
 
   const antigravityConnected =
     family === "gemini" &&
-    matched.some((e) => (e.engine === "antigravity" || e.engine === "antigravity-acp") && e.available);
+    matched.some((e) => (e.engine === "antigravity" || e.engine === "antigravity-acp") && isEngineConnected(e));
 
   const candidates = matched.map((eng) => ({
     eng,
+    connected: isEngineConnected(eng),
     quota: getEffectiveEngineQuota(eng),
   }));
 
@@ -381,9 +410,9 @@ function resolveLiveFamilyQuotaState(
     Boolean(q && (q.fiveHourAvailable || q.sevenDayAvailable || (q.modelQuotas && q.modelQuotas.length > 0)));
 
   const best =
-    candidates.find((c) => c.eng.available && hasWindowOrModels(c.quota)) ??
+    candidates.find((c) => c.connected && hasWindowOrModels(c.quota)) ??
     candidates.find((c) => hasWindowOrModels(c.quota)) ??
-    candidates.find((c) => c.eng.available && c.quota) ??
+    candidates.find((c) => c.connected && c.quota) ??
     candidates[0];
 
   const q = best?.quota;
@@ -430,16 +459,26 @@ function matchPerModelQuotaPct(
   return null;
 }
 
-function buildDedupedFamilyModels(
+export function buildDedupedFamilyModels(
   family: ModelFamily,
   modelOptions: QuickModelOption[],
   liveEngines: EngineAccountStatus[],
+  opts?: {
+    familyConnected?: boolean;
+    preserveBot?: Pick<Bot, "model" | "engine"> | null;
+  },
 ): QuickModelOption[] {
-  const antigravityEngine = liveEngines.find((e) => e.engine === "antigravity" && e.available)
+  const antigravityEngine = liveEngines.find((e) => e.engine === "antigravity" && isEngineConnected(e))
     ? ("antigravity" as const)
-    : liveEngines.find((e) => e.engine === "antigravity-acp" && e.available)
+    : liveEngines.find((e) => e.engine === "antigravity-acp" && isEngineConnected(e))
       ? ("antigravity-acp" as const)
       : null;
+
+  const engineStatusMap = new Map<AiEngineId, EngineAccountStatus>();
+  for (const eng of liveEngines) {
+    engineStatusMap.set(eng.engine, eng);
+  }
+  const hasEngineStatus = liveEngines.length > 0;
 
   const engineRank = (engine: AiEngineId): number => {
     if (family === "gemini") {
@@ -456,7 +495,30 @@ function buildDedupedFamilyModels(
     return 2;
   };
 
-  const rawFamily = modelOptions.filter((opt) => opt.family === family);
+  const rawFamily = modelOptions
+    .filter((opt) => opt.family === family)
+    .map((opt) => {
+      if (family === "gemini" && antigravityEngine && opt.engine === "gemini") {
+        return {
+          ...opt,
+          engine: antigravityEngine,
+          engineLabel: "Antigravity",
+          available: true,
+        };
+      }
+      if (hasEngineStatus) {
+        const status = engineStatusMap.get(opt.engine);
+        return {
+          ...opt,
+          available: Boolean(status && isEngineConnected(status)),
+        };
+      }
+      return {
+        ...opt,
+        available: Boolean(opts?.familyConnected && opt.available),
+      };
+    });
+
   const sorted = [...rawFamily].sort((a, b) => {
     if (a.available !== b.available) return Number(b.available) - Number(a.available);
     return engineRank(a.engine) - engineRank(b.engine);
@@ -472,16 +534,35 @@ function buildDedupedFamilyModels(
     if (!idKey || seenIds.has(idKey) || seenLabels.has(labelKey)) continue;
     seenIds.add(idKey);
     seenLabels.add(labelKey);
+    out.push(opt);
+  }
 
-    if (family === "gemini" && antigravityEngine && opt.engine === "gemini") {
-      out.push({
-        ...opt,
-        engine: antigravityEngine,
-        engineLabel: "Antigravity",
-        available: true,
-      });
-    } else {
-      out.push(opt);
+  const preserveBot = opts?.preserveBot;
+  const preserveModelNorm = preserveBot?.model?.trim().toLowerCase() ?? "";
+  if (
+    preserveBot &&
+    preserveModelNorm &&
+    detectModelFamily(preserveBot.model, preserveBot.engine) === family &&
+    !out.some((m) => m.model.trim().toLowerCase() === preserveModelNorm)
+  ) {
+    const status = engineStatusMap.get(preserveBot.engine);
+    out.unshift({
+      key: `${preserveBot.engine}:${preserveBot.model}`,
+      engine: preserveBot.engine,
+      family,
+      model: preserveBot.model,
+      label: formatModelLabel(preserveBot.model),
+      engineLabel: preserveBot.engine,
+      available: Boolean(status && isEngineConnected(status)),
+    });
+  }
+
+  if (opts?.familyConnected) {
+    const connectedOnly = out.filter(
+      (m) => m.available || (preserveModelNorm !== "" && m.model.trim().toLowerCase() === preserveModelNorm),
+    );
+    if (connectedOnly.length > 0) {
+      return connectedOnly;
     }
   }
 
@@ -525,20 +606,55 @@ export function SimpleModelMenu({
   const [selectedFamily, setSelectedFamily] = useState<ModelFamily>("gpt");
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
+  const connectedFamilies = useMemo(() => resolveConnectedFamilies(liveEngines), [liveEngines]);
+  const noEnginesConnected = connectedFamilies.size === 0;
+  const botFamily = useMemo<ModelFamily | null>(
+    () => (bot ? detectModelFamily(bot.model, bot.engine) : null),
+    [bot?.model, bot?.engine],
+  );
+
+  const visibleTabs = useMemo(() => {
+    if (noEnginesConnected) {
+      return FAMILY_TABS.map((tab) => ({ ...tab, connected: false }));
+    }
+    return FAMILY_TABS.filter((tab) => connectedFamilies.has(tab.id) || tab.id === botFamily).map(
+      (tab) => ({
+        ...tab,
+        connected: connectedFamilies.has(tab.id),
+      }),
+    );
+  }, [noEnginesConnected, connectedFamilies, botFamily]);
+
   useEffect(() => {
     if (open && bot) {
       setSelectedFamily(detectModelFamily(bot.model, bot.engine));
     }
   }, [open, bot?.id, bot?.model, bot?.engine]);
 
+  useEffect(() => {
+    if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === selectedFamily)) {
+      setSelectedFamily(visibleTabs[0]!.id);
+    }
+  }, [visibleTabs, selectedFamily]);
+
+  const effectiveFamily: ModelFamily = visibleTabs.some((t) => t.id === selectedFamily)
+    ? selectedFamily
+    : (visibleTabs[0]?.id ?? selectedFamily);
+
+  const activeFamilyConnected = connectedFamilies.has(effectiveFamily);
+
   const familyModels = useMemo(
-    () => buildDedupedFamilyModels(selectedFamily, modelOptions, liveEngines),
-    [selectedFamily, modelOptions, liveEngines],
+    () =>
+      buildDedupedFamilyModels(effectiveFamily, modelOptions, liveEngines, {
+        familyConnected: activeFamilyConnected,
+        preserveBot: bot,
+      }),
+    [effectiveFamily, modelOptions, liveEngines, activeFamilyConnected, bot?.model, bot?.engine],
   );
 
   const quotaState = useMemo(
-    () => resolveLiveFamilyQuotaState(selectedFamily, liveEngines),
-    [selectedFamily, liveEngines],
+    () => resolveLiveFamilyQuotaState(effectiveFamily, liveEngines),
+    [effectiveFamily, liveEngines],
   );
 
   useLayoutEffect(() => {
@@ -553,7 +669,9 @@ export function SimpleModelMenu({
     anchor?.x,
     anchor?.y,
     preferAbove,
-    selectedFamily,
+    effectiveFamily,
+    visibleTabs.length,
+    noEnginesConnected,
     familyModels.length,
     quotaState.windowSummaryText,
   ]);
@@ -583,6 +701,7 @@ export function SimpleModelMenu({
   if (!open || !bot || !anchor || typeof document === "undefined") return null;
 
   const currentEffort: NonNullable<Bot["effortLevel"]> = bot.effortLevel ?? "medium";
+  const showTabBar = visibleTabs.length > 1;
 
   return createPortal(
     <div
@@ -590,58 +709,82 @@ export function SimpleModelMenu({
       role="dialog"
       aria-label={`${bot.name} 模型与思考强度`}
       onContextMenu={(e) => e.preventDefault()}
-      className="flex w-[300px] flex-col gap-1.5 overflow-hidden rounded-[14px] p-2 select-none"
+      className="flex w-[300px] flex-col gap-1.5 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-2 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
       style={{
         position: "fixed",
         left: coords.left,
         top: coords.top,
         zIndex: 9600,
-        background: "var(--bg-elevated)",
-        border: "0.5px solid var(--edge-strong)",
         boxShadow: "var(--shadow-popover)",
       }}
     >
-      {/* Full-width 3-segment brand header bar (Zero horizontal overflow) */}
-      <div
-        className="grid grid-cols-3 gap-0.5 rounded-[10px] p-0.5"
-        style={{ background: "var(--bg-subtle)" }}
-      >
-        {FAMILY_TABS.map((tab) => {
-          const active = selectedFamily === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSelectedFamily(tab.id)}
-              className={cn(
-                "inline-flex h-7 items-center justify-center gap-1.5 rounded-[8px] border-0 px-2 text-[12px] cursor-pointer outline-none focus:outline-none transition-colors",
-                active
-                  ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                  : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              <ModelFamilyIcon family={tab.id} size={12} />
-              <span className="truncate">{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
+      {/* Dynamic brand header bar — hidden when only 1 family is connected */}
+      {showTabBar ? (
+        <div
+          className={cn(
+            "grid gap-0.5 border-b border-[#EBECEF] px-0.5 [.dark_&]:border-[var(--edge-hairline)]",
+            visibleTabs.length === 2 ? "grid-cols-2" : "grid-cols-3",
+          )}
+        >
+          {visibleTabs.map((tab) => {
+            const active = effectiveFamily === tab.id;
+            const showDisconnectedTag = !noEnginesConnected && !tab.connected;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSelectedFamily(tab.id)}
+                className={cn(
+                  "inline-flex h-8 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-1.5 text-[12px] cursor-pointer outline-none focus:outline-none transition-colors -mb-[1px]",
+                  active
+                    ? "border-[#111315] font-semibold text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
+                    : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <ModelFamilyIcon family={tab.id} size={12} />
+                <span className="truncate">{tab.label}</span>
+                {showDisconnectedTag ? (
+                  <span
+                    className="shrink-0 rounded-full border border-[#EBECEF] px-1 text-[9.5px] leading-[1.35] font-normal text-[var(--ink-muted)] [.dark_&]:border-[var(--edge-hairline)]"
+                  >
+                    未连
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* Clean 1-line note when 0 engines are connected locally */}
+      {noEnginesConnected ? (
+        <div className="px-2 py-1 text-[11px] text-[var(--ink-tertiary)]">
+          未检测到本机已连接引擎，请前往设置登录
+        </div>
+      ) : !activeFamilyConnected ? (
+        <div className="px-2 py-1 text-[11px] text-[var(--ink-tertiary)]">
+          当前所选模型所属引擎本机未连接
+        </div>
+      ) : null}
 
       {/* Optional subtle 1-line quota strip ONLY when real live window exists */}
-      {quotaState.windowSummaryText ? (
+      {activeFamilyConnected && quotaState.windowSummaryText ? (
         <div
-          className="flex items-center justify-between rounded-[8px] px-2.5 py-1 text-[11px]"
+          className="flex items-center justify-between rounded-[8px] border px-2.5 py-1 text-[11px]"
           style={{
             background: quotaState.isWarning
-              ? "color-mix(in srgb, var(--status-warning) 12%, transparent)"
-              : "var(--bg-subtle)",
+              ? "color-mix(in srgb, var(--status-warning) 10%, transparent)"
+              : "transparent",
+            borderColor: quotaState.isWarning
+              ? "color-mix(in srgb, var(--status-warning) 28%, transparent)"
+              : "var(--edge-hairline)",
             color: quotaState.isWarning ? "var(--status-warning)" : "var(--ink-tertiary)",
           }}
         >
           <span>实时额度</span>
           <span className="tp-tabular font-medium">{quotaState.windowSummaryText}</span>
         </div>
-      ) : selectedFamily === "gemini" && quotaState.antigravityConnected ? (
+      ) : activeFamilyConnected && effectiveFamily === "gemini" && quotaState.antigravityConnected ? (
         <div className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] text-[var(--ink-tertiary)]">
           <span
             className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -655,7 +798,9 @@ export function SimpleModelMenu({
       <div className="flex max-h-[204px] flex-col gap-0.5 overflow-y-auto py-0.5">
         {familyModels.map((opt) => {
           const isSelected = bot.model.toLowerCase() === opt.model.toLowerCase();
-          const modelLeftPct = matchPerModelQuotaPct(opt, quotaState.modelQuotas);
+          const modelLeftPct = activeFamilyConnected
+            ? matchPerModelQuotaPct(opt, quotaState.modelQuotas)
+            : null;
 
           return (
             <button
@@ -668,7 +813,7 @@ export function SimpleModelMenu({
               className={cn(
                 "flex min-h-[34px] w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[13px] cursor-pointer outline-none focus:outline-none transition-colors",
                 isSelected
-                  ? "bg-[var(--bg-raised)] font-medium text-[var(--ink-primary)]"
+                  ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
                   : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
               )}
             >
@@ -701,14 +846,10 @@ export function SimpleModelMenu({
 
       {/* Footer Row: Thinking Effort Segmented Control */}
       <div
-        className="flex items-center justify-between gap-2 px-1 pt-1.5"
-        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        className="flex items-center justify-between gap-2 border-t border-[#EBECEF] px-1 pt-2 [.dark_&]:border-[var(--edge-hairline)]"
       >
         <span className="text-[11.5px] text-[var(--ink-tertiary)]">思考强度</span>
-        <div
-          className="inline-flex items-center gap-0.5 rounded-[8px] p-0.5"
-          style={{ background: "var(--bg-subtle)" }}
-        >
+        <div className="inline-flex items-center gap-0.5 rounded-[8px] border border-[#EBECEF] bg-white p-0.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-canvas)]">
           {EFFORT_ITEMS.map((item) => {
             const active = currentEffort === item.value;
             return (
@@ -719,7 +860,7 @@ export function SimpleModelMenu({
                 className={cn(
                   "h-6 rounded-[6px] border-0 px-2.5 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
                   active
-                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                    ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
                     : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                 )}
               >

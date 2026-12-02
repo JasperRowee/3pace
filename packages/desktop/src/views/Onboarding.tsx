@@ -1,10 +1,46 @@
 import { AVATAR_COLORS, GROK_PICKABLE_SHAPES } from "@3pace/shared";
 import { BotAvatar, botInk, cn } from "@3pace/ui";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Camera, User } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BrandWordmark } from "../components/BrandWordmark.tsx";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+
+/** Resize & center-crop an image file to a compact 256×256 WebP/JPEG dataUrl for instant save & P2P sync. */
+async function resizeAvatarFile(file: File, targetSize = 256): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法读取所选图片"));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("画布初始化失败");
+
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const srcSide = Math.min(w, h);
+    const sx = Math.max(0, Math.floor((w - srcSide) / 2));
+    const sy = Math.max(0, Math.floor((h - srcSide) / 2));
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetSize, targetSize);
+    ctx.drawImage(img, sx, sy, srcSide, srcSide, 0, 0, targetSize, targetSize);
+
+    const webp = canvas.toDataURL("image/webp", 0.82);
+    if (webp.startsWith("data:image/webp")) {
+      return webp;
+    }
+    return canvas.toDataURL("image/jpeg", 0.82);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 /** 15-bot showcase roster for 3pace's onboarding flow. */
 const SHOWCASE_BOTS: Array<Array<{ id: string; shape: string; color: string; size: number; offset: string }>> = [
@@ -54,7 +90,7 @@ function Field({
   }, [autoFocus]);
   return (
     <label className="flex w-full flex-col gap-2">
-      <span style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>{label}</span>
+      <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>{label}</span>
       <input
         ref={ref}
         value={value}
@@ -64,10 +100,7 @@ function Field({
           if (e.key === "Enter" && !e.nativeEvent.isComposing) onEnter();
         }}
         placeholder={placeholder}
-        className="h-12 w-full rounded-[14px] px-4 outline-none transition-shadow"
-        style={{ background: "var(--bg-subtle)", fontSize: 16, color: "var(--ink-primary)", boxShadow: "inset 0 0 0 0.5px var(--edge-hairline)" }}
-        onFocus={(e) => (e.currentTarget.style.boxShadow = "inset 0 0 0 1.5px var(--edge-strong)")}
-        onBlur={(e) => (e.currentTarget.style.boxShadow = "inset 0 0 0 0.5px var(--edge-hairline)")}
+        className="h-12 w-full rounded-[10px] border border-[#E5E7EB] bg-white px-4 text-[15.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none transition-colors focus:border-[#111315] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)] [.dark_&]:focus:border-[var(--ink-primary)]"
       />
     </label>
   );
@@ -77,6 +110,8 @@ export function Onboarding() {
   const { refreshSnapshot, openThread } = useAppState();
   const [step, setStep] = useState<Step>("you");
   const [myName, setMyName] = useState("");
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
   const [assistantName, setAssistantName] = useState("");
   const [shape, setShape] = useState<string>("blob");
   const [color, setColor] = useState<string>("magenta");
@@ -85,34 +120,62 @@ export function Onboarding() {
   const [pokeKey, setPokeKey] = useState(0);
   const [pokedCastId, setPokedCastId] = useState<string | null>(null);
 
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
   const canNext = myName.trim().length > 0;
   const canFinish = assistantName.trim().length > 0 && !busy;
+
+  const handleAvatarPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setAvatarError(null);
+    try {
+      const resized = await resizeAvatarFile(file, 256);
+      setAvatarUrl(resized);
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : "头像处理失败，请换一张图片重试");
+    }
+  };
 
   const finish = async () => {
     if (!canFinish) return;
     setBusy(true);
     setError(null);
-    const out = await desktopApi.completeOnboarding({
-      myName: myName.trim(),
-      assistant: { name: assistantName.trim(), avatarShape: shape, avatarColor: color },
-    });
-    if (!out.ok) {
+    try {
+      const out = await desktopApi.completeOnboarding({
+        myName: myName.trim(),
+        assistant: { name: assistantName.trim(), avatarShape: shape, avatarColor: color },
+      });
+      if (!out.ok) {
+        setBusy(false);
+        setError(out.error ?? "没能保存，再试一次。");
+        return;
+      }
+      if (avatarUrl) {
+        try {
+          await desktopApi.updateMyProfile({ avatarUrl });
+        } catch {
+          // Do not block entering the app if optional avatar sync encounters a transient issue
+        }
+      }
+      await refreshSnapshot();
+      if (out.threadId) openThread(out.threadId);
+    } catch {
       setBusy(false);
-      setError(out.error ?? "没能保存，再试一次。");
-      return;
+      setError("没能保存，再试一次。");
     }
-    await refreshSnapshot();
-    if (out.threadId) openThread(out.threadId);
   };
 
   const preview = { id: `onboarding-${shape}-${color}`, name: assistantName || "助理", avatarShape: shape, avatarColor: color };
+  const myInitials = myName.trim().slice(0, 2).toUpperCase();
 
   return (
     <main className="app-drag-region relative flex h-full w-full items-center justify-center overflow-y-auto" style={{ background: "var(--bg-canvas)" }}>
-      <div className="app-no-drag flex w-full max-w-[460px] flex-col items-center px-8 py-16">
+      <div className="app-no-drag flex w-full max-w-[460px] flex-col items-center px-8 py-10">
         {step === "you" ? (
           <div key="you" className="tp-rise flex w-full flex-col items-center">
-            <div className="mb-8 flex w-full flex-col items-center gap-2.5" aria-label="AI 伙伴群像">
+            <div className="mb-6 flex w-full flex-col items-center gap-2.5" aria-label="AI 伙伴群像">
               {SHOWCASE_BOTS.map((row, rowIdx) => (
                 <div key={rowIdx} className="flex items-center justify-center gap-3.5">
                   {row.map((bot) => {
@@ -145,13 +208,90 @@ export function Onboarding() {
                 </div>
               ))}
             </div>
-            <BrandWordmark height={22} className="mb-3" style={{ color: "var(--ink-primary)" }} />
+            <BrandWordmark height={22} className="mb-2.5" style={{ color: "var(--ink-primary)" }} />
             <h1 className="tp-title text-center" style={{ fontSize: 28, fontWeight: 600, lineHeight: 1.2 }}>
               先认识一下
             </h1>
-            <p className="mt-2.5 mb-9 text-center" style={{ fontSize: 14.5, lineHeight: 1.6, color: "var(--ink-tertiary)" }}>
+            <p className="mt-2 mb-6 text-center" style={{ fontSize: 14, lineHeight: 1.6, color: "var(--ink-tertiary)" }}>
               3pace 只在这台电脑上跑，你的东西都留在本地。
             </p>
+
+            {/* Clean circular avatar upload control */}
+            <div className="mb-6 flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                aria-label="更换头像"
+                title="点击上传或更换头像"
+                className="tp-press group relative flex h-[72px] w-[72px] items-center justify-center rounded-full border border-[#EBECEF] bg-white p-0 cursor-pointer outline-none transition-colors hover:border-[#C5C8CE] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+              >
+                {avatarUrl ? (
+                  <img
+                    src={avatarUrl}
+                    alt={myName.trim() || "我的头像"}
+                    className="h-full w-full rounded-full object-cover"
+                  />
+                ) : myInitials ? (
+                  <span
+                    className="select-none text-[22px] font-semibold tracking-[-0.02em]"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    {myInitials}
+                  </span>
+                ) : (
+                  <User size={26} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
+                )}
+                <span
+                  className="absolute inset-0 flex items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100"
+                  style={{ background: "rgba(17, 19, 21, 0.42)", color: "#ffffff" }}
+                >
+                  <Camera size={18} />
+                </span>
+                <span
+                  className="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-[#EBECEF] bg-white text-[var(--ink-secondary)] shadow-[var(--shadow-xs)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+                  aria-hidden="true"
+                >
+                  <Camera size={12} />
+                </span>
+              </button>
+
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleAvatarPicked(e)}
+              />
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                  className="tp-press inline-flex items-center gap-1 rounded-full border border-[#EBECEF] bg-white px-2.5 py-1 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[#C5C8CE] hover:text-[var(--ink-primary)] cursor-pointer [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]"
+                >
+                  更换头像
+                </button>
+                {avatarUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarUrl(null);
+                      setAvatarError(null);
+                    }}
+                    className="border-0 bg-transparent px-1 py-0.5 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    移除
+                  </button>
+                ) : null}
+              </div>
+
+              {avatarError ? (
+                <p role="alert" className="text-[12px]" style={{ color: "var(--status-danger)" }}>
+                  {avatarError}
+                </p>
+              ) : null}
+            </div>
+
             <Field label="你叫什么" value={myName} onChange={setMyName} placeholder="输入你的名字" onEnter={() => canNext && setStep("assistant")} autoFocus />
             <button
               type="button"
@@ -184,8 +324,8 @@ export function Onboarding() {
             </p>
             <Field label="叫什么名字" value={assistantName} onChange={setAssistantName} placeholder="给助理起个名字" onEnter={() => void finish()} autoFocus />
 
-            <div className="mt-6 w-full">
-              <div className="mb-2" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+            <div className="mt-6 w-full border-t border-[#EBECEF] pt-5 [.dark_&]:border-[var(--edge-hairline)]">
+              <div className="mb-2" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
                 形状
               </div>
               <div className="grid grid-cols-7 gap-1.5">
@@ -198,8 +338,12 @@ export function Onboarding() {
                       aria-label={itemShape}
                       aria-pressed={picked}
                       onClick={() => setShape(itemShape)}
-                      className={cn("tp-press flex aspect-square items-center justify-center rounded-[12px] transition-colors", !picked && "hover:bg-[var(--bg-hover)]")}
-                      style={{ background: picked ? "var(--bg-raised)" : undefined, boxShadow: picked ? "inset 0 0 0 1.5px var(--ink-primary)" : undefined }}
+                      className={cn(
+                        "tp-press flex aspect-square items-center justify-center rounded-[12px] border transition-colors",
+                        picked
+                          ? "border-[#111315] bg-white [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-elevated)]"
+                          : "border-transparent bg-transparent hover:border-[#EBECEF] hover:bg-[#FAFAFB] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
+                      )}
                     >
                       <BotAvatar bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }} size={28} staticOnly />
                     </button>
@@ -209,7 +353,7 @@ export function Onboarding() {
             </div>
 
             <div className="mt-5 w-full">
-              <div className="mb-2" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+              <div className="mb-2" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
                 颜色
               </div>
               <div className="flex flex-wrap items-center gap-2">

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import type { DocItem, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
 import { ArrowLeft, Check, Lock, RotateCcw } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 
 export interface DocAndCodeViewerProps {
@@ -71,7 +72,7 @@ export function DocAndCodeViewer({
   const diffLines = matchingDiff ? computeSimpleDiff(matchingDiff.beforeText, matchingDiff.afterText) : [];
 
   return (
-    <div className="tp-stack-screen">
+    <SwipeBackScreen onBack={onBack}>
       <div className="tp-safe-top tp-hairline-b" style={{ background: "var(--m-canvas)" }}>
         <div
           style={{
@@ -375,6 +376,6 @@ export function DocAndCodeViewer({
           </div>
         )}
       </div>
-    </div>
+    </SwipeBackScreen>
   );
 }

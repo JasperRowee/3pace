@@ -388,7 +388,7 @@ export function TopRoomPill({
                     }}
                   >
                     <AtSign size={11} />
-                    <span>@提及 Ta</span>
+                    <span>提及 Ta</span>
                   </button>
                 ) : null}
               </div>

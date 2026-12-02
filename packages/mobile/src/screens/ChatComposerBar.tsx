@@ -1,11 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ChatAttachment, DocItem, FileContextCapsule } from "@3pace/shared";
+import type { ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
 import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Mic, Paperclip, Plus, Square, X } from "lucide-react";
 
 export interface MentionCandidate {
   id: string;
   name: string;
   subtitle: string;
+}
+
+export type MobileComposerWorkMode = "chat" | "dispatch";
+
+export interface ExternalMentionInsert {
+  id: number;
+  name: string;
 }
 
 export interface ChatComposerBarProps {
@@ -15,11 +22,24 @@ export interface ChatComposerBarProps {
   mentionCandidates?: MentionCandidate[];
   isBotBusy?: boolean;
   stopping?: boolean;
+  disabled?: boolean;
+  disabledHint?: string;
   pickerOpenExternal?: boolean;
   onPickerOpenChange?: (open: boolean) => void;
+  externalMentionInsert?: ExternalMentionInsert | null;
+  onConsumeExternalMention?: () => void;
+  replyingTo?: Message | null;
+  onCancelReply?: () => void;
+  workMode?: MobileComposerWorkMode;
+  onWorkModeChange?: (mode: MobileComposerWorkMode) => void;
   onUploadAttachment?: (file: File) => Promise<ChatAttachment | null>;
   onStop?: () => void;
-  onSend: (text: string, capsule: FileContextCapsule | null, attachments?: ChatAttachment[]) => void;
+  onSend: (
+    text: string,
+    capsule: FileContextCapsule | null,
+    attachments?: ChatAttachment[],
+    opts?: { replyToId?: string | null; workMode?: MobileComposerWorkMode },
+  ) => void;
 }
 
 function kindMeta(kind: DocItem["kind"] | FileContextCapsule["targetKind"]) {
@@ -35,26 +55,69 @@ export function ChatComposerBar({
   mentionCandidates = [],
   isBotBusy = false,
   stopping = false,
+  disabled = false,
+  disabledHint,
   pickerOpenExternal,
   onPickerOpenChange,
+  externalMentionInsert,
+  onConsumeExternalMention,
+  replyingTo = null,
+  onCancelReply,
+  workMode: controlledWorkMode,
+  onWorkModeChange,
   onUploadAttachment,
   onStop,
   onSend,
 }: ChatComposerBarProps) {
   const [draft, setDraft] = useState("");
   const [internalPickerOpen, setInternalPickerOpen] = useState(false);
+  const [internalWorkMode, setInternalWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [attachedCapsule, setAttachedCapsule] = useState<FileContextCapsule | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastConsumedMentionIdRef = useRef<number | null>(null);
 
   const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
   const setPickerOpen = (next: boolean) => {
     setInternalPickerOpen(next);
     onPickerOpenChange?.(next);
   };
+
+  const workMode = controlledWorkMode ?? internalWorkMode;
+  const setWorkMode = (next: MobileComposerWorkMode) => {
+    setInternalWorkMode(next);
+    onWorkModeChange?.(next);
+  };
+
+  // Controlled external @mention insertion (prevents duplicate @@)
+  useEffect(() => {
+    if (!externalMentionInsert || disabled) return;
+    if (lastConsumedMentionIdRef.current === externalMentionInsert.id) return;
+    lastConsumedMentionIdRef.current = externalMentionInsert.id;
+    const cleanName = externalMentionInsert.name.replace(/^@+/, "").trim();
+    if (cleanName) {
+      setDraft((prev) => {
+        if (/(^|\s)@+$/.test(prev)) {
+          return prev.replace(/(^|\s)@+$/, `$1@${cleanName} `);
+        }
+        const trimmedEnd = prev.trimEnd();
+        if (!trimmedEnd) return `@${cleanName} `;
+        const sep = /\s$/.test(prev) ? "" : " ";
+        return `${prev}${sep}@${cleanName} `;
+      });
+      window.setTimeout(() => textareaRef.current?.focus(), 20);
+    }
+    onConsumeExternalMention?.();
+  }, [externalMentionInsert, disabled, onConsumeExternalMention]);
+
+  useEffect(() => {
+    if (replyingTo && !disabled) {
+      textareaRef.current?.focus();
+    }
+  }, [replyingTo, disabled]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -64,23 +127,24 @@ export function ChatComposerBar({
   }, [draft]);
 
   const mentionMatch = useMemo(() => {
-    if (mentionCandidates.length === 0) return null;
-    const m = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+    if (disabled || mentionCandidates.length === 0) return null;
+    const m = /(?:^|\s)@+([^\s@]*)$/.exec(draft);
     if (!m) return null;
     const query = (m[1] ?? "").toLowerCase();
     const list = mentionCandidates.filter((c) => !query || c.name.toLowerCase().includes(query));
     return list.length > 0 ? { query, list } : null;
-  }, [draft, mentionCandidates]);
+  }, [draft, mentionCandidates, disabled]);
 
   const insertCanonicalMention = (name: string) => {
-    setDraft((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, `$1@${name} `));
+    const cleanName = name.replace(/^@+/, "").trim();
+    setDraft((prev) => prev.replace(/(^|\s)@+([^\s@]*)$/, `$1@${cleanName} `));
     textareaRef.current?.focus();
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!onUploadAttachment || files.length === 0) return;
+    if (!onUploadAttachment || files.length === 0 || disabled) return;
     setUploading(true);
     try {
       for (const f of files) {
@@ -94,32 +158,47 @@ export function ChatComposerBar({
     }
   };
 
-  const hasText = draft.trim().length > 0 || pendingAttachments.length > 0;
+  const hasText = !disabled && (draft.trim().length > 0 || pendingAttachments.length > 0);
 
   const submit = () => {
-    const text = draft.trim();
+    if (disabled) return;
+    const text = draft.trim().replace(/@{2,}/g, "@");
     if (!text && pendingAttachments.length === 0) return;
-    onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined);
+    onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined, {
+      replyToId: replyingTo?.id ?? null,
+      workMode,
+    });
     setDraft("");
     setAttachedCapsule(null);
     setPendingAttachments([]);
+    onCancelReply?.();
   };
 
   const toggleVoiceHint = () => {
+    if (disabled) return;
     if (voiceActive) {
       setVoiceActive(false);
       return;
     }
     setVoiceActive(true);
-    setTimeout(() => setVoiceActive(false), 1800);
+    window.setTimeout(() => setVoiceActive(false), 1800);
   };
 
   const attachedMeta = attachedCapsule ? kindMeta(attachedCapsule.targetKind) : null;
 
+  const replyPreviewText = useMemo(() => {
+    if (!replyingTo) return "";
+    const sender =
+      replyingTo.senderName ??
+      (replyingTo.role === "user" ? "我" : replyingTo.role === "bot" ? "AI" : "系统");
+    const snippet = (replyingTo.text ?? "").replace(/\s+/g, " ").trim() || "[附件]";
+    return `回复 ${sender}：${snippet}`;
+  }, [replyingTo]);
+
   return (
-    <div className="tp-safe-bottom" style={{ background: "var(--m-canvas)" }}>
+    <div className="tp-composer-safe-bottom" style={{ background: "var(--m-canvas)" }}>
       {/* Context Doc/Sheet Picker Popover */}
-      {pickerOpen && (
+      {pickerOpen && !disabled && (
         <div
           style={{
             margin: "0 12px 6px",
@@ -198,9 +277,10 @@ export function ChatComposerBar({
         </div>
       )}
 
-      {/* v0.1.3 / v0.1.4 Canonical @Mention Picker */}
+      {/* Canonical @Mention Picker */}
       {mentionMatch && (
         <div
+          className="tp-no-scrollbar"
           style={{
             margin: "0 12px 6px",
             display: "flex",
@@ -238,16 +318,61 @@ export function ChatComposerBar({
         </div>
       )}
 
-      {/* Floating Rounded Composer Card (border-radius: 22px) */}
-      <div className="tp-composer-card">
+      {/* Floating Rounded Composer Card */}
+      <div className="tp-composer-card" style={{ opacity: disabled ? 0.65 : 1 }}>
         <input
           ref={fileInputRef}
           type="file"
           multiple
+          disabled={disabled}
           accept="image/*,.pdf,.txt,.md,.json,.csv,.zip,.ts,.tsx,.js,.py"
           style={{ display: "none" }}
           onChange={(e) => void handleFileChange(e)}
         />
+
+        {/* Compact Reply-To Strip */}
+        {replyingTo && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "3px 8px",
+              borderLeft: "2px solid var(--m-ink)",
+              color: "var(--m-ink-2)",
+              fontSize: 12,
+            }}
+          >
+            <span
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {replyPreviewText}
+            </span>
+            <button
+              type="button"
+              aria-label="取消回复"
+              onClick={() => onCancelReply?.()}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--m-ink-3)",
+                padding: 0,
+                display: "inline-flex",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
 
         {/* Pending Uploaded Attachments Strip */}
         {(pendingAttachments.length > 0 || uploading) && (
@@ -284,7 +409,8 @@ export function ChatComposerBar({
             ))}
           </div>
         )}
-        {/* Top Slot: Detachable Context Pill ("关于 文档 · 标题 ×") */}
+
+        {/* Detachable Context Pill */}
         {attachedCapsule && attachedMeta && (
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span
@@ -346,10 +472,11 @@ export function ChatComposerBar({
           </div>
         )}
 
-        {/* Middle: Clean 15px Auto-Growing Textarea */}
+        {/* Auto-Growing Textarea */}
         <textarea
           ref={textareaRef}
           rows={1}
+          disabled={disabled}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -358,7 +485,7 @@ export function ChatComposerBar({
               submit();
             }
           }}
-          placeholder={`给 ${threadTitle} 发消息…`}
+          placeholder={disabled ? (disabledHint ?? "当前会话仅可查看历史记录") : `给 ${threadTitle} 发消息…`}
           style={{
             width: "100%",
             border: "none",
@@ -374,11 +501,12 @@ export function ChatComposerBar({
           }}
         />
 
-        {/* Bottom Row Inside Card: Context Line + Quiet Attach/Mic Icons + 34x34 Circular Send/Stop */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+        {/* Bottom Row: Attach / Image / Mic / 讨论·派单 Toggle / Soft-Red Stop / Circular Send */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
             <button
               type="button"
+              disabled={disabled}
               aria-label="添加文档上下文"
               onClick={() => setPickerOpen(!pickerOpen)}
               style={{
@@ -392,7 +520,7 @@ export function ChatComposerBar({
                 alignItems: "center",
                 justifyContent: "center",
                 padding: 0,
-                cursor: "pointer",
+                cursor: disabled ? "default" : "pointer",
                 flexShrink: 0,
               }}
             >
@@ -402,6 +530,7 @@ export function ChatComposerBar({
             {onUploadAttachment && (
               <button
                 type="button"
+                disabled={disabled}
                 aria-label="发送图片或文件"
                 onClick={() => fileInputRef.current?.click()}
                 style={{
@@ -415,7 +544,7 @@ export function ChatComposerBar({
                   alignItems: "center",
                   justifyContent: "center",
                   padding: 0,
-                  cursor: "pointer",
+                  cursor: disabled ? "default" : "pointer",
                   flexShrink: 0,
                 }}
               >
@@ -425,6 +554,7 @@ export function ChatComposerBar({
 
             <button
               type="button"
+              disabled={disabled}
               aria-label="语音输入"
               onClick={toggleVoiceHint}
               style={{
@@ -438,24 +568,88 @@ export function ChatComposerBar({
                 alignItems: "center",
                 justifyContent: "center",
                 padding: 0,
-                cursor: "pointer",
+                cursor: disabled ? "default" : "pointer",
                 flexShrink: 0,
               }}
             >
               <Mic size={15} strokeWidth={1.8} />
             </button>
 
-            <span
+            {/* Compact 讨论 / 派单 Toggle Pill */}
+            <div
+              role="group"
+              aria-label="对话模式"
               style={{
-                fontSize: 11.5,
-                color: "var(--m-ink-3)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
+                display: "inline-flex",
+                alignItems: "center",
+                padding: 2,
+                borderRadius: 999,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+                flexShrink: 0,
+                marginLeft: 2,
               }}
             >
-              {voiceActive ? "点击键盘麦克风直接口述…" : contextHint}
-            </span>
+              {(
+                [
+                  { id: "chat", label: "讨论" },
+                  { id: "dispatch", label: "派单" },
+                ] as const
+              ).map((opt) => {
+                const active = workMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setWorkMode(opt.id)}
+                    style={{
+                      height: 20,
+                      padding: "0 8px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: active ? "var(--m-capsule-bg)" : "transparent",
+                      color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                      fontSize: 11,
+                      fontWeight: active ? 620 : 500,
+                      lineHeight: 1,
+                      cursor: disabled ? "default" : "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {voiceActive && (
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--m-ink-3)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                点击键盘麦克风口述…
+              </span>
+            )}
+            {!voiceActive && contextHint && (
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--m-ink-3)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  marginLeft: 2,
+                }}
+              >
+                {contextHint}
+              </span>
+            )}
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -467,18 +661,22 @@ export function ChatComposerBar({
                 onClick={onStop}
                 className="tp-tap"
                 style={{
-                  width: 34,
-                  minWidth: 34,
-                  height: 34,
-                  minHeight: 34,
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 11px",
                   borderRadius: 999,
-                  border: "none",
-                  background: "#DC2626",
-                  color: "#FFFFFF",
+                  background: "#FEF2F2",
+                  color: "#DC2626",
+                  border: "1px solid #FECACA",
+                  fontSize: 12,
+                  fontWeight: 650,
+                  gap: 5,
                   flexShrink: 0,
+                  opacity: stopping ? 0.6 : 1,
                 }}
               >
-                <Square size={12} fill="currentColor" />
+                <Square size={10} fill="currentColor" />
+                <span>{stopping ? "停止中" : "停止"}</span>
               </button>
             )}
             <button

@@ -3,6 +3,7 @@ import type {
   BotCallPolicy,
   ChatAttachment,
   DefaultResponderMode,
+  EngineAccountStatus,
   FileContextCapsule,
   LocalFileNode,
   ProjectContentPolicy,
@@ -16,11 +17,17 @@ export interface MobileApiClient {
     text: string,
     contextCapsule?: FileContextCapsule | null,
     attachments?: ChatAttachment[],
+    options?: { replyToId?: string; workMode?: "chat" | "dispatch"; dispatchStrategy?: string },
   ) => Promise<boolean>;
   stopThread: (threadId: string, botId?: string) => Promise<boolean>;
   uploadAttachment: (file: File) => Promise<ChatAttachment | null>;
   lookupP2pProfile: (irohNodeId: string) => Promise<{ name?: string; avatarUrl?: string | null; online?: boolean } | null>;
-  updateMe: (patch: { name?: string; avatarUrl?: string | null }) => Promise<boolean>;
+  updateMe: (patch: {
+    name?: string;
+    avatarUrl?: string | null;
+    bio?: string;
+    presence?: "online" | "focus" | "busy";
+  }) => Promise<boolean>;
   updateThreadFlags: (
     threadId: string,
     patch: { hidden?: boolean; pinned?: boolean; markRead?: boolean },
@@ -34,17 +41,48 @@ export interface MobileApiClient {
   updateGroupMembers: (
     groupId: string,
     patch: {
+      name?: string;
       memberFriendIds?: string[];
       memberBotIds?: string[];
       defaultResponder?: DefaultResponderMode;
     },
   ) => Promise<boolean>;
+  createGroup: (payload: {
+    name: string;
+    projectId?: string;
+    memberBotIds: string[];
+    memberFriendIds?: string[];
+  }) => Promise<{ ok: boolean; threadId?: string }>;
+  deleteGroup: (groupId: string) => Promise<boolean>;
+  createBot: (payload: {
+    name: string;
+    title?: string;
+    engine: string;
+    model?: string;
+    avatarShape?: string;
+    avatarColor?: string;
+    exclusiveProjectId?: string | null;
+  }) => Promise<boolean>;
   updateProject: (
     projectId: string,
-    patch: { sharedMarkdown?: string; contentPolicy?: ProjectContentPolicy },
+    patch: {
+      sharedMarkdown?: string;
+      contentPolicy?: ProjectContentPolicy;
+      memberFriendIds?: string[];
+      botIds?: string[];
+    },
   ) => Promise<boolean>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
   addFriend: (payload: { name: string; irohNodeId: string; note?: string }) => Promise<boolean>;
+  deleteFriend: (friendId: string) => Promise<boolean>;
+  pickBotForMessage: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
+  clearThread: (threadId: string) => Promise<boolean>;
+  compactThread: (threadId: string) => Promise<boolean>;
+  togglePinMessage: (threadId: string, messageId: string, pinned: boolean) => Promise<boolean>;
+  deleteMessage: (threadId: string, messageId: string) => Promise<boolean>;
+  markInboxRead: (itemId: string) => Promise<boolean>;
+  respondInboxItem: (itemId: string, action: "accept" | "ignore") => Promise<boolean>;
+  fetchEngines: () => Promise<EngineAccountStatus[]>;
   updateDoc: (
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
@@ -96,13 +134,16 @@ export function createMobileApi(
   return {
     baseUrl: base,
 
-    async sendMessage(threadId, text, contextCapsule, attachments) {
+    async sendMessage(threadId, text, contextCapsule, attachments, options) {
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
         body: JSON.stringify({
           text,
           contextCapsule: contextCapsule ?? null,
           ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
+          ...(options?.workMode ? { workMode: options.workMode } : {}),
+          ...(options?.dispatchStrategy ? { dispatchStrategy: options.dispatchStrategy } : {}),
         }),
       });
       await refresh();
@@ -211,6 +252,39 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async createGroup(payload) {
+      const res = await requestJson<{ ok?: boolean; threadId?: string; group?: { threadId?: string } }>(
+        `${base}/api/groups`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      const threadId = res.data?.threadId ?? res.data?.group?.threadId;
+      return {
+        ok: Boolean(res.ok && (res.data?.ok ?? true)),
+        ...(threadId ? { threadId } : {}),
+      };
+    },
+
+    async deleteGroup(groupId) {
+      const res = await requestJson(`${base}/api/groups/${encodeURIComponent(groupId)}`, {
+        method: "DELETE",
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async createBot(payload) {
+      const res = await requestJson(`${base}/api/bots`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await refresh();
+      return res.ok;
+    },
+
     async updateProject(projectId, patch) {
       const res = await requestJson(`${base}/api/projects/${encodeURIComponent(projectId)}`, {
         method: "PATCH",
@@ -236,6 +310,105 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async deleteFriend(friendId) {
+      const res = await requestJson(`${base}/api/friends/${encodeURIComponent(friendId)}`, {
+        method: "DELETE",
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async pickBotForMessage(threadId, messageId, botId) {
+      const res = await requestJson(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/pick`,
+        {
+          method: "POST",
+          body: JSON.stringify({ botId }),
+        },
+      );
+      await refresh();
+      return res.ok;
+    },
+
+    async clearThread(threadId) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/clear`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async compactThread(threadId) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/compact`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async togglePinMessage(threadId, messageId, pinned) {
+      const res = await requestJson(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ pinned }),
+        },
+      );
+      await refresh();
+      return res.ok;
+    },
+
+    async deleteMessage(threadId, messageId) {
+      const res = await requestJson(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`,
+        {
+          method: "DELETE",
+        },
+      );
+      await refresh();
+      return res.ok;
+    },
+
+    async markInboxRead(itemId) {
+      const res = await requestJson(`${base}/api/inbox/${encodeURIComponent(itemId)}/respond`, {
+        method: "POST",
+        body: JSON.stringify({ action: "read" }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async respondInboxItem(itemId, action) {
+      const res = await requestJson(`${base}/api/inbox/${encodeURIComponent(itemId)}/respond`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async fetchEngines() {
+      const res = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
+        `${base}/api/engines/status`,
+      );
+      if (res.ok && res.data) {
+        return Array.isArray(res.data) ? res.data : Array.isArray(res.data.engines) ? res.data.engines : [];
+      }
+      const fallback = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
+        `${base}/api/engines`,
+      );
+      if (fallback.ok && fallback.data) {
+        return Array.isArray(fallback.data)
+          ? fallback.data
+          : Array.isArray(fallback.data.engines)
+            ? fallback.data.engines
+            : [];
+      }
+      return [];
     },
 
     async updateDoc(docId, patch) {

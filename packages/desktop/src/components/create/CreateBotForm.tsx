@@ -1,7 +1,6 @@
 import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
-  type AiEngineId,
   type EngineAccountStatus,
   type ModelFamily,
 } from "@3pace/shared";
@@ -11,7 +10,12 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { checkNameConflict, pickUniqueBotName } from "../../views/contacts/nameRegistry.ts";
-import { ModelFamilyIcon } from "../../views/messages/ComposerControls.tsx";
+import {
+  buildDedupedFamilyModels,
+  engineToModelFamily,
+  ModelFamilyIcon,
+  resolveConnectedFamilies,
+} from "../../views/messages/ComposerControls.tsx";
 import { buildLiveModelOptions, type QuickModelOption } from "../../views/messages/modelHelpers.ts";
 
 function pickRandom<T>(list: readonly T[], exclude?: T): T {
@@ -57,62 +61,8 @@ const FAMILY_TABS: ReadonlyArray<{ id: ModelFamily; label: string }> = [
   { id: "gemini", label: "Antigravity" },
 ];
 
-function dedupeFamilyModels(
-  family: ModelFamily,
-  options: QuickModelOption[],
-  engines: EngineAccountStatus[],
-): QuickModelOption[] {
-  const antigravityEngine: AiEngineId | null = engines.find((e) => e.engine === "antigravity" && e.available)
-    ? "antigravity"
-    : engines.find((e) => e.engine === "antigravity-acp" && e.available)
-      ? "antigravity-acp"
-      : null;
-
-  const engineRank = (engine: AiEngineId): number => {
-    if (family === "gemini") {
-      if (engine === "antigravity") return 0;
-      if (engine === "antigravity-acp") return 1;
-      if (engine === "gemini") return 2;
-      return 3;
-    }
-    if (family === "claude") return engine === "claude" ? 0 : 1;
-    if (engine === "codex") return 0;
-    if (engine === "openai") return 1;
-    return 2;
-  };
-
-  const sorted = options
-    .filter((opt) => opt.family === family)
-    .sort((a, b) => {
-      if (a.available !== b.available) return Number(b.available) - Number(a.available);
-      return engineRank(a.engine) - engineRank(b.engine);
-    });
-
-  const seenIds = new Set<string>();
-  const seenLabels = new Set<string>();
-  const out: QuickModelOption[] = [];
-
-  for (const opt of sorted) {
-    const idKey = opt.model.trim().toLowerCase();
-    const labelKey = opt.label.trim().toLowerCase();
-    if (!idKey || seenIds.has(idKey) || seenLabels.has(labelKey)) continue;
-    seenIds.add(idKey);
-    seenLabels.add(labelKey);
-
-    if (family === "gemini" && antigravityEngine && opt.engine === "gemini") {
-      out.push({
-        ...opt,
-        engine: antigravityEngine,
-        engineLabel: "Antigravity",
-        available: true,
-      });
-    } else {
-      out.push(opt);
-    }
-  }
-
-  return out;
-}
+const CRISP_INPUT_CLS =
+  "w-full rounded-[10px] border border-[#E5E7EB] bg-white px-3 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none transition-colors focus:border-[#111315] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)] [.dark_&]:focus:border-[var(--ink-primary)]";
 
 export interface CreateBotFormProps {
   formId: string;
@@ -132,6 +82,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const [lookExpanded, setLookExpanded] = useState(false);
 
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [enginesLoaded, setEnginesLoaded] = useState(false);
   const [activeFamily, setActiveFamily] = useState<ModelFamily>("claude");
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
@@ -143,14 +94,42 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
   useEffect(() => {
     let active = true;
-    void desktopApi.fetchEnginesStatus().then((res) => {
-      if (!active || !res) return;
-      setEngines(res.engines);
-    });
+    void desktopApi
+      .fetchEnginesStatus()
+      .then((res) => {
+        if (!active) return;
+        if (res) setEngines(res.engines);
+      })
+      .finally(() => {
+        if (active) setEnginesLoaded(true);
+      });
     return () => {
       active = false;
     };
   }, []);
+
+  const connectedFamilies = useMemo(() => {
+    if (enginesLoaded) {
+      return resolveConnectedFamilies(engines);
+    }
+    const tentative = new Set<ModelFamily>();
+    for (const m of snapshot.models ?? []) {
+      if (m.connected) tentative.add(engineToModelFamily(m.engine));
+    }
+    return tentative;
+  }, [engines, enginesLoaded, snapshot.models]);
+
+  const noEnginesConnected = enginesLoaded && connectedFamilies.size === 0;
+
+  const visibleTabs = useMemo(() => {
+    if (connectedFamilies.size === 0) {
+      return FAMILY_TABS.map((tab) => ({ ...tab, connected: false }));
+    }
+    return FAMILY_TABS.filter((tab) => connectedFamilies.has(tab.id)).map((tab) => ({
+      ...tab,
+      connected: true,
+    }));
+  }, [connectedFamilies]);
 
   const allModelOptions = useMemo(
     () => buildLiveModelOptions(engines, snapshot.models ?? []),
@@ -159,31 +138,43 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
   const modelsByFamily = useMemo<Record<ModelFamily, QuickModelOption[]>>(
     () => ({
-      claude: dedupeFamilyModels("claude", allModelOptions, engines),
-      gpt: dedupeFamilyModels("gpt", allModelOptions, engines),
-      gemini: dedupeFamilyModels("gemini", allModelOptions, engines),
+      claude: buildDedupedFamilyModels("claude", allModelOptions, engines, {
+        familyConnected: connectedFamilies.has("claude"),
+      }),
+      gpt: buildDedupedFamilyModels("gpt", allModelOptions, engines, {
+        familyConnected: connectedFamilies.has("gpt"),
+      }),
+      gemini: buildDedupedFamilyModels("gemini", allModelOptions, engines, {
+        familyConnected: connectedFamilies.has("gemini"),
+      }),
     }),
-    [allModelOptions, engines],
+    [allModelOptions, engines, connectedFamilies],
   );
 
-  const flatModels = useMemo(
-    () => [...modelsByFamily.claude, ...modelsByFamily.gpt, ...modelsByFamily.gemini],
-    [modelsByFamily],
+  const visibleFlatModels = useMemo(
+    () => visibleTabs.flatMap((tab) => modelsByFamily[tab.id]),
+    [visibleTabs, modelsByFamily],
   );
 
-  // Initialize or keep a valid selected model
+  // Initialize or keep a valid selected model strictly within currently visible families
   useEffect(() => {
-    if (selectedModelKey && flatModels.some((m) => m.key === selectedModelKey)) return;
+    if (
+      selectedModelKey &&
+      visibleTabs.some((t) => t.id === activeFamily) &&
+      visibleFlatModels.some((m) => m.key === selectedModelKey)
+    ) {
+      return;
+    }
     const preferred =
-      flatModels.find((m) => m.available) ??
-      modelsByFamily.claude[0] ??
-      modelsByFamily.gpt[0] ??
-      modelsByFamily.gemini[0];
+      visibleFlatModels.find((m) => m.available) ??
+      visibleFlatModels[0];
     if (preferred) {
       setSelectedModelKey(preferred.key);
       setActiveFamily(preferred.family);
+    } else if (visibleTabs[0] && !visibleTabs.some((t) => t.id === activeFamily)) {
+      setActiveFamily(visibleTabs[0].id);
     }
-  }, [flatModels, modelsByFamily, selectedModelKey]);
+  }, [visibleTabs, visibleFlatModels, activeFamily, selectedModelKey]);
 
   // Keep exclusiveProjectId synced if projects exist and none selected
   useEffect(() => {
@@ -192,12 +183,17 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     }
   }, [affiliationMode, exclusiveProjectId, snapshot.projects]);
 
-  const currentChoice =
-    flatModels.find((m) => m.key === selectedModelKey) ??
-    modelsByFamily[activeFamily][0] ??
-    flatModels[0];
+  const effectiveFamily: ModelFamily = visibleTabs.some((t) => t.id === activeFamily)
+    ? activeFamily
+    : (visibleTabs[0]?.id ?? activeFamily);
 
-  const activeFamilyModels = modelsByFamily[activeFamily];
+  const currentChoice =
+    visibleFlatModels.find((m) => m.key === selectedModelKey) ??
+    modelsByFamily[effectiveFamily][0] ??
+    visibleFlatModels[0];
+
+  const activeFamilyModels = modelsByFamily[effectiveFamily];
+  const showTabBar = visibleTabs.length > 1;
 
   const nameConflict = useMemo(() => checkNameConflict(name, snapshot), [name, snapshot]);
 
@@ -258,8 +254,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
           type="button"
           onClick={() => setPokeKey((k) => k + 1)}
           title="点一下互动"
-          className="tp-press flex h-[74px] w-[74px] shrink-0 items-center justify-center rounded-[18px]"
-          style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+          className="tp-press flex h-[74px] w-[74px] shrink-0 items-center justify-center rounded-[16px] border border-[#EBECEF] bg-white transition-colors hover:border-[#D1D5DB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]"
         >
           <BotAvatar
             bot={{ id: `preview-${shape}-${color}`, name: name || "Bot", avatarShape: shape, avatarColor: color }}
@@ -281,12 +276,11 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleSubmit();
                 }}
                 placeholder="输入名称"
-                className="tp-input min-w-0 flex-1"
-                style={{
-                  height: 36,
-                  fontSize: 14,
-                  borderColor: nameConflict ? "var(--status-danger, #dc2626)" : undefined,
-                }}
+                className={cn(
+                  CRISP_INPUT_CLS,
+                  "h-9 min-w-0 flex-1 text-[14px]",
+                  nameConflict && "border-[#dc2626] focus:border-[#dc2626]",
+                )}
               />
               <Button
                 size="sm"
@@ -313,13 +307,12 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
             maxLength={48}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
-            className="tp-input"
-            style={{ height: 34, fontSize: 13 }}
+            className={cn(CRISP_INPUT_CLS, "h-[34px] text-[13px]")}
           />
         </div>
       </div>
 
-      {/* Model Selector: Inline 3-Brand-Tab Panel (Claude · GPT · Antigravity) */}
+      {/* Model Selector: Dynamic Connected-Only Pure-White Panel */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>模型</span>
@@ -329,47 +322,52 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                 className="h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{ background: currentChoice.available ? "var(--status-online)" : "var(--ink-muted)" }}
               />
+              <ModelFamilyIcon family={currentChoice.family} size={11.5} />
               <span>{currentChoice.label}</span>
               <span>· {currentChoice.available ? "已就绪" : "未连接"}</span>
             </span>
           ) : null}
         </div>
 
-        <div
-          className="flex flex-col gap-2 rounded-[13px] p-2"
-          style={{
-            background: "var(--bg-subtle)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          {/* 3-Brand Segmented Tab Bar */}
-          <div
-            className="grid grid-cols-3 gap-1 rounded-[9px] p-0.5"
-            style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
-          >
-            {FAMILY_TABS.map((tab) => {
-              const active = activeFamily === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => handleSelectFamily(tab.id)}
-                  className={cn(
-                    "inline-flex h-7 items-center justify-center gap-1.5 rounded-[7px] border-0 px-2 text-[12px] cursor-pointer outline-none transition-colors",
-                    active
-                      ? "bg-[var(--bg-canvas)] font-semibold text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                      : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <ModelFamilyIcon family={tab.id} size={12.5} />
-                  <span className="truncate">{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
+        <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
+          {/* Dynamic Brand Tab Bar — hidden altogether when only 1 family is connected */}
+          {showTabBar ? (
+            <div
+              className={cn(
+                "grid border-b border-[#EBECEF] px-2 [.dark_&]:border-[var(--edge-hairline)]",
+                visibleTabs.length === 2 ? "grid-cols-2" : "grid-cols-3",
+              )}
+            >
+              {visibleTabs.map((tab) => {
+                const active = effectiveFamily === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => handleSelectFamily(tab.id)}
+                    className={cn(
+                      "inline-flex h-9 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2 text-[12px] cursor-pointer outline-none transition-colors -mb-[1px]",
+                      active
+                        ? "border-[#111315] font-semibold text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
+                        : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <ModelFamilyIcon family={tab.id} size={12.5} />
+                    <span className="truncate">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {noEnginesConnected ? (
+            <div className="border-b border-[#EBECEF] px-3 py-2 text-[11.5px] text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)]">
+              未检测到本机已连接引擎，请前往设置登录
+            </div>
+          ) : null}
 
           {/* Compact Model Pills for Active Brand */}
-          <div className="flex max-h-[104px] flex-wrap gap-1.5 overflow-y-auto px-0.5 py-0.5">
+          <div className="flex max-h-[112px] flex-wrap gap-1.5 overflow-y-auto p-3">
             {activeFamilyModels.map((opt) => {
               const selected = currentChoice?.key === opt.key;
               return (
@@ -377,13 +375,12 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                   key={opt.key}
                   type="button"
                   onClick={() => setSelectedModelKey(opt.key)}
-                  className="tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors cursor-pointer"
-                  style={{
-                    background: selected ? "#111111" : "var(--bg-canvas)",
-                    color: selected ? "#FFFFFF" : "var(--ink-primary)",
-                    border: selected ? "0.5px solid #111111" : "0.5px solid var(--edge-hairline)",
-                    fontWeight: selected ? 560 : 450,
-                  }}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
                 >
                   <span className="truncate">{opt.label}</span>
                   {!opt.available && !selected ? (
@@ -398,7 +395,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
       </div>
 
       {/* Affiliation Mode Row: 全局常驻 vs 项目专属 */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between gap-3">
           <div className="flex flex-col">
             <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>归属模式</span>
@@ -409,10 +406,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
             </span>
           </div>
 
-          <div
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-[9px] p-0.5"
-            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-          >
+          <div className="inline-flex shrink-0 items-center gap-0.5 rounded-[10px] border border-[#EBECEF] bg-white p-0.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-canvas)]">
             {(
               [
                 { id: "resident" as const, label: "全局常驻" },
@@ -425,12 +419,12 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                   key={opt.id}
                   type="button"
                   onClick={() => setAffiliationMode(opt.id)}
-                  className="h-7 rounded-[7px] border-0 px-3 text-[12px] cursor-pointer outline-none transition-colors"
-                  style={{
-                    background: active ? "#111111" : "transparent",
-                    color: active ? "#FFFFFF" : "var(--ink-secondary)",
-                    fontWeight: active ? 560 : 450,
-                  }}
+                  className={cn(
+                    "h-7 rounded-[7px] border-0 px-3 text-[12px] cursor-pointer outline-none transition-colors",
+                    active
+                      ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                  )}
                 >
                   {opt.label}
                 </button>
@@ -441,10 +435,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
         {affiliationMode === "exclusive" ? (
           snapshot.projects.length > 0 ? (
-            <div
-              className="flex flex-wrap items-center gap-1.5 rounded-[12px] p-2"
-              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-            >
+            <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[#EBECEF] bg-white p-2.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
               {snapshot.projects.map((proj) => {
                 const picked = exclusiveProjectId === proj.id;
                 return (
@@ -452,13 +443,12 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                     key={proj.id}
                     type="button"
                     onClick={() => setExclusiveProjectId(proj.id)}
-                    className="tp-press inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[12px] transition-colors cursor-pointer"
-                    style={{
-                      background: picked ? "#111111" : "var(--bg-canvas)",
-                      color: picked ? "#FFFFFF" : "var(--ink-primary)",
-                      border: picked ? "0.5px solid #111111" : "0.5px solid var(--edge-hairline)",
-                      fontWeight: picked ? 560 : 450,
-                    }}
+                    className={cn(
+                      "tp-press inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
+                      picked
+                        ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                        : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                    )}
                   >
                     <span className="truncate">{proj.name}</span>
                     {picked ? <Check size={11.5} strokeWidth={2.5} /> : null}
@@ -468,10 +458,8 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
             </div>
           ) : (
             <div
-              className="rounded-[10px] px-3 py-2"
+              className="rounded-[10px] border border-[#EBECEF] bg-white px-3 py-2 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]"
               style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
                 fontSize: 12,
                 color: "var(--ink-tertiary)",
               }}
@@ -483,10 +471,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
       </div>
 
       {/* Collapsible Appearance Customizer (collapsed by default) */}
-      <div
-        className="flex flex-col rounded-[13px]"
-        style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-      >
+      <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
         <div className="flex items-center justify-between gap-2 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
             <BotAvatar
@@ -516,10 +501,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
 
         {lookExpanded ? (
-          <div
-            className="flex flex-col gap-2.5 px-3 pt-2.5 pb-3"
-            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-          >
+          <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] px-3 pt-2.5 pb-3 [.dark_&]:border-[var(--edge-hairline)]">
             <div className="grid grid-cols-9 gap-1">
               {GROK_PICKABLE_SHAPES.map((itemShape) => {
                 const picked = shape === itemShape;
@@ -534,13 +516,11 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                       setPokeKey((k) => k + 1);
                     }}
                     className={cn(
-                      "tp-press flex h-9 items-center justify-center rounded-[10px] transition-colors",
-                      !picked && "hover:bg-[var(--bg-hover)]",
+                      "tp-press flex h-9 items-center justify-center rounded-[10px] border transition-colors",
+                      picked
+                        ? "border-[#111315] bg-white [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
+                        : "border-transparent bg-transparent hover:border-[#EBECEF] hover:bg-[#FAFAFB] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
                     )}
-                    style={{
-                      background: picked ? "var(--bg-canvas)" : undefined,
-                      boxShadow: picked ? "inset 0 0 0 1.5px var(--ink-primary)" : undefined,
-                    }}
                   >
                     <BotAvatar
                       bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }}

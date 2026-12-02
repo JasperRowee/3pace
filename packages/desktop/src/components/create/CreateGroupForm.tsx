@@ -35,6 +35,9 @@ type PendingExternal =
   | { kind: "friend"; id: string; name: string }
   | { kind: "bot"; id: string; name: string };
 
+const CRISP_INPUT_CLS =
+  "w-full rounded-[10px] border border-[#E5E7EB] bg-white px-3 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none transition-colors focus:border-[#111315] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)] [.dark_&]:focus:border-[var(--ink-primary)]";
+
 export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittingChange }: CreateFormProps) {
   const { snapshot, refreshSnapshot, openThread } = useAppState();
 
@@ -211,10 +214,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
       {/* Selected members strip */}
       {totalSelected > 0 ? (
-        <div
-          className="flex flex-wrap items-center gap-1.5 rounded-[14px] p-2.5"
-          style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
-        >
+        <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[#EBECEF] bg-white p-2.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
           <span className="mr-1" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
             已选 {totalSelected}
           </span>
@@ -223,13 +223,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
             return (
               <span
                 key={b.id}
-                className="inline-flex items-center gap-1.5 rounded-full py-0.5 pr-1.5 pl-1"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-strong)",
-                  fontSize: 12,
-                  color: "var(--ink-primary)",
-                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
               >
                 <BotAvatar bot={b} size={18} staticOnly />
                 <span>{b.name}</span>
@@ -262,21 +256,12 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
             return (
               <span
                 key={f.id}
-                className="inline-flex items-center gap-1.5 rounded-full py-0.5 pr-1.5 pl-1"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-strong)",
-                  fontSize: 12,
-                  color: "var(--ink-primary)",
-                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
               >
-                <PersonAvatar name={f.name} size={18} />
+                <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={18} />
                 <span>{f.name}</span>
                 {isExt ? (
-                  <span
-                    className="rounded px-1"
-                    style={{ background: "var(--bg-subtle)", fontSize: 10, color: "var(--ink-tertiary)" }}
-                  >
+                  <span className="rounded border border-[#EBECEF] bg-white px-1 text-[10px] text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent">
                     外部
                   </span>
                 ) : null}
@@ -306,7 +291,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
           value={groupName}
           onChange={(e) => setGroupName(e.target.value)}
           placeholder="例如：Q2 产品发布协同"
-          className="tp-input w-full"
+          className={cn(CRISP_INPUT_CLS, "h-10 text-[13.5px]")}
         />
       </div>
 
@@ -332,14 +317,11 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
             { value: "none", label: "不归属项目" },
             ...snapshot.projects.map((p) => ({ value: p.id, label: p.name })),
           ]}
-          className="w-full"
+          className="w-full h-10! rounded-[10px]! border! border-[#E5E7EB]! bg-white! px-3! shadow-none! hover:border-[#C5C8CE]! hover:bg-white! [.dark_&]:border-[var(--edge-strong)]! [.dark_&]:bg-[var(--bg-canvas)]!"
         />
 
         {showInlineProject ? (
-          <div
-            className="flex flex-col gap-2 rounded-[14px] p-3"
-            style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-strong)" }}
-          >
+          <div className="flex flex-col gap-2.5 rounded-[12px] border border-[#EBECEF] bg-white p-3.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
             <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
               就地新建项目（将自动带入当前已选的好友与机器人）
             </div>
@@ -349,16 +331,14 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                 value={newProjName}
                 onChange={(e) => setNewProjName(e.target.value)}
                 placeholder="新项目名称"
-                className="tp-input w-full"
-                style={{ height: 32, fontSize: 12.5 }}
+                className={cn(CRISP_INPUT_CLS, "h-8.5 px-2.5 text-[12.5px]")}
               />
               <input
                 type="text"
                 value={newProjDesc}
                 onChange={(e) => setNewProjDesc(e.target.value)}
                 placeholder="项目简介（选填）"
-                className="tp-input w-full"
-                style={{ height: 32, fontSize: 12.5 }}
+                className={cn(CRISP_INPUT_CLS, "h-8.5 px-2.5 text-[12.5px]")}
               />
             </div>
             <div className="flex items-center justify-end gap-1.5">
@@ -379,7 +359,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
       </div>
 
       {/* Group Bots */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
             群内机器人{selectedProject ? `（可用 ${inProjectBots.length}）` : ""}
@@ -399,33 +379,33 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                   key={b.id}
                   type="button"
                   onClick={() => toggleBot(b, false)}
-                  className="tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors"
-                  style={{
-                    background: selected ? "var(--accent)" : "var(--bg-canvas)",
-                    color: selected ? "var(--accent-ink)" : "var(--ink-primary)",
-                    border: selected ? "0.5px solid var(--accent)" : "0.5px solid var(--edge-strong)",
-                    fontSize: 12.5,
-                  }}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
                 >
                   <BotAvatar bot={b} size={20} staticOnly />
                   <span>{b.name}</span>
                   {selectedProject ? (
                     <span
-                      className="rounded-full px-1.5 py-0.5"
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 550,
-                        background: selected
-                          ? "rgba(255,255,255,0.18)"
+                      className={cn(
+                        "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                        selected
+                          ? "bg-white/20 text-white [.dark_&]:bg-black/15 [.dark_&]:text-[var(--accent-ink)]"
                           : isOwnExclusive
-                            ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                            : "var(--bg-subtle)",
-                        color: selected
-                          ? "var(--accent-ink)"
-                          : isOwnExclusive
-                            ? "var(--status-online)"
-                            : "var(--ink-tertiary)",
-                      }}
+                            ? ""
+                            : "border border-[#EBECEF] bg-white text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent",
+                      )}
+                      style={
+                        !selected && isOwnExclusive
+                          ? {
+                              background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                              color: "var(--status-online)",
+                            }
+                          : undefined
+                      }
                     >
                       {isOwnExclusive ? "本项目专属" : "常驻"}
                     </span>
@@ -439,7 +419,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
       </div>
 
       {/* Group Friends */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
           好友成员{selectedProject ? `（项目内 ${inProjectFriends.length}）` : ""}
         </span>
@@ -456,15 +436,14 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                   key={f.id}
                   type="button"
                   onClick={() => toggleFriend(f, false)}
-                  className="tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors"
-                  style={{
-                    background: selected ? "var(--accent)" : "var(--bg-canvas)",
-                    color: selected ? "var(--accent-ink)" : "var(--ink-primary)",
-                    border: selected ? "0.5px solid var(--accent)" : "0.5px solid var(--edge-strong)",
-                    fontSize: 12.5,
-                  }}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
                 >
-                  <PersonAvatar name={f.name} size={20} />
+                  <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={20} />
                   <span>{f.name}</span>
                   {selected ? <Check size={12} strokeWidth={2.4} /> : null}
                 </button>
@@ -476,10 +455,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
       {/* External members section when a Project is selected */}
       {selectedProject && hasExternalMembers ? (
-        <div
-          className="rounded-[14px] p-3"
-          style={{ background: "var(--bg-canvas)", border: "0.5px solid var(--edge-hairline)" }}
-        >
+        <div className="rounded-[12px] border border-[#EBECEF] bg-white p-3 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
           <button
             type="button"
             onClick={() => setExternalExpanded((v) => !v)}
@@ -496,15 +472,9 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
           </button>
 
           {externalExpanded ? (
-            <div className="mt-3 flex flex-col gap-3">
+            <div className="mt-3 flex flex-col gap-3 border-t border-[#EBECEF] pt-3 [.dark_&]:border-[var(--edge-hairline)]">
               {pendingExternal ? (
-                <div
-                  className="flex flex-col gap-2 rounded-[12px] p-3"
-                  style={{
-                    background: "var(--bg-panel)",
-                    border: "0.5px solid var(--edge-strong)",
-                  }}
-                >
+                <div className="flex flex-col gap-2 rounded-[10px] border border-[#E5E7EB] bg-white p-3 [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]">
                   <div className="flex items-start gap-2" style={{ fontSize: 12.5, lineHeight: 1.5, color: "var(--ink-primary)" }}>
                     <AlertCircle size={15} className="mt-0.5 shrink-0" style={{ color: "var(--ink-secondary)" }} />
                     <span>
@@ -534,22 +504,16 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                           type="button"
                           onClick={() => toggleBot(b, true)}
                           className={cn(
-                            "tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors",
+                            "tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 text-[12px] text-[var(--ink-primary)] transition-colors cursor-pointer",
+                            selected
+                              ? "border border-[#111315] bg-white font-medium [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
+                              : "border border-dashed border-[#D1D5DB] bg-white hover:border-[#9CA3AF] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent",
                           )}
-                          style={{
-                            background: selected ? "var(--bg-raised)" : "var(--bg-canvas)",
-                            color: "var(--ink-primary)",
-                            border: selected ? "1px solid var(--ink-primary)" : "0.5px dashed var(--edge-strong)",
-                            fontSize: 12,
-                          }}
                         >
                           <BotAvatar bot={b} size={18} staticOnly />
                           <span>{b.name}</span>
                           {selected ? (
-                            <span
-                              className="rounded px-1"
-                              style={{ background: "var(--bg-canvas)", fontSize: 10, color: "var(--ink-secondary)" }}
-                            >
+                            <span className="rounded border border-[#EBECEF] px-1 text-[10px] text-[var(--ink-secondary)] [.dark_&]:border-[var(--edge-hairline)]">
                               外部
                             </span>
                           ) : null}
@@ -571,21 +535,17 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                           key={f.id}
                           type="button"
                           onClick={() => toggleFriend(f, true)}
-                          className="tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 transition-colors"
-                          style={{
-                            background: selected ? "var(--bg-raised)" : "var(--bg-canvas)",
-                            color: "var(--ink-primary)",
-                            border: selected ? "1px solid var(--ink-primary)" : "0.5px dashed var(--edge-strong)",
-                            fontSize: 12,
-                          }}
+                          className={cn(
+                            "tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 text-[12px] text-[var(--ink-primary)] transition-colors cursor-pointer",
+                            selected
+                              ? "border border-[#111315] bg-white font-medium [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
+                              : "border border-dashed border-[#D1D5DB] bg-white hover:border-[#9CA3AF] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent",
+                          )}
                         >
-                          <PersonAvatar name={f.name} size={18} />
+                          <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={18} />
                           <span>{f.name}</span>
                           {selected ? (
-                            <span
-                              className="rounded px-1"
-                              style={{ background: "var(--bg-canvas)", fontSize: 10, color: "var(--ink-secondary)" }}
-                            >
+                            <span className="rounded border border-[#EBECEF] px-1 text-[10px] text-[var(--ink-secondary)] [.dark_&]:border-[var(--edge-hairline)]">
                               外部
                             </span>
                           ) : null}

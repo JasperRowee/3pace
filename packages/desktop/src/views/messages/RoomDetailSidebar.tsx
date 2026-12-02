@@ -22,31 +22,38 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  ExternalLink,
   EyeOff,
   File,
   FileSpreadsheet,
   FileText,
   Folder,
+  Globe,
+  LayoutGrid,
   Lock,
   Minimize2,
+  Monitor,
   Pencil,
   Plus,
   Save,
+  Terminal,
   Trash2,
   UserMinus,
   UserPlus,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
+import type { WorkspaceToolKind } from "../RightDock.tsx";
+import { DockFilesTab, DockTerminalTab, DockWebTab } from "./DockTaskAndLive.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import type { ThreadInfoTab } from "./ThreadInfoModal.tsx";
 
-export type RoomDetailSection = ThreadInfoTab;
+export type RoomDetailSection = ThreadInfoTab | "live";
 
 export interface RoomDetailSidebarProps {
   section: RoomDetailSection;
@@ -55,6 +62,11 @@ export interface RoomDetailSidebarProps {
   onPreviewDocInWorkspace: (docId: string) => void;
   onMentionBot?: (botName: string) => void;
   onInsertIntoComposer?: (text: string) => void;
+  activeLiveTool?: WorkspaceToolKind;
+  onChangeLiveTool?: (next: WorkspaceToolKind) => void;
+  focusedDocId?: string | null;
+  focusedReviewId?: string | null;
+  onSelectFileFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
 }
 
 interface OverviewNormRow {
@@ -121,6 +133,258 @@ function revealInFinderOrOpen(localPath?: string | null, url?: string | null): v
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Live Surface Indicators & Inline MiniApp Preview (现场 Tab)                */
+/* -------------------------------------------------------------------------- */
+
+function useLiveIndicators(
+  activeTool: WorkspaceToolKind | null,
+  onAutoSwitchTool?: (next: WorkspaceToolKind) => void,
+) {
+  const { snapshot, activeThreadId, activeMiniAppId } = useAppState();
+  const [browserPulse, setBrowserPulse] = useState(false);
+  const [miniAppPulse, setMiniAppPulse] = useState(false);
+
+  const prevRunningProcIdsRef = useRef<Set<string> | null>(null);
+  const prevPendingDiffIdsRef = useRef<Set<string> | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevMiniAppIdRef = useRef<string>(activeMiniAppId);
+
+  const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
+
+  const runningProcs = useMemo(
+    () => snapshot.processes.filter((p) => p.status === "running"),
+    [snapshot.processes],
+  );
+
+  const threadRunningProcs = useMemo(
+    () =>
+      thread
+        ? runningProcs.filter((p) => !p.threadId || p.threadId === thread.id)
+        : runningProcs,
+    [runningProcs, thread],
+  );
+
+  const pendingDiffsForThread = useMemo(() => {
+    if (!thread) return [];
+    const direct = snapshot.reviewDiffs.filter(
+      (d) => d.threadId === thread.id && d.status === "pending",
+    );
+    return direct.length > 0
+      ? direct
+      : snapshot.reviewDiffs.filter((d) => d.status === "pending");
+  }, [snapshot.reviewDiffs, thread]);
+
+  const pendingDiffCount = pendingDiffsForThread.length;
+
+  useEffect(() => {
+    if (activeTool === "browser" && browserPulse) {
+      setBrowserPulse(false);
+    }
+  }, [activeTool, browserPulse]);
+
+  useEffect(() => {
+    if (activeTool === "miniapp" && miniAppPulse) {
+      setMiniAppPulse(false);
+    }
+  }, [activeTool, miniAppPulse]);
+
+  useEffect(() => {
+    const currIds = new Set(threadRunningProcs.map((p) => p.id));
+    if (prevRunningProcIdsRef.current !== null) {
+      let hasNewRunning = false;
+      for (const id of currIds) {
+        if (!prevRunningProcIdsRef.current.has(id)) {
+          hasNewRunning = true;
+          break;
+        }
+      }
+      if (hasNewRunning && activeTool) {
+        onAutoSwitchTool?.("terminal");
+      }
+    }
+    prevRunningProcIdsRef.current = currIds;
+  }, [threadRunningProcs, activeTool, onAutoSwitchTool]);
+
+  useEffect(() => {
+    const currDiffIds = new Set(pendingDiffsForThread.map((d) => d.id));
+    if (prevPendingDiffIdsRef.current !== null) {
+      let hasNewDiff = false;
+      for (const id of currDiffIds) {
+        if (!prevPendingDiffIdsRef.current.has(id)) {
+          hasNewDiff = true;
+          break;
+        }
+      }
+      if (hasNewDiff && activeTool) {
+        onAutoSwitchTool?.("screen");
+      }
+    }
+    prevPendingDiffIdsRef.current = currDiffIds;
+  }, [pendingDiffsForThread, activeTool, onAutoSwitchTool]);
+
+  useEffect(() => {
+    if (activeMiniAppId && activeMiniAppId !== prevMiniAppIdRef.current) {
+      prevMiniAppIdRef.current = activeMiniAppId;
+      if (activeTool) {
+        onAutoSwitchTool?.("miniapp");
+      } else {
+        setMiniAppPulse(true);
+        const timer = window.setTimeout(() => setMiniAppPulse(false), 4000);
+        return () => window.clearTimeout(timer);
+      }
+    }
+    prevMiniAppIdRef.current = activeMiniAppId;
+    return undefined;
+  }, [activeMiniAppId, activeTool, onAutoSwitchTool]);
+
+  const threadMessages = thread ? snapshot.messagesByThread[thread.id] ?? [] : [];
+  const lastMsg = threadMessages[threadMessages.length - 1];
+
+  useEffect(() => {
+    if (!lastMsg) return;
+    if (prevLastMsgIdRef.current && prevLastMsgIdRef.current !== lastMsg.id) {
+      const surface = lastMsg.actionCard?.surface;
+      if (surface === "browser") {
+        if (activeTool) {
+          onAutoSwitchTool?.("browser");
+        } else {
+          setBrowserPulse(true);
+        }
+      } else if (surface === "mini_app") {
+        if (activeTool) {
+          onAutoSwitchTool?.("miniapp");
+        } else {
+          setMiniAppPulse(true);
+        }
+      } else if (surface === "shell") {
+        if (activeTool) {
+          onAutoSwitchTool?.("terminal");
+        }
+      }
+    }
+    prevLastMsgIdRef.current = lastMsg.id;
+  }, [lastMsg, activeTool, onAutoSwitchTool]);
+
+  return {
+    runningProcs,
+    pendingDiffCount,
+    browserPulse,
+    miniAppPulse,
+    clearBrowserPulse: () => setBrowserPulse(false),
+    clearMiniAppPulse: () => setMiniAppPulse(false),
+  };
+}
+
+function InlineMiniAppPreview() {
+  const { snapshot, activeMiniAppId, openMiniApp } = useAppState();
+  const [selectedId, setSelectedId] = useState<string>(activeMiniAppId || "");
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  useEffect(() => {
+    if (activeMiniAppId) {
+      setSelectedId(activeMiniAppId);
+    }
+  }, [activeMiniAppId]);
+
+  const chosen =
+    snapshot.miniApps.find((m) => m.id === selectedId) ??
+    snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
+    snapshot.miniApps[0];
+
+  const openExternal = (target: string) => {
+    if (window.threePace?.openExternal) {
+      void window.threePace.openExternal(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  if (snapshot.miniApps.length === 0) {
+    return (
+      <div
+        className="flex h-full min-h-[160px] items-center justify-center rounded-[12px] px-3 text-center text-[12px]"
+        style={{ background: "var(--bg-elevated)", color: "var(--ink-tertiary)" }}
+      >
+        暂无已挂载的小程序
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {snapshot.miniApps.map((app) => {
+            const active = app.id === chosen?.id;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => setSelectedId(app.id)}
+                className={`tp-chip${active ? " tp-is-active" : ""}`}
+                style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+              >
+                {app.name}
+              </button>
+            );
+          })}
+        </div>
+        {chosen ? (
+          <Button size="xs" variant="ghost" onClick={() => openMiniApp(chosen.id)}>
+            全屏 <ExternalLink size={11} />
+          </Button>
+        ) : null}
+      </div>
+
+      <div
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] p-2"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        {chosen?.kind === "url" && chosen.url ? (
+          isElectron ? (
+            <webview
+              key={chosen.id}
+              src={chosen.url}
+              partition={`persist:3pace-app-${chosen.id}`}
+              allowpopups={true}
+              className="min-h-[200px] w-full flex-1 rounded-[8px] bg-white"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            />
+          ) : (
+            <div className="flex flex-col gap-1.5 p-1.5">
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{chosen.name}</div>
+              <div className="font-mono-code truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                {chosen.url}
+              </div>
+              {chosen.description ? (
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{chosen.description}</div>
+              ) : null}
+              <div className="pt-1">
+                <Button size="xs" variant="secondary" onClick={() => openExternal(chosen.url!)}>
+                  <ExternalLink size={11} /> 外部打开
+                </Button>
+              </div>
+            </div>
+          )
+        ) : chosen?.kind === "html" ? (
+          <iframe
+            title={chosen.name}
+            sandbox="allow-scripts allow-forms"
+            srcDoc={chosen.htmlContent ?? ""}
+            className="min-h-[200px] w-full flex-1 rounded-[8px] bg-white"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          />
+        ) : (
+          <div className="p-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
+            暂无可展示的小程序画面
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function RoomDetailSidebar({
   section,
   onSectionChange,
@@ -128,6 +392,11 @@ export function RoomDetailSidebar({
   onPreviewDocInWorkspace,
   onMentionBot,
   onInsertIntoComposer,
+  activeLiveTool,
+  onChangeLiveTool,
+  focusedDocId,
+  focusedReviewId,
+  onSelectFileFocus,
 }: RoomDetailSidebarProps) {
   const {
     snapshot,
@@ -139,6 +408,25 @@ export function RoomDetailSidebar({
     openThread,
     refreshSnapshot,
   } = useAppState();
+
+  const [internalLiveTool, setInternalLiveTool] = useState<WorkspaceToolKind>("terminal");
+  const liveTool = activeLiveTool ?? internalLiveTool;
+  const handleSelectLiveTool = useCallback(
+    (next: WorkspaceToolKind) => {
+      setInternalLiveTool(next);
+      onChangeLiveTool?.(next);
+    },
+    [onChangeLiveTool],
+  );
+
+  const {
+    runningProcs,
+    pendingDiffCount,
+    browserPulse,
+    miniAppPulse,
+    clearBrowserPulse,
+    clearMiniAppPulse,
+  } = useLiveIndicators(section === "live" ? liveTool : null, handleSelectLiveTool);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -640,6 +928,51 @@ export function RoomDetailSidebar({
   const hasAnyOtherFiles =
     chatAttachments.length > 0 || nonDocArtifacts.length > 0 || projectFolders.length > 0;
 
+  const liveTools: Array<{
+    id: WorkspaceToolKind;
+    label: string;
+    icon: typeof Terminal;
+    dot?: boolean;
+    dotTone?: "warning" | "online" | "ink";
+    title: string;
+  }> = [
+    {
+      id: "terminal",
+      label: "终端",
+      icon: Terminal,
+      dot: runningProcs.length > 0,
+      dotTone: "online",
+      title: "终端实时输出",
+    },
+    {
+      id: "browser",
+      label: "浏览器",
+      icon: Globe,
+      dot: browserPulse,
+      dotTone: "ink",
+      title: "浏览器实时页面",
+    },
+    {
+      id: "miniapp",
+      label: "小程序",
+      icon: LayoutGrid,
+      dot: miniAppPulse,
+      dotTone: "ink",
+      title: "小程序实时视图",
+    },
+    {
+      id: "screen",
+      label: "屏幕",
+      icon: Monitor,
+      dot: pendingDiffCount > 0,
+      dotTone: "warning",
+      title: "屏幕与工作区文件预览",
+    },
+  ];
+
+  const hasAnyLiveActivity =
+    runningProcs.length > 0 || pendingDiffCount > 0 || browserPulse || miniAppPulse;
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-white">
       {/* Minimal Top Bar: Close button */}
@@ -729,14 +1062,15 @@ export function RoomDetailSidebar({
         </div>
       </div>
 
-      {/* Centered Clean Underline Navigation Tabs: 概览 · 成员 · 技能 · 设置 */}
+      {/* Centered Clean Underline Navigation Tabs: 概览 · 现场 · 成员 · 技能 · 设置 */}
       <div
-        className="flex shrink-0 items-center justify-center gap-6 px-4"
+        className="flex shrink-0 items-center justify-center gap-5 px-4"
         style={{ borderBottom: "1px solid #EFEFEF" }}
       >
         {(
           [
             { id: "overview" as const, label: "概览" },
+            { id: "live" as const, label: "现场" },
             { id: "members" as const, label: "成员" },
             { id: "skills" as const, label: "技能" },
             { id: "settings" as const, label: "设置" },
@@ -746,15 +1080,91 @@ export function RoomDetailSidebar({
             key={nav.id}
             type="button"
             onClick={() => onSectionChange(nav.id)}
-            className={`tp-tab${section === nav.id ? " tp-is-active" : ""}`}
+            className={`tp-tab flex items-center gap-1${section === nav.id ? " tp-is-active" : ""}`}
             style={{ height: 34, fontSize: 13 }}
           >
-            {nav.label}
+            <span>{nav.label}</span>
+            {nav.id === "live" && hasAnyLiveActivity ? (
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{
+                  background:
+                    runningProcs.length > 0
+                      ? "var(--status-online)"
+                      : pendingDiffCount > 0
+                        ? "var(--status-warning)"
+                        : "#111315",
+                }}
+              />
+            ) : null}
           </button>
         ))}
       </div>
 
-      {/* Scrollable Body */}
+      {/* Body: Full-height Live Workspace vs Scrollable Detail Sections */}
+      {section === "live" ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* Compact 4-Segment Pill Switcher: 终端 · 浏览器 · 小程序 · 屏幕 */}
+          <div className="shrink-0 px-3.5 pt-3 pb-2.5">
+            <div className="grid grid-cols-4 gap-1 rounded-[10px] bg-[#F5F6F8] p-1">
+              {liveTools.map((item) => {
+                const Icon = item.icon;
+                const isActive = liveTool === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={item.title}
+                    onClick={() => {
+                      if (item.id === "browser") clearBrowserPulse();
+                      if (item.id === "miniapp") clearMiniAppPulse();
+                      handleSelectLiveTool(item.id);
+                    }}
+                    className={`tp-press relative flex h-[28px] min-w-0 cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[12px] font-medium outline-none transition-all focus:outline-none ${
+                      isActive
+                        ? "bg-white text-[#111315] shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
+                        : "bg-transparent text-[#6B7280] hover:text-[#111315]"
+                    }`}
+                  >
+                    <Icon size={12.5} strokeWidth={1.8} className="shrink-0" />
+                    <span className="truncate leading-none">{item.label}</span>
+                    {item.dot ? (
+                      <span
+                        className="absolute top-1 right-1.5 h-1.5 w-1.5 rounded-full"
+                        style={{
+                          background:
+                            item.dotTone === "online"
+                              ? "var(--status-online)"
+                              : item.dotTone === "warning"
+                                ? "var(--status-warning)"
+                                : "#111315",
+                        }}
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Spacious Live Tool Viewport */}
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 pb-3.5">
+            {liveTool === "terminal" ? <DockTerminalTab threadId={thread.id} /> : null}
+            {liveTool === "browser" ? <DockWebTab /> : null}
+            {liveTool === "miniapp" ? <InlineMiniAppPreview /> : null}
+            {liveTool === "screen" ? (
+              <DockFilesTab
+                threadId={thread.id}
+                groupId={group?.id}
+                projectId={resolvedProjectId}
+                focusedDocId={focusedDocId}
+                focusedReviewId={focusedReviewId}
+                onSelectFocus={onSelectFileFocus}
+              />
+            ) : null}
+          </div>
+        </div>
+      ) : (
       <div className="min-h-0 flex-1 overflow-y-auto">
         {/* Tab Panel Content */}
         <div className="flex flex-col gap-4 px-3.5 py-3.5">
@@ -1936,6 +2346,7 @@ export function RoomDetailSidebar({
           ) : null}
         </div>
       </div>
+      )}
     </div>
   );
 }

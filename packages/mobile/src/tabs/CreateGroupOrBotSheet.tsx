@@ -1,0 +1,935 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { AiEngineId, AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
+import { BotAvatar, PersonAvatar } from "@3pace/ui";
+import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
+import type { MobileApiClient } from "../api.ts";
+
+export type CreateSheetMode = "group" | "bot" | "friend";
+
+export interface CreateGroupOrBotSheetProps {
+  initialMode: CreateSheetMode;
+  snapshot: AppBootstrapSnapshot;
+  api: MobileApiClient;
+  onOpenThread: (threadId: string) => void;
+  onClose: () => void;
+  onRefresh?: () => Promise<void>;
+}
+
+type ApiWithOptionalRefresh = MobileApiClient & {
+  refresh?: () => Promise<void>;
+};
+
+interface PeerProfileLookup {
+  name?: string;
+  avatarUrl?: string | null;
+  bio?: string;
+  online?: boolean;
+}
+
+function extractNameFromShareCard(raw: string): string {
+  const qIdx = raw.indexOf("?");
+  if (qIdx >= 0) {
+    try {
+      const params = new URLSearchParams(raw.slice(qIdx + 1));
+      const name = params.get("name")?.trim();
+      if (name) return name;
+    } catch {
+      // Ignore malformed query
+    }
+  }
+  const clean = raw.replace(/^iroh:\/\//i, "").split("?")[0]?.trim() || "";
+  return clean ? `节点 ${clean.slice(0, 8)}` : "";
+}
+
+export function CreateGroupOrBotSheet({
+  initialMode,
+  snapshot,
+  api,
+  onOpenThread,
+  onClose,
+  onRefresh,
+}: CreateGroupOrBotSheetProps) {
+  const [mode, setMode] = useState<CreateSheetMode>(initialMode);
+  const base = api.baseUrl.replace(/\/+$/, "");
+
+  const triggerRefresh = async () => {
+    try {
+      await onRefresh?.();
+      await (api as ApiWithOptionalRefresh).refresh?.();
+    } catch {
+      // SSE sync fallback
+    }
+  };
+
+  // --- Mode: Group ---
+  const [groupName, setGroupName] = useState("");
+  const [selectedBotIds, setSelectedBotIds] = useState<string[]>(() =>
+    snapshot.bots[0] ? [snapshot.bots[0].id] : [],
+  );
+  const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
+  const [submittingGroup, setSubmittingGroup] = useState(false);
+
+  // --- Mode: Bot ---
+  const [botName, setBotName] = useState("");
+  const [botRole, setBotRole] = useState("");
+  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [enginesLoading, setEnginesLoading] = useState(false);
+  const [selectedEngineId, setSelectedEngineId] = useState<AiEngineId | "">("");
+  const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const [submittingBot, setSubmittingBot] = useState(false);
+
+  // --- Mode: Friend ---
+  const [myShareCard, setMyShareCard] = useState("");
+  const [copiedCard, setCopiedCard] = useState(false);
+  const [peerNodeInput, setPeerNodeInput] = useState("");
+  const [friendNickname, setFriendNickname] = useState("");
+  const [friendGreeting, setFriendGreeting] = useState(
+    () => `你好，我是 ${snapshot.me.name || "我"}，加个好友一起协作`,
+  );
+  const [lookupState, setLookupState] = useState<"idle" | "loading" | "found" | "offline">("idle");
+  const [peerProfile, setPeerProfile] = useState<PeerProfileLookup | null>(null);
+  const [submittingFriend, setSubmittingFriend] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lookupSeqRef = useRef(0);
+
+  // Fetch locally connected engines when in bot mode
+  useEffect(() => {
+    if (mode !== "bot") return;
+    let active = true;
+    setEnginesLoading(true);
+    setErrorMsg(null);
+    void api
+      .fetchEngines()
+      .then((list) => {
+        if (active) setEngines(list);
+      })
+      .catch(() => {
+        if (active) setEngines([]);
+      })
+      .finally(() => {
+        if (active) setEnginesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, api]);
+
+  const connectedEngines = useMemo(() => {
+    return engines.filter((e) => Boolean(e.available || e.cliInstalled || e.apiKeyConfigured));
+  }, [engines]);
+
+  const activeEngine = useMemo(() => {
+    return (
+      connectedEngines.find((e) => e.engine === selectedEngineId) ??
+      connectedEngines[0] ??
+      null
+    );
+  }, [connectedEngines, selectedEngineId]);
+
+  const activeEngineModels = useMemo(() => {
+    if (!activeEngine) return [];
+    if (activeEngine.models && activeEngine.models.length > 0) return activeEngine.models;
+    return [
+      {
+        id: activeEngine.defaultModel,
+        label: activeEngine.defaultModelLabel || activeEngine.defaultModel,
+      },
+    ];
+  }, [activeEngine]);
+
+  useEffect(() => {
+    if (!activeEngine) {
+      setSelectedEngineId("");
+      setSelectedModelId("");
+      return;
+    }
+    if (selectedEngineId !== activeEngine.engine) {
+      setSelectedEngineId(activeEngine.engine);
+    }
+    if (!activeEngineModels.some((m) => m.id === selectedModelId)) {
+      setSelectedModelId(activeEngine.defaultModel || activeEngineModels[0]?.id || "");
+    }
+  }, [activeEngine, activeEngineModels, selectedEngineId, selectedModelId]);
+
+  // Load own P2P share card when in friend mode
+  useEffect(() => {
+    if (mode !== "friend") return;
+    let cancelled = false;
+    void fetch(`${base}/api/p2p/status`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { shareCard?: string; nodeId?: string } | null) => {
+        if (!cancelled && data) {
+          setMyShareCard(data.shareCard || data.nodeId || "");
+        }
+      })
+      .catch(() => {
+        // Fallback to snapshot.me.irohNodeId
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, base]);
+
+  // Debounced auto-lookup for P2P friend node ID
+  useEffect(() => {
+    if (mode !== "friend") return;
+    const trimmed = peerNodeInput.trim();
+    if (!trimmed) {
+      lookupSeqRef.current += 1;
+      setLookupState("idle");
+      setPeerProfile(null);
+      return;
+    }
+    const cleaned = trimmed.replace(/^iroh:\/\//i, "").split("?")[0]?.trim() ?? "";
+    if (cleaned.length < 16) {
+      setLookupState("idle");
+      setPeerProfile(null);
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
+    const timer = window.setTimeout(() => {
+      setLookupState("loading");
+      void (async () => {
+        try {
+          const res = await fetch(`${base}/api/p2p/profile/lookup`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ nodeCard: trimmed, nodeId: trimmed, irohNodeId: trimmed }),
+          });
+          if (seq !== lookupSeqRef.current) return;
+          if (res.ok) {
+            const data = (await res.json()) as {
+              ok?: boolean;
+              online?: boolean;
+              reachable?: boolean;
+              profile?: { name?: string; avatarUrl?: string | null; bio?: string };
+              name?: string;
+              avatarUrl?: string | null;
+            };
+            const prof = data.profile ?? data;
+            if (data.ok !== false && (prof?.name || prof?.avatarUrl)) {
+              setPeerProfile({
+                name: prof.name,
+                avatarUrl: prof.avatarUrl ?? null,
+                bio: data.profile?.bio,
+                online: data.online !== false && data.reachable !== false,
+              });
+              setLookupState("found");
+              return;
+            }
+          }
+          // Fallback to api.lookupP2pProfile if present
+          const viaApi = await api.lookupP2pProfile(trimmed);
+          if (seq !== lookupSeqRef.current) return;
+          if (viaApi?.name || viaApi?.avatarUrl) {
+            setPeerProfile({
+              name: viaApi.name,
+              avatarUrl: viaApi.avatarUrl ?? null,
+              online: viaApi.online,
+            });
+            setLookupState("found");
+            return;
+          }
+          setPeerProfile(null);
+          setLookupState("offline");
+        } catch {
+          if (seq !== lookupSeqRef.current) return;
+          setPeerProfile(null);
+          setLookupState("offline");
+        }
+      })();
+    }, 360);
+    return () => window.clearTimeout(timer);
+  }, [mode, peerNodeInput, base, api]);
+
+  const activeFriends = useMemo(
+    () => snapshot.friends.filter((f) => !f.removedByPeer),
+    [snapshot.friends],
+  );
+
+  const toggleBot = (botId: string) => {
+    setSelectedBotIds((prev) =>
+      prev.includes(botId) ? prev.filter((id) => id !== botId) : [...prev, botId],
+    );
+  };
+
+  const toggleFriend = (friendId: string) => {
+    setSelectedFriendIds((prev) =>
+      prev.includes(friendId) ? prev.filter((id) => id !== friendId) : [...prev, friendId],
+    );
+  };
+
+  const handleCreateGroup = async () => {
+    const trimmed = groupName.trim();
+    if (!trimmed || submittingGroup) return;
+    setSubmittingGroup(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.createGroup({
+        name: trimmed,
+        memberBotIds: selectedBotIds,
+        memberFriendIds: selectedFriendIds,
+      });
+      if (!res.ok) {
+        setErrorMsg("创建群聊失败，请重试");
+        return;
+      }
+      await triggerRefresh();
+      onClose();
+      if (res.threadId) {
+        onOpenThread(res.threadId);
+      }
+    } catch {
+      setErrorMsg("网络连接失败，请检查桌面服务");
+    } finally {
+      setSubmittingGroup(false);
+    }
+  };
+
+  const handleCreateBot = async () => {
+    const trimmedName = botName.trim();
+    if (!trimmedName || !activeEngine || !selectedModelId || submittingBot) return;
+    setSubmittingBot(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${base}/api/bots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: trimmedName,
+          title: botRole.trim() || "通用智能助手",
+          engine: activeEngine.engine,
+          model: selectedModelId,
+        }),
+      });
+      if (!res.ok) {
+        setErrorMsg("创建机器人失败，请重试");
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; bot?: { dmThreadId?: string } };
+      if (data.bot?.dmThreadId) {
+        await api.updateThreadFlags(data.bot.dmThreadId, { markRead: true });
+      }
+      await triggerRefresh();
+      onClose();
+      if (data.bot?.dmThreadId) {
+        onOpenThread(data.bot.dmThreadId);
+      }
+    } catch {
+      setErrorMsg("网络连接失败，请检查桌面服务");
+    } finally {
+      setSubmittingBot(false);
+    }
+  };
+
+  const resolvedFriendName =
+    friendNickname.trim() || peerProfile?.name?.trim() || extractNameFromShareCard(peerNodeInput.trim());
+
+  const handleAddFriend = async () => {
+    const rawInput = peerNodeInput.trim();
+    if (!rawInput || submittingFriend) return;
+    const finalName = resolvedFriendName || "新好友";
+    setSubmittingFriend(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${base}/api/friends`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: finalName,
+          irohNodeId: rawInput,
+          avatarUrl: peerProfile?.avatarUrl ?? null,
+          greeting: friendGreeting.trim() || undefined,
+        }),
+      });
+      if (!res.ok) {
+        setErrorMsg("发送好友请求失败，请检查节点地址");
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; friend?: { dmThreadId?: string } };
+      if (data.friend?.dmThreadId) {
+        await api.updateThreadFlags(data.friend.dmThreadId, { markRead: true });
+      }
+      await triggerRefresh();
+      onClose();
+      if (data.friend?.dmThreadId) {
+        onOpenThread(data.friend.dmThreadId);
+      }
+    } catch {
+      setErrorMsg("网络连接失败，请检查桌面服务");
+    } finally {
+      setSubmittingFriend(false);
+    }
+  };
+
+  const myDisplayNode = myShareCard || snapshot.me.irohNodeId;
+
+  const copyMyNode = async () => {
+    if (!myDisplayNode) return;
+    try {
+      await navigator.clipboard.writeText(myDisplayNode);
+    } catch {
+      // Ignore restricted clipboard
+    }
+    setCopiedCard(true);
+    window.setTimeout(() => setCopiedCard(false), 1500);
+  };
+
+  const inputStyle: React.CSSProperties = {
+    width: "100%",
+    height: 42,
+    borderRadius: 12,
+    padding: "0 13px",
+    border: "1px solid var(--m-border)",
+    background: "var(--m-surface)",
+    color: "var(--m-ink)",
+    fontSize: 14,
+    outline: "none",
+  };
+
+  const titleLabel =
+    mode === "group" ? "新建群聊" : mode === "bot" ? "新建机器人" : "添加好友";
+
+  return (
+    <div className="tp-sheet-backdrop" onClick={onClose}>
+      <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
+        {/* Header */}
+        <div
+          className="tp-hairline-b"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "14px 14px 12px 16px",
+          }}
+        >
+          <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em", color: "var(--m-ink)" }}>
+            {titleLabel}
+          </span>
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={onClose}
+            className="tp-tap"
+            style={{
+              width: 32,
+              minWidth: 32,
+              height: 32,
+              minHeight: 32,
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink-3)",
+            }}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* Mode Switcher */}
+        <div className="tp-hairline-b" style={{ padding: "9px 16px" }}>
+          <div className="tp-capsule-strip">
+            {(
+              [
+                { id: "group", label: "新建群聊" },
+                { id: "bot", label: "新建机器人" },
+                { id: "friend", label: "添加好友" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setMode(opt.id);
+                  setErrorMsg(null);
+                }}
+                className={`tp-capsule-pill ${mode === opt.id ? "is-active" : ""}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Content */}
+        <div className="tp-scroll-y" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
+          {errorMsg && (
+            <div
+              style={{
+                padding: "9px 12px",
+                borderRadius: 11,
+                border: "1px solid #FECACA",
+                background: "#FEF2F2",
+                color: "#DC2626",
+                fontSize: 12.5,
+                fontWeight: 500,
+              }}
+            >
+              {errorMsg}
+            </div>
+          )}
+
+          {/* GROUP MODE */}
+          {mode === "group" && (
+            <>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>群聊名称</label>
+                <input
+                  value={groupName}
+                  onChange={(e) => setGroupName(e.target.value)}
+                  placeholder="例如：移动端体验重构组"
+                  style={inputStyle}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                  选择 AI 成员（已选 {selectedBotIds.length}）
+                </div>
+                {snapshot.bots.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无可用机器人</div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                    {snapshot.bots.map((bot) => {
+                      const active = selectedBotIds.includes(bot.id);
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          onClick={() => toggleBot(bot.id)}
+                          className="tp-tap"
+                          style={{
+                            height: 36,
+                            minHeight: 36,
+                            padding: "0 11px 0 6px",
+                            borderRadius: 999,
+                            border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                            fontSize: 12.5,
+                            fontWeight: active ? 650 : 500,
+                            gap: 6,
+                          }}
+                        >
+                          <BotAvatar bot={bot} size={22} />
+                          <span>{bot.name}</span>
+                          {active && <Check size={12} strokeWidth={2.4} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {activeFriends.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                    邀请 P2P 好友（可选 · 已选 {selectedFriendIds.length}）
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                    {activeFriends.map((friend) => {
+                      const active = selectedFriendIds.includes(friend.id);
+                      return (
+                        <button
+                          key={friend.id}
+                          type="button"
+                          onClick={() => toggleFriend(friend.id)}
+                          className="tp-tap"
+                          style={{
+                            height: 36,
+                            minHeight: 36,
+                            padding: "0 11px 0 6px",
+                            borderRadius: 999,
+                            border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                            fontSize: 12.5,
+                            fontWeight: active ? 650 : 500,
+                            gap: 6,
+                          }}
+                        >
+                          <PersonAvatar
+                            name={friend.name}
+                            avatarUrl={friend.avatarUrl}
+                            size={22}
+                            online={friend.status === "online"}
+                          />
+                          <span>{friend.name}</span>
+                          {active && <Check size={12} strokeWidth={2.4} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!groupName.trim() || submittingGroup}
+                onClick={() => void handleCreateGroup()}
+                className="tp-tap"
+                style={{
+                  marginTop: 4,
+                  height: 44,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 14.5,
+                  fontWeight: 650,
+                  opacity: groupName.trim() && !submittingGroup ? 1 : 0.4,
+                }}
+              >
+                {submittingGroup ? "正在创建…" : "创建并进入群聊"}
+              </button>
+            </>
+          )}
+
+          {/* BOT MODE */}
+          {mode === "bot" && (
+            <>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>机器人名称</label>
+                <input
+                  value={botName}
+                  onChange={(e) => setBotName(e.target.value)}
+                  placeholder="例如：Nova"
+                  style={inputStyle}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>角色与职责</label>
+                <input
+                  value={botRole}
+                  onChange={(e) => setBotRole(e.target.value)}
+                  placeholder="例如：代码审查与前端架构顾问"
+                  style={inputStyle}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                  本地已连接引擎与模型
+                </div>
+
+                {enginesLoading ? (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "14px 12px",
+                      borderRadius: 12,
+                      border: "1px solid var(--m-border)",
+                      color: "var(--m-ink-3)",
+                      fontSize: 13,
+                    }}
+                  >
+                    <Loader2 size={15} className="animate-spin" />
+                    <span>正在检测本机已连接引擎…</span>
+                  </div>
+                ) : connectedEngines.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "14px 13px",
+                      borderRadius: 12,
+                      border: "1px solid var(--m-border)",
+                      color: "var(--m-ink-2)",
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    未检测到本地已连接的 AI 引擎。请先在桌面端登录或配置 Codex / Claude / Gemini API 后再新建机器人。
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {connectedEngines.map((eng) => {
+                        const isSelected = activeEngine?.engine === eng.engine;
+                        return (
+                          <button
+                            key={eng.engine}
+                            type="button"
+                            onClick={() => {
+                              setSelectedEngineId(eng.engine);
+                              setSelectedModelId(eng.defaultModel || eng.models?.[0]?.id || "");
+                            }}
+                            className="tp-tap"
+                            style={{
+                              height: 32,
+                              minHeight: 32,
+                              padding: "0 12px",
+                              borderRadius: 999,
+                              border: isSelected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                              background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                              color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                              fontSize: 12.5,
+                              fontWeight: isSelected ? 650 : 500,
+                              gap: 5,
+                            }}
+                          >
+                            <span
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: 999,
+                                background: isSelected ? "#4ADE80" : "#16A34A",
+                              }}
+                            />
+                            <span>{eng.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeEngineModels.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                          选择 {activeEngine?.label} 模型
+                        </div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {activeEngineModels.map((m) => {
+                            const selected = selectedModelId === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => setSelectedModelId(m.id)}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  padding: "10px 12px",
+                                  borderRadius: 12,
+                                  border: selected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  cursor: "pointer",
+                                  textAlign: "left",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 13.5, fontWeight: selected ? 650 : 500 }}>{m.label}</div>
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      fontFamily: "var(--font-mono)",
+                                      color: "var(--m-ink-3)",
+                                      marginTop: 1,
+                                    }}
+                                  >
+                                    {m.id}
+                                  </div>
+                                </div>
+                                {selected && <Check size={15} strokeWidth={2.3} style={{ flexShrink: 0 }} />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={!botName.trim() || !activeEngine || !selectedModelId || submittingBot}
+                onClick={() => void handleCreateBot()}
+                className="tp-tap"
+                style={{
+                  marginTop: 4,
+                  height: 44,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 14.5,
+                  fontWeight: 650,
+                  opacity: botName.trim() && activeEngine && selectedModelId && !submittingBot ? 1 : 0.4,
+                }}
+              >
+                {submittingBot ? "正在创建…" : "创建机器人"}
+              </button>
+            </>
+          )}
+
+          {/* FRIEND MODE */}
+          {mode === "friend" && (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: "11px 12px",
+                  borderRadius: 13,
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                }}
+              >
+                <QrCode size={26} strokeWidth={1.6} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink)" }}>我的 Iroh P2P 节点</div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontFamily: "var(--font-mono)",
+                      color: "var(--m-ink-3)",
+                      marginTop: 2,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {myDisplayNode}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copyMyNode()}
+                  className="tp-tap"
+                  style={{
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    gap: 4,
+                    flexShrink: 0,
+                  }}
+                >
+                  {copiedCard ? <Check size={11.5} /> : <Copy size={11.5} />}
+                  <span>{copiedCard ? "已复制" : "复制"}</span>
+                </button>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                  对方 Iroh 节点地址 / 名片
+                </label>
+                <input
+                  value={peerNodeInput}
+                  onChange={(e) => setPeerNodeInput(e.target.value)}
+                  placeholder="粘贴 iroh:// 节点地址，自动识别资料"
+                  style={{ ...inputStyle, fontFamily: "var(--font-mono)", fontSize: 12.5 }}
+                />
+              </div>
+
+              {/* Auto-lookup preview */}
+              {lookupState === "loading" && (
+                <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--m-ink-3)" }}>
+                  <Loader2 size={13} className="animate-spin" />
+                  <span>正在通过 P2P 查询对方资料…</span>
+                </div>
+              )}
+
+              {lookupState === "found" && peerProfile && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 11,
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                  }}
+                >
+                  <PersonAvatar
+                    name={peerProfile.name || "好友"}
+                    avatarUrl={peerProfile.avatarUrl}
+                    size={38}
+                    online={peerProfile.online}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 14, fontWeight: 650, color: "var(--m-ink)" }}>
+                        {peerProfile.name || resolvedFriendName}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 550,
+                          color: peerProfile.online ? "#16A34A" : "var(--m-ink-3)",
+                        }}
+                      >
+                        {peerProfile.online ? "在线" : "离线"}
+                      </span>
+                    </div>
+                    {peerProfile.bio && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--m-ink-3)",
+                          marginTop: 2,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {peerProfile.bio}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {lookupState === "offline" && (
+                <div style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+                  对方暂不在线，仍可直接发送好友请求（上线后自动送达）。
+                </div>
+              )}
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                  备注名（可选，留空自动使用对方昵称）
+                </label>
+                <input
+                  value={friendNickname}
+                  onChange={(e) => setFriendNickname(e.target.value)}
+                  placeholder={peerProfile?.name || resolvedFriendName || "自动识别"}
+                  style={inputStyle}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>打招呼</label>
+                <input
+                  value={friendGreeting}
+                  onChange={(e) => setFriendGreeting(e.target.value)}
+                  placeholder="附上一句问候…"
+                  style={inputStyle}
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={!peerNodeInput.trim() || submittingFriend}
+                onClick={() => void handleAddFriend()}
+                className="tp-tap"
+                style={{
+                  marginTop: 4,
+                  height: 44,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 14.5,
+                  fontWeight: 650,
+                  opacity: peerNodeInput.trim() && !submittingFriend ? 1 : 0.4,
+                }}
+              >
+                {submittingFriend ? "正在发送…" : "发送 P2P 好友请求"}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

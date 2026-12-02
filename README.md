@@ -5,7 +5,7 @@
 **本地优先的多智能体协作桌面工作台**
 *Local-First Multi-Agent Collaboration Workspace*
 
-[![Release](https://img.shields.io/badge/release-v0.1.6-111827?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.1.7-111827?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](./LICENSE)
 [![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-0f172a?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
 [![Node.js](https://img.shields.io/badge/Node.js-22+-16a34a?style=flat-square)](https://nodejs.org/)
@@ -48,20 +48,20 @@
 
 ---
 
-## 下载与安装（v0.1.6）
+## 下载与安装（v0.1.7）
 
 前往 GitHub Releases 下载最新稳定版安装包：
 
-👉 **[下载 3pace v0.1.6 (GitHub Releases)](https://github.com/JasperRowee/3pace/releases/latest)**
+👉 **[下载 3pace v0.1.7 (GitHub Releases)](https://github.com/JasperRowee/3pace/releases/latest)**
 
 | 芯片架构 | 安装包文件 | 适用机型 |
 | --- | --- | --- |
-| **Apple Silicon (M1 / M2 / M3 / M4)** | `3pace-v0.1.6-mac-arm64.dmg` | ARM64 Mac（推荐） |
-| **Intel** | `3pace-v0.1.6-mac-x64.dmg` | x86_64 Mac |
+| **Apple Silicon (M1 / M2 / M3 / M4)** | `3pace-v0.1.7-mac-arm64.dmg` | ARM64 Mac（推荐） |
+| **Intel** | `3pace-v0.1.7-mac-x64.dmg` | x86_64 Mac |
 
 安装步骤：
 1. 打开下载的 `.dmg` 镜像，将 `3pace.app` 拖入 `Applications` 文件夹。
-2. 如需校验完整性，可对照 Release 附带的 `SHA256SUMS.txt` 执行 `shasum -a 256 3pace-v0.1.6-mac-*.dmg`。
+2. 如需校验完整性，可对照 Release 附带的 `SHA256SUMS.txt` 执行 `shasum -a 256 3pace-v0.1.7-mac-*.dmg`。
 
 > **macOS Gatekeeper 说明（开源未公证构建）**
 >

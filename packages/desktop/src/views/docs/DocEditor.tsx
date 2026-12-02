@@ -1,92 +1,1106 @@
 import type { DocItem } from "@3pace/shared";
-import { Button, SegmentedControl } from "@3pace/ui";
-import { Bold, Code2, Download, Heading1, Heading2, Info, Printer, Table } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { cn } from "@3pace/ui";
+import {
+  Bold,
+  Check,
+  CheckSquare,
+  ChevronDown,
+  Code,
+  Code2,
+  Copy,
+  Download,
+  Heading1,
+  Heading2,
+  Heading3,
+  Italic,
+  List,
+  ListOrdered,
+  ListTree,
+  Minus,
+  Pilcrow,
+  Printer,
+  Quote,
+  Redo2,
+  Strikethrough,
+  Table,
+  Undo2,
+  X,
+} from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
-function renderMonochromeMarkdown(md: string) {
-  const lines = md.split("\n");
-  return lines.map((line, i) => {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("# ")) {
-      return (
-        <h1 key={i} style={{ fontSize: 21, fontWeight: 700, margin: "14px 0 8px", letterSpacing: "-0.015em" }}>
-          {trimmed.slice(2)}
-        </h1>
-      );
+type DocMode = "edit" | "split" | "preview";
+type BlockStyle = "p" | "h1" | "h2" | "h3";
+
+interface HistoryEntry {
+  text: string;
+  selStart: number;
+  selEnd: number;
+}
+
+interface OutlineHeading {
+  level: 1 | 2 | 3;
+  text: string;
+  lineIndex: number;
+  charOffset: number;
+}
+
+const BLOCK_STYLE_OPTIONS: Array<{ value: BlockStyle; label: string; previewSize: number; weight: number }> = [
+  { value: "p", label: "正文", previewSize: 13, weight: 400 },
+  { value: "h1", label: "标题 1", previewSize: 18, weight: 700 },
+  { value: "h2", label: "标题 2", previewSize: 15.5, weight: 650 },
+  { value: "h3", label: "标题 3", previewSize: 14, weight: 600 },
+];
+
+function extractHeadings(md: string): OutlineHeading[] {
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const out: OutlineHeading[] = [];
+  let offset = 0;
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+    } else if (!inFence) {
+      const m = /^(#{1,3})\s+(.+)$/.exec(line);
+      if (m?.[1] && m[2]) {
+        const clean = m[2]
+          .replace(/\*\*(.*?)\*\*/g, "$1")
+          .replace(/~~(.*?)~~/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .trim();
+        if (clean) {
+          out.push({
+            level: m[1].length as 1 | 2 | 3,
+            text: clean,
+            lineIndex: i,
+            charOffset: offset,
+          });
+        }
+      }
     }
-    if (trimmed.startsWith("## ")) {
-      return (
-        <h2 key={i} style={{ fontSize: 16.5, fontWeight: 650, margin: "12px 0 6px" }}>
-          {trimmed.slice(3)}
-        </h2>
-      );
-    }
-    if (trimmed.startsWith("> ")) {
-      return (
-        <blockquote
-          key={i}
-          className="my-2 rounded-r-md px-3 py-2"
+    offset += line.length + 1;
+  }
+  return out;
+}
+
+function detectBlockStyleAt(text: string, pos: number): BlockStyle {
+  const lineStart = text.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+  const lineEndIdx = text.indexOf("\n", pos);
+  const line = text.slice(lineStart, lineEndIdx === -1 ? text.length : lineEndIdx);
+  if (/^###\s/.test(line)) return "h3";
+  if (/^##\s/.test(line)) return "h2";
+  if (/^#\s/.test(line)) return "h1";
+  return "p";
+}
+
+function countWordsAndChars(text: string): { words: number; chars: number; readMins: number } {
+  const plain = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#*_~`>|[\]()-]/g, " ")
+    .trim();
+  const chars = text.replace(/\r?\n/g, "").length;
+  if (!plain) return { words: 0, chars, readMins: 0 };
+  const cjkMatches = plain.match(/[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]/g) ?? [];
+  const latinMatches = plain
+    .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]/g, " ")
+    .match(/[A-Za-z0-9_]+/g) ?? [];
+  const words = cjkMatches.length + latinMatches.length;
+  const readMins = words === 0 ? 0 : Math.max(1, Math.ceil(words / 300));
+  return { words, chars, readMins };
+}
+
+function DocCodeBlock({ lang, code, isDark }: { lang: string; code: string; isDark: boolean }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div
+      className="my-3 overflow-hidden rounded-[6px]"
+      style={{
+        background: isDark ? "#151619" : "#F8F9FA",
+        border: isDark ? "1px solid rgba(255,255,255,0.09)" : "1px solid #E5E7EB",
+      }}
+    >
+      <div
+        className="flex h-7 items-center justify-between px-3"
+        style={{
+          borderBottom: isDark ? "1px solid rgba(255,255,255,0.07)" : "1px solid #E5E7EB",
+          fontSize: 11,
+          color: isDark ? "#9CA3AF" : "#6B7280",
+        }}
+      >
+        <span className="font-mono-code">{lang || "code"}</span>
+        <button
+          type="button"
+          onClick={() => {
+            void navigator.clipboard.writeText(code);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1400);
+          }}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-black/5"
+          style={{ fontSize: 11, cursor: "pointer" }}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      <pre
+        className="font-mono-code overflow-x-auto px-3.5 py-3"
+        style={{
+          margin: 0,
+          fontSize: 12.5,
+          lineHeight: 1.6,
+          color: isDark ? "#E5E7EB" : "#1F2937",
+        }}
+      >
+        {code}
+      </pre>
+    </div>
+  );
+}
+
+function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): ReactNode[] {
+  const out: ReactNode[] = [];
+  const re =
+    /(`[^`]+`)|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*[^*\s][^*]*\*)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  let last = 0;
+  let idx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const key = `${keyBase}-${idx++}`;
+    const tok = m[0];
+    if (m[1]) {
+      out.push(
+        <code
+          key={key}
+          className="font-mono-code rounded px-1.5 py-0.5"
           style={{
-            background: "var(--bg-subtle)",
-            borderLeft: "2.5px solid var(--ink-primary)",
-            fontSize: 13,
-            color: "var(--ink-secondary)",
+            background: isDark ? "rgba(255,255,255,0.08)" : "#F1F3F4",
+            color: isDark ? "#F3F4F6" : "#1F2937",
+            fontSize: "0.88em",
           }}
         >
-          {trimmed.slice(2)}
-        </blockquote>
+          {tok.slice(1, -1)}
+        </code>,
+      );
+    } else if (m[2]) {
+      out.push(
+        <strong key={key} style={{ fontWeight: 650 }}>
+          {renderInlineMarkdown(tok.slice(2, -2), key, isDark)}
+        </strong>,
+      );
+    } else if (m[3]) {
+      out.push(
+        <del key={key} style={{ opacity: 0.6 }}>
+          {renderInlineMarkdown(tok.slice(2, -2), key, isDark)}
+        </del>,
+      );
+    } else if (m[4]) {
+      out.push(<em key={key}>{tok.slice(1, -1)}</em>);
+    } else if (m[5] && m[6] && m[7]) {
+      const href = m[7];
+      out.push(
+        <a
+          key={key}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: isDark ? "#60A5FA" : "#1A73E8", textDecoration: "underline", textUnderlineOffset: 3 }}
+        >
+          {m[6]}
+        </a>,
       );
     }
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      return (
-        <li key={i} className="ml-5 list-disc" style={{ fontSize: 13.5, lineHeight: 1.65 }}>
-          {trimmed.slice(2)}
-        </li>
-      );
+    last = m.index + tok.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function splitMdTableRow(row: string): string[] {
+  return row
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
+function isMdTableSep(row: string): boolean {
+  const trimmed = row.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  const cells = splitMdTableRow(trimmed);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function RichDocMarkdown({
+  md,
+  isDark,
+  onToggleChecklistLine,
+}: {
+  md: string;
+  isDark: boolean;
+  onToggleChecklistLine?: (lineIndex: number) => void;
+}) {
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let k = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+
+    // Fenced code block
+    const fence = /^\s*```([\w+-]*)\s*$/.exec(line);
+    if (fence) {
+      const lang = fence[1] ?? "";
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```/.test(lines[i] ?? "")) {
+        codeLines.push(lines[i] ?? "");
+        i += 1;
+      }
+      blocks.push(<DocCodeBlock key={`code-${k++}`} lang={lang} code={codeLines.join("\n")} isDark={isDark} />);
+      continue;
     }
-    if (trimmed.startsWith("|")) {
-      return (
+
+    // Markdown table
+    if (line.includes("|") && i + 1 < lines.length && isMdTableSep(lines[i + 1] ?? "")) {
+      const headers = splitMdTableRow(line);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().includes("|") && (lines[i] ?? "").trim() !== "") {
+        bodyRows.push(splitMdTableRow(lines[i] ?? ""));
+        i += 1;
+      }
+      i -= 1;
+      const tKey = `tbl-${k++}`;
+      blocks.push(
         <div
-          key={i}
-          className="font-mono-code px-2 py-1"
+          key={tKey}
+          className="my-3.5 overflow-x-auto rounded-[4px]"
+          style={{ border: isDark ? "1px solid rgba(255,255,255,0.1)" : "1px solid #DADCE0" }}
+        >
+          <table className="w-full border-collapse text-left" style={{ fontSize: 13.5 }}>
+            <thead>
+              <tr
+                style={{
+                  background: isDark ? "rgba(255,255,255,0.04)" : "#F8F9FA",
+                  borderBottom: isDark ? "1px solid rgba(255,255,255,0.1)" : "1px solid #DADCE0",
+                }}
+              >
+                {headers.map((h, hi) => (
+                  <th
+                    key={hi}
+                    className="px-3 py-2"
+                    style={{
+                      fontWeight: 600,
+                      borderRight:
+                        hi < headers.length - 1
+                          ? isDark
+                            ? "1px solid rgba(255,255,255,0.08)"
+                            : "1px solid #E5E7EB"
+                          : undefined,
+                    }}
+                  >
+                    {renderInlineMarkdown(h, `${tKey}-h-${hi}`, isDark)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((r, ri) => (
+                <tr
+                  key={ri}
+                  style={{
+                    borderTop:
+                      ri > 0 ? (isDark ? "1px solid rgba(255,255,255,0.07)" : "1px solid #E5E7EB") : undefined,
+                  }}
+                >
+                  {headers.map((_, ci) => (
+                    <td
+                      key={ci}
+                      className="px-3 py-2"
+                      style={{
+                        color: isDark ? "#D1D5DB" : "#374151",
+                        borderRight:
+                          ci < headers.length - 1
+                            ? isDark
+                              ? "1px solid rgba(255,255,255,0.07)"
+                              : "1px solid #E5E7EB"
+                            : undefined,
+                      }}
+                    >
+                      {renderInlineMarkdown(r[ci] ?? "", `${tKey}-r-${ri}-${ci}`, isDark)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Headings
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading?.[1] && heading[2] !== undefined) {
+      const level = heading[1].length;
+      const lineIdx = i;
+      const stylesByLevel: Record<number, { fontSize: number; fontWeight: number; margin: string; borderBottom?: string; paddingBottom?: number }> = {
+        1: {
+          fontSize: 26,
+          fontWeight: 700,
+          margin: "20px 0 10px",
+          borderBottom: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #F1F3F4",
+          paddingBottom: 6,
+        },
+        2: { fontSize: 20, fontWeight: 650, margin: "18px 0 8px" },
+        3: { fontSize: 16.5, fontWeight: 600, margin: "14px 0 6px" },
+        4: { fontSize: 14.5, fontWeight: 600, margin: "12px 0 4px" },
+      };
+      const st = stylesByLevel[level] ?? stylesByLevel[4]!;
+      blocks.push(
+        <div
+          key={`h-${k++}`}
+          id={`doc-h-${lineIdx}`}
           style={{
-            background: "var(--bg-panel)",
-            borderBottom: "0.5px solid var(--edge-hairline)",
-            fontSize: 12,
+            ...st,
+            letterSpacing: level <= 2 ? "-0.02em" : "-0.01em",
+            lineHeight: 1.32,
+            color: isDark ? "#F9FAFB" : "#111827",
           }}
         >
-          {trimmed}
-        </div>
+          {renderInlineMarkdown(heading[2], `h-${lineIdx}`, isDark)}
+        </div>,
       );
+      continue;
     }
-    if (!trimmed) return <div key={i} style={{ height: 8 }} />;
-    return (
-      <p key={i} style={{ fontSize: 13.5, lineHeight: 1.7, margin: "4px 0", color: "var(--ink-primary)" }}>
-        {line}
-      </p>
+
+    // Horizontal rule
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
+      blocks.push(
+        <hr
+          key={`hr-${k++}`}
+          style={{
+            border: 0,
+            borderTop: isDark ? "1px solid rgba(255,255,255,0.12)" : "1px solid #E5E7EB",
+            margin: "18px 0",
+          }}
+        />,
+      );
+      continue;
+    }
+
+    // Blockquote
+    const bq = /^\s*>\s?(.*)$/.exec(line);
+    if (bq) {
+      const qLines: string[] = [bq[1] ?? ""];
+      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1] ?? "")) {
+        i += 1;
+        qLines.push((lines[i] ?? "").replace(/^\s*>\s?/, ""));
+      }
+      const qKey = `q-${k++}`;
+      blocks.push(
+        <blockquote
+          key={qKey}
+          className="my-3 rounded-r-[4px] px-4 py-2.5"
+          style={{
+            background: isDark ? "rgba(255,255,255,0.03)" : "#F8F9FA",
+            borderLeft: isDark ? "3px solid #60A5FA" : "3px solid #1A73E8",
+            color: isDark ? "#D1D5DB" : "#4B5563",
+            fontSize: 14,
+            lineHeight: 1.7,
+          }}
+        >
+          {qLines.map((ql, qi) => (
+            <Fragment key={qi}>
+              {qi > 0 ? <br /> : null}
+              {renderInlineMarkdown(ql, `${qKey}-${qi}`, isDark)}
+            </Fragment>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+
+    // Checklist item
+    const checkItem = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line);
+    if (checkItem) {
+      const group: Array<{ checked: boolean; text: string; lineIdx: number }> = [];
+      let j = i;
+      while (j < lines.length) {
+        const cm = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(lines[j] ?? "");
+        if (!cm) break;
+        group.push({ checked: cm[1]?.toLowerCase() === "x", text: cm[2] ?? "", lineIdx: j });
+        j += 1;
+      }
+      i = j - 1;
+      const clKey = `chk-${k++}`;
+      blocks.push(
+        <div key={clKey} className="my-2 flex flex-col gap-1.5">
+          {group.map((item) => (
+            <label
+              key={item.lineIdx}
+              className="flex items-start gap-2.5 cursor-pointer select-none"
+              style={{ fontSize: 14.5, lineHeight: 1.7, color: isDark ? "#E5E7EB" : "#1F2937" }}
+            >
+              <input
+                type="checkbox"
+                checked={item.checked}
+                onChange={() => onToggleChecklistLine?.(item.lineIdx)}
+                className="mt-1.5 h-3.5 w-3.5 shrink-0 accent-[#1A73E8] cursor-pointer"
+              />
+              <span style={{ textDecoration: item.checked ? "line-through" : undefined, opacity: item.checked ? 0.55 : 1 }}>
+                {renderInlineMarkdown(item.text, `${clKey}-${item.lineIdx}`, isDark)}
+              </span>
+            </label>
+          ))}
+        </div>,
+      );
+      continue;
+    }
+
+    // Bullet list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items: string[] = [];
+      let j = i;
+      while (j < lines.length) {
+        const bm = /^\s*[-*+]\s+(.*)$/.exec(lines[j] ?? "");
+        if (!bm || /^\[[ xX]\]\s+/.test(bm[1] ?? "")) break;
+        items.push(bm[1] ?? "");
+        j += 1;
+      }
+      i = j - 1;
+      const ulKey = `ul-${k++}`;
+      blocks.push(
+        <ul key={ulKey} className="my-2 ml-6 list-disc space-y-1" style={{ fontSize: 14.5, lineHeight: 1.75 }}>
+          {items.map((it, idx) => (
+            <li key={idx} style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
+              {renderInlineMarkdown(it, `${ulKey}-${idx}`, isDark)}
+            </li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Numbered list
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items: string[] = [];
+      let j = i;
+      while (j < lines.length) {
+        const om = /^\s*\d+[.)]\s+(.*)$/.exec(lines[j] ?? "");
+        if (!om) break;
+        items.push(om[1] ?? "");
+        j += 1;
+      }
+      i = j - 1;
+      const olKey = `ol-${k++}`;
+      blocks.push(
+        <ol key={olKey} className="my-2 ml-6 list-decimal space-y-1" style={{ fontSize: 14.5, lineHeight: 1.75 }}>
+          {items.map((it, idx) => (
+            <li key={idx} style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
+              {renderInlineMarkdown(it, `${olKey}-${idx}`, isDark)}
+            </li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    if (!line.trim()) {
+      blocks.push(<div key={`sp-${k++}`} style={{ height: 10 }} />);
+      continue;
+    }
+
+    blocks.push(
+      <p
+        key={`p-${k++}`}
+        style={{
+          fontSize: 14.5,
+          lineHeight: 1.8,
+          margin: "5px 0",
+          color: isDark ? "#E5E7EB" : "#1F2937",
+        }}
+      >
+        {renderInlineMarkdown(line, `p-${i}`, isDark)}
+      </p>,
     );
-  });
+  }
+
+  return <div>{blocks}</div>;
 }
 
 export function DocEditor({ doc }: { doc: DocItem }) {
-  const { updateDocOptimistic, setDocsSelectionLabel } = useAppState();
-  const [mode, setMode] = useState<"split" | "edit" | "preview">("split");
+  const { snapshot, theme, updateDocOptimistic, setDocsSelectionLabel, resolveReview } = useAppState();
+  const isDark = theme === "dark";
+
+  const [mode, setMode] = useState<DocMode>("edit");
   const [text, setText] = useState(doc.content);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [blockMenuOpen, setBlockMenuOpen] = useState(false);
+  const [currentBlockStyle, setCurrentBlockStyle] = useState<BlockStyle>("p");
+  const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
+  const [past, setPast] = useState<HistoryEntry[]>([]);
+  const [future, setFuture] = useState<HistoryEntry[]>([]);
+  const pastRef = useRef<HistoryEntry[]>(past);
+  pastRef.current = past;
+  const futureRef = useRef<HistoryEntry[]>(future);
+  futureRef.current = future;
+
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const blockMenuRef = useRef<HTMLDivElement | null>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const textRef = useRef(text);
+  textRef.current = text;
+  const lastCommittedRef = useRef(doc.content);
+  const saveTimerRef = useRef<number | null>(null);
+  const lastTypingPushRef = useRef<number>(0);
+  const docIdRef = useRef(doc.id);
 
+  // Sync when switching docs or when an external bot updates doc.content
   useEffect(() => {
-    setText(doc.content);
-    setDocsSelectionLabel("全文");
-  }, [doc.id, doc.content, setDocsSelectionLabel]);
+    if (docIdRef.current !== doc.id) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        void updateDocOptimistic(docIdRef.current, { content: textRef.current });
+      }
+      docIdRef.current = doc.id;
+      lastCommittedRef.current = doc.content;
+      setText(doc.content);
+      setPast([]);
+      setFuture([]);
+      setSaveState("saved");
+      setDocsSelectionLabel("全文");
+      selectionRef.current = { start: 0, end: 0 };
+      setCurrentBlockStyle(detectBlockStyleAt(doc.content, 0));
+      return;
+    }
 
-  const insertSnippet = (snippet: string) => {
+    if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
+      lastCommittedRef.current = doc.content;
+      setText(doc.content);
+    }
+  }, [doc.id, doc.content, setDocsSelectionLabel, updateDocOptimistic]);
+
+  // Flush any pending debounced save on unmount
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        void updateDocOptimistic(docIdRef.current, { content: textRef.current });
+      }
+    };
+  }, [updateDocOptimistic]);
+
+  // Auto-resize textarea in single-sheet Google Docs edit mode
+  useEffect(() => {
     const el = taRef.current;
-    const next = el
-      ? `${text.slice(0, el.selectionStart)}${snippet}${text.slice(el.selectionEnd)}`
-      : `${text}\n${snippet}`;
-    setText(next);
-    void updateDocOptimistic(doc.id, { content: next });
+    if (!el || mode !== "edit") return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(620, el.scrollHeight)}px`;
+  }, [text, mode]);
+
+  // Close block style dropdown on outside pointerdown
+  useEffect(() => {
+    if (!blockMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (blockMenuRef.current?.contains(e.target as Node | null)) return;
+      setBlockMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [blockMenuOpen]);
+
+  const scheduleSave = useCallback(
+    (nextText: string) => {
+      setSaveState("saving");
+      lastCommittedRef.current = nextText;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      const targetDocId = doc.id;
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        void updateDocOptimistic(targetDocId, { content: nextText }).finally(() => {
+          setSaveState("saved");
+        });
+      }, 240);
+    },
+    [doc.id, updateDocOptimistic],
+  );
+
+  const restoreSelection = useCallback((start: number, end: number) => {
+    selectionRef.current = { start, end };
+    window.requestAnimationFrame(() => {
+      const el = taRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(start, end);
+      setCurrentBlockStyle(detectBlockStyleAt(el.value, start));
+    });
+  }, []);
+
+  const applyEdit = useCallback(
+    (nextText: string, nextStart: number, nextEnd: number, pushHistory = true) => {
+      if (pushHistory) {
+        const prevEntry: HistoryEntry = {
+          text: textRef.current,
+          selStart: selectionRef.current.start,
+          selEnd: selectionRef.current.end,
+        };
+        setPast((p) => [...p.slice(-99), prevEntry]);
+        setFuture([]);
+      }
+      setText(nextText);
+      scheduleSave(nextText);
+      restoreSelection(nextStart, nextEnd);
+    },
+    [restoreSelection, scheduleSave],
+  );
+
+  const handleUndo = useCallback(() => {
+    const prevPast = pastRef.current;
+    if (prevPast.length === 0) return;
+    const last = prevPast[prevPast.length - 1]!;
+    const currentEntry: HistoryEntry = {
+      text: textRef.current,
+      selStart: selectionRef.current.start,
+      selEnd: selectionRef.current.end,
+    };
+    const nextPast = prevPast.slice(0, -1);
+    const nextFuture = [currentEntry, ...futureRef.current.slice(0, 99)];
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setText(last.text);
+    scheduleSave(last.text);
+    restoreSelection(last.selStart, last.selEnd);
+  }, [restoreSelection, scheduleSave]);
+
+  const handleRedo = useCallback(() => {
+    const prevFuture = futureRef.current;
+    if (prevFuture.length === 0) return;
+    const next = prevFuture[0]!;
+    const currentEntry: HistoryEntry = {
+      text: textRef.current,
+      selStart: selectionRef.current.start,
+      selEnd: selectionRef.current.end,
+    };
+    const nextPast = [...pastRef.current.slice(-99), currentEntry];
+    const nextFuture = prevFuture.slice(1);
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setText(next.text);
+    scheduleSave(next.text);
+    restoreSelection(next.selStart, next.selEnd);
+  }, [restoreSelection, scheduleSave]);
+
+  const getSelectionRange = (): { start: number; end: number } => {
+    const el = taRef.current;
+    if (el && document.activeElement === el) {
+      return { start: el.selectionStart, end: el.selectionEnd };
+    }
+    const len = textRef.current.length;
+    return {
+      start: Math.min(selectionRef.current.start, len),
+      end: Math.min(selectionRef.current.end, len),
+    };
+  };
+
+  const ensureEditableMode = useCallback(() => {
+    if (mode === "preview") setMode("edit");
+  }, [mode]);
+
+  const toggleInlineWrap = useCallback(
+    (marker: string, placeholder: string) => {
+      ensureEditableMode();
+      const src = textRef.current;
+      const { start, end } = getSelectionRange();
+      const selected = src.slice(start, end);
+      const mLen = marker.length;
+
+      // Avoid treating bold **...** as italic *...*
+      const isSingleStar = marker === "*";
+      const beforeStartsWithMarker =
+        start >= mLen &&
+        src.slice(start - mLen, start) === marker &&
+        (!isSingleStar || src.slice(start - 2, start) !== "**" || src.slice(start - 3, start) === "***");
+      const afterStartsWithMarker =
+        src.slice(end, end + mLen) === marker &&
+        (!isSingleStar || src.slice(end, end + 2) !== "**" || src.slice(end, end + 3) === "***");
+
+      if (beforeStartsWithMarker && afterStartsWithMarker) {
+        const next = `${src.slice(0, start - mLen)}${selected}${src.slice(end + mLen)}`;
+        applyEdit(next, start - mLen, end - mLen);
+        return;
+      }
+
+      if (
+        selected.length >= mLen * 2 &&
+        selected.startsWith(marker) &&
+        selected.endsWith(marker) &&
+        (!isSingleStar || (!selected.startsWith("**") && !selected.endsWith("**")))
+      ) {
+        const unwrapped = selected.slice(mLen, selected.length - mLen);
+        const next = `${src.slice(0, start)}${unwrapped}${src.slice(end)}`;
+        applyEdit(next, start, start + unwrapped.length);
+        return;
+      }
+
+      if (selected.length > 0) {
+        const next = `${src.slice(0, start)}${marker}${selected}${marker}${src.slice(end)}`;
+        applyEdit(next, start + mLen, end + mLen);
+      } else {
+        const next = `${src.slice(0, start)}${marker}${placeholder}${marker}${src.slice(end)}`;
+        applyEdit(next, start + mLen, start + mLen + placeholder.length);
+      }
+    },
+    [applyEdit, ensureEditableMode],
+  );
+
+  const applyBlockStyle = useCallback(
+    (style: BlockStyle) => {
+      ensureEditableMode();
+      setBlockMenuOpen(false);
+      const src = textRef.current;
+      const { start, end } = getSelectionRange();
+      const lineStart = src.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const lineEndRaw = src.indexOf("\n", end);
+      const lineEnd = lineEndRaw === -1 ? src.length : lineEndRaw;
+
+      const block = src.slice(lineStart, lineEnd);
+      const lines = block.split("\n");
+      const prefix = style === "h1" ? "# " : style === "h2" ? "## " : style === "h3" ? "### " : "";
+
+      let firstLineDelta = 0;
+      const transformed = lines.map((line, idx) => {
+        const stripped = line.replace(/^#{1,6}\s+/, "");
+        const nextLine = `${prefix}${stripped}`;
+        if (idx === 0) firstLineDelta = nextLine.length - line.length;
+        return nextLine;
+      });
+
+      const replacement = transformed.join("\n");
+      const nextText = `${src.slice(0, lineStart)}${replacement}${src.slice(lineEnd)}`;
+      const nextStart = Math.max(lineStart, start + firstLineDelta);
+      const nextEnd = start === end ? nextStart : lineStart + replacement.length;
+      setCurrentBlockStyle(style);
+      applyEdit(nextText, nextStart, nextEnd);
+    },
+    [applyEdit, ensureEditableMode],
+  );
+
+  const toggleLinePrefix = useCallback(
+    (kind: "bullet" | "ordered" | "checklist" | "quote") => {
+      ensureEditableMode();
+      const src = textRef.current;
+      const { start, end } = getSelectionRange();
+      const lineStart = src.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const lineEndRaw = src.indexOf("\n", end);
+      const lineEnd = lineEndRaw === -1 ? src.length : lineEndRaw;
+
+      const block = src.slice(lineStart, lineEnd);
+      const lines = block.split("\n");
+
+      const matchesKind = (l: string) => {
+        if (kind === "bullet") return /^\s*-\s+(?!\[[ xX]\])/.test(l);
+        if (kind === "ordered") return /^\s*\d+\.\s+/.test(l);
+        if (kind === "checklist") return /^\s*-\s+\[[ xX]\]\s+/.test(l);
+        return /^\s*>\s?/.test(l);
+      };
+
+      const nonEmpty = lines.filter((l) => l.trim().length > 0);
+      const allMatched = nonEmpty.length > 0 && nonEmpty.every(matchesKind);
+
+      let firstDelta = 0;
+      const transformed = lines.map((line, idx) => {
+        let nextLine: string;
+        if (allMatched) {
+          if (kind === "bullet") nextLine = line.replace(/^(\s*)-\s+/, "$1");
+          else if (kind === "ordered") nextLine = line.replace(/^(\s*)\d+\.\s+/, "$1");
+          else if (kind === "checklist") nextLine = line.replace(/^(\s*)-\s+\[[ xX]\]\s+/, "$1");
+          else nextLine = line.replace(/^(\s*)>\s?/, "$1");
+        } else {
+          // Strip other list/quote prefix cleanly before applying new prefix
+          const cleaned =
+            kind === "quote"
+              ? line.replace(/^(\s*)>\s?/, "$1")
+              : line.replace(/^(\s*)(?:-\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+)/, "$1");
+          const indent = /^(\s*)/.exec(cleaned)?.[1] ?? "";
+          const rest = cleaned.slice(indent.length);
+          const prefix =
+            kind === "bullet"
+              ? "- "
+              : kind === "ordered"
+                ? `${idx + 1}. `
+                : kind === "checklist"
+                  ? "- [ ] "
+                  : "> ";
+          nextLine = `${indent}${prefix}${rest}`;
+        }
+        if (idx === 0) firstDelta = nextLine.length - line.length;
+        return nextLine;
+      });
+
+      const replacement = transformed.join("\n");
+      const nextText = `${src.slice(0, lineStart)}${replacement}${src.slice(lineEnd)}`;
+      const nextStart = Math.max(lineStart, start + firstDelta);
+      const nextEnd = start === end ? nextStart : lineStart + replacement.length;
+      applyEdit(nextText, nextStart, nextEnd);
+    },
+    [applyEdit, ensureEditableMode],
+  );
+
+  const insertCodeBlock = useCallback(() => {
+    ensureEditableMode();
+    const src = textRef.current;
+    const { start, end } = getSelectionRange();
+    const selected = src.slice(start, end);
+    const needLeadingNl = start > 0 && src[start - 1] !== "\n";
+    const needTrailingNl = end < src.length && src[end] !== "\n";
+    const prefix = `${needLeadingNl ? "\n" : ""}\`\`\`ts\n`;
+    const body = selected || "// 在此输入代码";
+    const suffix = `\n\`\`\`${needTrailingNl ? "\n" : ""}`;
+    const nextText = `${src.slice(0, start)}${prefix}${body}${suffix}${src.slice(end)}`;
+    const bodyStart = start + prefix.length;
+    applyEdit(nextText, bodyStart, bodyStart + body.length);
+  }, [applyEdit, ensureEditableMode]);
+
+  const insertTable = useCallback(() => {
+    ensureEditableMode();
+    const src = textRef.current;
+    const { start, end } = getSelectionRange();
+    const needLeadingNl = start > 0 && src[start - 1] !== "\n";
+    const tableSnippet = [
+      "| 列 1 | 列 2 | 列 3 |",
+      "| --- | --- | --- |",
+      "| 数据 1 | 数据 2 | 数据 3 |",
+      "| 数据 4 | 数据 5 | 数据 6 |",
+    ].join("\n");
+    const prefix = needLeadingNl ? "\n\n" : start > 0 ? "\n" : "";
+    const suffix = "\n\n";
+    const nextText = `${src.slice(0, start)}${prefix}${tableSnippet}${suffix}${src.slice(end)}`;
+    const firstCellStart = start + prefix.length + 2;
+    applyEdit(nextText, firstCellStart, firstCellStart + 3);
+  }, [applyEdit, ensureEditableMode]);
+
+  const insertHorizontalRule = useCallback(() => {
+    ensureEditableMode();
+    const src = textRef.current;
+    const { start, end } = getSelectionRange();
+    const needLeadingNl = start > 0 && src[start - 1] !== "\n";
+    const snippet = `${needLeadingNl ? "\n\n" : "\n"}---\n\n`;
+    const nextText = `${src.slice(0, start)}${snippet}${src.slice(end)}`;
+    const caret = start + snippet.length;
+    applyEdit(nextText, caret, caret);
+  }, [applyEdit, ensureEditableMode]);
+
+  const handleToggleChecklistLine = useCallback(
+    (lineIndex: number) => {
+      const lines = textRef.current.replace(/\r\n/g, "\n").split("\n");
+      const line = lines[lineIndex];
+      if (!line) return;
+      const toggled = line.replace(/^(\s*[-*+]\s+\[)([ xX])(\]\s+)/, (_m, pre: string, state: string, post: string) =>
+        `${pre}${state.toLowerCase() === "x" ? " " : "x"}${post}`,
+      );
+      if (toggled === line) return;
+      lines[lineIndex] = toggled;
+      const next = lines.join("\n");
+      applyEdit(next, selectionRef.current.start, selectionRef.current.end);
+    },
+    [applyEdit],
+  );
+
+  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const nextVal = e.target.value;
+    const now = Date.now();
+    const prevVal = textRef.current;
+    const shouldPushSnapshot =
+      now - lastTypingPushRef.current > 450 ||
+      Math.abs(nextVal.length - prevVal.length) > 1 ||
+      nextVal.endsWith("\n");
+
+    if (shouldPushSnapshot) {
+      lastTypingPushRef.current = now;
+      setPast((p) => [
+        ...p.slice(-99),
+        { text: prevVal, selStart: selectionRef.current.start, selEnd: selectionRef.current.end },
+      ]);
+      setFuture([]);
+    }
+
+    selectionRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+    setText(nextVal);
+    setCurrentBlockStyle(detectBlockStyleAt(nextVal, e.target.selectionStart));
+    scheduleSave(nextVal);
+  };
+
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
+
+    if (mod && key === "z") {
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+      return;
+    }
+    if (mod && key === "y") {
+      e.preventDefault();
+      handleRedo();
+      return;
+    }
+    if (mod && key === "b") {
+      e.preventDefault();
+      toggleInlineWrap("**", "加粗文字");
+      return;
+    }
+    if (mod && key === "i") {
+      e.preventDefault();
+      toggleInlineWrap("*", "斜体文字");
+      return;
+    }
+    if (mod && key === "e") {
+      e.preventDefault();
+      toggleInlineWrap("`", "code");
+      return;
+    }
+    if (mod && e.shiftKey && key === "x") {
+      e.preventDefault();
+      toggleInlineWrap("~~", "删除线文字");
+      return;
+    }
+
+    // Tab / Shift+Tab 2-space indent
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const el = e.currentTarget;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const src = textRef.current;
+      if (start === end && !e.shiftKey) {
+        const next = `${src.slice(0, start)}  ${src.slice(end)}`;
+        applyEdit(next, start + 2, start + 2);
+        return;
+      }
+      const lineStart = src.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const lineEndRaw = src.indexOf("\n", end);
+      const lineEnd = lineEndRaw === -1 ? src.length : lineEndRaw;
+      const lines = src.slice(lineStart, lineEnd).split("\n");
+      let firstDelta = 0;
+      const updated = lines.map((l, idx) => {
+        const nl = e.shiftKey ? l.replace(/^ {1,2}/, "") : `  ${l}`;
+        if (idx === 0) firstDelta = nl.length - l.length;
+        return nl;
+      });
+      const rep = updated.join("\n");
+      const next = `${src.slice(0, lineStart)}${rep}${src.slice(lineEnd)}`;
+      applyEdit(next, Math.max(lineStart, start + firstDelta), lineStart + rep.length);
+      return;
+    }
+
+    // Smart list continuation on Enter
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      const el = e.currentTarget;
+      const pos = el.selectionStart;
+      if (pos === el.selectionEnd) {
+        const src = textRef.current;
+        const lineStart = src.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+        const currentLine = src.slice(lineStart, pos);
+
+        const checkMatch = /^(\s*)-\s+\[[ xX]\]\s+(.*)$/.exec(currentLine);
+        const bulletMatch = /^(\s*)([-*+])\s+(.*)$/.exec(currentLine);
+        const numMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(currentLine);
+        const quoteMatch = /^(\s*)>\s+(.*)$/.exec(currentLine);
+
+        if (checkMatch) {
+          e.preventDefault();
+          if (!checkMatch[2]?.trim()) {
+            const next = `${src.slice(0, lineStart)}${src.slice(pos)}`;
+            applyEdit(next, lineStart, lineStart);
+          } else {
+            const ins = `\n${checkMatch[1]}- [ ] `;
+            applyEdit(`${src.slice(0, pos)}${ins}${src.slice(pos)}`, pos + ins.length, pos + ins.length);
+          }
+          return;
+        }
+        if (bulletMatch) {
+          e.preventDefault();
+          if (!bulletMatch[3]?.trim()) {
+            const next = `${src.slice(0, lineStart)}${src.slice(pos)}`;
+            applyEdit(next, lineStart, lineStart);
+          } else {
+            const ins = `\n${bulletMatch[1]}${bulletMatch[2]} `;
+            applyEdit(`${src.slice(0, pos)}${ins}${src.slice(pos)}`, pos + ins.length, pos + ins.length);
+          }
+          return;
+        }
+        if (numMatch) {
+          e.preventDefault();
+          if (!numMatch[3]?.trim()) {
+            const next = `${src.slice(0, lineStart)}${src.slice(pos)}`;
+            applyEdit(next, lineStart, lineStart);
+          } else {
+            const nextNum = Number.parseInt(numMatch[2] ?? "1", 10) + 1;
+            const ins = `\n${numMatch[1]}${nextNum}. `;
+            applyEdit(`${src.slice(0, pos)}${ins}${src.slice(pos)}`, pos + ins.length, pos + ins.length);
+          }
+          return;
+        }
+        if (quoteMatch && !quoteMatch[2]?.trim()) {
+          e.preventDefault();
+          const next = `${src.slice(0, lineStart)}${src.slice(pos)}`;
+          applyEdit(next, lineStart, lineStart);
+        }
+      }
+    }
+  };
+
+  const handleSelectSync = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    const t = e.currentTarget;
+    selectionRef.current = { start: t.selectionStart, end: t.selectionEnd };
+    setCurrentBlockStyle(detectBlockStyleAt(textRef.current, t.selectionStart));
+    if (t.selectionStart !== t.selectionEnd) {
+      const startLine = textRef.current.slice(0, t.selectionStart).split("\n").length;
+      const endLine = textRef.current.slice(0, t.selectionEnd).split("\n").length;
+      setDocsSelectionLabel(`L${startLine}-L${endLine}`);
+    } else {
+      setDocsSelectionLabel("全文");
+    }
+  };
+
+  const headings = useMemo(() => extractHeadings(text), [text]);
+  const stats = useMemo(() => countWordsAndChars(text), [text]);
+
+  const jumpToHeading = (h: OutlineHeading) => {
+    if (mode !== "preview") {
+      const el = taRef.current;
+      if (el) {
+        const lineEndRaw = textRef.current.indexOf("\n", h.charOffset);
+        const lineEnd = lineEndRaw === -1 ? textRef.current.length : lineEndRaw;
+        selectionRef.current = { start: h.charOffset, end: lineEnd };
+        el.focus();
+        el.setSelectionRange(h.charOffset, lineEnd);
+        const approxY = Math.max(0, h.lineIndex * 26 - 80);
+        if (mode === "split") {
+          el.scrollTop = approxY;
+        } else {
+          el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    }
+    if (mode !== "edit") {
+      const targetEl = document.getElementById(`doc-h-${h.lineIndex}`);
+      targetEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   };
 
   const handleExportMarkdown = () => {
@@ -103,8 +1117,30 @@ export function DocEditor({ doc }: { doc: DocItem }) {
     window.print();
   };
 
+  const pendingReview = useMemo(
+    () => snapshot.reviewDiffs.find((d) => d.docId === doc.id && d.status === "pending"),
+    [snapshot.reviewDiffs, doc.id],
+  );
+
+  const currentStyleMeta = BLOCK_STYLE_OPTIONS.find((o) => o.value === currentBlockStyle) ?? BLOCK_STYLE_OPTIONS[0]!;
+
+  const toolBtnClass = cn(
+    "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed",
+    isDark ? "text-[#D1D5DB] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-[#D3E3FD]/60 hover:text-[#1F1F1F]",
+  );
+
+  const divider = (
+    <span
+      className="mx-1 h-4 w-[1px] shrink-0"
+      style={{ background: isDark ? "rgba(255,255,255,0.12)" : "#D3D9E3" }}
+    />
+  );
+
   return (
-    <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div
+      className="flex flex-1 min-h-0 flex-col overflow-hidden"
+      style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+    >
       <style>{`
         @media print {
           body * {
@@ -122,100 +1158,577 @@ export function DocEditor({ doc }: { doc: DocItem }) {
             width: 100% !important;
             height: auto !important;
             overflow: visible !important;
-            padding: 24px 32px !important;
+            padding: 24px 36px !important;
             background: #ffffff !important;
             color: #111111 !important;
           }
         }
       `}</style>
-      {/* Monochrome Formatting Bar */}
+
+      {/* Google Docs White Top Chrome + Compact Pill Toolbar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
-        style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2"
+        style={{
+          background: isDark ? "var(--bg-panel)" : "#FFFFFF",
+          borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+        }}
       >
-        <div className="flex flex-wrap items-center gap-1">
-          <Button size="xs" variant="ghost" onClick={() => insertSnippet("\n# 一级标题\n")}>
-            <Heading1 size={13} /> H1
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => insertSnippet("\n## 二级小节\n")}>
-            <Heading2 size={13} /> H2
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => insertSnippet(" **重点文字** ")}>
-            <Bold size={12.5} /> 加粗
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => insertSnippet("\n| 字段 | 说明 | 状态 |\n| --- | --- | --- |\n| 结算单 | 已核对 | OK |\n")}
+        {/* Google Docs Pill Bar */}
+        <div
+          className="flex flex-wrap items-center gap-0.5 rounded-full px-2 py-1"
+          style={{
+            background: isDark ? "var(--bg-subtle)" : "rgba(237, 242, 250, 0.72)",
+            border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid rgba(211, 227, 253, 0.9)",
+          }}
+        >
+          {/* Undo / Redo */}
+          <button
+            type="button"
+            title="撤销 (⌘Z)"
+            disabled={past.length === 0}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleUndo}
+            className={toolBtnClass}
           >
-            <Table size={12.5} /> 表格
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => insertSnippet("\n> 提示块：在此填写关键业务约束与校验结论\n")}>
-            <Info size={12.5} /> 提示块
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => insertSnippet("\n```ts\nconst verified = true;\n```\n")}>
-            <Code2 size={12.5} /> 代码块
-          </Button>
+            <Undo2 size={14} />
+          </button>
+          <button
+            type="button"
+            title="重做 (⇧⌘Z)"
+            disabled={future.length === 0}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleRedo}
+            className={toolBtnClass}
+          >
+            <Redo2 size={14} />
+          </button>
+
+          {divider}
+
+          {/* Block Style Selector */}
+          <div ref={blockMenuRef} className="relative">
+            <button
+              type="button"
+              title="段落样式"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setBlockMenuOpen((v) => !v)}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                isDark
+                  ? "text-[#E5E7EB] hover:bg-white/10"
+                  : "text-[#1F1F1F] hover:bg-[#D3E3FD]/60",
+              )}
+              style={{ minWidth: 78 }}
+            >
+              <span className="truncate">{currentStyleMeta.label}</span>
+              <ChevronDown size={12} className="shrink-0 opacity-70" />
+            </button>
+            {blockMenuOpen ? (
+              <div
+                className="tp-popover absolute left-0 top-full z-50 mt-1.5 w-44 py-1"
+                style={{ borderRadius: 10 }}
+              >
+                {BLOCK_STYLE_OPTIONS.map((opt) => {
+                  const active = opt.value === currentBlockStyle;
+                  const Icon =
+                    opt.value === "h1"
+                      ? Heading1
+                      : opt.value === "h2"
+                        ? Heading2
+                        : opt.value === "h3"
+                          ? Heading3
+                          : Pilcrow;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applyBlockStyle(opt.value)}
+                      className="tp-menu-item"
+                      style={{
+                        background: active ? (isDark ? "rgba(255,255,255,0.08)" : "#EDF2FA") : undefined,
+                      }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Icon size={13} className="opacity-65" />
+                        <span style={{ fontSize: opt.previewSize * 0.85, fontWeight: opt.weight }}>{opt.label}</span>
+                      </span>
+                      {active ? <Check size={12} style={{ color: "#1A73E8" }} /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          {divider}
+
+          {/* Inline Formatting */}
+          <button
+            type="button"
+            title="加粗 (⌘B)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleInlineWrap("**", "加粗文字")}
+            className={toolBtnClass}
+          >
+            <Bold size={14} />
+          </button>
+          <button
+            type="button"
+            title="斜体 (⌘I)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleInlineWrap("*", "斜体文字")}
+            className={toolBtnClass}
+          >
+            <Italic size={14} />
+          </button>
+          <button
+            type="button"
+            title="删除线 (⇧⌘X)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleInlineWrap("~~", "删除线文字")}
+            className={toolBtnClass}
+          >
+            <Strikethrough size={14} />
+          </button>
+          <button
+            type="button"
+            title="行内代码 (⌘E)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleInlineWrap("`", "code")}
+            className={toolBtnClass}
+          >
+            <Code size={14} />
+          </button>
+
+          {divider}
+
+          {/* List & Block Formatting */}
+          <button
+            type="button"
+            title="无序列表"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleLinePrefix("bullet")}
+            className={toolBtnClass}
+          >
+            <List size={14} />
+          </button>
+          <button
+            type="button"
+            title="有序列表"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleLinePrefix("ordered")}
+            className={toolBtnClass}
+          >
+            <ListOrdered size={14} />
+          </button>
+          <button
+            type="button"
+            title="待办清单 (- [ ])"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleLinePrefix("checklist")}
+            className={toolBtnClass}
+          >
+            <CheckSquare size={13.5} />
+          </button>
+          <button
+            type="button"
+            title="引用块"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => toggleLinePrefix("quote")}
+            className={toolBtnClass}
+          >
+            <Quote size={13.5} />
+          </button>
+
+          {divider}
+
+          {/* Inserts */}
+          <button
+            type="button"
+            title="插入代码块"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={insertCodeBlock}
+            className={toolBtnClass}
+          >
+            <Code2 size={14} />
+          </button>
+          <button
+            type="button"
+            title="插入 3×3 表格"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={insertTable}
+            className={toolBtnClass}
+          >
+            <Table size={14} />
+          </button>
+          <button
+            type="button"
+            title="插入分割线"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={insertHorizontalRule}
+            className={toolBtnClass}
+          >
+            <Minus size={14} />
+          </button>
         </div>
 
+        {/* Right Controls: Outline, Mode Switch, Export & Print */}
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button size="xs" variant="secondary" onClick={handleExportMarkdown}>
-            <Download size={12} /> 导出 Markdown (.md)
-          </Button>
-          <Button size="xs" variant="secondary" onClick={handlePrintPdf}>
-            <Printer size={12} /> 打印 / 导出 PDF
-          </Button>
-          <SegmentedControl
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: "edit", label: "编辑" },
-              { value: "split", label: "分栏" },
-              { value: "preview", label: "预览" },
-            ]}
-          />
+          <button
+            type="button"
+            title="文档大纲"
+            onClick={() => setOutlineOpen((v) => !v)}
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+              outlineOpen
+                ? isDark
+                  ? "bg-white/12 text-white"
+                  : "bg-[#D3E3FD] text-[#041E49]"
+                : isDark
+                  ? "text-[#9CA3AF] hover:bg-white/8 hover:text-white"
+                  : "text-[#444746] hover:bg-[#F1F3F4]",
+            )}
+          >
+            <ListTree size={13.5} />
+            <span>大纲</span>
+            {headings.length > 0 ? (
+              <span className="tp-tabular text-[10.5px] opacity-75">{headings.length}</span>
+            ) : null}
+          </button>
+
+          {/* Mode Switch: 编辑 / 分屏预览 / 阅读 */}
+          <div
+            role="tablist"
+            className="inline-flex items-center rounded-full p-0.5"
+            style={{
+              background: isDark ? "var(--bg-subtle)" : "#F1F3F4",
+              border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid #E5E7EB",
+            }}
+          >
+            {(
+              [
+                { value: "edit", label: "编辑" },
+                { value: "split", label: "分屏预览" },
+                { value: "preview", label: "阅读" },
+              ] as const
+            ).map((opt) => {
+              const active = mode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setMode(opt.value)}
+                  className="rounded-full px-2.5 py-1 text-[11.5px] transition-all cursor-pointer"
+                  style={{
+                    background: active ? (isDark ? "var(--bg-elevated)" : "#FFFFFF") : "transparent",
+                    color: active ? (isDark ? "#F9FAFB" : "#1F1F1F") : isDark ? "#9CA3AF" : "#5F6368",
+                    fontWeight: active ? 600 : 450,
+                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            title="导出 Markdown (.md)"
+            onClick={handleExportMarkdown}
+            className={cn(
+              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer",
+              isDark
+                ? "border border-white/10 bg-white/5 text-[#E5E7EB] hover:bg-white/10"
+                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
+            )}
+          >
+            <Download size={12} />
+            <span>.md</span>
+          </button>
+
+          <button
+            type="button"
+            title="打印 / 导出 PDF"
+            onClick={handlePrintPdf}
+            className={cn(
+              "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer",
+              isDark
+                ? "border border-white/10 bg-white/5 text-[#D1D5DB] hover:bg-white/10"
+                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
+            )}
+          >
+            <Printer size={12.5} />
+          </button>
         </div>
       </div>
 
+      {/* Pending AI ReviewDiff Banner (if any) */}
+      {pendingReview ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-3 px-4 py-2"
+          style={{
+            background: isDark ? "rgba(26,115,232,0.14)" : "#EDF2FA",
+            borderBottom: isDark ? "1px solid rgba(96,165,250,0.25)" : "1px solid #D3E3FD",
+            fontSize: 12,
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="font-semibold" style={{ color: isDark ? "#93C5FD" : "#1A73E8" }}>
+              AI 待确认改动
+            </span>
+            <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
+              {pendingReview.botName}：{pendingReview.summary}
+            </span>
+            <span className="font-mono-code shrink-0 text-[11px]">
+              <span style={{ color: "var(--status-online)" }}>+{pendingReview.additions}</span>{" "}
+              <span style={{ color: "var(--status-danger)" }}>-{pendingReview.deletions}</span>
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void resolveReview(pendingReview.id, "accepted")}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-white cursor-pointer"
+              style={{ background: "#1A73E8" }}
+            >
+              接受改动
+            </button>
+            <button
+              type="button"
+              onClick={() => void resolveReview(pendingReview.id, "reverted")}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer"
+              style={{
+                background: isDark ? "rgba(255,255,255,0.08)" : "#FFFFFF",
+                border: isDark ? "0.5px solid rgba(255,255,255,0.15)" : "0.5px solid #DADCE0",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              撤销
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Main Content Area: Optional Outline Drawer + Paper Canvas */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {mode !== "preview" ? (
-          <textarea
-            ref={taRef}
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              void updateDocOptimistic(doc.id, { content: e.target.value });
-            }}
-            onSelect={(e) => {
-              const t = e.currentTarget;
-              if (t.selectionStart !== t.selectionEnd) {
-                const startLine = text.slice(0, t.selectionStart).split("\n").length;
-                const endLine = text.slice(0, t.selectionEnd).split("\n").length;
-                setDocsSelectionLabel(`L${startLine}-L${endLine}`);
-              }
-            }}
-            placeholder="输入 Markdown 文档内容…"
-            className="font-mono-code flex-1 resize-none border-0 p-6 outline-none"
+        {/* Outline / TOC Drawer */}
+        {outlineOpen ? (
+          <aside
+            className="flex w-[224px] shrink-0 flex-col overflow-hidden"
             style={{
-              background: "var(--bg-canvas)",
-              color: "var(--ink-primary)",
-              fontSize: 13,
-              lineHeight: 1.68,
-              borderRight: mode === "split" ? "0.5px solid var(--edge-hairline)" : undefined,
+              background: isDark ? "var(--bg-panel)" : "#FFFFFF",
+              borderRight: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
             }}
-          />
+          >
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{ borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #F1F3F4" }}
+            >
+              <span className="text-[12px] font-semibold" style={{ color: isDark ? "#E5E7EB" : "#3C4043" }}>
+                文档大纲
+              </span>
+              <button
+                type="button"
+                aria-label="关闭大纲"
+                onClick={() => setOutlineOpen(false)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
+                style={{ color: "var(--ink-tertiary)" }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5">
+              {headings.length === 0 ? (
+                <div className="px-2.5 py-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+                  使用 <code className="font-mono-code"># 标题</code> 添加章节后，这里会自动生成可点击跳转的大纲。
+                </div>
+              ) : (
+                headings.map((h) => (
+                  <button
+                    key={`${h.lineIndex}-${h.charOffset}`}
+                    type="button"
+                    onClick={() => jumpToHeading(h)}
+                    className="flex w-full items-center rounded-md py-1.5 pr-2 text-left text-[12.5px] transition-colors cursor-pointer hover:bg-black/[0.045]"
+                    style={{
+                      paddingLeft: h.level === 1 ? 10 : h.level === 2 ? 22 : 34,
+                      fontWeight: h.level === 1 ? 600 : h.level === 2 ? 500 : 400,
+                      color: h.level === 1 ? (isDark ? "#F3F4F6" : "#1F1F1F") : isDark ? "#9CA3AF" : "#5F6368",
+                    }}
+                  >
+                    <span className="truncate">{h.text}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </aside>
         ) : null}
 
-        <div
-          className={`tp-doc-print-area flex-1 overflow-y-auto px-8 py-6 ${mode === "edit" ? "hidden" : ""}`}
-          style={{ background: "var(--bg-canvas)" }}
-        >
-          <div className="mx-auto max-w-[680px]">
-            <div className="hidden print:block mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
-              <div style={{ fontSize: 22, fontWeight: 700 }}>{doc.title}</div>
+        {/* Edit / Split / Preview Canvas */}
+        {mode === "edit" ? (
+          <div
+            className="flex-1 overflow-y-auto px-6 py-7"
+            style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                taRef.current?.focus();
+              }
+            }}
+          >
+            <div
+              className="mx-auto w-full max-w-[816px] min-h-[720px] rounded-[4px] px-12 py-10"
+              style={{
+                background: isDark ? "#1B1C1F" : "#FFFFFF",
+                border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
+                boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+              }}
+              onClick={() => taRef.current?.focus()}
+            >
+              <textarea
+                ref={taRef}
+                value={text}
+                onChange={handleTextareaChange}
+                onKeyDown={handleTextareaKeyDown}
+                onSelect={handleSelectSync}
+                onKeyUp={handleSelectSync}
+                onClick={handleSelectSync}
+                placeholder="开始撰写文档… 支持 Markdown 语法与快捷键（⌘B 加粗、⌘I 斜体、⌘Z 撤销）"
+                className="w-full resize-none overflow-hidden border-0 bg-transparent outline-none"
+                style={{
+                  minHeight: 620,
+                  color: isDark ? "#F3F4F6" : "#1F1F1F",
+                  fontFamily: "var(--font-sans)",
+                  fontSize: 15,
+                  lineHeight: 1.82,
+                }}
+              />
             </div>
-            {renderMonochromeMarkdown(text)}
+
+            {/* Hidden print target when printing from edit mode */}
+            <div className="tp-doc-print-area hidden">
+              <div className="mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{doc.title}</div>
+              </div>
+              <RichDocMarkdown md={text} isDark={false} />
+            </div>
           </div>
+        ) : mode === "split" ? (
+          <div className="flex flex-1 min-h-0 overflow-hidden">
+            {/* Left Markdown Source Pane */}
+            <div
+              className="flex flex-1 min-w-0 flex-col overflow-hidden"
+              style={{
+                background: isDark ? "#17181B" : "#FFFFFF",
+                borderRight: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+              }}
+            >
+              <div
+                className="flex h-7 shrink-0 items-center justify-between px-4 text-[11px] font-medium"
+                style={{
+                  background: isDark ? "var(--bg-panel)" : "#F8F9FA",
+                  borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #F1F3F4",
+                  color: "var(--ink-tertiary)",
+                }}
+              >
+                <span>Markdown 原文</span>
+                <span className="font-mono-code">⌘B / ⌘I / ⌘Z</span>
+              </div>
+              <textarea
+                ref={taRef}
+                value={text}
+                onChange={handleTextareaChange}
+                onKeyDown={handleTextareaKeyDown}
+                onSelect={handleSelectSync}
+                onKeyUp={handleSelectSync}
+                onClick={handleSelectSync}
+                placeholder="输入 Markdown 文档内容…"
+                className="font-mono-code flex-1 resize-none border-0 bg-transparent px-6 py-5 outline-none"
+                style={{
+                  color: isDark ? "#E5E7EB" : "#1F2937",
+                  fontSize: 13,
+                  lineHeight: 1.75,
+                }}
+              />
+            </div>
+
+            {/* Right Paper Preview Pane */}
+            <div
+              className="tp-doc-print-area flex-1 min-w-0 overflow-y-auto px-6 py-6"
+              style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+            >
+              <div
+                className="mx-auto w-full max-w-[760px] min-h-[680px] rounded-[4px] px-10 py-9"
+                style={{
+                  background: isDark ? "#1B1C1F" : "#FFFFFF",
+                  border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
+                  boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+                }}
+              >
+                <div className="hidden print:block mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
+                  <div style={{ fontSize: 22, fontWeight: 700 }}>{doc.title}</div>
+                </div>
+                {text.trim() ? (
+                  <RichDocMarkdown md={text} isDark={isDark} onToggleChecklistLine={handleToggleChecklistLine} />
+                ) : (
+                  <div className="py-12 text-center text-[13.5px]" style={{ color: "var(--ink-muted)" }}>
+                    在左侧输入内容，这里将实时渲染为排版文档…
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Reading / Preview Mode: Centered Google Docs Paper */
+          <div
+            className="tp-doc-print-area flex-1 overflow-y-auto px-6 py-7"
+            style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+          >
+            <div
+              className="mx-auto w-full max-w-[816px] min-h-[720px] rounded-[4px] px-12 py-10"
+              style={{
+                background: isDark ? "#1B1C1F" : "#FFFFFF",
+                border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
+                boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+              }}
+            >
+              <div className="hidden print:block mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{doc.title}</div>
+              </div>
+              {text.trim() ? (
+                <RichDocMarkdown md={text} isDark={isDark} onToggleChecklistLine={handleToggleChecklistLine} />
+              ) : (
+                <div className="py-16 text-center text-[14px]" style={{ color: "var(--ink-muted)" }}>
+                  空白文档 · 切换到「编辑」模式开始撰写
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Google Docs Status Footer: Word/Char count + Live Saved Status */}
+      <div
+        className="flex h-7 shrink-0 items-center justify-between px-4 text-[11.5px]"
+        style={{
+          background: isDark ? "var(--bg-panel)" : "#FFFFFF",
+          borderTop: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+          color: isDark ? "#9CA3AF" : "#5F6368",
+        }}
+      >
+        <div className="tp-tabular flex items-center gap-3">
+          <span>字数 {stats.words}</span>
+          <span>字符 {stats.chars}</span>
+          {stats.readMins > 0 ? <span>约 {stats.readMins} 分钟阅读</span> : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span
+            className={cn("inline-block h-1.5 w-1.5 rounded-full", saveState === "saving" && "animate-pulse")}
+            style={{ background: saveState === "saved" ? "#1E8E3E" : "#1A73E8" }}
+          />
+          <span>{saveState === "saved" ? "已保存" : "保存中…"}</span>
         </div>
       </div>
     </div>

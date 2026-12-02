@@ -1,8 +1,17 @@
-import type { FileAccessGrant } from "@3pace/shared";
-import { Badge, Button, IconButton, Modal, SelectMenu, SplitPane, cn } from "@3pace/ui";
-import { ArrowLeft, ExternalLink, FileText, Globe, Lock, MessageSquareShare, Trash2 } from "lucide-react";
+import type { FileAccessGrant, LocalFileNode, MountedFolder } from "@3pace/shared";
+import { Button, IconButton, Modal, SelectMenu, SplitPane, cn } from "@3pace/ui";
+import {
+  ArrowLeft,
+  ExternalLink,
+  FileText,
+  Globe,
+  Lock,
+  MessageSquareShare,
+  PanelLeft,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
-import { useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BoardEditor, SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
@@ -13,7 +22,25 @@ import { DocsCardWall } from "./docs/DocsCardWall.tsx";
 import { DocsLeftTree } from "./docs/DocsLeftTree.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 
-const KIND_LABEL: Record<string, string> = { doc: "文档", sheet: "表格", board: "白板", slide: "幻灯片" };
+const KIND_LABEL: Record<string, string> = {
+  doc: "文档",
+  sheet: "表格",
+  board: "白板",
+  slide: "幻灯片",
+};
+
+function findFirstFileNode(nodes: LocalFileNode[]): LocalFileNode | null {
+  for (const node of nodes) {
+    if (node.kind === "file") return node;
+  }
+  for (const node of nodes) {
+    if (node.kind === "dir" && node.children) {
+      const found = findFirstFileNode(node.children);
+      if (found) return found;
+    }
+  }
+  return null;
+}
 
 export function DocsWorkspaceView() {
   const {
@@ -21,29 +48,122 @@ export function DocsWorkspaceView() {
     activeDocId,
     activeLocalFile,
     openDocInWorkspace,
+    openLocalFileInWorkspace,
     docsAiPanelOpen,
     setDocsAiPanelOpen,
+    docsAiThreadId,
+    setDocsSelectionLabel,
+    setCapsuleDetached,
+    sendMessage,
     updateDocOptimistic,
     createNewDoc,
   } = useAppState();
 
   const [inWall, setInWall] = useState(!activeLocalFile);
+  const [openedFolderId, setOpenedFolderId] = useState<string | null>(activeLocalFile?.folderId ?? null);
+  const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
   const [grantTarget, setGrantTarget] = useState<string>("");
   const [grantAccess, setGrantAccess] = useState<"read" | "write">("write");
 
+  const prevDocIdRef = useRef<string | null>(activeDocId);
+
+  // When a local file is opened from outside (e.g. RightDock or DocsLeftTree), leave card wall
+  useEffect(() => {
+    if (activeLocalFile) {
+      setOpenedFolderId(activeLocalFile.folderId);
+      setInWall(false);
+    }
+  }, [activeLocalFile]);
+
+  // When user clicks a Doc in DocsLeftTree while in Code IDE mode, exit Code IDE mode cleanly
+  useEffect(() => {
+    if (activeDocId && activeDocId !== prevDocIdRef.current && !activeLocalFile) {
+      setOpenedFolderId(null);
+    }
+    prevDocIdRef.current = activeDocId;
+  }, [activeDocId, activeLocalFile]);
+
   const activeDoc = snapshot.docs.find((d) => d.id === activeDocId) ?? snapshot.docs[0];
+  const activeFolder = useMemo(
+    () =>
+      snapshot.mountedFolders.find((f) => f.id === (activeLocalFile?.folderId ?? openedFolderId)) ?? null,
+    [snapshot.mountedFolders, activeLocalFile?.folderId, openedFolderId],
+  );
+  const isCodeMode = Boolean(activeLocalFile || activeFolder);
+
+  const handleOpenFolderFromWall = useCallback(
+    async (folder: MountedFolder) => {
+      setOpenedFolderId(folder.id);
+      setLeftTreeVisible(false);
+      setInWall(false);
+      try {
+        const nodes = await desktopApi.fetchFolderTree(folder.id);
+        const firstFile = findFirstFileNode(nodes);
+        if (firstFile) {
+          openLocalFileInWorkspace({
+            folderId: folder.id,
+            folderName: folder.name,
+            node: firstFile,
+          });
+        }
+      } catch {
+        // Folder will still open cleanly inside CodeIdeEditor
+      }
+    },
+    [openLocalFileInWorkspace],
+  );
+
+  const handleSummonAiFromCode = useCallback(
+    (prompt: string, selectionLabel?: string) => {
+      if (selectionLabel) setDocsSelectionLabel(selectionLabel);
+      setCapsuleDetached(false);
+      setDocsAiPanelOpen(true);
+
+      const targetThreadId =
+        docsAiThreadId ||
+        snapshot.groups[0]?.threadId ||
+        snapshot.bots[0]?.dmThreadId ||
+        snapshot.threads[0]?.id ||
+        "";
+      if (!targetThreadId) return;
+
+      const capsule = activeLocalFile
+        ? {
+            targetKind: "local_file" as const,
+            targetId: activeLocalFile.node.absolutePath,
+            title: activeLocalFile.node.name,
+            selectionLabel: selectionLabel || "L1-40",
+          }
+        : null;
+
+      void sendMessage(targetThreadId, prompt, { contextCapsule: capsule });
+    },
+    [
+      activeLocalFile,
+      docsAiThreadId,
+      sendMessage,
+      setCapsuleDetached,
+      setDocsAiPanelOpen,
+      setDocsSelectionLabel,
+      snapshot.bots,
+      snapshot.groups,
+      snapshot.threads,
+    ],
+  );
 
   if (inWall) {
     return (
       <DocsCardWall
         onOpenDoc={(doc) => {
+          setOpenedFolderId(null);
+          setLeftTreeVisible(true);
           openDocInWorkspace(doc.id);
           setInWall(false);
         }}
-        onOpenFolder={() => {
-          setInWall(false);
+        onOpenFolder={(folder) => {
+          void handleOpenFolderFromWall(folder);
         }}
       />
     );
@@ -71,29 +191,49 @@ export function DocsWorkspaceView() {
 
   return (
     <div className="flex h-full w-full overflow-hidden">
-      <DocsLeftTree />
+      {leftTreeVisible ? <DocsLeftTree /> : null}
 
-      <div className="flex flex-1 min-w-0 flex-col h-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-        <header className="app-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 pr-3 pl-4" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
-          <div className="app-no-drag flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+      <div
+        className="flex flex-1 min-w-0 flex-col h-full overflow-hidden"
+        style={{ background: "var(--bg-canvas)" }}
+      >
+        <header
+          className="app-drag-region flex h-[50px] shrink-0 items-center justify-between gap-3 pr-3 pl-3.5"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="app-no-drag flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <IconButton
+              label={leftTreeVisible ? "收起文档列表" : "展开文档列表"}
+              size="sm"
+              active={leftTreeVisible}
+              onClick={() => setLeftTreeVisible((v) => !v)}
+            >
+              <PanelLeft size={14.5} />
+            </IconButton>
+
             <Button
               size="xs"
               variant="ghost"
               className="shrink-0 whitespace-nowrap"
               onClick={() => {
+                setOpenedFolderId(null);
                 if (activeDoc) openDocInWorkspace(activeDoc.id);
                 setInWall(true);
               }}
             >
               <ArrowLeft size={13} /> 全部文档
             </Button>
-            {activeLocalFile ? (
+
+            {isCodeMode ? (
               <>
-                <span className="min-w-0 truncate" style={{ fontSize: 15, fontWeight: 600, letterSpacing: "-0.01em" }}>
-                  {activeLocalFile.node.name}
+                <span
+                  className="min-w-0 truncate"
+                  style={{ fontSize: 14.5, fontWeight: 600, letterSpacing: "-0.01em" }}
+                >
+                  {activeLocalFile ? activeLocalFile.node.name : (activeFolder?.name ?? "代码工作区")}
                 </span>
-                <span className="shrink-0" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                  代码 · {activeLocalFile.folderName}
+                <span className="shrink-0" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                  代码 IDE · {activeLocalFile?.folderName ?? activeFolder?.name ?? ""}
                 </span>
               </>
             ) : activeDoc ? (
@@ -105,9 +245,15 @@ export function DocsWorkspaceView() {
                   onChange={(e) => void updateDocOptimistic(activeDoc.id, { title: e.target.value })}
                   size={Math.max(4, Math.min(28, activeDoc.title.length + 2))}
                   className="min-w-0 shrink truncate rounded-md border-0 bg-transparent px-1 -mx-1 outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                  style={{ fontSize: 15, fontWeight: 600, letterSpacing: "-0.01em", color: "var(--ink-primary)", maxWidth: 320 }}
+                  style={{
+                    fontSize: 14.5,
+                    fontWeight: 600,
+                    letterSpacing: "-0.01em",
+                    color: "var(--ink-primary)",
+                    maxWidth: 320,
+                  }}
                 />
-                <span className="shrink-0" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                <span className="shrink-0" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                   {KIND_LABEL[activeDoc.kind] ?? activeDoc.kind}
                 </span>
               </>
@@ -128,22 +274,38 @@ export function DocsWorkspaceView() {
               >
                 <ExternalLink size={14} strokeWidth={1.7} /> 用别的程序打开
               </button>
-            ) : activeDoc ? (
+            ) : !isCodeMode && activeDoc ? (
               <button type="button" className="tp-chip" onClick={() => setShareOpen(true)}>
-                {activeDoc.visibility === "shared" ? <Globe size={14} strokeWidth={1.7} /> : <Lock size={14} strokeWidth={1.7} />}
+                {activeDoc.visibility === "shared" ? (
+                  <Globe size={14} strokeWidth={1.7} />
+                ) : (
+                  <Lock size={14} strokeWidth={1.7} />
+                )}
                 {activeDoc.visibility === "shared" ? `已分享给 ${activeDoc.grants.length} 个` : "只有我"}
               </button>
             ) : null}
-            {activeLocalFile || activeDoc ? (
-              <button type="button" className={cn("tp-chip", docsAiPanelOpen && "tp-is-active")} onClick={() => setDocsAiPanelOpen(!docsAiPanelOpen)}>
+            {isCodeMode || activeDoc ? (
+              <button
+                type="button"
+                className={cn("tp-chip", docsAiPanelOpen && "tp-is-active")}
+                onClick={() => setDocsAiPanelOpen(!docsAiPanelOpen)}
+              >
                 <MessageSquareShare size={14} strokeWidth={1.7} /> 问 AI
               </button>
             ) : null}
           </div>
         </header>
 
-        {activeLocalFile ? (
-          <CodeIdeEditor selected={activeLocalFile} />
+        {isCodeMode ? (
+          <CodeIdeEditor
+            selected={activeLocalFile}
+            folder={activeFolder}
+            onSelectFile={(sel) => {
+              setOpenedFolderId(sel.folderId);
+              openLocalFileInWorkspace(sel);
+            }}
+            onSummonAi={handleSummonAiFromCode}
+          />
         ) : activeDoc ? (
           activeDoc.kind === "sheet" ? (
             <SheetEditor doc={activeDoc} />
@@ -163,7 +325,11 @@ export function DocsWorkspaceView() {
               action={
                 <div className="flex flex-wrap justify-center gap-2">
                   {(["doc", "sheet", "board", "slide"] as const).map((kind) => (
-                    <Button key={kind} variant={kind === "doc" ? "primary" : "secondary"} onClick={() => void createNewDoc(kind, `未命名${KIND_LABEL[kind]}`)}>
+                    <Button
+                      key={kind}
+                      variant={kind === "doc" ? "primary" : "secondary"}
+                      onClick={() => void createNewDoc(kind, `未命名${KIND_LABEL[kind]}`)}
+                    >
                       新建{KIND_LABEL[kind]}
                     </Button>
                   ))}
@@ -177,12 +343,15 @@ export function DocsWorkspaceView() {
       {/* Right Side AI Panel (Directly Summon ANY Group or Bot DM!) */}
       {docsAiPanelOpen ? (
         <SplitPane side="right" width={aiWidth} minWidth={300} maxWidth={540} onWidthChange={setAiWidth}>
-          <DocsAiSidePanel activeDoc={activeLocalFile ? undefined : activeDoc} activeLocalFile={activeLocalFile} />
+          <DocsAiSidePanel
+            activeDoc={isCodeMode ? undefined : activeDoc}
+            activeLocalFile={activeLocalFile}
+          />
         </SplitPane>
       ) : null}
 
       {/* Google Workspace Style File Access Modal */}
-      {activeDoc ? (
+      {!isCodeMode && activeDoc ? (
         <Modal
           open={shareOpen}
           onClose={() => setShareOpen(false)}
@@ -240,7 +409,10 @@ export function DocsWorkspaceView() {
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between rounded-[12px] px-3 py-2.5" style={{ background: "var(--bg-card)" }}>
+              <div
+                className="flex items-center justify-between rounded-[12px] px-3 py-2.5"
+                style={{ background: "var(--bg-card)" }}
+              >
                 <span style={{ fontSize: 13.5, fontWeight: 550 }}>{activeDoc.ownerName}</span>
                 <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>所有者</span>
               </div>
@@ -257,7 +429,9 @@ export function DocsWorkspaceView() {
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>{g.access === "write" ? "能改" : "能看"}</span>
+                    <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                      {g.access === "write" ? "能改" : "能看"}
+                    </span>
                     <IconButton
                       label="移除"
                       size="sm"

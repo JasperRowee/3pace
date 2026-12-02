@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { type AiEngineId, type AppBootstrapSnapshot, type Bot, type FileContextCapsule, type Message, compileSkillForModel } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -21,6 +23,101 @@ interface ActiveRun extends StreamRunHandle {
 }
 
 const activeRuns = new Map<string, ActiveRun>();
+
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+const MAX_RUN_DURATION_MS = 15 * 60_000;
+const STATUS_THROTTLE_MS = 250;
+const MAX_PERSISTED_CLI_SESSIONS = 500;
+const CLI_SESSIONS_FILE = path.join(os.homedir(), ".3pace", "cli-sessions.json");
+
+const cliSessions = new Map<string, string>();
+let cliSessionsLoaded = false;
+
+function isTestMode(): boolean {
+  return Boolean(
+    process.env.VITEST ||
+    process.env.NODE_ENV === "test" ||
+    process.env.THREEPACE_TEST === "1",
+  );
+}
+
+function supportsCliSessionResume(engine: CliEngineId): boolean {
+  return engine === "claude" || engine === "codex" || engine === "antigravity-acp" || engine === "antigravity";
+}
+
+function cliSessionKey(threadId: string, botId: string, engine: CliEngineId): string {
+  return `${threadId}:${botId}:${engine}`;
+}
+
+function ensureCliSessionsLoaded(): void {
+  if (cliSessionsLoaded) return;
+  cliSessionsLoaded = true;
+  if (isTestMode()) return;
+  try {
+    if (!fs.existsSync(CLI_SESSIONS_FILE)) return;
+    const raw = fs.readFileSync(CLI_SESSIONS_FILE, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof val === "string" && val.trim()) {
+          cliSessions.set(key, val.trim());
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt or unreadable session cache
+  }
+}
+
+function persistCliSessions(): void {
+  if (isTestMode()) return;
+  try {
+    while (cliSessions.size > MAX_PERSISTED_CLI_SESSIONS) {
+      const oldestKey = cliSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      cliSessions.delete(oldestKey);
+    }
+    fs.mkdirSync(path.dirname(CLI_SESSIONS_FILE), { recursive: true });
+    fs.writeFileSync(CLI_SESSIONS_FILE, JSON.stringify(Object.fromEntries(cliSessions), null, 2), "utf8");
+  } catch {
+    // ignore persistence failures
+  }
+}
+
+function getCliSession(threadId: string, botId: string, engine: CliEngineId): string | undefined {
+  ensureCliSessionsLoaded();
+  return cliSessions.get(cliSessionKey(threadId, botId, engine));
+}
+
+function setCliSession(threadId: string, botId: string, engine: CliEngineId, sessionId: string): void {
+  const cleanId = sessionId.trim();
+  if (!cleanId) return;
+  ensureCliSessionsLoaded();
+  const key = cliSessionKey(threadId, botId, engine);
+  if (cliSessions.get(key) === cleanId) return;
+  cliSessions.delete(key);
+  cliSessions.set(key, cleanId);
+  persistCliSessions();
+}
+
+function deleteCliSession(threadId: string, botId: string, engine: CliEngineId): void {
+  ensureCliSessionsLoaded();
+  const key = cliSessionKey(threadId, botId, engine);
+  if (cliSessions.delete(key)) {
+    persistCliSessions();
+  }
+}
+
+function buildResumeTurnPrompt(userPrompt: string, attachments?: Message["attachments"]): string {
+  const usableAttachments = (attachments ?? []).filter((att) => att.localPath || att.textPreview);
+  if (usableAttachments.length === 0) return userPrompt;
+  const attLines = usableAttachments.map((att) => {
+    const pathNote = att.localPath ? ` (Local file path: ${att.localPath})` : "";
+    const previewNote = att.textPreview ? `\nContent preview:\n${att.textPreview.slice(0, 4000)}` : "";
+    return `- [${att.kind.toUpperCase()}] ${att.name}${pathNote}${previewNote}`;
+  });
+  return `[Attached Files & Images]\n${attLines.join("\n\n")}\n\n${userPrompt}`;
+}
 
 export function isThreadAiRunActive(threadId?: string | null, botId?: string | null): boolean {
   if (threadId) {
@@ -223,9 +320,13 @@ export async function runSinglePrompt(
     bot: Bot;
     systemContext: string;
     userPrompt: string;
+    threadId?: string;
     imagePaths?: string[];
+    turnAttachments?: Message["attachments"];
     run?: StreamRunHandle;
     onDelta?: (d: string) => void;
+    onStatus?: (statusText: string) => void;
+    onActivity?: () => void;
   },
 ): Promise<string> {
   const run = opts.run ?? { controller: new AbortController() };
@@ -272,12 +373,26 @@ export async function runSinglePrompt(
     if (creds) {
       const primaryModel = opts.bot.model || creds.model;
       try {
-        return await runOpenAiStream({ ...creds, model: primaryModel }, effectiveSystemContext, opts.userPrompt, run.controller.signal, onDelta);
+        return await runOpenAiStream(
+          { ...creds, model: primaryModel },
+          effectiveSystemContext,
+          opts.userPrompt,
+          run.controller.signal,
+          onDelta,
+          opts.onActivity,
+        );
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
         if (fallbackSpec.model && fallbackSpec.model !== primaryModel && !run.controller.signal.aborted) {
           try {
-            return await runOpenAiStream({ ...creds, model: fallbackSpec.model }, effectiveSystemContext, opts.userPrompt, run.controller.signal, onDelta);
+            return await runOpenAiStream(
+              { ...creds, model: fallbackSpec.model },
+              effectiveSystemContext,
+              opts.userPrompt,
+              run.controller.signal,
+              onDelta,
+              opts.onActivity,
+            );
           } catch (fbErr) {
             errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
           }
@@ -299,11 +414,42 @@ export async function runSinglePrompt(
         ? primaryAccountCtx.env
         : resolveAccountExecutionContext(store.dataDir, eng, undefined).env;
     const primaryModelForEng = idx === 0 ? opts.bot.model : (fallbackSpec.model ?? opts.bot.model);
+    const canResume = Boolean(opts.threadId && supportsCliSessionResume(eng));
+    const onSessionId = canResume
+      ? (sessionId: string) => setCliSession(opts.threadId!, opts.bot.id, eng, sessionId)
+      : undefined;
+
+    const existingSessionId = canResume ? getCliSession(opts.threadId!, opts.bot.id, eng) : undefined;
+    if (existingSessionId && !run.controller.signal.aborted) {
+      const concisePrompt = buildResumeTurnPrompt(opts.userPrompt, opts.turnAttachments);
+      try {
+        const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
+          model: primaryModelForEng,
+          env: cliEnv,
+          imagePaths: opts.imagePaths,
+          resumeSessionId: existingSessionId,
+          onStatus: opts.onStatus,
+          onSessionId,
+          onActivity: opts.onActivity,
+        });
+        if (resumedText) return resumedText;
+        if (run.controller.signal.aborted) return "";
+        deleteCliSession(opts.threadId!, opts.bot.id, eng);
+      } catch {
+        if (run.controller.signal.aborted) return "";
+        deleteCliSession(opts.threadId!, opts.bot.id, eng);
+      }
+    }
+
+    if (run.controller.signal.aborted) return "";
     try {
       const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
         model: primaryModelForEng,
         env: cliEnv,
         imagePaths: opts.imagePaths,
+        onStatus: opts.onStatus,
+        onSessionId,
+        onActivity: opts.onActivity,
       });
       if (text) return text;
     } catch (err) {
@@ -321,6 +467,9 @@ export async function runSinglePrompt(
         const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
           model: fallbackSpec.model,
           env: cliEnv,
+          onStatus: opts.onStatus,
+          onSessionId,
+          onActivity: opts.onActivity,
         });
         if (fbText) return fbText;
       } catch (fbErr) {
@@ -336,7 +485,14 @@ export async function runSinglePrompt(
   if (fallbackCreds && !run.controller.signal.aborted) {
     const apiModel = fallbackSpec.model || fallbackCreds.model;
     try {
-      return await runOpenAiStream({ ...fallbackCreds, model: apiModel }, effectiveSystemContext, opts.userPrompt, run.controller.signal, onDelta);
+      return await runOpenAiStream(
+        { ...fallbackCreds, model: apiModel },
+        effectiveSystemContext,
+        opts.userPrompt,
+        run.controller.signal,
+        onDelta,
+        opts.onActivity,
+      );
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
@@ -498,7 +654,8 @@ export function startThreadAiRun(
   const snapForCtx = store.getSnapshot();
   const systemContext = buildSystemContext(snapForCtx, params.threadId, params.bot, params.isGroup, params.contextCapsule, store);
 
-  const timeoutMs = params.timeoutMs ?? 180_000;
+  const idleTimeoutMs = params.timeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const maxDurationMs = Math.max(MAX_RUN_DURATION_MS, idleTimeoutMs);
   let timedOut = false;
   let forceUnblockTimeout: ((reason?: Error) => void) | null = null;
   const timeoutBarrier = new Promise<never>((_resolve, reject) => {
@@ -506,25 +663,114 @@ export function startThreadAiRun(
   });
   timeoutBarrier.catch(() => { /* prevent unhandled rejection if settled after work */ });
 
-  const watchdog = setTimeout(() => {
+  let idleWatchdog: ReturnType<typeof setTimeout> | null = null;
+  let ceilingWatchdog: ReturnType<typeof setTimeout> | null = null;
+
+  const clearWatchdogs = () => {
+    if (idleWatchdog) {
+      clearTimeout(idleWatchdog);
+      idleWatchdog = null;
+    }
+    if (ceilingWatchdog) {
+      clearTimeout(ceilingWatchdog);
+      ceilingWatchdog = null;
+    }
+  };
+
+  const triggerTimeout = (reason: string) => {
+    if (timedOut) return;
     timedOut = true;
+    clearWatchdogs();
     run.controller.abort();
     terminateRunGracefully(run);
     const grace = setTimeout(() => {
-      forceUnblockTimeout?.(new Error(`AI run timed out after ${timeoutMs}ms`));
+      forceUnblockTimeout?.(new Error(reason));
     }, 30);
     grace.unref?.();
-  }, timeoutMs);
-  watchdog.unref?.();
+  };
+
+  const resetIdleWatchdog = () => {
+    if (timedOut || run.controller.signal.aborted) return;
+    if (idleWatchdog) clearTimeout(idleWatchdog);
+    idleWatchdog = setTimeout(() => {
+      triggerTimeout(`AI run timed out after ${idleTimeoutMs}ms of inactivity`);
+    }, idleTimeoutMs);
+    idleWatchdog.unref?.();
+  };
+
+  resetIdleWatchdog();
+  ceilingWatchdog = setTimeout(() => {
+    triggerTimeout(`AI run exceeded max duration of ${maxDurationMs}ms`);
+  }, maxDurationMs);
+  ceilingWatchdog.unref?.();
+
+  let lastStatusText = "";
+  let lastStatusAt = 0;
+  let pendingStatusText: string | null = null;
+  let pendingStatusTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPendingStatus = () => {
+    if (pendingStatusTimer) {
+      clearTimeout(pendingStatusTimer);
+      pendingStatusTimer = null;
+    }
+    pendingStatusText = null;
+  };
+
+  const applyStatus = (statusText: string) => {
+    if (activeRuns.get(runKey) !== run) return;
+    lastStatusText = statusText;
+    lastStatusAt = Date.now();
+    store.mutate("ai_stage", (snap) => {
+      const b = snap.bots.find((item) => item.id === params.bot.id);
+      if (b) {
+        b.currentActivity = statusText;
+        if (b.turnPhase === "starting") b.turnPhase = "thinking";
+      }
+    });
+  };
+
+  const onStatus = (statusText: string) => {
+    resetIdleWatchdog();
+    if (activeRuns.get(runKey) !== run) return;
+    const clean = statusText.trim();
+    if (!clean) return;
+    if (clean === lastStatusText && !pendingStatusText) return;
+    const elapsed = Date.now() - lastStatusAt;
+    if (elapsed >= STATUS_THROTTLE_MS) {
+      clearPendingStatus();
+      applyStatus(clean);
+      return;
+    }
+    pendingStatusText = clean;
+    if (!pendingStatusTimer) {
+      pendingStatusTimer = setTimeout(() => {
+        pendingStatusTimer = null;
+        const next = pendingStatusText;
+        pendingStatusText = null;
+        if (next && next !== lastStatusText) {
+          applyStatus(next);
+        }
+      }, STATUS_THROTTLE_MS - elapsed);
+      pendingStatusTimer.unref?.();
+    }
+  };
 
   let markedThinking = false;
   const onDelta = (delta: string) => {
+    resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
     if (!markedThinking) {
       markedThinking = true;
+      clearPendingStatus();
+      lastStatusText = "正在生成回复…";
+      lastStatusAt = Date.now();
       store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
-        if (b) b.turnPhase = "thinking";
+        if (b) {
+          b.turnPhase = "thinking";
+          b.currentActivity = "正在生成回复…";
+        }
       });
     }
     streamed += delta;
@@ -547,6 +793,7 @@ export function startThreadAiRun(
               capsule: params.contextCapsule,
               signal: run.controller.signal,
               onStage: (activity) => {
+                resetIdleWatchdog();
                 if (activeRuns.get(runKey) !== run) return;
                 store.mutate("ai_stage", (snap) => {
                   const b = snap.bots.find((item) => item.id === params.bot.id);
@@ -559,11 +806,15 @@ export function startThreadAiRun(
               bot: params.bot,
               systemContext,
               userPrompt: effectivePrompt,
+              threadId: params.threadId,
               imagePaths: (params.userMsg.attachments ?? [])
                 .filter((a) => a.kind === "image" && a.localPath && fs.existsSync(a.localPath))
                 .map((a) => a.localPath!),
+              turnAttachments: params.userMsg.attachments,
               run,
               onDelta,
+              onStatus,
+              onActivity: resetIdleWatchdog,
             });
       workPromise.catch(() => { /* handled via Promise.race */ });
       const finalText = await Promise.race([workPromise, timeoutBarrier]);
@@ -571,7 +822,8 @@ export function startThreadAiRun(
     } catch (err) {
       runErr = err;
     } finally {
-      clearTimeout(watchdog);
+      clearWatchdogs();
+      clearPendingStatus();
       if (activeRuns.get(runKey) === run) {
         activeRuns.delete(runKey);
         const partial = streamed.trim();

@@ -8,14 +8,13 @@ import type {
   CoreWorkflowRhythm,
   DiscussionChannelState,
   FileContextCapsule,
-  Group,
   GroupRecipientRouting,
   Message,
   ReviewDiffItem,
   TaskLineItem,
 } from "@3pace/shared";
 import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
-import { isThreadAiRunActive, startThreadAiRun } from "./ai/runner.ts";
+import { isThreadAiRunActive, startThreadAiRun, stopThreadAiRun } from "./ai/runner.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
   checkBotCallPermission,
@@ -64,12 +63,16 @@ function expandSlashPrompt(cmd: BotSlashCommand, rest: string, fallbackText: str
   return tail || fallbackText;
 }
 
+function normalizeRepeatedMentions(text: string): string {
+  return text.replace(/@{2,}/g, "@");
+}
+
 function parseSlashCommandInvocation(
   snap: AppBootstrapSnapshot,
   threadId: string,
   text: string,
 ): ParsedSlashInvocation | null {
-  const trimmed = text.trim();
+  const trimmed = normalizeRepeatedMentions(text.trim());
   if (!trimmed) return null;
 
   // Case 1: /@BotName cmd [rest] (group or DM)
@@ -127,7 +130,7 @@ function parseSlashCommandInvocation(
 }
 
 function findExplicitMentionedBot(snap: AppBootstrapSnapshot, threadId: string, text: string): Bot | null {
-  const lower = text.toLowerCase();
+  const lower = normalizeRepeatedMentions(text).toLowerCase();
   const thread = snap.threads.find((t) => t.id === threadId);
   if (thread?.kind === "group") {
     const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
@@ -143,23 +146,75 @@ function findExplicitMentionedBot(snap: AppBootstrapSnapshot, threadId: string, 
   return sortedAll.find((b) => lower.includes(`@${b.name.toLowerCase()}`)) ?? null;
 }
 
-function pickBotForGroupRouting(
+export interface PickRespondingBotOptions {
+  explicitBotId?: string;
+  replyToId?: string | null;
+  recipientRouting?: GroupRecipientRouting;
+  workflowFirstBotId?: string | null;
+}
+
+export function pickRespondingBot(
   snap: AppBootstrapSnapshot,
-  group: Group,
   threadId: string,
   text: string,
-  opts?: {
-    replyToId?: string | null;
-    recipientRouting?: GroupRecipientRouting;
-  },
+  opts?: PickRespondingBotOptions,
 ): Bot | null {
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return null;
+
+  const explicitBot = opts?.explicitBotId
+    ? snap.bots.find((b) => b.id === opts.explicitBotId) ?? null
+    : null;
+  const slashInv = parseSlashCommandInvocation(snap, threadId, text);
+  const mentionedBot = findExplicitMentionedBot(snap, threadId, text);
+
+  // Priority 0 (friend_dm boundary): pure human-to-human P2P chat unless explicitly inviting a Bot
+  if (thread.kind === "friend_dm") {
+    return explicitBot ?? slashInv?.bot ?? mentionedBot ?? null;
+  }
+
+  // Priority 1 (bot_dm): always route to that DM's Bot
+  if (thread.kind === "bot_dm") {
+    return snap.bots.find((b) => b.id === thread.targetId) ?? snap.bots[0] ?? null;
+  }
+
+  // Priority 2 (Explicit @mention, /@Bot slash command, or explicitBotId): unconditional
+  if (explicitBot) return explicitBot;
+  if (slashInv?.bot) return slashInv.bot;
+  if (mentionedBot) return mentionedBot;
+
+  const group =
+    thread.kind === "group"
+      ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId) ?? null
+      : null;
+  const groupBots = group ? snap.bots.filter((b) => group.memberBotIds.includes(b.id)) : [];
+
+  // Priority 3 (Reply-to target replyToId): unconditional across ALL routing modes (auto, by_member, model:...)
+  if (opts?.replyToId) {
+    const replied = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === opts.replyToId);
+    if (replied?.role === "bot" && replied.senderBotId) {
+      const repliedBot =
+        groupBots.find((b) => b.id === replied.senderBotId) ??
+        snap.bots.find((b) => b.id === replied.senderBotId);
+      if (repliedBot) return repliedBot;
+    }
+  }
+
+  if (thread.kind !== "group" || !group) {
+    return null;
+  }
+
+  const idleGroupBots = groupBots.filter((b) => !b.busy);
   const effectiveRouting: GroupRecipientRouting =
     opts?.recipientRouting ??
     group.recipientRouting ??
     (group.defaultResponder.kind === "auto" ? "auto" : "by_member");
 
-  const groupBots = snap.bots.filter((b) => group.memberBotIds.includes(b.id));
-  const idleGroupBots = groupBots.filter((b) => !b.busy);
+  // Priority 4 (Explicit group routing): orchestrated workflow lead, model:<slug>, or by_member defaultResponder
+  if (opts?.workflowFirstBotId && !effectiveRouting.startsWith("model:")) {
+    const wfBot = snap.bots.find((b) => b.id === opts.workflowFirstBotId);
+    if (wfBot) return wfBot;
+  }
 
   if (effectiveRouting.startsWith("model:")) {
     const rawSlug = effectiveRouting.slice("model:".length).trim();
@@ -193,15 +248,6 @@ function pickBotForGroupRouting(
   }
 
   if (effectiveRouting === "by_member") {
-    if (opts?.replyToId) {
-      const replied = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === opts.replyToId);
-      if (replied?.role === "bot" && replied.senderBotId) {
-        const repliedBot =
-          groupBots.find((b) => b.id === replied.senderBotId) ??
-          snap.bots.find((b) => b.id === replied.senderBotId);
-        if (repliedBot) return repliedBot;
-      }
-    }
     const responder = group.defaultResponder;
     if (responder.kind === "bot") {
       return snap.bots.find((b) => b.id === responder.botId) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
@@ -212,7 +258,7 @@ function pickBotForGroupRouting(
     return idleGroupBots[0] ?? groupBots[0] ?? null;
   }
 
-  // "auto": consult user's domain capability preferences first, then module routing
+  // Priority 5 (Smart domain/module auto routing): prefer idle group bots
   const domainPreferred = pickBotByDomainPrefs(snap, group, text);
   if (domainPreferred) return domainPreferred;
   const routed = pickBotByModuleRouting(snap, group, text);
@@ -220,34 +266,207 @@ function pickBotForGroupRouting(
   return idleGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
 }
 
-function pickRespondingBot(
-  snap: AppBootstrapSnapshot,
-  threadId: string,
-  text: string,
-  opts?: {
-    explicitBotId?: string;
-    replyToId?: string | null;
-    recipientRouting?: GroupRecipientRouting;
-  },
-): Bot | null {
-  if (opts?.explicitBotId) return snap.bots.find((b) => b.id === opts.explicitBotId) ?? null;
-  const slashInv = parseSlashCommandInvocation(snap, threadId, text);
-  if (slashInv?.bot) return slashInv.bot;
-  const mentioned = findExplicitMentionedBot(snap, threadId, text);
-  if (mentioned) return mentioned;
+// Per-Bot FIFO Turn Queue (zero cross-routing when busy)
+const botTurnQueues = new Map<string, Array<() => Promise<void>>>();
+const activeBotTurns = new Set<string>();
+const queuedTurnThreadMap = new WeakMap<() => Promise<void>, string>();
+const externalBusyWatchers = new Map<string, () => void>();
+const QUEUE_ACTIVITY_SUFFIX_RE = /\s*（排队\s*\+\d+）$/;
 
-  const thread = snap.threads.find((t) => t.id === threadId);
-  if (!thread) return null;
-  if (thread.kind === "bot_dm") return snap.bots.find((b) => b.id === thread.targetId) ?? snap.bots[0] ?? null;
-  if (thread.kind === "group") {
-    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
-    if (!group) return null;
-    return pickBotForGroupRouting(snap, group, threadId, text, {
-      replyToId: opts?.replyToId,
-      recipientRouting: opts?.recipientRouting,
-    });
+function formatActivityWithQueue(current: string | null | undefined, queueLen: number): string | null {
+  const base = (current ?? "").replace(QUEUE_ACTIVITY_SUFFIX_RE, "").trim();
+  if (queueLen <= 0) return base || null;
+  return base ? `${base}（排队 +${queueLen}）` : `排队等待执行（排队 +${queueLen}）`;
+}
+
+function updateBotQueueActivity(store: ThreePaceStore, botId: string): void {
+  const queueLen = botTurnQueues.get(botId)?.length ?? 0;
+  store.mutate("bot_queue_updated", (snap) => {
+    const bot = snap.bots.find((b) => b.id === botId);
+    if (!bot) return;
+    bot.currentActivity = formatActivityWithQueue(bot.currentActivity, queueLen);
+    if (queueLen > 0 && (!bot.turnPhase || bot.turnPhase === "idle")) {
+      bot.turnPhase = "queued";
+    }
+  });
+}
+
+function clearExternalBusyWatcher(botId: string): void {
+  const unsub = externalBusyWatchers.get(botId);
+  if (unsub) {
+    unsub();
+    externalBusyWatchers.delete(botId);
   }
-  return null;
+}
+
+function ensureExternalBusyWatcher(store: ThreePaceStore, botId: string): void {
+  if (externalBusyWatchers.has(botId)) return;
+  const unsub = store.subscribe((evt) => {
+    const shouldCheck =
+      (evt.type === "stream_done" && evt.botId === botId) ||
+      evt.type === "snapshot_updated";
+    if (!shouldCheck) return;
+    if (activeBotTurns.has(botId) || isThreadAiRunActive(undefined, botId)) return;
+    const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+    if (bot?.busy) return;
+    clearExternalBusyWatcher(botId);
+    void drainBotTurnQueue(store, botId);
+  });
+  externalBusyWatchers.set(botId, unsub);
+}
+
+async function drainBotTurnQueue(store: ThreePaceStore, botId: string): Promise<void> {
+  if (activeBotTurns.has(botId)) return;
+  const queue = botTurnQueues.get(botId);
+  if (!queue || queue.length === 0) {
+    botTurnQueues.delete(botId);
+    clearExternalBusyWatcher(botId);
+    return;
+  }
+
+  activeBotTurns.add(botId);
+  const nextTask = queue.shift()!;
+  if (queue.length === 0) {
+    botTurnQueues.delete(botId);
+  }
+
+  try {
+    await nextTask();
+  } catch {
+    // Individual task failures must not stall subsequent FIFO turns
+  } finally {
+    activeBotTurns.delete(botId);
+    const remaining = botTurnQueues.get(botId);
+    if (remaining && remaining.length > 0) {
+      updateBotQueueActivity(store, botId);
+      void drainBotTurnQueue(store, botId);
+    } else {
+      botTurnQueues.delete(botId);
+      clearExternalBusyWatcher(botId);
+    }
+  }
+}
+
+export function enqueueBotTurn(
+  store: ThreePaceStore,
+  botId: string,
+  threadId: string,
+  task: () => Promise<void>,
+): { queued: boolean; queueLength: number } {
+  const isLocallyActive = activeBotTurns.has(botId);
+  const isRunnerActive = isThreadAiRunActive(undefined, botId);
+  const isStoreBusy = Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
+  const isBusy = isLocallyActive || isRunnerActive || isStoreBusy;
+
+  let queue = botTurnQueues.get(botId);
+  if (!queue) {
+    queue = [];
+    botTurnQueues.set(botId, queue);
+  }
+  queuedTurnThreadMap.set(task, threadId);
+  queue.push(task);
+
+  if (isBusy) {
+    updateBotQueueActivity(store, botId);
+    if (!isLocallyActive) {
+      ensureExternalBusyWatcher(store, botId);
+    }
+    return { queued: true, queueLength: queue.length };
+  }
+
+  void drainBotTurnQueue(store, botId);
+  return { queued: false, queueLength: botTurnQueues.get(botId)?.length ?? 0 };
+}
+
+export function getBotTurnQueueLength(botId: string): number {
+  return botTurnQueues.get(botId)?.length ?? 0;
+}
+
+export function clearBotTurnQueue(
+  store: ThreePaceStore,
+  opts?: { botId?: string; threadId?: string },
+): number {
+  let cleared = 0;
+  const affectedBotIds: string[] = [];
+
+  for (const [botId, queue] of Array.from(botTurnQueues.entries())) {
+    if (opts?.botId && botId !== opts.botId) continue;
+    if (opts?.threadId) {
+      const kept = queue.filter((fn) => queuedTurnThreadMap.get(fn) !== opts.threadId);
+      const removed = queue.length - kept.length;
+      if (removed > 0) {
+        cleared += removed;
+        affectedBotIds.push(botId);
+        if (kept.length > 0) {
+          botTurnQueues.set(botId, kept);
+        } else {
+          botTurnQueues.delete(botId);
+          clearExternalBusyWatcher(botId);
+        }
+      }
+    } else {
+      cleared += queue.length;
+      affectedBotIds.push(botId);
+      botTurnQueues.delete(botId);
+      clearExternalBusyWatcher(botId);
+    }
+  }
+
+  for (const botId of affectedBotIds) {
+    updateBotQueueActivity(store, botId);
+  }
+  return cleared;
+}
+
+export function stopThreadAndClearQueues(
+  store: ThreePaceStore,
+  threadId: string,
+  botId?: string,
+): { ok: boolean; stopped: boolean; clearedQueued: number } {
+  const clearedQueued = clearBotTurnQueue(store, { threadId, botId });
+  const stoppedRes = stopThreadAiRun(store, threadId);
+  return {
+    ok: stoppedRes.ok,
+    stopped: stoppedRes.stopped || clearedQueued > 0,
+    clearedQueued,
+  };
+}
+
+function runQueuedBotAiTurn(
+  store: ThreePaceStore,
+  params: Parameters<typeof startThreadAiRun>[1],
+  onStarted?: (placeholder: Message) => void,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let placeholderId: string | null = null;
+    let unsubscribe: (() => void) | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      resolve();
+    };
+
+    unsubscribe = store.subscribe((evt) => {
+      if (evt.type === "stream_done" && placeholderId && evt.messageId === placeholderId) {
+        finish();
+      }
+    });
+
+    try {
+      const placeholder = startThreadAiRun(store, params);
+      placeholderId = placeholder.id;
+      onStarted?.(placeholder);
+      if ((botTurnQueues.get(params.bot.id)?.length ?? 0) > 0) {
+        updateBotQueueActivity(store, params.bot.id);
+      }
+    } catch {
+      finish();
+    }
+  });
 }
 
 const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> = {
@@ -382,6 +601,10 @@ export function postThreadMessage(
 
     const slashInv = parseSlashCommandInvocation(snap, threadId, body.text);
     const explicitMentionedBot = slashInv?.bot ?? findExplicitMentionedBot(snap, threadId, body.text);
+    const repliedMsg = body.replyToId
+      ? (snap.messagesByThread[threadId] ?? []).find((m) => m.id === body.replyToId)
+      : undefined;
+    const repliedToBot = Boolean(repliedMsg?.role === "bot" && repliedMsg.senderBotId);
 
     const effectiveWorkflowMode = body.workflowMode ?? group?.workflowMode ?? "chat";
     const activeWorkflow =
@@ -397,16 +620,14 @@ export function postThreadMessage(
       ? snap.bots.find((b) => b.id === activeWorkflow.steps[0]!.botId) ?? null
       : null;
 
-    // Resolve responding bot BEFORE pushing userMsg so replyToId check sees clean prior history
-    const bot = body.targetBotId
-      ? pickRespondingBot(snap, threadId, body.text, { explicitBotId: body.targetBotId })
-      : explicitMentionedBot
-        ? explicitMentionedBot
-        : workflowFirstBot ??
-          pickRespondingBot(snap, threadId, body.text, {
-            replyToId: body.replyToId,
-            recipientRouting: body.recipientRouting,
-          });
+    // Resolve responding bot via unified priority state machine BEFORE pushing userMsg
+    // so replyToId lookup sees clean prior history
+    const bot = pickRespondingBot(snap, threadId, body.text, {
+      explicitBotId: body.targetBotId,
+      replyToId: body.replyToId,
+      recipientRouting: body.recipientRouting,
+      workflowFirstBotId: workflowFirstBot?.id ?? null,
+    });
 
     const safeAttachments = Array.isArray(body.attachments) ? body.attachments : undefined;
     thread.hidden = false;
@@ -620,7 +841,8 @@ export function postThreadMessage(
       isGroup &&
       group &&
       !body.targetBotId &&
-      !explicitMentionedBot
+      !explicitMentionedBot &&
+      !repliedToBot
     ) {
       const candidateGroupBots = snap.bots.filter(
         (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
@@ -720,15 +942,26 @@ export function postThreadMessage(
       deferred.effectivePrompt !== deferred.userMsg.text
         ? { ...deferred.userMsg, text: deferred.effectivePrompt }
         : deferred.userMsg;
-    const placeholder = startThreadAiRun(store, {
-      threadId,
-      bot: deferred.bot,
-      userMsg: aiUserMsg,
-      isGroup: deferred.isGroup,
-      contextCapsule: body.contextCapsule ?? null,
-      allowConcurrentInThread: deferred.allowConcurrentInThread,
-    });
-    tx.response.botMessages.push(placeholder);
+    let immediatePlaceholder: Message | null = null;
+    enqueueBotTurn(store, deferred.bot.id, threadId, () =>
+      runQueuedBotAiTurn(
+        store,
+        {
+          threadId,
+          bot: deferred.bot,
+          userMsg: aiUserMsg,
+          isGroup: deferred.isGroup,
+          contextCapsule: body.contextCapsule ?? null,
+          allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
+        },
+        (placeholder) => {
+          immediatePlaceholder = placeholder;
+        },
+      ),
+    );
+    if (immediatePlaceholder) {
+      tx.response.botMessages.push(immediatePlaceholder);
+    }
   }
   return tx.response;
 }

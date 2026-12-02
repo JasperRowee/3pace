@@ -12,6 +12,7 @@ import {
   resolveActionCard,
   resolveReviewDiff,
   retryOrEditThreadMessage,
+  stopThreadAndClearQueues,
 } from "./chat-engine.ts";
 import { renderBotAvatarSvg } from "./avatar-svg.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
@@ -205,6 +206,12 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
 
       const body = method === "DELETE" ? {} : await readJsonBody(req);
 
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/stop"))) {
+        const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+        sendJson(res, 200, stopThreadAndClearQueues(store, params.threadId!, botId));
+        return;
+      }
+
       const extMut = handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath);
       if (extMut.handled) return sendJson(res, extMut.status ?? 200, extMut.payload);
       const voiceUpdMut = await handleVoiceAndUpdaterMutationRoute(method, pathname, body, { store, updaterBaseDir: store.dataDir });
@@ -222,7 +229,7 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages"))) {
-        const result = postThreadMessage(store, params.threadId!, body as unknown as Parameters<typeof postThreadMessage>[2]);
+        const result = postThreadMessage(store, params.threadId!, normalizeMessagePostBody(body));
         if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
           void p2pMiniApp.sync.pushMessageToPeers(params.threadId!, result.message).catch(() => {});
         }
@@ -231,7 +238,7 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       }
       if (method === "POST" && pathname === "/api/messages" && typeof body.threadId === "string" && body.threadId.trim()) {
         const threadId = body.threadId.trim();
-        const result = postThreadMessage(store, threadId, body as unknown as Parameters<typeof postThreadMessage>[2]);
+        const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
         if (result.ok && result.message && (result.thread?.kind === "friend_dm" || result.thread?.kind === "group")) {
           void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
         }
@@ -469,6 +476,18 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       const status = message.includes("not found") ? 404 : 400;
       sendJson(res, status, { ok: false, error: message });
     }
+  };
+}
+
+function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typeof postThreadMessage>[2] {
+  const rawReplyToId = body.replyToId ?? body.replyToMessageId;
+  const replyToId =
+    typeof rawReplyToId === "string" && rawReplyToId.trim().length > 0
+      ? rawReplyToId.trim()
+      : null;
+  return {
+    ...(body as unknown as Parameters<typeof postThreadMessage>[2]),
+    replyToId,
   };
 }
 

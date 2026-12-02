@@ -39,7 +39,11 @@ export function MessagesView() {
   const [focusedReviewId, setFocusedReviewId] = useState<string | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
 
-  const [pendingInsert, setPendingInsert] = useState<{ id: number; text: string } | null>(null);
+  const [pendingInsert, setPendingInsert] = useState<{
+    id: number;
+    text: string;
+    mentionName?: string;
+  } | null>(null);
 
   const toggleDock = useCallback((next?: boolean) => {
     setDockOpen((prev) => {
@@ -72,7 +76,9 @@ export function MessagesView() {
   }, []);
 
   const handleMentionBot = useCallback((botName: string) => {
-    setPendingInsert({ id: Date.now(), text: `@${botName} ` });
+    const cleanName = botName.trim().replace(/^@+/, "");
+    if (!cleanName) return;
+    setPendingInsert({ id: Date.now(), text: `@${cleanName} `, mentionName: cleanName });
   }, []);
 
   const consumePendingInsert = useCallback(() => {

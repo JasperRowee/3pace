@@ -66,7 +66,7 @@ export interface ChatStreamProps {
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
   ) => void;
   onOpenThreadInfo?: (tab: "overview" | "members") => void;
-  pendingInsert?: { id: number; text: string } | null;
+  pendingInsert?: { id: number; text: string; mentionName?: string } | null;
   onConsumeInsert?: () => void;
 }
 
@@ -146,6 +146,77 @@ function persistSessionDraft(map: Map<string, string>, threadId: string, value: 
   }
 }
 
+/**
+ * Canonical helper for inserting `@Name ` into the composer draft at `selectionStart`.
+ * Replaces any active `/@+[^\s@]*$/` (or bare `@+ ` trigger) immediately before the caret,
+ * avoids doubling adjacent `@` or duplicate `@Name`, and returns the updated caret position.
+ */
+export function insertMentionIntoDraft(
+  draft: string,
+  selectionStart: number,
+  name: string,
+): { nextDraft: string; nextCaret: number } {
+  const cleanName = name.trim().replace(/^@+/, "");
+  const safeCaret = Math.min(
+    Math.max(0, Number.isFinite(selectionStart) ? selectionStart : draft.length),
+    draft.length,
+  );
+  if (!cleanName) {
+    return { nextDraft: draft, nextCaret: safeCaret };
+  }
+
+  const beforeCaret = draft.slice(0, safeCaret);
+  let afterCaret = draft.slice(safeCaret);
+
+  // Strip an immediately following duplicate @name or stray @+ right at the cursor
+  const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const dupAfterRe = new RegExp(`^@+${escapedName}(?=$|\\s|[，,。.!！?？:：])`, "i");
+  if (dupAfterRe.test(afterCaret)) {
+    afterCaret = afterCaret.replace(dupAfterRe, "");
+  } else if (/^@+/.test(afterCaret)) {
+    afterCaret = afterCaret.replace(/^@+/, "");
+  }
+
+  // Case 1: Active mention trigger immediately before caret (e.g. "@", "@@", "@ad", "@@ad")
+  const activeTriggerMatch = beforeCaret.match(/@+[^\s@]*$/);
+  if (activeTriggerMatch) {
+    const prefix = beforeCaret.slice(0, activeTriggerMatch.index ?? 0);
+    const needsSpace = prefix.length > 0 && !/[\s/]$/.test(prefix);
+    const inserted = `${needsSpace ? " " : ""}@${cleanName} `;
+    const trimmedAfter = afterCaret.replace(/^[ \t]+/, "");
+    const nextDraft = `${prefix}${inserted}${trimmedAfter}`;
+    return { nextDraft, nextCaret: prefix.length + inserted.length };
+  }
+
+  // Case 2: Stray bare "@" or "@@" followed only by horizontal whitespace before caret (e.g. "hi @ ")
+  const strayBareAtMatch = beforeCaret.match(/(^|\s)@+[ \t]+$/);
+  if (strayBareAtMatch) {
+    const leadingSep = strayBareAtMatch[1] ?? "";
+    const prefix = beforeCaret.slice(0, (strayBareAtMatch.index ?? 0) + leadingSep.length);
+    const inserted = `@${cleanName} `;
+    const trimmedAfter = afterCaret.replace(/^[ \t]+/, "");
+    const nextDraft = `${prefix}${inserted}${trimmedAfter}`;
+    return { nextDraft, nextCaret: prefix.length + inserted.length };
+  }
+
+  // Case 3: Duplicate "@name" already immediately before caret — avoid doubling
+  const dupBeforeRe = new RegExp(`(?:^|\\s|/)@${escapedName}[ \\t]*$`, "i");
+  if (dupBeforeRe.test(beforeCaret)) {
+    const hasTrailingSpace = /[ \t]$/.test(beforeCaret);
+    const paddedBefore = hasTrailingSpace ? beforeCaret : `${beforeCaret} `;
+    const trimmedAfter = afterCaret.replace(/^[ \t]+/, "");
+    const nextDraft = `${paddedBefore}${trimmedAfter}`;
+    return { nextDraft, nextCaret: paddedBefore.length };
+  }
+
+  // Case 4: General insertion at caret
+  const needsSpace = beforeCaret.length > 0 && !/[\s/]$/.test(beforeCaret);
+  const inserted = `${needsSpace ? " " : ""}@${cleanName} `;
+  const trimmedAfter = afterCaret.replace(/^[ \t]+/, "");
+  const nextDraft = `${beforeCaret}${inserted}${trimmedAfter}`;
+  return { nextDraft, nextCaret: beforeCaret.length + inserted.length };
+}
+
 export function ChatStream({
   dockOpen,
   roomPanelOpen = false,
@@ -181,6 +252,8 @@ export function ChatStream({
   const [draft, setDraftState] = useState<string>(() =>
     readSessionDraft(draftsMapRef.current, currentThreadId),
   );
+  const draftRef = useRef<string>(draft);
+  draftRef.current = draft;
   const [caretIndex, setCaretIndex] = useState<number>(0);
 
   const [slashIndex, setSlashIndex] = useState(0);
@@ -277,24 +350,59 @@ export function ChatStream({
     };
   }, []);
 
+  const insertMentionAtCaret = useCallback(
+    (name: string) => {
+      const currentDraft = draftRef.current;
+      const el = inputRef.current;
+      const liveCaret =
+        el && document.activeElement === el && typeof el.selectionStart === "number"
+          ? el.selectionStart
+          : typeof el?.selectionStart === "number" && el.selectionStart > 0
+            ? el.selectionStart
+            : currentDraft.length;
+      const { nextDraft, nextCaret } = insertMentionIntoDraft(currentDraft, liveCaret, name);
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      setCaretIndex(nextCaret);
+      setMentionDismissedDraft(null);
+      setMentionIndex(0);
+      window.requestAnimationFrame(() => {
+        const target = inputRef.current;
+        if (target) {
+          target.focus();
+          target.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [setDraft],
+  );
+
   // Consume external text insertions (e.g. from RoomDetailSidebar @mention or RightDock)
   useEffect(() => {
     if (!pendingInsert) return;
-    setDraft((prev) => {
-      const base = prev.trimEnd();
-      const next = base ? `${base} ${pendingInsert.text}` : pendingInsert.text;
-      setCaretIndex(next.length);
-      return next;
-    });
+    const mentionName =
+      pendingInsert.mentionName ??
+      pendingInsert.text.trim().match(/^@+([^\s@]+)$/)?.[1];
+    if (mentionName) {
+      insertMentionAtCaret(mentionName);
+    } else {
+      setDraft((prev) => {
+        const base = prev.trimEnd();
+        const next = base ? `${base} ${pendingInsert.text}` : pendingInsert.text;
+        draftRef.current = next;
+        setCaretIndex(next.length);
+        return next;
+      });
+      window.requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    }
     onConsumeInsert?.();
-    window.requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    });
-  }, [pendingInsert, onConsumeInsert, setDraft]);
+  }, [pendingInsert, onConsumeInsert, insertMentionAtCaret, setDraft]);
 
   // Bind Cmd+F / Ctrl+F inside ChatStream for non-destructive search
   useEffect(() => {
@@ -468,6 +576,12 @@ export function ChatStream({
     if (!group) return dmBot ? [dmBot] : [];
     if (explicitMentionBots.length > 0) return explicitMentionBots;
 
+    // Replying directly to a Bot's message takes precedence over auto/model routing
+    if (replyTo?.senderBotId) {
+      const replyBot = memberBots.find((b) => b.id === replyTo.senderBotId);
+      if (replyBot) return [replyBot];
+    }
+
     const isBotIdle = (b: Bot) =>
       !b.busy && b.turnPhase !== "thinking" && b.turnPhase !== "starting";
 
@@ -494,10 +608,6 @@ export function ChatStream({
     }
 
     // "by_member": @mention -> replyTo -> workflow step 0 -> defaultResponder
-    if (replyTo?.senderBotId) {
-      const replyBot = memberBots.find((b) => b.id === replyTo.senderBotId);
-      if (replyBot) return [replyBot];
-    }
     if (workflowMode === "orchestrated" && activeWorkflow?.steps[0]?.botId) {
       const stepBot = botMap.get(activeWorkflow.steps[0].botId);
       if (stepBot) return [stepBot];
@@ -802,21 +912,16 @@ export function ChatStream({
     if (!draft || mentionDismissedDraft === draft || slashSuggestions.length > 0) return null;
     const safeCaret = Math.min(Math.max(0, caretIndex), draft.length);
     const beforeCaret = draft.slice(0, safeCaret);
-    const match = beforeCaret.match(/(^|\s)@([^\s@/]*)$/);
+    const match = beforeCaret.match(/(^|\s)@+([^\s@/]*)$/);
     if (!match) return null;
 
     const query = (match[2] ?? "").toLowerCase();
-    const replaceStart = safeCaret - (match[2]?.length ?? 0) - 1;
     const items = mentionCandidates.filter(
       (c) => !query || c.name.toLowerCase().includes(query) || c.subtitle.toLowerCase().includes(query),
     );
     if (items.length === 0) return null;
 
-    return {
-      replaceStart,
-      replaceEnd: safeCaret,
-      items,
-    };
+    return { items };
   }, [draft, caretIndex, mentionDismissedDraft, slashSuggestions.length, mentionCandidates]);
 
   const activeSlashIndex = slashSuggestions.length > 0 ? Math.min(slashIndex, slashSuggestions.length - 1) : 0;
@@ -973,22 +1078,7 @@ export function ChatStream({
 
   const applyMentionCandidate = (candidate: MentionCandidateItem) => {
     if (!mentionQueryState) return;
-    const insertion = `@${candidate.name} `;
-    const before = draft.slice(0, mentionQueryState.replaceStart);
-    const after = draft.slice(mentionQueryState.replaceEnd);
-    const next = `${before}${insertion}${after}`;
-    const nextCaret = before.length + insertion.length;
-    setDraft(next);
-    setCaretIndex(nextCaret);
-    setMentionDismissedDraft(null);
-    setMentionIndex(0);
-    window.requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
+    insertMentionAtCaret(candidate.name);
   };
 
   const handleUploadFiles = async (files: FileList | File[]) => {
@@ -1114,11 +1204,13 @@ export function ChatStream({
     }
 
     const singleRoutedBotId =
-      group &&
-      explicitMentionBots.length === 0 &&
-      (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
-      recipientBots[0]
-        ? recipientBots[0].id
+      group && explicitMentionBots.length === 0
+        ? rep?.senderBotId
+          ? rep.senderBotId
+          : (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
+              recipientBots[0]
+            ? recipientBots[0].id
+            : undefined
         : undefined;
 
     await sendMessage(thread.id, finalText, {
@@ -1317,18 +1409,7 @@ export function ChatStream({
   };
 
   const mentionBot = (botName: string) => {
-    setDraft((prev) => {
-      const next = prev.trim() ? `${prev.trimEnd()} @${botName} ` : `@${botName} `;
-      setCaretIndex(next.length);
-      return next;
-    });
-    window.requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    });
+    insertMentionAtCaret(botName);
   };
 
   const canSend = (Boolean(draft.trim()) || pendingAttachments.length > 0) && uploadingCount === 0;

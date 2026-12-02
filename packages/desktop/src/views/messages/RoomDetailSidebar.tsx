@@ -16,7 +16,6 @@ import {
   Switch,
 } from "@3pace/ui";
 import {
-  ArrowLeft,
   AtSign,
   BookOpen,
   Check,
@@ -33,7 +32,6 @@ import {
   Pencil,
   Plus,
   Save,
-  Settings,
   Trash2,
   UserMinus,
   UserPlus,
@@ -53,7 +51,6 @@ export type RoomDetailSection = ThreadInfoTab;
 export interface RoomDetailSidebarProps {
   section: RoomDetailSection;
   onSectionChange: (next: RoomDetailSection) => void;
-  onBackToWorkspace: () => void;
   onClose: () => void;
   onPreviewDocInWorkspace: (docId: string) => void;
   onMentionBot?: (botName: string) => void;
@@ -127,7 +124,6 @@ function revealInFinderOrOpen(localPath?: string | null, url?: string | null): v
 export function RoomDetailSidebar({
   section,
   onSectionChange,
-  onBackToWorkspace,
   onClose,
   onPreviewDocInWorkspace,
   onMentionBot,
@@ -645,55 +641,16 @@ export function RoomDetailSidebar({
     chatAttachments.length > 0 || nonDocArtifacts.length > 0 || projectFolders.length > 0;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-panel)" }}>
-      {/* Top Bar (48px): ← 工作台 on left, Settings Gear + × Close on right */}
-      <div
-        className="app-drag-region flex h-[48px] shrink-0 items-center justify-between gap-2 px-3 pt-1"
-        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-      >
-        <button
-          type="button"
-          onClick={onBackToWorkspace}
-          className="app-no-drag tp-chip flex items-center gap-1"
-          style={{ height: 28, padding: "0 9px", fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}
-          title="返回实时工作台"
-        >
-          <ArrowLeft size={14} strokeWidth={1.9} />
-          <span>工作台</span>
-        </button>
+    <div className="flex h-full w-full flex-col overflow-hidden bg-white">
+      {/* Single Clean Header: Room Icon + Title (inline rename) + × Close */}
+      <div className="flex shrink-0 items-center justify-between gap-2.5 px-4 pt-3.5 pb-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <ThreadFace thread={thread} snapshot={snapshot} size={32} showOnline />
 
-        <div className="app-no-drag flex items-center gap-0.5">
-          <button
-            type="button"
-            aria-label="会话设置"
-            title="会话设置"
-            onClick={() => onSectionChange("settings")}
-            className={`tp-icon-btn tp-icon-btn-sm${section === "settings" ? " tp-is-active" : ""}`}
-          >
-            <Settings size={14.5} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            aria-label="收起侧栏"
-            title="收起侧栏"
-            onClick={onClose}
-            className="tp-icon-btn tp-icon-btn-sm"
-          >
-            <X size={15} strokeWidth={1.8} />
-          </button>
-        </div>
-      </div>
-
-      {/* Scrollable Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* Centered Hero Header */}
-        <div className="flex flex-col items-center px-4 pt-5 pb-3.5 text-center">
-          <ThreadFace thread={thread} snapshot={snapshot} size={60} showOnline />
-
-          <div className="mt-3 flex max-w-full items-center justify-center gap-1.5">
+          <div className="min-w-0 flex-1">
             {editingTitle ? (
               <div
-                className="flex items-center gap-1 rounded-[10px] px-2.5 py-1"
+                className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
                 style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
               >
                 <input
@@ -702,11 +659,14 @@ export function RoomDetailSidebar({
                   onChange={(e) => setTitleDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitTitleRename();
-                    if (e.key === "Escape") setEditingTitle(false);
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setEditingTitle(false);
+                    }
                   }}
                   disabled={savingTitle}
-                  className="w-[170px] bg-transparent text-center outline-none"
-                  style={{ fontSize: 16, fontWeight: 650, color: "var(--ink-primary)" }}
+                  className="min-w-0 flex-1 bg-transparent outline-none"
+                  style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)" }}
                 />
                 <button
                   type="button"
@@ -714,17 +674,17 @@ export function RoomDetailSidebar({
                   onClick={() => void commitTitleRename()}
                   className="tp-icon-btn tp-icon-btn-sm"
                 >
-                  <Check size={13.5} />
+                  <Check size={13} />
                 </button>
               </div>
             ) : (
-              <>
+              <div className="flex min-w-0 items-center gap-1">
                 <h2
                   className="m-0 truncate"
                   style={{
-                    fontSize: 17,
-                    fontWeight: 650,
-                    letterSpacing: "-0.015em",
+                    fontSize: 14.5,
+                    fontWeight: 600,
+                    letterSpacing: "-0.01em",
                     color: "var(--ink-primary)",
                   }}
                 >
@@ -739,49 +699,62 @@ export function RoomDetailSidebar({
                       setTitleDraft(displayTitle);
                       setEditingTitle(true);
                     }}
-                    className="tp-icon-btn tp-icon-btn-sm"
-                    style={{ width: 22, height: 22 }}
+                    className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                    style={{ width: 20, height: 20 }}
                   >
-                    <Pencil size={12} />
+                    <Pencil size={11.5} />
                   </button>
                 ) : null}
-              </>
+              </div>
             )}
-          </div>
 
-          <div
-            className="mt-1 max-w-full truncate"
-            style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
-          >
-            {heroSubtitle}
-          </div>
-        </div>
-
-        {/* Centered Underline Navigation Strip: 概览 · 成员 · 技能 · 设置 */}
-        <div
-          className="flex items-center justify-center gap-6 px-4"
-          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-        >
-          {(
-            [
-              { id: "overview" as const, label: "概览" },
-              { id: "members" as const, label: "成员" },
-              { id: "skills" as const, label: "技能" },
-              { id: "settings" as const, label: "设置" },
-            ]
-          ).map((nav) => (
-            <button
-              key={nav.id}
-              type="button"
-              onClick={() => onSectionChange(nav.id)}
-              className={`tp-tab${section === nav.id ? " tp-is-active" : ""}`}
-              style={{ height: 34, fontSize: 13 }}
+            <div
+              className="truncate"
+              style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.35 }}
             >
-              {nav.label}
-            </button>
-          ))}
+              {heroSubtitle}
+            </div>
+          </div>
         </div>
 
+        <button
+          type="button"
+          aria-label="关闭群详情"
+          title="关闭"
+          onClick={onClose}
+          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#F3F4F6] hover:text-[#111315] focus:outline-none"
+        >
+          <X size={15} strokeWidth={1.8} />
+        </button>
+      </div>
+
+      {/* Clean Underline Navigation Tabs directly below header: 概览 · 成员 · 技能 · 设置 */}
+      <div
+        className="flex shrink-0 items-center gap-6 px-4"
+        style={{ borderBottom: "1px solid #EFEFEF" }}
+      >
+        {(
+          [
+            { id: "overview" as const, label: "概览" },
+            { id: "members" as const, label: "成员" },
+            { id: "skills" as const, label: "技能" },
+            { id: "settings" as const, label: "设置" },
+          ]
+        ).map((nav) => (
+          <button
+            key={nav.id}
+            type="button"
+            onClick={() => onSectionChange(nav.id)}
+            className={`tp-tab${section === nav.id ? " tp-is-active" : ""}`}
+            style={{ height: 34, fontSize: 13 }}
+          >
+            {nav.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {/* Tab Panel Content */}
         <div className="flex flex-col gap-4 px-3.5 py-3.5">
           {/* ================================================================ */}
@@ -1927,7 +1900,7 @@ export function RoomDetailSidebar({
                           try {
                             await desktopApi.deleteGroup(group.id);
                             await refreshSnapshot();
-                            onBackToWorkspace();
+                            onClose();
                           } finally {
                             setDeletingGroup(false);
                           }

@@ -2180,12 +2180,15 @@ export function ChatStream({
                   type="button"
                   aria-label="停止"
                   title="停止当前回合"
-                  className="tp-round-btn"
-                  style={{ width: 30, height: 30 }}
                   disabled={stopping}
                   onClick={() => void handleStop()}
+                  className={cn(
+                    "tp-press inline-flex h-8 items-center gap-1.5 rounded-full border border-[#FECACA] bg-[#FEF2F2] px-2.5 text-[12px] font-medium text-[#DC2626] transition-colors hover:bg-[#FEE2E2] cursor-pointer",
+                    stopping && "opacity-60 cursor-wait",
+                  )}
                 >
-                  <Square size={10.5} fill="currentColor" />
+                  <Square size={9.5} fill="currentColor" className="shrink-0" />
+                  <span>{stopping ? "停止中…" : "停止"}</span>
                 </button>
               ) : null}
 
@@ -2194,7 +2197,7 @@ export function ChatStream({
                 aria-label="发送"
                 title={isThreadBusy ? "加入排队待发（Enter）" : "发送（Enter）"}
                 className="tp-round-btn tp-round-btn-solid"
-                style={{ width: 30, height: 30 }}
+                style={{ width: 32, height: 32 }}
                 disabled={!canSend}
                 onClick={() => void handleSend()}
               >

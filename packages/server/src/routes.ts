@@ -308,8 +308,29 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return sendJson(res, 200, deleted);
       }
 
-      if (method === "POST" && pathname === "/api/groups") return sendJson(res, 200, crud.createGroup(body));
-      if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId"))) return sendJson(res, 200, crud.patchGroup(params.groupId!, body));
+      if (method === "POST" && pathname === "/api/groups") {
+        const created = crud.createGroup(body);
+        if (created.group.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendGroupInvite(created.group).catch(() => {});
+        }
+        return sendJson(res, 200, created);
+      }
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId"))) {
+        const prevGroup = store.getSnapshot().groups.find((g) => g.id === params!.groupId);
+        const prevMemberFriendIds = prevGroup ? [...prevGroup.memberFriendIds] : [];
+        const updated = crud.patchGroup(params.groupId!, body);
+        const prevSet = new Set(prevMemberFriendIds);
+        const nextSet = new Set(updated.group.memberFriendIds);
+        const addedFriendIds = updated.group.memberFriendIds.filter((id) => !prevSet.has(id));
+        const removedFriendIds = prevMemberFriendIds.filter((id) => !nextSet.has(id));
+        if (addedFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendGroupInvite(updated.group, addedFriendIds).catch(() => {});
+        }
+        if (removedFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendGroupRemove(updated.group.id, removedFriendIds).catch(() => {});
+        }
+        return sendJson(res, 200, updated);
+      }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/groups/:groupId"))) return sendJson(res, 200, crud.deleteGroup(params.groupId!));
 
       if (method === "POST" && pathname === "/api/onboarding") {

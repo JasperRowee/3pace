@@ -1,12 +1,14 @@
 import { SplitPane } from "@3pace/ui";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ChatStream } from "./messages/ChatStream.tsx";
-import type { RoomDetailSection } from "./messages/RoomDetailSidebar.tsx";
+import {
+  RoomDetailSidebar,
+  type RoomDetailSection,
+} from "./messages/RoomDetailSidebar.tsx";
 import {
   RightDock,
-  RightInspectorPanel,
-  type InspectorPanelKind,
   type UpperDockTab,
+  type WorkspaceToolKind,
 } from "./RightDock.tsx";
 
 export interface FocusLiveSurfaceOpts {
@@ -18,6 +20,17 @@ export interface FocusLiveSurfaceOpts {
 const RAIL_MIN_W = 300;
 const RAIL_MAX_W = 520;
 const RAIL_DEFAULT_W = 348;
+
+function mapSurfaceToTool(surface: UpperDockTab): WorkspaceToolKind {
+  switch (surface) {
+    case "terminal":
+      return "terminal";
+    case "web":
+      return "browser";
+    case "file":
+      return "screen";
+  }
+}
 
 export function MessagesView() {
   const [dockOpen, setDockOpen] = useState(() => {
@@ -33,7 +46,8 @@ export function MessagesView() {
       : RAIL_DEFAULT_W;
   });
 
-  const [activePanel, setActivePanel] = useState<InspectorPanelKind | null>(null);
+  const [activeTool, setActiveTool] = useState<WorkspaceToolKind | null>(null);
+  const [roomDetailOpen, setRoomDetailOpen] = useState(false);
   const [detailSection, setDetailSection] = useState<RoomDetailSection>("overview");
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
   const [focusedReviewId, setFocusedReviewId] = useState<string | null>(null);
@@ -44,6 +58,19 @@ export function MessagesView() {
     text: string;
     mentionName?: string;
   } | null>(null);
+
+  // Close overlay Room Detail drawer on Escape
+  useEffect(() => {
+    if (!roomDetailOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      setRoomDetailOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [roomDetailOpen]);
 
   const toggleDock = useCallback((next?: boolean) => {
     setDockOpen((prev) => {
@@ -67,8 +94,8 @@ export function MessagesView() {
     }
   }, []);
 
-  const handleTogglePanel = useCallback((kind: InspectorPanelKind) => {
-    setActivePanel((prev) => (prev === kind ? null : kind));
+  const handleToggleTool = useCallback((tool: WorkspaceToolKind) => {
+    setActiveTool((prev) => (prev === tool ? null : tool));
   }, []);
 
   const handleInsertIntoComposer = useCallback((text: string) => {
@@ -85,18 +112,14 @@ export function MessagesView() {
     setPendingInsert(null);
   }, []);
 
-  const handleOpenRoomPanel = useCallback(
-    (sec?: RoomDetailSection) => {
-      setDetailSection(sec ?? "overview");
-      setActivePanel("details");
-      toggleDock(true);
-    },
-    [toggleDock],
-  );
+  const handleOpenRoomPanel = useCallback((sec?: RoomDetailSection) => {
+    setDetailSection(sec ?? "overview");
+    setRoomDetailOpen(true);
+  }, []);
 
   const handleFocusLiveSurface = useCallback(
     (surface: UpperDockTab, opts?: FocusLiveSurfaceOpts) => {
-      setActivePanel(surface);
+      setActiveTool(mapSurfaceToTool(surface));
       if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
       if (opts?.reviewId !== undefined) setFocusedReviewId(opts.reviewId);
       if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
@@ -105,14 +128,10 @@ export function MessagesView() {
     [toggleDock],
   );
 
-  const handleOpenThreadInfo = useCallback(
-    (tab: RoomDetailSection) => {
-      setDetailSection(tab);
-      setActivePanel("details");
-      toggleDock(true);
-    },
-    [toggleDock],
-  );
+  const handleOpenThreadInfo = useCallback((tab: RoomDetailSection) => {
+    setDetailSection(tab);
+    setRoomDetailOpen(true);
+  }, []);
 
   const handleSelectFileFocus = useCallback(
     (next: { docId?: string | null; reviewId?: string | null }) => {
@@ -122,11 +141,22 @@ export function MessagesView() {
     [],
   );
 
+  const handlePreviewDocInWorkspace = useCallback(
+    (docId: string) => {
+      setFocusedDocId(docId);
+      setFocusedReviewId(null);
+      setActiveTool("screen");
+      setRoomDetailOpen(false);
+      toggleDock(true);
+    },
+    [toggleDock],
+  );
+
   return (
     <div className="relative flex h-full w-full overflow-hidden">
       <ChatStream
         dockOpen={dockOpen}
-        roomPanelOpen={activePanel === "details"}
+        roomPanelOpen={roomDetailOpen}
         onToggleDock={() => toggleDock()}
         onOpenRoomPanel={handleOpenRoomPanel}
         onFocusLiveSurface={handleFocusLiveSurface}
@@ -134,22 +164,6 @@ export function MessagesView() {
         pendingInsert={pendingInsert}
         onConsumeInsert={consumePendingInsert}
       />
-
-      {activePanel ? (
-        <RightInspectorPanel
-          activePanel={activePanel}
-          onSelectPanel={setActivePanel}
-          onClose={() => setActivePanel(null)}
-          detailSection={detailSection}
-          onDetailSectionChange={setDetailSection}
-          focusedDocId={focusedDocId}
-          focusedReviewId={focusedReviewId}
-          onSelectFileFocus={handleSelectFileFocus}
-          onMentionBot={handleMentionBot}
-          onInsertIntoComposer={handleInsertIntoComposer}
-          railWidth={dockOpen ? dockWidth : 0}
-        />
-      ) : null}
 
       {dockOpen ? (
         <SplitPane
@@ -160,14 +174,50 @@ export function MessagesView() {
           onWidthChange={handleWidthChange}
         >
           <RightDock
-            activePanel={activePanel}
-            onTogglePanel={handleTogglePanel}
-            onSelectPanel={setActivePanel}
+            activeTool={activeTool}
+            onToggleTool={handleToggleTool}
+            onSelectTool={setActiveTool}
+            focusedDocId={focusedDocId}
+            focusedReviewId={focusedReviewId}
+            onSelectFileFocus={handleSelectFileFocus}
             focusedBotId={focusedBotId}
             onClose={() => toggleDock(false)}
             onInsertIntoComposer={handleInsertIntoComposer}
           />
         </SplitPane>
+      ) : null}
+
+      {/* Independent Overlay「群详情」Drawer covering the right dock */}
+      {roomDetailOpen ? (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={() => setRoomDetailOpen(false)}
+            className="absolute inset-0 z-[29] bg-black/[0.04]"
+          />
+          <aside
+            aria-label="群详情"
+            className="border-l border-[#EAEAEA] bg-white shadow-[-8px_0_24px_rgba(0,0,0,0.08)]"
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              zIndex: 30,
+              width: 392,
+              maxWidth: "92vw",
+            }}
+          >
+            <RoomDetailSidebar
+              section={detailSection}
+              onSectionChange={setDetailSection}
+              onClose={() => setRoomDetailOpen(false)}
+              onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
+              onMentionBot={handleMentionBot}
+              onInsertIntoComposer={handleInsertIntoComposer}
+            />
+          </aside>
+        </>
       ) : null}
     </div>
   );

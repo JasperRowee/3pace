@@ -391,4 +391,181 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(allMsgIds).not.toContain("msg_unknown_grp_1");
     expect(allMsgIds).not.toContain("msg_bot_dm_attack");
   });
+
+  it("handleIncomingGroupInvite creates BOTH the Project (with normDocs) AND the Group + Thread on the invitee store", () => {
+    const inviterNodeId = "iroh://inviter-yaki-node-7777?relay=https%3A%2F%2Frelay.example.com&name=Yaki";
+    const now = Date.now();
+
+    const invitePayload = {
+      inviter: {
+        nodeId: inviterNodeId,
+        name: "Yaki",
+        relayUrl: "https://relay.example.com",
+        directAddrs: ["192.168.1.20:9900"],
+      },
+      group: {
+        id: "grp_p2p_launch",
+        name: "产品发布群",
+        threadId: "thr_grp_p2p_launch",
+        projectId: "proj_p2p_launch",
+        memberBotIds: [sharedBot.id],
+        normDocs: [
+          {
+            id: "norm_grp_1",
+            slot: "群内约定",
+            title: "群内协作约定",
+            content: "只在必要时 @Bot",
+            alwaysLoad: true,
+            order: 0,
+            updatedAt: now,
+          },
+        ],
+      },
+      project: {
+        id: "proj_p2p_launch",
+        name: "3pace Launch",
+        description: "Joint P2P launch workspace",
+        sharedMarkdown: "# Launch Rules\nShip cleanly.",
+        normDocs: [
+          {
+            id: "norm_proj_1",
+            slot: "项目记忆",
+            title: "项目记忆",
+            content: "核心目标：完成跨 Mac 群聊与项目同步",
+            alwaysLoad: true,
+            order: 0,
+            updatedAt: now,
+          },
+          {
+            id: "norm_proj_2",
+            slot: "设计规范",
+            title: "设计规范",
+            content: "保持简洁克制",
+            alwaysLoad: true,
+            order: 1,
+            updatedAt: now,
+          },
+        ],
+      },
+      botProfiles: [
+        {
+          id: sharedBot.id,
+          name: sharedBot.name,
+          title: sharedBot.title,
+          ownerId: sharedBot.ownerId,
+          ownerName: sharedBot.ownerName,
+          avatarColor: "emerald",
+        },
+      ],
+    };
+
+    const res = sync.handleIncomingGroupInvite(invitePayload, inviterNodeId);
+    expect(res.ok).toBe(true);
+    expect(res.groupId).toBe("grp_p2p_launch");
+    expect(res.threadId).toBe("thr_grp_p2p_launch");
+    expect(res.projectId).toBe("proj_p2p_launch");
+
+    const snap = store.getSnapshot();
+    const inviterFriend = snap.friends.find((f) => f.name === "Yaki");
+    expect(inviterFriend).toBeDefined();
+
+    const createdProj = snap.projects.find((p) => p.id === "proj_p2p_launch");
+    expect(createdProj).toBeDefined();
+    expect(createdProj?.name).toBe("3pace Launch");
+    expect(createdProj?.sharedMarkdown).toBe("# Launch Rules\nShip cleanly.");
+    expect(createdProj?.normDocs?.length).toBe(2);
+    expect(createdProj?.normDocs?.[0]?.slot).toBe("项目记忆");
+    expect(createdProj?.normDocs?.[1]?.slot).toBe("设计规范");
+
+    const createdGrp = snap.groups.find((g) => g.id === "grp_p2p_launch");
+    expect(createdGrp).toBeDefined();
+    expect(createdGrp?.projectId).toBe("proj_p2p_launch");
+    expect(createdGrp?.memberFriendIds).toContain(inviterFriend!.id);
+    expect(createdGrp?.memberBotIds).toContain(sharedBot.id);
+    expect(createdGrp?.normDocs?.length).toBe(1);
+
+    const createdThread = snap.threads.find((t) => t.id === "thr_grp_p2p_launch");
+    expect(createdThread).toBeDefined();
+    expect(createdThread?.kind).toBe("group");
+    expect(createdThread?.projectId).toBe("proj_p2p_launch");
+    expect(createdThread?.projectName).toBe("3pace Launch");
+
+    const welcomeMsgs = snap.messagesByThread["thr_grp_p2p_launch"] ?? [];
+    expect(welcomeMsgs).toHaveLength(1);
+    expect(welcomeMsgs[0]!.text).toBe("Yaki 邀请你加入了群聊「产品发布群」");
+
+    // Duplicate invite must be deduplicated
+    const res2 = sync.handleIncomingGroupInvite(invitePayload, inviterNodeId);
+    expect(res2.ok).toBe(true);
+    expect((store.getSnapshot().messagesByThread["thr_grp_p2p_launch"] ?? []).length).toBe(1);
+
+    // Group remove cleanly detaches sender from memberFriendIds
+    const remRes = sync.handleIncomingGroupRemove(
+      { fromNodeId: inviterNodeId, groupId: "grp_p2p_launch" },
+      inviterNodeId,
+    );
+    expect(remRes.ok).toBe(true);
+    expect(remRes.removed).toBe(true);
+    const grpAfterRemove = store.getSnapshot().groups.find((g) => g.id === "grp_p2p_launch");
+    expect(grpAfterRemove?.memberFriendIds).not.toContain(inviterFriend!.id);
+  });
+
+  it("delivers small P2P image attachments inline via base64 and hydrates them on the receiver", () => {
+    const tinyPngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    const srcFile = path.join(tmpDir, "tiny.png");
+    fs.writeFileSync(srcFile, tinyPngBytes);
+
+    // Add a message with a local attachment on the sender store and export it via exportMissedSince
+    const now = Date.now() + 500;
+    store.mutate("add_att_msg", (snap) => {
+      snap.messagesByThread[friendB.dmThreadId]!.push({
+        id: "msg_att_p2p_1",
+        threadId: friendB.dmThreadId,
+        role: "user",
+        senderUserId: snap.me.id,
+        senderName: snap.me.name,
+        kind: "text",
+        text: "看看这张截图",
+        attachments: [
+          {
+            id: "att_tiny1",
+            name: "tiny.png",
+            mimeType: "image/png",
+            sizeBytes: tinyPngBytes.length,
+            kind: "image",
+            url: "/api/attachments/att_tiny1/tiny.png",
+            localPath: srcFile,
+          },
+        ],
+        createdAt: now,
+      });
+    });
+
+    const exported = sync.exportMissedSince(now - 1, { fromNodeId: friendBNodeId });
+    const env = exported.messages.find((e) => e.message.id === "msg_att_p2p_1");
+    expect(env).toBeDefined();
+    const wireAtt = env!.message.attachments?.[0] as unknown as Record<string, unknown>;
+    expect(typeof wireAtt?.inlineDataUrl).toBe("string");
+    expect(String(wireAtt.inlineDataUrl)).toMatch(/^data:image\/png;base64,/);
+    expect(wireAtt.localPath).toBeUndefined();
+
+    // Receive on a fresh peer store and verify file is written into receiver's attachments dir
+    const peerDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-p2p-att-peer-"));
+    const peerStore = new ThreePaceStore(peerDir);
+    const peerSync = new P2pSyncCoordinator(peerStore);
+    try {
+      const handled = peerSync.handleIncomingEnvelope(env!);
+      expect(handled.ok).toBe(true);
+      const savedAtt = handled.message?.attachments?.[0];
+      expect(savedAtt).toBeDefined();
+      expect(savedAtt?.localPath).toBeDefined();
+      expect(fs.existsSync(savedAtt!.localPath!)).toBe(true);
+      expect(fs.readFileSync(savedAtt!.localPath!).equals(tinyPngBytes)).toBe(true);
+      expect(savedAtt?.url).toContain("/api/attachments/att_tiny1/");
+    } finally {
+      peerSync.stopBackgroundPullSync();
+      peerStore.close();
+      fs.rmSync(peerDir, { recursive: true, force: true });
+    }
+  });
 });

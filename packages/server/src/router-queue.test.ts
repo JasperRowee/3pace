@@ -371,4 +371,110 @@ describe("Unified Message Routing State Machine & Per-Bot FIFO Turn Queue", () =
     await new Promise((r) => setTimeout(r, 10));
     expect(cancelledOrder).toEqual(["active"]);
   });
+
+  it("6. blocks Bots from hijacking @Yaki human mentions, human reply-to targets, and uninvited multi-human shared group chatter", () => {
+    let sharedGroupThreadId = "";
+    let yakiFriendId = "";
+    let yakiMsgId = "";
+    let adiooSharedMsgId = "";
+
+    srv.store.mutate("seed_multi_human_group_routing", (snap) => {
+      const now = Date.now();
+      yakiFriendId = "fr_yaki";
+      const yaki: Friend = {
+        id: yakiFriendId,
+        name: "Yaki",
+        irohNodeId: "iroh://node_yaki_test",
+        status: "online",
+        dmThreadId: "thr_fr_yaki",
+        addedAt: now,
+      };
+      snap.friends.push(yaki);
+
+      sharedGroupThreadId = "thr_grp_multi_human";
+      const sharedGroup: Group = {
+        id: "grp_multi_human",
+        name: "双人协作群",
+        memberFriendIds: [yakiFriendId],
+        memberBotIds: [simonBotId, adiooBotId],
+        defaultResponder: { kind: "auto" },
+        recipientRouting: "auto",
+        workflowMode: "chat",
+        threadId: sharedGroupThreadId,
+        createdAt: now,
+      };
+      snap.groups.push(sharedGroup);
+      snap.threads.push({
+        id: sharedGroupThreadId,
+        kind: "group",
+        targetId: sharedGroup.id,
+        title: sharedGroup.name,
+        unreadCount: 0,
+        lastMessagePreview: "",
+        lastMessageAt: now,
+        pinned: false,
+        hidden: false,
+      });
+
+      yakiMsgId = "msg_yaki_remote_1";
+      adiooSharedMsgId = "msg_adioo_shared_1";
+      snap.messagesByThread[sharedGroupThreadId] = [
+        {
+          id: yakiMsgId,
+          threadId: sharedGroupThreadId,
+          role: "bot", // P2P remote friend messages normalize to role "bot" without senderBotId
+          senderUserId: yakiFriendId,
+          senderName: "Yaki",
+          kind: "text",
+          text: "我这边刚更新了设计稿",
+          createdAt: now - 2000,
+        },
+        {
+          id: adiooSharedMsgId,
+          threadId: sharedGroupThreadId,
+          role: "bot",
+          senderBotId: adiooBotId,
+          senderName: "Adioo",
+          kind: "text",
+          text: "这是 Adioo 在双人群里的代码分析",
+          createdAt: now - 1000,
+        },
+      ];
+    });
+
+    const snap = srv.store.getSnapshot();
+
+    // Rule A: @Yaki in single-human AI group -> returns null (Simon must NOT hijack)
+    expect(pickRespondingBot(snap, groupThreadId, "@Yaki 帮我确认一下这个方案")).toBeNull();
+    // Rule A: @Yaki in multi-human shared group -> returns null
+    expect(pickRespondingBot(snap, sharedGroupThreadId, "@Yaki 晚上一起过一下")).toBeNull();
+
+    // Rule B: replying to a human friend's message without @Bot -> returns null
+    expect(
+      pickRespondingBot(snap, sharedGroupThreadId, "收到，我马上看", {
+        replyToId: yakiMsgId,
+      }),
+    ).toBeNull();
+
+    // Rule C: plain message in multi-human shared group without @Bot -> returns null
+    expect(pickRespondingBot(snap, sharedGroupThreadId, "我们明天上午十点同步下进度")).toBeNull();
+    const postedPlain = postThreadMessage(srv.store, sharedGroupThreadId, {
+      text: "我们明天上午十点同步下进度",
+    });
+    expect(postedPlain.ok).toBe(true);
+    expect(postedPlain.botMessages).toEqual([]);
+
+    // Explicit @Adioo in multi-human shared group STILL routes to Adioo
+    const mentionAdioo = pickRespondingBot(snap, sharedGroupThreadId, "@Adioo 帮我们审一下 PR");
+    expect(mentionAdioo?.id).toBe(adiooBotId);
+
+    // Replying to Adioo's message in multi-human shared group STILL routes to Adioo
+    const replyAdioo = pickRespondingBot(snap, sharedGroupThreadId, "能再展开讲讲边界条件吗", {
+      replyToId: adiooSharedMsgId,
+    });
+    expect(replyAdioo?.id).toBe(adiooBotId);
+
+    // Single-human AI group (memberFriendIds.length === 0) STILL keeps full auto smart routing
+    expect(pickRespondingBot(snap, groupThreadId, "帮我继续分析后端接口")?.id).toBe(simonBotId);
+  });
 });

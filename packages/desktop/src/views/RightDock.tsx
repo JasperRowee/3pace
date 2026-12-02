@@ -1,11 +1,12 @@
+import { Button } from "@3pace/ui";
 import {
-  FileText,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
   Globe,
-  GripVertical,
-  Move,
-  PanelRight,
+  LayoutGrid,
+  Monitor,
   Terminal,
-  Users,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,71 +18,22 @@ import {
   DockTerminalTab,
   DockWebTab,
 } from "./messages/DockTaskAndLive.tsx";
-import {
-  RoomDetailSidebar,
-  type RoomDetailSection,
-} from "./messages/RoomDetailSidebar.tsx";
 
-export type RightPaneMode = "workspace" | "details";
 export type UpperDockTab = "file" | "terminal" | "web";
+export type WorkspaceToolKind = "terminal" | "browser" | "miniapp" | "screen";
 export type LowerDockTab = "tasks" | "approvals";
-export type InspectorPanelKind = UpperDockTab | "details";
-
-interface FloatingRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-const DOCKED_MIN_W = 300;
-const DOCKED_MAX_W = 640;
-const DOCKED_DEFAULT_W = 380;
-
-const FLOAT_MIN_W = 300;
-const FLOAT_MIN_H = 300;
-const VIEWPORT_MARGIN = 12;
-
-function clampDockedWidth(w: number): number {
-  return Math.round(Math.min(DOCKED_MAX_W, Math.max(DOCKED_MIN_W, w)));
-}
-
-function clampFloatingRect(rect: FloatingRect): FloatingRect {
-  if (typeof window === "undefined") return rect;
-  const maxW = Math.max(FLOAT_MIN_W, Math.min(820, window.innerWidth - VIEWPORT_MARGIN * 2));
-  const maxH = Math.max(FLOAT_MIN_H, window.innerHeight - VIEWPORT_MARGIN * 2);
-  const width = Math.round(Math.min(maxW, Math.max(FLOAT_MIN_W, rect.width)));
-  const height = Math.round(Math.min(maxH, Math.max(FLOAT_MIN_H, rect.height)));
-  const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
-  const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
-  const x = Math.round(Math.min(maxX, Math.max(VIEWPORT_MARGIN, rect.x)));
-  const y = Math.round(Math.min(maxY, Math.max(VIEWPORT_MARGIN, rect.y)));
-  return { x, y, width, height };
-}
-
-function getPanelTitle(kind: InspectorPanelKind, isGroup: boolean): string {
-  switch (kind) {
-    case "file":
-      return "File · 实时改动";
-    case "terminal":
-      return "Terminal · 终端";
-    case "web":
-      return "Web · 网页画面";
-    case "details":
-      return isGroup ? "群详情" : "会话详情";
-  }
-}
 
 /* -------------------------------------------------------------------------- */
 /* Shared Live Indicators Hook                                                */
 /* -------------------------------------------------------------------------- */
 
 function useDockIndicators(
-  activePanel: InspectorPanelKind | null,
-  onAutoSwitchSurface?: (next: UpperDockTab) => void,
+  activeTool: WorkspaceToolKind | null,
+  onAutoSwitchTool?: (next: WorkspaceToolKind) => void,
 ) {
   const { snapshot, activeThreadId, activeMiniAppId } = useAppState();
-  const [webPulse, setWebPulse] = useState(false);
+  const [browserPulse, setBrowserPulse] = useState(false);
+  const [miniAppPulse, setMiniAppPulse] = useState(false);
 
   const prevRunningProcIdsRef = useRef<Set<string> | null>(null);
   const prevPendingDiffIdsRef = useRef<Set<string> | null>(null);
@@ -120,14 +72,18 @@ function useDockIndicators(
 
   const pendingDiffCount = pendingDiffsForThread.length;
 
-  // Clear web pulse when user opens Web panel
   useEffect(() => {
-    if (activePanel === "web" && webPulse) {
-      setWebPulse(false);
+    if (activeTool === "browser" && browserPulse) {
+      setBrowserPulse(false);
     }
-  }, [activePanel, webPulse]);
+  }, [activeTool, browserPulse]);
 
-  // If a live surface panel is already open, follow newly spawned process / diff / mini-app
+  useEffect(() => {
+    if (activeTool === "miniapp" && miniAppPulse) {
+      setMiniAppPulse(false);
+    }
+  }, [activeTool, miniAppPulse]);
+
   useEffect(() => {
     const currIds = new Set(threadRunningProcs.map((p) => p.id));
     if (prevRunningProcIdsRef.current !== null) {
@@ -138,12 +94,12 @@ function useDockIndicators(
           break;
         }
       }
-      if (hasNewRunning && activePanel && activePanel !== "details") {
-        onAutoSwitchSurface?.("terminal");
+      if (hasNewRunning && activeTool) {
+        onAutoSwitchTool?.("terminal");
       }
     }
     prevRunningProcIdsRef.current = currIds;
-  }, [threadRunningProcs, activePanel, onAutoSwitchSurface]);
+  }, [threadRunningProcs, activeTool, onAutoSwitchTool]);
 
   useEffect(() => {
     const currDiffIds = new Set(pendingDiffsForThread.map((d) => d.id));
@@ -155,27 +111,27 @@ function useDockIndicators(
           break;
         }
       }
-      if (hasNewDiff && activePanel && activePanel !== "details") {
-        onAutoSwitchSurface?.("file");
+      if (hasNewDiff && activeTool) {
+        onAutoSwitchTool?.("screen");
       }
     }
     prevPendingDiffIdsRef.current = currDiffIds;
-  }, [pendingDiffsForThread, activePanel, onAutoSwitchSurface]);
+  }, [pendingDiffsForThread, activeTool, onAutoSwitchTool]);
 
   useEffect(() => {
     if (activeMiniAppId && activeMiniAppId !== prevMiniAppIdRef.current) {
       prevMiniAppIdRef.current = activeMiniAppId;
-      if (activePanel && activePanel !== "details") {
-        onAutoSwitchSurface?.("web");
+      if (activeTool) {
+        onAutoSwitchTool?.("miniapp");
       } else {
-        setWebPulse(true);
-        const timer = window.setTimeout(() => setWebPulse(false), 4000);
+        setMiniAppPulse(true);
+        const timer = window.setTimeout(() => setMiniAppPulse(false), 4000);
         return () => window.clearTimeout(timer);
       }
     }
     prevMiniAppIdRef.current = activeMiniAppId;
     return undefined;
-  }, [activeMiniAppId, activePanel, onAutoSwitchSurface]);
+  }, [activeMiniAppId, activeTool, onAutoSwitchTool]);
 
   const threadMessages = thread ? snapshot.messagesByThread[thread.id] ?? [] : [];
   const lastMsg = threadMessages[threadMessages.length - 1];
@@ -184,20 +140,26 @@ function useDockIndicators(
     if (!lastMsg) return;
     if (prevLastMsgIdRef.current && prevLastMsgIdRef.current !== lastMsg.id) {
       const surface = lastMsg.actionCard?.surface;
-      if (surface === "browser" || surface === "mini_app") {
-        if (activePanel && activePanel !== "details") {
-          onAutoSwitchSurface?.("web");
+      if (surface === "browser") {
+        if (activeTool) {
+          onAutoSwitchTool?.("browser");
         } else {
-          setWebPulse(true);
+          setBrowserPulse(true);
+        }
+      } else if (surface === "mini_app") {
+        if (activeTool) {
+          onAutoSwitchTool?.("miniapp");
+        } else {
+          setMiniAppPulse(true);
         }
       } else if (surface === "shell") {
-        if (activePanel && activePanel !== "details") {
-          onAutoSwitchSurface?.("terminal");
+        if (activeTool) {
+          onAutoSwitchTool?.("terminal");
         }
       }
     }
     prevLastMsgIdRef.current = lastMsg.id;
-  }, [lastMsg, activePanel, onAutoSwitchSurface]);
+  }, [lastMsg, activeTool, onAutoSwitchTool]);
 
   return {
     snapshot,
@@ -206,50 +168,182 @@ function useDockIndicators(
     resolvedProjectId,
     runningProcs,
     pendingDiffCount,
-    webPulse,
-    clearWebPulse: () => setWebPulse(false),
+    browserPulse,
+    miniAppPulse,
+    clearBrowserPulse: () => setBrowserPulse(false),
+    clearMiniAppPulse: () => setMiniAppPulse(false),
   };
 }
 
 /* -------------------------------------------------------------------------- */
-/* 1. Permanent Right Task Rail (`RightDock`)                                 */
+/* Inline MiniApp Preview (Bot-Readable Workspace Tool)                       */
+/* -------------------------------------------------------------------------- */
+
+function InlineMiniAppPreview() {
+  const { snapshot, activeMiniAppId, openMiniApp } = useAppState();
+  const [selectedId, setSelectedId] = useState<string>(activeMiniAppId || "");
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  useEffect(() => {
+    if (activeMiniAppId) {
+      setSelectedId(activeMiniAppId);
+    }
+  }, [activeMiniAppId]);
+
+  const chosen =
+    snapshot.miniApps.find((m) => m.id === selectedId) ??
+    snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
+    snapshot.miniApps[0];
+
+  const openExternal = (target: string) => {
+    if (window.threePace?.openExternal) {
+      void window.threePace.openExternal(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  if (snapshot.miniApps.length === 0) {
+    return (
+      <div
+        className="flex h-full min-h-[120px] items-center justify-center rounded-[10px] px-3 text-center text-[12px]"
+        style={{ background: "var(--bg-elevated)", color: "var(--ink-tertiary)" }}
+      >
+        暂无已挂载的小程序
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {snapshot.miniApps.map((app) => {
+            const active = app.id === chosen?.id;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => setSelectedId(app.id)}
+                className={`tp-chip${active ? " tp-is-active" : ""}`}
+                style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+              >
+                {app.name}
+              </button>
+            );
+          })}
+        </div>
+        {chosen ? (
+          <Button size="xs" variant="ghost" onClick={() => openMiniApp(chosen.id)}>
+            全屏 <ExternalLink size={11} />
+          </Button>
+        ) : null}
+      </div>
+
+      <div
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[10px] p-2"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        {chosen?.kind === "url" && chosen.url ? (
+          isElectron ? (
+            <webview
+              key={chosen.id}
+              src={chosen.url}
+              partition={`persist:3pace-app-${chosen.id}`}
+              allowpopups={true}
+              className="min-h-[160px] w-full flex-1 rounded-[7px] bg-white"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            />
+          ) : (
+            <div className="flex flex-col gap-1.5 p-1.5">
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{chosen.name}</div>
+              <div className="font-mono-code truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                {chosen.url}
+              </div>
+              {chosen.description ? (
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{chosen.description}</div>
+              ) : null}
+              <div className="pt-1">
+                <Button size="xs" variant="secondary" onClick={() => openExternal(chosen.url!)}>
+                  <ExternalLink size={11} /> 外部打开
+                </Button>
+              </div>
+            </div>
+          )
+        ) : chosen?.kind === "html" ? (
+          <iframe
+            title={chosen.name}
+            sandbox="allow-scripts allow-forms"
+            srcDoc={chosen.htmlContent ?? ""}
+            className="min-h-[160px] w-full flex-1 rounded-[7px] bg-white"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          />
+        ) : (
+          <div className="p-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
+            暂无可展示的小程序画面
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Permanent Right Rail (`RightDock`)                                         */
 /* -------------------------------------------------------------------------- */
 
 export interface RightDockProps {
-  activePanel: InspectorPanelKind | null;
-  onTogglePanel: (kind: InspectorPanelKind) => void;
-  onSelectPanel?: (kind: InspectorPanelKind) => void;
+  activeTool: WorkspaceToolKind | null;
+  onToggleTool: (tool: WorkspaceToolKind) => void;
+  onSelectTool?: (tool: WorkspaceToolKind | null) => void;
+  focusedDocId?: string | null;
+  focusedReviewId?: string | null;
+  onSelectFileFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
   focusedBotId?: string | null;
   onClose?: () => void;
   onInsertIntoComposer?: (text: string) => void;
 }
 
+const TOOL_PREVIEW_LABELS: Record<WorkspaceToolKind, string> = {
+  terminal: "终端 · 实时输出",
+  browser: "浏览器 · 实时页面",
+  miniapp: "小程序 · 实时视图",
+  screen: "屏幕 · 工作区实时视图",
+};
+
 export function RightDock({
-  activePanel,
-  onTogglePanel,
-  onSelectPanel,
+  activeTool,
+  onToggleTool,
+  onSelectTool,
+  focusedDocId,
+  focusedReviewId,
+  onSelectFileFocus,
   focusedBotId,
   onClose,
   onInsertIntoComposer,
 }: RightDockProps) {
   const [lowerTab, setLowerTab] = useState<LowerDockTab>("tasks");
+  const [tasksCollapsed, setTasksCollapsed] = useState(false);
 
   const handleAutoSwitch = useCallback(
-    (next: UpperDockTab) => {
-      onSelectPanel?.(next);
+    (next: WorkspaceToolKind) => {
+      onSelectTool?.(next);
     },
-    [onSelectPanel],
+    [onSelectTool],
   );
 
   const {
     snapshot,
     thread,
     group,
+    resolvedProjectId,
     runningProcs,
     pendingDiffCount,
-    webPulse,
-    clearWebPulse,
-  } = useDockIndicators(activePanel, handleAutoSwitch);
+    browserPulse,
+    miniAppPulse,
+    clearBrowserPulse,
+    clearMiniAppPulse,
+  } = useDockIndicators(activeTool, handleAutoSwitch);
 
   const { runningTaskCount, totalTaskCount } = useMemo(() => {
     const threadScoped = thread
@@ -284,7 +378,6 @@ export function RightDock({
     return count;
   }, [snapshot.needsYou, snapshot.messagesByThread, thread]);
 
-  // Auto-switch to 待我拍板 when a pending approval arrives in this thread
   const hasThreadApproval = useMemo(() => {
     if (!thread) return false;
     if (snapshot.needsYou.some((n) => n.threadId === thread.id)) return true;
@@ -300,126 +393,193 @@ export function RightDock({
 
   if (!thread) return null;
 
-  const quickActions: Array<{
-    id: InspectorPanelKind;
+  const workspaceTools: Array<{
+    id: WorkspaceToolKind;
     label: string;
-    icon: typeof FileText;
+    icon: typeof Terminal;
     dot?: boolean;
     dotTone?: "warning" | "online" | "ink";
     title: string;
   }> = [
     {
-      id: "file",
-      label: "File",
-      icon: FileText,
-      dot: pendingDiffCount > 0,
-      dotTone: "warning",
-      title: "展开实时文档与 Diff 面板",
-    },
-    {
       id: "terminal",
-      label: "Terminal",
+      label: "终端",
       icon: Terminal,
       dot: runningProcs.length > 0,
       dotTone: "online",
-      title: "展开终端输出面板",
+      title: "展开或收起终端实时预览",
     },
     {
-      id: "web",
-      label: "Web",
+      id: "browser",
+      label: "浏览器",
       icon: Globe,
-      dot: webPulse,
+      dot: browserPulse,
       dotTone: "ink",
-      title: "展开网页与实时画面面板",
+      title: "展开或收起浏览器实时预览",
     },
     {
-      id: "details",
-      label: group ? "群详情" : "详情",
-      icon: Users,
-      title: group ? "展开群详情面板" : "展开会话详情面板",
+      id: "miniapp",
+      label: "小程序",
+      icon: LayoutGrid,
+      dot: miniAppPulse,
+      dotTone: "ink",
+      title: "展开或收起小程序实时预览",
+    },
+    {
+      id: "screen",
+      label: "屏幕",
+      icon: Monitor,
+      dot: pendingDiffCount > 0,
+      dotTone: "warning",
+      title: "展开或收起屏幕与工作区预览",
     },
   ];
+
+  const upperSectionClass = activeTool
+    ? tasksCollapsed
+      ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+      : "flex min-h-0 flex-[1.15] flex-col overflow-hidden"
+    : "flex shrink-0 flex-col";
+
+  const lowerSectionClass = tasksCollapsed
+    ? "flex shrink-0 flex-col border-t border-[#EFEFEF]"
+    : "flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF]";
 
   return (
     <aside
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ background: "var(--bg-panel)" }}
     >
-      {/* Clean Minimal Header */}
-      <div className="app-drag-region flex shrink-0 items-center justify-between px-3.5 py-2.5">
-        <span className="text-[12px] font-medium tracking-[0.01em] text-[#6B7280]">
-          工作区
-        </span>
+      {/* TOP WORKSPACE SECTION (4 Bot-Readable Tools + Inline Live Preview) */}
+      <div className={upperSectionClass}>
+        <div className="app-drag-region flex shrink-0 items-center justify-between px-3.5 py-2.5">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[12px] font-medium text-[#6B7280]">工作区</span>
+            <span className="rounded bg-[#F3F4F6] px-1.5 py-0.5 text-[10.5px] leading-none text-[#86909C]">
+              Bot 可读
+            </span>
+          </div>
 
-        {onClose ? (
-          <button
-            type="button"
-            aria-label="收起右侧任务栏"
-            title="收起右侧任务栏"
-            onClick={onClose}
-            className="app-no-drag inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
-          >
-            <X size={14} strokeWidth={1.75} />
-          </button>
+          {onClose ? (
+            <button
+              type="button"
+              aria-label="收起右侧工作区"
+              title="收起右侧工作区"
+              onClick={onClose}
+              className="app-no-drag inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
+            >
+              <X size={14} strokeWidth={1.75} />
+            </button>
+          ) : null}
+        </div>
+
+        {/* Crisp 2×2 Grid of ONLY 4 Bot-Readable Tools */}
+        <div className="app-no-drag grid shrink-0 grid-cols-2 gap-1.5 px-3 pb-2.5">
+          {workspaceTools.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTool === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                title={item.title}
+                onClick={() => {
+                  if (item.id === "browser") clearBrowserPulse();
+                  if (item.id === "miniapp") clearMiniAppPulse();
+                  onToggleTool(item.id);
+                }}
+                className={`tp-press flex h-[34px] min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-[9px] border-0 px-2.5 text-[12px] font-medium outline-none transition-colors focus:outline-none ${
+                  isActive
+                    ? "bg-[#111315] text-white"
+                    : "bg-[#F6F7F9] text-[#374151] hover:bg-[#ECEEF2] hover:text-[#111315]"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Icon
+                    size={13.5}
+                    strokeWidth={1.75}
+                    className={`shrink-0 ${isActive ? "text-white/90" : "text-[#6B7280]"}`}
+                  />
+                  <span className="truncate leading-none">{item.label}</span>
+                </span>
+
+                {item.dot ? (
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{
+                      background: isActive
+                        ? "#FFFFFF"
+                        : item.dotTone === "online"
+                          ? "var(--status-online)"
+                          : item.dotTone === "warning"
+                            ? "var(--status-warning)"
+                            : "#111315",
+                    }}
+                  />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Inline Live Preview for the Active Tool */}
+        {activeTool ? (
+          <div className="flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF]">
+            <div className="flex h-[30px] shrink-0 items-center justify-between px-3.5">
+              <span className="truncate text-[11.5px] font-medium text-[#6B7280]">
+                {TOOL_PREVIEW_LABELS[activeTool]}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onSelectTool) {
+                    onSelectTool(null);
+                  } else {
+                    onToggleTool(activeTool);
+                  }
+                }}
+                className="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
+              >
+                收起
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+              {activeTool === "terminal" ? <DockTerminalTab threadId={thread.id} /> : null}
+              {activeTool === "browser" ? <DockWebTab /> : null}
+              {activeTool === "miniapp" ? <InlineMiniAppPreview /> : null}
+              {activeTool === "screen" ? (
+                <DockFilesTab
+                  threadId={thread.id}
+                  groupId={group?.id}
+                  projectId={resolvedProjectId}
+                  focusedDocId={focusedDocId}
+                  focusedReviewId={focusedReviewId}
+                  onSelectFocus={onSelectFileFocus}
+                />
+              ) : null}
+            </div>
+          </div>
         ) : null}
       </div>
 
-      {/* Lightweight 2×2 Quick Action Tile Grid (no borders, no horizontal scrollbar) */}
-      <div className="app-no-drag grid shrink-0 grid-cols-2 gap-1.5 px-3 pb-3">
-        {quickActions.map((item) => {
-          const Icon = item.icon;
-          const isActive = activePanel === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              title={item.title}
-              onClick={() => {
-                if (item.id === "web") clearWebPulse();
-                onTogglePanel(item.id);
-              }}
-              className={`tp-press flex h-[34px] min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-[9px] border-0 px-2.5 text-[12px] font-medium outline-none transition-colors focus:outline-none ${
-                isActive
-                  ? "bg-[#111315] text-white"
-                  : "bg-[#F6F7F9] text-[#374151] hover:bg-[#ECEEF2] hover:text-[#111315]"
-              }`}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <Icon
-                  size={13.5}
-                  strokeWidth={1.75}
-                  className={`shrink-0 ${isActive ? "text-white/90" : "text-[#6B7280]"}`}
-                />
-                <span className="truncate leading-none">{item.label}</span>
-              </span>
-
-              {item.dot ? (
-                <span
-                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{
-                    background: isActive
-                      ? "#FFFFFF"
-                      : item.dotTone === "online"
-                        ? "var(--status-online)"
-                        : item.dotTone === "warning"
-                          ? "var(--status-warning)"
-                          : "#111315",
-                  }}
-                />
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* MAIN BODY: Hairline divider + breathing room before 任务列表 & 待我拍板 */}
-      <div className="flex min-h-0 flex-1 flex-col border-t border-[#EFEFEF] pt-1.5">
-        <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[#EFEFEF] px-3.5">
+      {/* BOTTOM TASK SECTION (任务列表 / 待我拍板 — Upward Collapsible) */}
+      <div className={lowerSectionClass}>
+        <div
+          className={`flex h-[38px] shrink-0 items-center justify-between px-3.5${
+            tasksCollapsed ? "" : " border-b border-[#EFEFEF]"
+          }`}
+        >
           <div className="flex items-center gap-4">
             <button
               type="button"
-              onClick={() => setLowerTab("tasks")}
-              className={`tp-tab flex items-center gap-1.5${lowerTab === "tasks" ? " tp-is-active" : ""}`}
+              onClick={() => {
+                setLowerTab("tasks");
+                if (tasksCollapsed) setTasksCollapsed(false);
+              }}
+              className={`tp-tab flex items-center gap-1.5${
+                !tasksCollapsed && lowerTab === "tasks" ? " tp-is-active" : ""
+              }`}
               style={{ height: 37, fontSize: 12.5 }}
             >
               <span>任务列表</span>
@@ -445,8 +605,13 @@ export function RightDock({
 
             <button
               type="button"
-              onClick={() => setLowerTab("approvals")}
-              className={`tp-tab flex items-center gap-1.5${lowerTab === "approvals" ? " tp-is-active" : ""}`}
+              onClick={() => {
+                setLowerTab("approvals");
+                if (tasksCollapsed) setTasksCollapsed(false);
+              }}
+              className={`tp-tab flex items-center gap-1.5${
+                !tasksCollapsed && lowerTab === "approvals" ? " tp-is-active" : ""
+              }`}
               style={{ height: 37, fontSize: 12.5 }}
             >
               <span>待我拍板</span>
@@ -457,490 +622,33 @@ export function RightDock({
               ) : null}
             </button>
           </div>
-        </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-          {lowerTab === "tasks" ? (
-            <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
-          ) : null}
-          {lowerTab === "approvals" ? (
-            <DockApprovalsTab threadId={thread.id} onInsertIntoComposer={onInsertIntoComposer} />
-          ) : null}
-        </div>
-      </div>
-    </aside>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* 2. Slide-Out & Movable/Floating Inspector Panel (`RightInspectorPanel`)    */
-/* -------------------------------------------------------------------------- */
-
-export interface RightInspectorPanelProps {
-  activePanel: InspectorPanelKind;
-  onSelectPanel: (next: InspectorPanelKind) => void;
-  onClose: () => void;
-  detailSection: RoomDetailSection;
-  onDetailSectionChange: (next: RoomDetailSection) => void;
-  focusedDocId?: string | null;
-  focusedReviewId?: string | null;
-  onSelectFileFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
-  onMentionBot?: (botName: string) => void;
-  onInsertIntoComposer?: (text: string) => void;
-  railWidth?: number;
-}
-
-export function RightInspectorPanel({
-  activePanel,
-  onSelectPanel,
-  onClose,
-  detailSection,
-  onDetailSectionChange,
-  focusedDocId,
-  focusedReviewId,
-  onSelectFileFocus,
-  onMentionBot,
-  onInsertIntoComposer,
-  railWidth = 360,
-}: RightInspectorPanelProps) {
-  const {
-    thread,
-    group,
-    resolvedProjectId,
-    runningProcs,
-    pendingDiffCount,
-    webPulse,
-    clearWebPulse,
-  } = useDockIndicators(activePanel);
-
-  const [dockedWidth, setDockedWidth] = useState<number>(() => {
-    if (typeof window === "undefined") return DOCKED_DEFAULT_W;
-    const saved = Number(window.localStorage.getItem("3pace-inspector-width"));
-    return Number.isFinite(saved) ? clampDockedWidth(saved) : DOCKED_DEFAULT_W;
-  });
-
-  const [isFloating, setIsFloating] = useState(false);
-  const [floatRect, setFloatRect] = useState<FloatingRect>(() => {
-    if (typeof window === "undefined") {
-      return { x: 240, y: 60, width: DOCKED_DEFAULT_W, height: 620 };
-    }
-    const w = Math.max(DOCKED_DEFAULT_W, 420);
-    const h = Math.min(680, Math.max(440, window.innerHeight - 96));
-    return clampFloatingRect({
-      x: window.innerWidth - railWidth - w - 20,
-      y: 56,
-      width: w,
-      height: h,
-    });
-  });
-
-  const [isInteracting, setIsInteracting] = useState(false);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-
-  // Re-clamp floating panel whenever window resizes
-  useEffect(() => {
-    if (!isFloating) return;
-    const onResize = () => {
-      setFloatRect((prev) => clampFloatingRect(prev));
-    };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [isFloating]);
-
-  const persistDockedWidth = useCallback((w: number) => {
-    const clamped = clampDockedWidth(w);
-    setDockedWidth(clamped);
-    try {
-      window.localStorage.setItem("3pace-inspector-width", String(clamped));
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const toggleFloatingMode = useCallback(() => {
-    if (isFloating) {
-      setIsFloating(false);
-      return;
-    }
-    const domRect = panelRef.current?.getBoundingClientRect();
-    if (domRect && typeof window !== "undefined") {
-      const targetW = Math.max(DOCKED_DEFAULT_W, Math.round(domRect.width));
-      const targetH = Math.min(
-        Math.max(460, window.innerHeight - 88),
-        Math.round(domRect.height - 32),
-      );
-      setFloatRect(
-        clampFloatingRect({
-          x: Math.round(domRect.left) - 16,
-          y: Math.max(52, Math.round(domRect.top) + 16),
-          width: targetW,
-          height: targetH,
-        }),
-      );
-    }
-    setIsFloating(true);
-  }, [isFloating]);
-
-  // Left-edge drag resize when docked (300px ~ 640px)
-  const handleDockedResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    const startW = dockedWidth;
-    const prevCursor = document.body.style.cursor;
-    const prevSelect = document.body.style.userSelect;
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-    setIsInteracting(true);
-
-    const onMove = (ev: PointerEvent) => {
-      const delta = startX - ev.clientX;
-      persistDockedWidth(startW + delta);
-    };
-    const onUp = () => {
-      document.body.style.cursor = prevCursor;
-      document.body.style.userSelect = prevSelect;
-      setIsInteracting(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
-
-  // Drag header: moves floating window, OR detaches immediately from docked state when dragged > 6px
-  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("button, input, a, [data-no-drag]")) return;
-
-    e.preventDefault();
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const domRect = panelRef.current?.getBoundingClientRect();
-
-    let detached = isFloating;
-    let originRect: FloatingRect = detached
-      ? floatRect
-      : clampFloatingRect({
-          x: domRect ? Math.round(domRect.left) : Math.max(16, window.innerWidth - railWidth - dockedWidth - 16),
-          y: domRect ? Math.max(16, Math.round(domRect.top) + 8) : 56,
-          width: domRect ? Math.max(FLOAT_MIN_W, Math.round(domRect.width)) : dockedWidth,
-          height: domRect
-            ? Math.min(Math.max(440, window.innerHeight - 96), Math.round(domRect.height - 24))
-            : Math.min(680, window.innerHeight - 96),
-        });
-
-    const prevCursor = document.body.style.cursor;
-    const prevSelect = document.body.style.userSelect;
-
-    const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
-
-      if (!detached) {
-        if (Math.hypot(dx, dy) < 6) return;
-        detached = true;
-        setIsFloating(true);
-        setIsInteracting(true);
-        document.body.style.cursor = "grabbing";
-        document.body.style.userSelect = "none";
-      } else {
-        setIsInteracting(true);
-        document.body.style.cursor = "grabbing";
-        document.body.style.userSelect = "none";
-      }
-
-      setFloatRect(
-        clampFloatingRect({
-          ...originRect,
-          x: originRect.x + dx,
-          y: originRect.y + dy,
-        }),
-      );
-    };
-
-    const onUp = () => {
-      document.body.style.cursor = prevCursor;
-      document.body.style.userSelect = prevSelect;
-      setIsInteracting(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
-
-  // Bottom-right corner resize handle when floating
-  const handleFloatingResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const startRect = floatRect;
-    const prevCursor = document.body.style.cursor;
-    const prevSelect = document.body.style.userSelect;
-    document.body.style.cursor = "nwse-resize";
-    document.body.style.userSelect = "none";
-    setIsInteracting(true);
-
-    const onMove = (ev: PointerEvent) => {
-      const nextW = startRect.width + (ev.clientX - startX);
-      const nextH = startRect.height + (ev.clientY - startY);
-      const maxW = Math.max(FLOAT_MIN_W, window.innerWidth - startRect.x - VIEWPORT_MARGIN);
-      const maxH = Math.max(FLOAT_MIN_H, window.innerHeight - startRect.y - VIEWPORT_MARGIN);
-      setFloatRect({
-        ...startRect,
-        width: Math.round(Math.min(maxW, Math.max(FLOAT_MIN_W, nextW))),
-        height: Math.round(Math.min(maxH, Math.max(FLOAT_MIN_H, nextH))),
-      });
-    };
-
-    const onUp = () => {
-      document.body.style.cursor = prevCursor;
-      document.body.style.userSelect = prevSelect;
-      setIsInteracting(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
-
-  if (!thread) return null;
-
-  const switcherItems: Array<{
-    id: InspectorPanelKind;
-    label: string;
-    dot?: boolean;
-    dotTone?: "warning" | "online" | "ink";
-  }> = [
-    { id: "file", label: "File", dot: pendingDiffCount > 0, dotTone: "warning" },
-    { id: "terminal", label: "Terminal", dot: runningProcs.length > 0, dotTone: "online" },
-    { id: "web", label: "Web", dot: webPulse, dotTone: "ink" },
-    { id: "details", label: group ? "群详情" : "详情" },
-  ];
-
-  const panelTitle = getPanelTitle(activePanel, Boolean(group));
-
-  return (
-    <section
-      ref={panelRef}
-      aria-label={panelTitle}
-      className={
-        isFloating
-          ? "fixed z-[70] flex flex-col overflow-hidden rounded-[14px]"
-          : "relative flex h-full shrink-0 flex-col overflow-hidden"
-      }
-      style={
-        isFloating
-          ? {
-              left: floatRect.x,
-              top: floatRect.y,
-              width: floatRect.width,
-              height: floatRect.height,
-              background: "var(--bg-canvas)",
-              border: "1px solid var(--edge-strong)",
-              boxShadow:
-                "0 20px 52px -12px rgba(13, 13, 13, 0.2), 0 4px 14px rgba(13, 13, 13, 0.06)",
-            }
-          : {
-              width: dockedWidth,
-              background: "var(--bg-canvas)",
-              borderLeft: "1px solid var(--edge-hairline)",
-            }
-      }
-    >
-      {/* Left-edge resize handle when docked */}
-      {!isFloating ? (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整面板宽度"
-          onPointerDown={handleDockedResizeDown}
-          className="group absolute inset-y-0 left-0 z-20 w-[7px] cursor-col-resize"
-        >
-          <div
-            className="h-full w-[2px] opacity-0 transition-opacity group-hover:opacity-100"
-            style={{ background: "var(--edge-strong)" }}
-          />
-        </div>
-      ) : null}
-
-      {/* Movable Panel Header: Drag anywhere on header to detach / move */}
-      <div
-        onPointerDown={handleHeaderPointerDown}
-        onDoubleClick={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          toggleFloatingMode();
-        }}
-        className="app-no-drag flex h-[48px] shrink-0 cursor-grab select-none items-center justify-between gap-2 px-3 pt-1 active:cursor-grabbing"
-        style={{
-          background: "var(--bg-panel)",
-          borderBottom: "1px solid var(--edge-hairline)",
-        }}
-        title={isFloating ? "拖动移动浮窗，双击贴靠侧栏" : "拖动标题栏可转为可移动浮窗"}
-      >
-        <div className="flex min-w-0 items-center gap-1.5">
-          <GripVertical
-            size={13}
-            strokeWidth={1.8}
-            className="shrink-0"
-            style={{ color: "var(--ink-muted)" }}
-          />
-          <span
-            className="truncate"
-            style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}
-          >
-            {panelTitle}
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
           <button
             type="button"
-            onClick={toggleFloatingMode}
-            className="tp-press inline-flex h-[25px] items-center gap-1 rounded-[7px] px-2 transition-colors"
-            style={{
-              fontSize: 11,
-              fontWeight: 520,
-              background: "var(--bg-elevated)",
-              color: "var(--ink-secondary)",
-              border: "1px solid var(--edge-hairline)",
-            }}
-            title={isFloating ? "贴靠到右侧任务栏旁" : "脱离为可自由拖动和缩放的浮窗"}
+            aria-label={tasksCollapsed ? "展开任务栏" : "折叠任务栏"}
+            title={tasksCollapsed ? "展开任务栏" : "折叠任务栏"}
+            onClick={() => setTasksCollapsed((prev) => !prev)}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#ECEEF2] hover:text-[#111315] focus:outline-none"
           >
-            {isFloating ? (
-              <>
-                <PanelRight size={11.5} strokeWidth={1.85} />
-                <span>贴靠侧栏</span>
-              </>
+            {tasksCollapsed ? (
+              <ChevronDown size={14} strokeWidth={1.75} />
             ) : (
-              <>
-                <Move size={11.5} strokeWidth={1.85} />
-                <span>浮窗拖动</span>
-              </>
+              <ChevronUp size={14} strokeWidth={1.75} />
             )}
           </button>
-
-          <button
-            type="button"
-            aria-label="关闭面板"
-            title="关闭面板"
-            onClick={onClose}
-            className="tp-icon-btn tp-icon-btn-sm"
-          >
-            <X size={14.5} strokeWidth={1.8} />
-          </button>
         </div>
-      </div>
 
-      {/* Quick Switcher Pills Strip (synced with RightDock top bar) */}
-      <div
-        className="flex h-[34px] shrink-0 items-center gap-1 px-3"
-        style={{
-          background: "var(--bg-canvas)",
-          borderBottom: "1px solid var(--edge-hairline)",
-        }}
-      >
-        {switcherItems.map((item) => {
-          const active = activePanel === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                if (item.id === "web") clearWebPulse();
-                onSelectPanel(item.id);
-              }}
-              className="tp-press inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 transition-colors"
-              style={{
-                fontSize: 11,
-                fontWeight: active ? 600 : 450,
-                background: active ? "var(--bg-raised)" : "transparent",
-                color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-              }}
-            >
-              <span>{item.label}</span>
-              {item.dot ? (
-                <span
-                  className="h-1.5 w-1.5 rounded-full"
-                  style={{
-                    background:
-                      item.dotTone === "online"
-                        ? "var(--status-online)"
-                        : item.dotTone === "warning"
-                          ? "var(--status-warning)"
-                          : "var(--ink-primary)",
-                  }}
-                />
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Panel Body */}
-      <div
-        className={`flex min-h-0 flex-1 flex-col overflow-hidden${isInteracting ? " pointer-events-none select-none" : ""}`}
-      >
-        {activePanel === "details" ? (
-          <RoomDetailSidebar
-            section={detailSection}
-            onSectionChange={onDetailSectionChange}
-            onBackToWorkspace={onClose}
-            onClose={onClose}
-            onPreviewDocInWorkspace={(docId) => {
-              onSelectFileFocus?.({ docId, reviewId: null });
-              onSelectPanel("file");
-            }}
-            onMentionBot={onMentionBot}
-            onInsertIntoComposer={onInsertIntoComposer}
-          />
-        ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {activePanel === "file" ? (
-              <DockFilesTab
-                threadId={thread.id}
-                groupId={group?.id}
-                projectId={resolvedProjectId}
-                focusedDocId={focusedDocId}
-                focusedReviewId={focusedReviewId}
-                onSelectFocus={onSelectFileFocus}
-              />
+        {!tasksCollapsed ? (
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+            {lowerTab === "tasks" ? (
+              <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
             ) : null}
-            {activePanel === "terminal" ? <DockTerminalTab threadId={thread.id} /> : null}
-            {activePanel === "web" ? <DockWebTab /> : null}
+            {lowerTab === "approvals" ? (
+              <DockApprovalsTab threadId={thread.id} onInsertIntoComposer={onInsertIntoComposer} />
+            ) : null}
           </div>
-        )}
+        ) : null}
       </div>
-
-      {/* Bottom-Right Resize Grip (Floating Mode only) */}
-      {isFloating ? (
-        <div
-          role="separator"
-          aria-label="调整浮窗大小"
-          onPointerDown={handleFloatingResizeDown}
-          className="absolute right-0 bottom-0 z-20 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-1"
-          title="拖动调整浮窗大小"
-        >
-          <svg
-            width="10"
-            height="10"
-            viewBox="0 0 10 10"
-            fill="none"
-            style={{ color: "var(--ink-muted)" }}
-          >
-            <path
-              d="M9 1L1 9M9 5L5 9"
-              stroke="currentColor"
-              strokeWidth="1.25"
-              strokeLinecap="round"
-            />
-          </svg>
-        </div>
-      ) : null}
-    </section>
+    </aside>
   );
 }

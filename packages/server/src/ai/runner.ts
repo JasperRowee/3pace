@@ -14,12 +14,129 @@ import {
 } from "./engines.ts";
 import { type CliEngineId, type StreamRunHandle, runCliEngine, runOpenAiStream } from "./stream-exec.ts";
 
+export interface RecordedToolCall {
+  id: string;
+  name: string;
+  summary: string;
+  status: "running" | "done";
+  startedAt: number;
+  finishedAt?: number;
+}
+
+type MessageWithToolCalls = Message & {
+  toolCalls?: RecordedToolCall[];
+};
+
 interface ActiveRun extends StreamRunHandle {
   botId: string;
   messageId: string;
   userPrompt: string;
   streamedText: string;
+  toolCalls: RecordedToolCall[];
   steered?: boolean;
+}
+
+const MAX_RECORDED_TOOL_CALLS = 50;
+
+function parseToolStatus(statusText: string): { name: string; summary: string } | null {
+  const clean = statusText.trim();
+  if (!clean) return null;
+  if (
+    clean.startsWith("正在思考") ||
+    clean.startsWith("正在生成回复") ||
+    clean.startsWith("正在响应") ||
+    clean.startsWith("正在调整方向")
+  ) {
+    return null;
+  }
+
+  const explicitTool = clean.match(/^正在调用工具[:：]\s*(.+)$/);
+  if (explicitTool && explicitTool[1]?.trim()) {
+    return { name: explicitTool[1].trim(), summary: clean };
+  }
+  if (clean.startsWith("正在调用工具")) {
+    return { name: "tool", summary: clean };
+  }
+
+  const execCmd = clean.match(/^正在执行命令[:：]\s*(.+)$/);
+  if (execCmd && execCmd[1]?.trim()) {
+    return { name: "shell", summary: execCmd[1].trim() };
+  }
+  if (clean.startsWith("正在执行命令")) {
+    return { name: "shell", summary: clean };
+  }
+
+  const readFile = clean.match(/^正在读取文件[:：]\s*(.+)$/);
+  if (readFile && readFile[1]?.trim()) {
+    return { name: "read_file", summary: readFile[1].trim() };
+  }
+  if (clean.startsWith("正在读取文件")) {
+    return { name: "read_file", summary: clean };
+  }
+
+  const editFile = clean.match(/^正在修改文件[:：]\s*(.+)$/);
+  if (editFile && editFile[1]?.trim()) {
+    return { name: "edit_file", summary: editFile[1].trim() };
+  }
+  if (clean.startsWith("正在修改文件")) {
+    return { name: "edit_file", summary: clean };
+  }
+
+  const webSearch = clean.match(/^正在搜索网页[:：]\s*(.+)$/);
+  if (webSearch && webSearch[1]?.trim()) {
+    return { name: "web_search", summary: webSearch[1].trim() };
+  }
+  if (clean.startsWith("正在搜索网页")) {
+    return { name: "web_search", summary: clean };
+  }
+
+  if (/工具|MCP|tool/i.test(clean)) {
+    return { name: "tool", summary: clean };
+  }
+  return null;
+}
+
+function markRunningToolCallsDone(list: RecordedToolCall[], now = Date.now()): boolean {
+  let changed = false;
+  for (const item of list) {
+    if (item.status === "running") {
+      item.status = "done";
+      item.finishedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function recordToolStatusOnRun(run: ActiveRun, statusText: string): boolean {
+  const now = Date.now();
+  const parsed = parseToolStatus(statusText);
+  if (!parsed) {
+    return markRunningToolCallsDone(run.toolCalls, now);
+  }
+
+  const latest = run.toolCalls[run.toolCalls.length - 1];
+  if (latest && latest.status === "running" && latest.name === parsed.name && latest.summary === parsed.summary) {
+    return false;
+  }
+
+  markRunningToolCallsDone(run.toolCalls, now);
+  run.toolCalls.push({
+    id: makeId("tool"),
+    name: parsed.name,
+    summary: parsed.summary,
+    status: "running",
+    startedAt: now,
+  });
+  if (run.toolCalls.length > MAX_RECORDED_TOOL_CALLS) {
+    run.toolCalls.splice(0, run.toolCalls.length - MAX_RECORDED_TOOL_CALLS);
+  }
+  return true;
+}
+
+function attachToolCallsSnapshot(msg: Message | undefined, toolCalls: RecordedToolCall[]): void {
+  if (!msg || toolCalls.length === 0) return;
+  (msg as MessageWithToolCalls).toolCalls = toolCalls.map((t) => ({ ...t }));
 }
 
 const activeRuns = new Map<string, ActiveRun>();
@@ -525,6 +642,8 @@ export function stopThreadAiRun(store: ThreePaceStore, threadId: string): { ok: 
       }
       const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === existing.messageId);
       if (msg) {
+        markRunningToolCallsDone(existing.toolCalls);
+        attachToolCallsSnapshot(msg, existing.toolCalls);
         if (!msg.text.trim()) {
           msg.text = existing.streamedText.trim()
             ? `${existing.streamedText.trim()}\n\n（已手动停止生成）`
@@ -579,7 +698,11 @@ export function steerThreadAiRun(
       prevBot.currentActivity = null;
     }
     const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === prev.messageId);
-    if (msg) msg.text = finalPrevText;
+    if (msg) {
+      markRunningToolCallsDone(prev.toolCalls);
+      attachToolCallsSnapshot(msg, prev.toolCalls);
+      msg.text = finalPrevText;
+    }
   });
   store.broadcast({
     type: "stream_done",
@@ -648,6 +771,7 @@ export function startThreadAiRun(
     messageId: placeholder.id,
     userPrompt: effectivePrompt,
     streamedText: "",
+    toolCalls: [],
   };
   activeRuns.set(runKey, run);
   const startedAt = Date.now();
@@ -727,6 +851,13 @@ export function startThreadAiRun(
         b.currentActivity = statusText;
         if (b.turnPhase === "starting") b.turnPhase = "thinking";
       }
+      if (run.toolCalls.length > 0) {
+        const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+        attachToolCallsSnapshot(msg, run.toolCalls);
+        if (msg && streamed.length > 0 && !msg.text) {
+          msg.text = streamed;
+        }
+      }
     });
   };
 
@@ -735,7 +866,8 @@ export function startThreadAiRun(
     if (activeRuns.get(runKey) !== run) return;
     const clean = statusText.trim();
     if (!clean) return;
-    if (clean === lastStatusText && !pendingStatusText) return;
+    const toolChanged = recordToolStatusOnRun(run, clean);
+    if (clean === lastStatusText && !pendingStatusText && !toolChanged) return;
     const elapsed = Date.now() - lastStatusAt;
     if (elapsed >= STATUS_THROTTLE_MS) {
       clearPendingStatus();
@@ -748,7 +880,7 @@ export function startThreadAiRun(
         pendingStatusTimer = null;
         const next = pendingStatusText;
         pendingStatusText = null;
-        if (next && next !== lastStatusText) {
+        if (next && (next !== lastStatusText || run.toolCalls.length > 0)) {
           applyStatus(next);
         }
       }, STATUS_THROTTLE_MS - elapsed);
@@ -760,7 +892,8 @@ export function startThreadAiRun(
   const onDelta = (delta: string) => {
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
-    if (!markedThinking) {
+    const finishedRunningTools = markRunningToolCallsDone(run.toolCalls);
+    if (!markedThinking || finishedRunningTools) {
       markedThinking = true;
       clearPendingStatus();
       lastStatusText = "正在生成回复…";
@@ -770,6 +903,13 @@ export function startThreadAiRun(
         if (b) {
           b.turnPhase = "thinking";
           b.currentActivity = "正在生成回复…";
+        }
+        if (run.toolCalls.length > 0) {
+          const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+          attachToolCallsSnapshot(msg, run.toolCalls);
+          if (msg && streamed.length > 0) {
+            msg.text = streamed;
+          }
         }
       });
     }
@@ -795,9 +935,14 @@ export function startThreadAiRun(
               onStage: (activity) => {
                 resetIdleWatchdog();
                 if (activeRuns.get(runKey) !== run) return;
+                recordToolStatusOnRun(run, activity);
                 store.mutate("ai_stage", (snap) => {
                   const b = snap.bots.find((item) => item.id === params.bot.id);
                   if (b) b.currentActivity = activity;
+                  if (run.toolCalls.length > 0) {
+                    const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+                    attachToolCallsSnapshot(msg, run.toolCalls);
+                  }
                 });
               },
               onDelta,
@@ -846,6 +991,8 @@ export function startThreadAiRun(
           }
           const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (msg) {
+            markRunningToolCallsDone(run.toolCalls);
+            attachToolCallsSnapshot(msg, run.toolCalls);
             if (!msg.text.trim() || finalOutput) {
               msg.text = output;
             }

@@ -26,6 +26,7 @@ import {
   Trash2,
   Undo2,
   Volume2,
+  Wrench,
 } from "lucide-react";
 import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
@@ -64,6 +65,160 @@ export interface MessageBubbleRowProps {
 
 const AVATAR = 28;
 const GUTTER = AVATAR + 8;
+
+const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
+const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
+
+interface RecordedToolCall {
+  id: string;
+  name: string;
+  summary?: string;
+  status: "running" | "done";
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+type MessageWithToolCalls = Message & {
+  toolCalls?: RecordedToolCall[];
+};
+
+function parseBotMessagePresentation(msg: Message): {
+  toolCalls: RecordedToolCall[];
+  bodyText: string;
+  isStopped: boolean;
+} {
+  const rawText = msg.text ?? "";
+  const recorded = Array.isArray((msg as MessageWithToolCalls).toolCalls)
+    ? ((msg as MessageWithToolCalls).toolCalls ?? []).filter(
+        (item): item is RecordedToolCall =>
+          Boolean(item && typeof item.name === "string" && item.name.trim()),
+      )
+    : [];
+
+  let strippedText = rawText;
+  let digestToolCalls: RecordedToolCall[] = [];
+
+  const digestMatch = rawText.match(DIGEST_TOOLS_HEADER_RE);
+  if (digestMatch) {
+    strippedText = rawText.slice(digestMatch[0].length);
+    const names = (digestMatch[1] ?? "")
+      .split(/[,，/·•|]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    digestToolCalls = names.map((name, idx) => ({
+      id: `digest-${idx}-${name}`,
+      name,
+      summary: `已调用 ${name}`,
+      status: "done",
+    }));
+  }
+
+  const trimmed = strippedText.trim();
+  let isStopped = false;
+  let bodyText = strippedText;
+  if (trimmed === STOPPED_GENERATION_MARKER) {
+    isStopped = true;
+    bodyText = "";
+  } else if (trimmed.endsWith(STOPPED_GENERATION_MARKER)) {
+    isStopped = true;
+    bodyText = trimmed.slice(0, -STOPPED_GENERATION_MARKER.length).trimEnd();
+  }
+
+  return {
+    toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
+    bodyText,
+    isStopped,
+  };
+}
+
+function ToolCallCapsule({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (toolCalls.length === 0) return null;
+
+  const runningTool = [...toolCalls].reverse().find((t) => t.status === "running");
+  const uniqueNames = Array.from(new Set(toolCalls.map((t) => t.name.trim()).filter(Boolean)));
+  const previewNames =
+    uniqueNames.length <= 3
+      ? uniqueNames.join(" / ")
+      : `${uniqueNames.slice(0, 3).join(" / ")} +${uniqueNames.length - 3}`;
+
+  const collapsedLabel = runningTool
+    ? runningTool.summary && runningTool.summary.startsWith("正在")
+      ? runningTool.summary
+      : `正在调用工具: ${runningTool.name}…`
+    : `已调用 ${toolCalls.length} 个工具${previewNames ? ` · ${previewNames}` : ""}`;
+
+  return (
+    <div className="flex max-w-full flex-col items-start">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#EAEAEA] bg-[#F7F7F8] px-2.5 py-1 text-[11.5px] text-[#52525B] transition-colors hover:bg-[#EFEFF1] cursor-pointer dark:border-[var(--edge-hairline)] dark:bg-[var(--bg-subtle)] dark:text-[var(--ink-secondary)] dark:hover:bg-[var(--bg-hover)]"
+      >
+        {runningTool ? (
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#6B7280] animate-pulse" />
+        ) : (
+          <Wrench size={11} className="shrink-0 opacity-70" />
+        )}
+        <span className="truncate">{collapsedLabel}</span>
+        {expanded ? (
+          <ChevronDown size={12} className="shrink-0 opacity-65" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 opacity-65" />
+        )}
+      </button>
+
+      {expanded ? (
+        <div className="mt-1.5 flex w-full max-w-[460px] flex-col gap-1 rounded-[12px] border border-[#EAEAEA] bg-[#F7F7F8] px-3 py-2 text-[11.5px] dark:border-[var(--edge-hairline)] dark:bg-[var(--bg-subtle)]">
+          {toolCalls.map((step, idx) => {
+            const isRunning = step.status === "running";
+            const summaryText =
+              step.summary &&
+              step.summary.trim() &&
+              step.summary.trim() !== step.name &&
+              step.summary.trim() !== `正在调用工具: ${step.name}`
+                ? step.summary.trim()
+                : "";
+            return (
+              <div
+                key={step.id || `${step.name}-${idx}`}
+                className="flex items-center gap-2 py-0.5 leading-snug"
+              >
+                {isRunning ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#6B7280] animate-pulse" />
+                ) : (
+                  <Check size={11} className="shrink-0 text-[#10B981]" />
+                )}
+                <span className="font-mono-code shrink-0 font-medium text-[#18181B] dark:text-[var(--ink-primary)]">
+                  {step.name}
+                </span>
+                <span className="shrink-0 text-[10.5px] text-[#9CA3AF]">
+                  {isRunning ? "执行中" : "已完成"}
+                </span>
+                {summaryText ? (
+                  <span className="min-w-0 flex-1 truncate text-[#6B7280] dark:text-[var(--ink-tertiary)]">
+                    {summaryText}
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function StoppedStatusChip() {
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EAEAEA] bg-[#F5F5F7] px-2.5 py-1 text-[11.5px] text-[#6B7280] dark:border-[var(--edge-hairline)] dark:bg-[var(--bg-subtle)] dark:text-[var(--ink-tertiary)]">
+      <Square size={8.5} fill="currentColor" className="shrink-0 opacity-75" />
+      <span>已手动停止生成</span>
+    </span>
+  );
+}
 
 interface DiffLine {
   kind: "context" | "add" | "del" | "skip";
@@ -822,8 +977,9 @@ export function MessageBubbleRow({
   }
 
   const name = msg.senderName ?? bot?.name ?? "AI";
-  const hasBody =
-    (Boolean(msg.text) && !isSyntheticAttachmentText) || (msg.workflowSteps?.length ?? 0) > 0;
+  const { toolCalls, bodyText, isStopped } = parseBotMessagePresentation(msg);
+  const hasTextBody = Boolean(bodyText.trim()) && !isSyntheticAttachmentText;
+  const hasBody = hasTextBody || (msg.workflowSteps?.length ?? 0) > 0;
 
   return (
     <div
@@ -846,6 +1002,8 @@ export function MessageBubbleRow({
           <BotAvatar bot={bot ?? { id: msg.senderBotId ?? msg.id, name }} size={AVATAR} />
         </div>
         <div className="flex min-w-0 max-w-[calc(100%-36px)] flex-col items-start gap-2">
+          {toolCalls.length > 0 ? <ToolCallCapsule toolCalls={toolCalls} /> : null}
+
           {attachments.length > 0 ? (
             <div className="flex max-w-full items-start gap-2">
               <MessageAttachmentsList
@@ -855,7 +1013,7 @@ export function MessageBubbleRow({
                 onOpenLightbox={setLightboxAttachment}
                 onFocusLiveSurface={onFocusLiveSurface}
               />
-              {!hasBody ? (
+              {!hasBody && !isStopped ? (
                 <div
                   className={cn(
                     "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
@@ -879,7 +1037,7 @@ export function MessageBubbleRow({
                 className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
                 style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
               >
-                {msg.text && !isSyntheticAttachmentText ? <Markdown text={msg.text} /> : null}
+                {hasTextBody ? <Markdown text={bodyText} /> : null}
                 {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
                   <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
                     <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", marginBottom: 2 }}>
@@ -926,6 +1084,27 @@ export function MessageBubbleRow({
               >
                 {tools}
               </div>
+            </div>
+          ) : null}
+
+          {isStopped ? (
+            <div className="flex max-w-full items-center gap-2">
+              <StoppedStatusChip />
+              {!hasBody ? (
+                <div
+                  className={cn(
+                    "flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
+                    isSpeaking ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                  )}
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    boxShadow: "var(--shadow-xs)",
+                  }}
+                >
+                  {tools}
+                </div>
+              ) : null}
             </div>
           ) : null}
 

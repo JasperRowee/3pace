@@ -8,6 +8,8 @@ import type {
   CoreWorkflowRhythm,
   DiscussionChannelState,
   FileContextCapsule,
+  Friend,
+  Group,
   GroupRecipientRouting,
   Message,
   ReviewDiffItem,
@@ -146,6 +148,26 @@ function findExplicitMentionedBot(snap: AppBootstrapSnapshot, threadId: string, 
   return sortedAll.find((b) => lower.includes(`@${b.name.toLowerCase()}`)) ?? null;
 }
 
+function findMentionedHumanFriend(
+  snap: AppBootstrapSnapshot,
+  group: Group | null,
+  text: string,
+): Friend | null {
+  const lower = normalizeRepeatedMentions(text).toLowerCase();
+  if (!lower.includes("@")) return null;
+  if (group && group.memberFriendIds.length > 0) {
+    const groupFriends = snap.friends
+      .filter((f) => group.memberFriendIds.includes(f.id) && f.name.trim().length > 0)
+      .sort((a, b) => b.name.length - a.name.length);
+    const inGroup = groupFriends.find((f) => lower.includes(`@${f.name.trim().toLowerCase()}`));
+    if (inGroup) return inGroup;
+  }
+  const sortedAll = [...snap.friends]
+    .filter((f) => f.name.trim().length > 0)
+    .sort((a, b) => b.name.length - a.name.length);
+  return sortedAll.find((f) => lower.includes(`@${f.name.trim().toLowerCase()}`)) ?? null;
+}
+
 export interface PickRespondingBotOptions {
   explicitBotId?: string;
   replyToId?: string | null;
@@ -189,14 +211,25 @@ export function pickRespondingBot(
       : null;
   const groupBots = group ? snap.bots.filter((b) => group.memberBotIds.includes(b.id)) : [];
 
-  // Priority 3 (Reply-to target replyToId): unconditional across ALL routing modes (auto, by_member, model:...)
+  // Rule A (Human @mention): if a human friend is @mentioned and no Bot was explicitly targeted, 0 Bots reply
+  if (findMentionedHumanFriend(snap, group, text)) {
+    return null;
+  }
+
+  // Priority 3 (Reply-to target replyToId): unconditional for Bot messages; Rule B blocks reply-to-human hijacking
   if (opts?.replyToId) {
     const replied = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === opts.replyToId);
-    if (replied?.role === "bot" && replied.senderBotId) {
-      const repliedBot =
-        groupBots.find((b) => b.id === replied.senderBotId) ??
-        snap.bots.find((b) => b.id === replied.senderBotId);
-      if (repliedBot) return repliedBot;
+    if (replied) {
+      if (replied.role === "bot" && replied.senderBotId) {
+        const repliedBot =
+          groupBots.find((b) => b.id === replied.senderBotId) ??
+          snap.bots.find((b) => b.id === replied.senderBotId);
+        if (repliedBot) return repliedBot;
+      }
+      // Rule B: replying to a human message (local user or remote friend without senderBotId) with no Bot @mention -> 0 Bots reply
+      if (!replied.senderBotId && replied.role !== "system") {
+        return null;
+      }
     }
   }
 
@@ -255,10 +288,19 @@ export function pickRespondingBot(
     if (responder.kind === "mention_only") {
       return null;
     }
+    if (group.memberFriendIds.length > 0) {
+      return null;
+    }
     return idleGroupBots[0] ?? groupBots[0] ?? null;
   }
 
-  // Priority 5 (Smart domain/module auto routing): prefer idle group bots
+  // Rule C (Multi-human shared group anti-hijack): in auto mode with human friends present,
+  // humans can talk naturally without Bots jumping in uninvited.
+  if (group.memberFriendIds.length > 0) {
+    return null;
+  }
+
+  // Priority 5 (Smart domain/module auto routing): prefer idle group bots (single-human AI groups only)
   const domainPreferred = pickBotByDomainPrefs(snap, group, text);
   if (domainPreferred) return domainPreferred;
   const routed = pickBotByModuleRouting(snap, group, text);

@@ -9,6 +9,7 @@ export interface ChatThreadRowProps {
   bot?: Bot;
   groupBots?: Bot[];
   friend?: Friend;
+  isSelected?: boolean;
   isActionsOpen: boolean;
   onToggleActions: () => void;
   onOpen: () => void;
@@ -46,6 +47,7 @@ export function ChatThreadRow({
   bot,
   groupBots = [],
   friend,
+  isSelected = false,
   isActionsOpen,
   onToggleActions,
   onOpen,
@@ -231,7 +233,7 @@ export function ChatThreadRow({
           alignItems: "center",
           padding: "11px 16px",
           gap: 12,
-          background: "var(--m-canvas)",
+          background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
           cursor: "pointer",
           transform: `translate3d(${-dragOffset}px, 0, 0)`,
           transition: isDragging ? "none" : "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",

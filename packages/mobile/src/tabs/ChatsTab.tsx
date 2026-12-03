@@ -20,6 +20,7 @@ export interface ChatsTabProps {
   api: MobileApiClient;
   hiddenOverrides: Record<string, boolean>;
   pinnedOverrides: Record<string, boolean>;
+  activeThreadId?: string | null;
   onToggleHiddenLocal: (threadId: string, hidden: boolean) => void;
   onTogglePinnedLocal: (threadId: string, pinned: boolean) => void;
   onOpenThread: (threadId: string) => void;
@@ -48,6 +49,7 @@ export function ChatsTab({
   api,
   hiddenOverrides,
   pinnedOverrides,
+  activeThreadId,
   onToggleHiddenLocal,
   onTogglePinnedLocal,
   onOpenThread,
@@ -448,9 +450,15 @@ export function ChatsTab({
               className="tp-tap"
               style={{
                 width: "100%",
-                border: "0.5px solid var(--m-hairline)",
+                border:
+                  assistantThread && activeThreadId === assistantThread.id
+                    ? "1px solid var(--m-border-strong)"
+                    : "0.5px solid var(--m-hairline)",
                 borderRadius: 22,
-                background: "var(--m-card-soft)",
+                background:
+                  assistantThread && activeThreadId === assistantThread.id
+                    ? "var(--m-subtle)"
+                    : "var(--m-card-soft)",
                 padding: "16px 18px 14px",
                 display: "flex",
                 flexDirection: "column",
@@ -664,6 +672,7 @@ export function ChatsTab({
                 bot={t.kind === "bot_dm" ? botMap.get(t.targetId) : undefined}
                 groupBots={groupBots}
                 friend={t.kind === "friend_dm" ? friendMap.get(t.targetId) : undefined}
+                isSelected={activeThreadId === t.id}
                 isActionsOpen={openActionRowId === t.id}
                 onToggleActions={() => setOpenActionRowId(openActionRowId === t.id ? null : t.id)}
                 onOpen={() => openThreadAndMarkRead(t.id)}

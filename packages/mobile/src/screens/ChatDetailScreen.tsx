@@ -49,6 +49,7 @@ export interface ChatDetailScreenProps {
   onOpenDoc: (docId: string) => void;
   onOpenLocalFile: (filePath: string, title: string) => void;
   onBack: () => void;
+  inline?: boolean;
 }
 
 export function ChatDetailScreen({
@@ -67,6 +68,7 @@ export function ChatDetailScreen({
   onOpenDoc,
   onOpenLocalFile,
   onBack,
+  inline = false,
 }: ChatDetailScreenProps) {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [composerPickerOpen, setComposerPickerOpen] = useState(false);
@@ -416,8 +418,8 @@ export function ChatDetailScreen({
     selectedHeaderBot && (selectedHeaderBot.busy || streamingBotIds.has(selectedHeaderBot.id)),
   );
 
-  return (
-    <SwipeBackScreen onBack={onBack} disabled={inspectorOpen || Boolean(selectedHeaderBotId)}>
+  const screenContent = (
+    <>
       {/* Unified Single Floating Glass Top Navigation Pill: [ ← | Bots (Left Majority) | Name | Details ] */}
       <div
         className="tp-safe-top"
@@ -440,7 +442,7 @@ export function ChatDetailScreen({
             style={{
               width: "100%",
               height: 54,
-              padding: "0 8px",
+              padding: inline ? "0 8px 0 12px" : "0 8px",
               borderRadius: 20,
               border: "0.5px solid var(--m-floating-tab-border)",
               background: "var(--m-floating-tab-bg)",
@@ -452,26 +454,28 @@ export function ChatDetailScreen({
               gap: 8,
             }}
           >
-            {/* Left: Back */}
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="返回会话列表"
-              className="tp-tap"
-              style={{
-                width: 38,
-                minWidth: 38,
-                height: 38,
-                minHeight: 38,
-                borderRadius: 12,
-                border: "none",
-                background: "transparent",
-                color: "var(--m-ink)",
-                flexShrink: 0,
-              }}
-            >
-              <ArrowLeft size={19.5} strokeWidth={2.1} />
-            </button>
+            {/* Left: Back (hidden in inline split view) */}
+            {!inline && (
+              <button
+                type="button"
+                onClick={onBack}
+                aria-label="返回会话列表"
+                className="tp-tap"
+                style={{
+                  width: 38,
+                  minWidth: 38,
+                  height: 38,
+                  minHeight: 38,
+                  borderRadius: 12,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  flexShrink: 0,
+                }}
+              >
+                <ArrowLeft size={19.5} strokeWidth={2.1} />
+              </button>
+            )}
 
             {/* Center Area:
                 - 3+ Bots: Horizontal-only scrollable bot avatar strip + subtle divider + room name
@@ -1391,6 +1395,34 @@ export function ChatDetailScreen({
           onClose={() => setInspectorOpen(false)}
         />
       )}
+    </>
+  );
+
+  if (inline) {
+    return (
+      <div
+        className="tp-duo-inline-chat"
+        style={{
+          position: "relative",
+          display: "flex",
+          flexDirection: "column",
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          height: "100%",
+          overflow: "hidden",
+          background: "var(--m-canvas)",
+          color: "var(--m-ink)",
+        }}
+      >
+        {screenContent}
+      </div>
+    );
+  }
+
+  return (
+    <SwipeBackScreen onBack={onBack} disabled={inspectorOpen || Boolean(selectedHeaderBotId)}>
+      {screenContent}
     </SwipeBackScreen>
   );
 }

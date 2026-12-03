@@ -40,7 +40,7 @@ export interface ContactsTabProps {
 }
 
 const TAB_SCROLL_PAD =
-  "calc(88px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))";
+  "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
 
 const PROJECT_POLICY_ITEMS: Array<{ key: keyof ProjectContentPolicy; label: string }> = [
   { key: "allowMemberDocEdit", label: "允许成员编辑项目共享文档" },
@@ -412,7 +412,7 @@ export function ContactsTab({
       </div>
 
       <div
-        className="tp-scroll-y tp-tab-content-pad"
+        className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{ paddingBottom: TAB_SCROLL_PAD }}
       >
         {/* 1. 好友 — Compact 52px hairline rows */}

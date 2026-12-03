@@ -27,7 +27,7 @@ export interface PlansTabProps {
 }
 
 const TAB_SCROLL_PAD =
-  "calc(92px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))";
+  "calc(var(--m-tabbar-h, 92px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
 
 export function PlansTab({
   snapshot,
@@ -323,7 +323,7 @@ export function PlansTab({
       />
 
       {/* 2-Tab Segmented Pill: 待办与提醒 | 定时任务 */}
-      <div style={{ padding: "2px 16px 10px", flexShrink: 0 }}>
+      <div className="tp-duo-plans-bar" style={{ padding: "2px 16px 10px", flexShrink: 0 }}>
         <div
           style={{
             display: "grid",
@@ -381,7 +381,7 @@ export function PlansTab({
 
       {/* Scrollable Body: External Quota Reset Strip + Active Tab */}
       <div
-        className="tp-scroll-y"
+        className="tp-scroll-y tp-duo-plans-scroll"
         style={{
           flex: 1,
           minHeight: 0,

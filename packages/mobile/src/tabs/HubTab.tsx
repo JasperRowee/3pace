@@ -59,7 +59,7 @@ export interface HubTabProps {
 type DocFilter = "all" | "doc" | "sheet" | "code";
 
 const TAB_SCROLL_PAD =
-  "calc(88px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))";
+  "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
 
 function renderMiniAppIcon(app: MiniAppItem) {
   if (app.cachedIconDataUrl) {
@@ -341,7 +341,7 @@ export function HubTab({
       />
 
       <div
-        className="tp-scroll-y tp-tab-content-pad"
+        className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{ paddingBottom: TAB_SCROLL_PAD }}
       >
         {/* Slim, quiet 待拍板 pill banner ONLY when pending items exist */}

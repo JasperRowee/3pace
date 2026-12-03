@@ -36,6 +36,7 @@ export interface ThreePaceNativeConfig {
   apiBase?: string;
   pairToken?: string;
   isConnected?: boolean;
+  duoSideEdge?: "trailing" | "leading" | "none";
 }
 
 export interface MobileApiClient {

@@ -3,11 +3,14 @@ import { BookUser, CalendarClock, LayoutGrid, MessageSquare, User } from "lucide
 
 export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
 
+export type MobileTabOrientation = "bottom" | "right" | "left";
+
 export interface MobileTabBarProps {
   activeTab: MobileTabId;
   totalUnread: number;
   needsYouCount?: number;
   hidden?: boolean;
+  orientation?: MobileTabOrientation;
   onSelectTab: (tab: MobileTabId) => void;
 }
 
@@ -35,6 +38,7 @@ export function MobileTabBar({
   totalUnread,
   needsYouCount = 0,
   hidden = false,
+  orientation = "bottom",
   onSelectTab,
 }: MobileTabBarProps) {
   const items = [
@@ -44,6 +48,130 @@ export function MobileTabBar({
     { id: "contacts", label: "通讯录", Icon: BookUser, badge: 0 },
     { id: "me", label: "我的", Icon: User, badge: 0 },
   ] as const;
+
+  if (orientation === "right" || orientation === "left") {
+    const isLeft = orientation === "left";
+    const edgeOffset = isLeft ? { left: 10 } : { right: 10 };
+    const hiddenTransform = isLeft
+      ? "translate3d(-24px, 0, 0) scale(0.96)"
+      : "translate3d(24px, 0, 0) scale(0.96)";
+
+    return (
+      <nav
+        aria-label="侧边导航"
+        aria-hidden={hidden || undefined}
+        className="tp-floating-rail"
+        style={{
+          position: "fixed",
+          top: "max(176px, calc(50% - 140px))",
+          ...edgeOffset,
+          width: 66,
+          maxHeight: "calc(100dvh - 196px)",
+          overflowY: "auto",
+          zIndex: 25,
+          borderRadius: 22,
+          padding: "5px 4px",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "stretch",
+          gap: 3,
+          background: "var(--m-floating-tab-bg)",
+          backdropFilter: "blur(26px) saturate(180%)",
+          WebkitBackdropFilter: "blur(26px) saturate(180%)",
+          border: "1px solid var(--m-floating-tab-border)",
+          boxShadow: "var(--m-floating-tab-shadow)",
+          opacity: hidden ? 0 : 1,
+          transform: hidden ? hiddenTransform : "translate3d(0, 0, 0) scale(1)",
+          pointerEvents: hidden ? "none" : "auto",
+          transition: "opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
+      >
+        {items.map(({ id, label, Icon, badge }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              tabIndex={hidden ? -1 : undefined}
+              onClick={() => {
+                triggerLightHaptic();
+                onSelectTab(id);
+              }}
+              aria-current={active ? "page" : undefined}
+              className="tp-tap"
+              style={{
+                width: "100%",
+                minHeight: 54,
+                height: 54,
+                minWidth: 0,
+                display: "inline-flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 3,
+                border: "none",
+                borderRadius: 16,
+                padding: "5px 3px",
+                background: active ? "var(--m-capsule-bg)" : "transparent",
+                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                cursor: "pointer",
+                position: "relative",
+                WebkitTapHighlightColor: "transparent",
+                transition:
+                  "background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+            >
+              <span
+                style={{
+                  position: "relative",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon size={19} strokeWidth={active ? 2.15 : 1.75} />
+                {badge > 0 && (
+                  <span
+                    className="tp-tabular"
+                    style={{
+                      position: "absolute",
+                      top: -5,
+                      right: -11,
+                      minWidth: 16,
+                      height: 16,
+                      padding: "0 4px",
+                      borderRadius: 999,
+                      background: active ? "var(--m-capsule-ink)" : "var(--m-capsule-bg)",
+                      color: active ? "var(--m-capsule-bg)" : "var(--m-capsule-ink)",
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      lineHeight: 1,
+                    }}
+                  >
+                    {badge > 99 ? "99+" : badge}
+                  </span>
+                )}
+              </span>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: active ? 640 : 520,
+                  lineHeight: 1.15,
+                  letterSpacing: "-0.01em",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {label}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+    );
+  }
 
   return (
     <>

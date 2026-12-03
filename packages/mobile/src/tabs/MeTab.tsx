@@ -64,7 +64,7 @@ interface ThreePaceBridgeWindow {
 }
 
 const TAB_SCROLL_PAD =
-  "calc(88px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))";
+  "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
 
 const PUSH_GATEWAY_STORAGE_KEY = "3pace-mobile-push-gateway";
 
@@ -638,7 +638,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
       />
 
       <div
-        className="tp-scroll-y tp-tab-content-pad"
+        className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{
           background: "var(--m-card-soft)",
           padding: "12px 16px 0",

@@ -1601,7 +1601,7 @@ export function ChatStream({
   const showDiscussionExecutePill =
     activeDiscussion.enabled && Boolean(lastMessage && lastMessage.role === "bot") && !isThreadBusy;
 
-  const streamingMessageIds = useMemo(() => {
+  const streamingMessageIds = (() => {
     const ids = new Set<string>();
     if (messages.length === 0) return ids;
     let lastUserIdx = -1;
@@ -1624,7 +1624,7 @@ export function ChatStream({
       }
     }
     return ids;
-  }, [messages, group, dmBot, botMap]);
+  })();
 
   // Whisper-quiet recipient hint when typing in a group
   const groupRecipientHint = (() => {

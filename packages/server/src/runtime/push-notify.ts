@@ -27,6 +27,9 @@ export interface RegisterMobilePushPayload {
 export interface MobilePushEvent {
   kind: "message" | "mention" | "approval" | "inbox" | "test";
   threadId?: string;
+  /** Optional local metadata (never sent over the zero-plaintext mobile push wire payload) */
+  title?: string;
+  body?: string;
 }
 
 export function mentionsLocalUser(text: string | undefined, myName: string | undefined): boolean {

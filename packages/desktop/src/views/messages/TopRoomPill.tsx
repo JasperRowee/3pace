@@ -20,7 +20,7 @@ import {
   resolveConnectedFamilies,
   SimpleModelMenu,
 } from "./ComposerControls.tsx";
-import { formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
+import type { QuickModelOption } from "./modelHelpers.ts";
 
 export type BotTurnLifecyclePhase = "idle" | "queued" | "starting" | "thinking";
 
@@ -79,7 +79,25 @@ interface HoveredBotCardState {
   top: number;
 }
 
-const MODEL_FAMILIES: ReadonlyArray<ModelFamily> = ["gpt", "claude", "gemini"];
+const HOVER_FAMILY_TABS: ReadonlyArray<{ id: ModelFamily; label: string }> = [
+  { id: "gpt", label: "OpenAI" },
+  { id: "claude", label: "Claude" },
+  { id: "gemini", label: "Gemini" },
+];
+
+const EFFORT_OPTIONS: ReadonlyArray<{
+  value: NonNullable<Bot["effortLevel"]>;
+  label: string;
+}> = [
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "max", label: "最高" },
+];
+
+const HOVER_CARD_WIDTH = 272;
+const HOVER_OPEN_DELAY_MS = 100;
+const HOVER_CLOSE_DELAY_MS = 220;
 
 export function TopRoomPill({
   thread,
@@ -101,11 +119,20 @@ export function TopRoomPill({
   onUpdateBot,
 }: TopRoomPillProps) {
   const [hoverCard, setHoverCard] = useState<HoveredBotCardState | null>(null);
+  const [hoverFamilyTab, setHoverFamilyTab] = useState<ModelFamily>("gpt");
   const [contextModelBot, setContextModelBot] = useState<{
     bot: Bot;
     anchor: { x: number; y: number };
   } | null>(null);
+  const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const clearHoverOpenTimer = () => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+  };
 
   const clearHoverCloseTimer = () => {
     if (hoverCloseTimerRef.current !== null) {
@@ -114,15 +141,26 @@ export function TopRoomPill({
     }
   };
 
+  const closeHoverCardImmediately = () => {
+    clearHoverOpenTimer();
+    clearHoverCloseTimer();
+    setHoverCard(null);
+  };
+
   const scheduleCloseHoverCard = () => {
+    clearHoverOpenTimer();
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
       setHoverCard(null);
-    }, 180);
+    }, HOVER_CLOSE_DELAY_MS);
   };
 
   useEffect(() => {
     return () => {
+      if (hoverOpenTimerRef.current !== null) {
+        window.clearTimeout(hoverOpenTimerRef.current);
+      }
       if (hoverCloseTimerRef.current !== null) {
         window.clearTimeout(hoverCloseTimerRef.current);
       }
@@ -131,31 +169,46 @@ export function TopRoomPill({
 
   // Reset transient hover/menu when switching rooms
   useEffect(() => {
+    clearHoverOpenTimer();
+    clearHoverCloseTimer();
     setHoverCard(null);
     setContextModelBot(null);
   }, [thread.id]);
 
-  const openHoverCardFor = (bot: Bot, el: HTMLElement) => {
+  const scheduleOpenHoverCardFor = (bot: Bot, el: HTMLElement) => {
     clearHoverCloseTimer();
+    clearHoverOpenTimer();
+
     const r = el.getBoundingClientRect();
-    const cardW = 248;
     const pad = 10;
-    const rawLeft = r.left + r.width / 2 - cardW / 2;
+    const rawLeft = r.left + r.width / 2 - HOVER_CARD_WIDTH / 2;
     const clampedLeft =
       typeof window !== "undefined"
-        ? Math.min(Math.max(pad, rawLeft), Math.max(pad, window.innerWidth - cardW - pad))
+        ? Math.min(Math.max(pad, rawLeft), Math.max(pad, window.innerWidth - HOVER_CARD_WIDTH - pad))
         : rawLeft;
-    setHoverCard({
+    const nextCard: HoveredBotCardState = {
       botId: bot.id,
       left: clampedLeft,
       top: r.bottom + 6,
-    });
+    };
+
+    // If already open for this exact bot, just keep it open without resetting user's selected tab
+    if (hoverCard?.botId === bot.id) {
+      setHoverCard(nextCard);
+      return;
+    }
+
+    hoverOpenTimerRef.current = window.setTimeout(() => {
+      hoverOpenTimerRef.current = null;
+      setHoverFamilyTab(detectModelFamily(bot.model, bot.engine));
+      setHoverCard(nextCard);
+    }, HOVER_OPEN_DELAY_MS);
   };
 
   const handleBotAvatarClick = (e: ReactMouseEvent<HTMLButtonElement>, bot: Bot) => {
     e.preventDefault();
     e.stopPropagation();
-    setHoverCard(null);
+    closeHoverCardImmediately();
     if (composerActive) {
       onMentionBot(bot.name);
       return;
@@ -166,7 +219,7 @@ export function TopRoomPill({
   const handleBotAvatarContextMenu = (e: ReactMouseEvent<HTMLElement>, bot: Bot) => {
     e.preventDefault();
     e.stopPropagation();
-    setHoverCard(null);
+    closeHoverCardImmediately();
     setContextModelBot({
       bot,
       anchor: { x: e.clientX, y: e.clientY },
@@ -183,7 +236,7 @@ export function TopRoomPill({
       <div
         key={bot.id}
         className="group/bot relative inline-flex shrink-0 items-center justify-center py-0.5"
-        onMouseEnter={(e) => openHoverCardFor(bot, e.currentTarget)}
+        onMouseEnter={(e) => scheduleOpenHoverCardFor(bot, e.currentTarget)}
         onMouseLeave={scheduleCloseHoverCard}
         onContextMenu={(e) => handleBotAvatarContextMenu(e, bot)}
       >
@@ -232,7 +285,7 @@ export function TopRoomPill({
             />
           ) : null}
 
-          <BotAvatar bot={bot} size={28} state={mascotState} />
+          <BotAvatar bot={bot} size={28} state={mascotState} title={null} />
 
           {/* Model Family Corner Badge */}
           <span
@@ -284,45 +337,47 @@ export function TopRoomPill({
   const hoveredPhase = hoveredBot
     ? deriveBotTurnPhase(hoveredBot, queuedBotIds.has(hoveredBot.id))
     : "idle";
-  const hoveredModelLabel = hoveredBot
-    ? (modelOptions.find((o) => o.model.toLowerCase() === hoveredBot.model.toLowerCase())?.label ??
-      formatModelLabel(hoveredBot.model))
-    : "";
+  const hoveredBotFamily: ModelFamily | null = hoveredBot
+    ? detectModelFamily(hoveredBot.model, hoveredBot.engine)
+    : null;
 
   const connectedFamilies = useMemo(() => resolveConnectedFamilies(liveEngines), [liveEngines]);
 
+  const visibleHoverFamilyTabs = useMemo(() => {
+    if (!hoveredBot) return [];
+    if (connectedFamilies.size === 0) return [...HOVER_FAMILY_TABS];
+    return HOVER_FAMILY_TABS.filter(
+      (tab) => connectedFamilies.has(tab.id) || tab.id === hoveredBotFamily,
+    );
+  }, [hoveredBot, connectedFamilies, hoveredBotFamily]);
+
+  const effectiveHoverFamily: ModelFamily = visibleHoverFamilyTabs.some(
+    (t) => t.id === hoverFamilyTab,
+  )
+    ? hoverFamilyTab
+    : (hoveredBotFamily ?? visibleHoverFamilyTabs[0]?.id ?? "gpt");
+
   const hoverModelOptions = useMemo(() => {
     if (!hoveredBot) return [];
-    const familiesToShow: ModelFamily[] =
-      connectedFamilies.size > 0
-        ? MODEL_FAMILIES.filter(
-            (fam) =>
-              connectedFamilies.has(fam) ||
-              fam === detectModelFamily(hoveredBot.model, hoveredBot.engine),
-          )
-        : [...MODEL_FAMILIES];
-
+    const famConnected = connectedFamilies.has(effectiveHoverFamily);
+    const deduped = buildDedupedFamilyModels(effectiveHoverFamily, modelOptions, liveEngines, {
+      familyConnected: famConnected,
+      preserveBot: hoveredBot,
+    });
     const seen = new Set<string>();
     const list: QuickModelOption[] = [];
-
-    for (const fam of familiesToShow) {
-      const famConnected = connectedFamilies.has(fam);
-      const deduped = buildDedupedFamilyModels(fam, modelOptions, liveEngines, {
-        familyConnected: famConnected,
-        preserveBot: hoveredBot,
-      });
-      for (const opt of deduped) {
-        const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
-        if (connectedFamilies.size > 0 && !opt.available && !isCurrent) continue;
-        const key = `${opt.engine}:${opt.model.toLowerCase()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        list.push(opt);
-      }
+    for (const opt of deduped) {
+      const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
+      if (connectedFamilies.size > 0 && !opt.available && !isCurrent) continue;
+      const key = `${opt.engine}:${opt.model.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(opt);
     }
-
     return list;
-  }, [hoveredBot, connectedFamilies, modelOptions, liveEngines]);
+  }, [hoveredBot, effectiveHoverFamily, connectedFamilies, modelOptions, liveEngines]);
+
+  const hoveredEffort: NonNullable<Bot["effortLevel"]> = hoveredBot?.effortLevel ?? "medium";
 
   return (
     <>
@@ -350,7 +405,7 @@ export function TopRoomPill({
           {!dmBot || group ? <ThreadFace thread={thread} snapshot={snapshot} size={26} /> : null}
           <span
             className="max-w-[160px] truncate"
-            style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+            style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
           >
             {thread.title}
           </span>
@@ -365,15 +420,18 @@ export function TopRoomPill({
         </button>
       </div>
 
-      {/* Portal 248px Hover Card with Inline Quick Model Switcher */}
+      {/* Portal 272px Swiss Hover Card with Segmented Model Family Switcher & Effort Control */}
       {hoverCard && hoveredBot && typeof document !== "undefined"
         ? createPortal(
             <div
               role="dialog"
               aria-label={`${hoveredBot.name} 快捷卡片`}
-              onMouseEnter={clearHoverCloseTimer}
+              onMouseEnter={() => {
+                clearHoverOpenTimer();
+                clearHoverCloseTimer();
+              }}
               onMouseLeave={scheduleCloseHoverCard}
-              className="flex w-[248px] flex-col gap-1.5 rounded-[14px] p-2 select-none"
+              className="flex w-[272px] flex-col gap-2 rounded-[14px] p-2.5 select-none"
               style={{
                 position: "fixed",
                 left: hoverCard.left,
@@ -385,15 +443,12 @@ export function TopRoomPill({
               }}
             >
               {/* Header: Name + Status + Quick @ / Screen Actions */}
-              <div className="flex items-center justify-between gap-1.5 px-1 pt-0.5">
+              <div className="flex items-center justify-between gap-1.5 px-0.5">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                  <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
                     {hoveredBot.name}
                   </span>
-                  <span
-                    className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]"
-                    title={phaseStatusLabel(hoveredPhase)}
-                  >
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
                     <span
                       className="h-1.5 w-1.5 rounded-full"
                       style={{
@@ -410,28 +465,24 @@ export function TopRoomPill({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  {group ? (
-                    <button
-                      type="button"
-                      title={`提及 @${hoveredBot.name}`}
-                      aria-label={`提及 @${hoveredBot.name}`}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setHoverCard(null);
-                        onMentionBot(hoveredBot.name);
-                      }}
-                      className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                    >
-                      <AtSign size={12} strokeWidth={1.9} />
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={`提及 @${hoveredBot.name}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      closeHoverCardImmediately();
+                      onMentionBot(hoveredBot.name);
+                    }}
+                    className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  >
+                    <AtSign size={12} strokeWidth={1.9} />
+                  </button>
 
                   <button
                     type="button"
-                    title={`查看 ${hoveredBot.name} 屏幕`}
                     aria-label={`查看 ${hoveredBot.name} 屏幕`}
                     onClick={() => {
-                      setHoverCard(null);
+                      closeHoverCardImmediately();
                       onOpenBotScreen(hoveredBot);
                     }}
                     className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] font-medium transition-colors hover:opacity-90"
@@ -451,65 +502,138 @@ export function TopRoomPill({
                 style={{ background: "var(--edge-hairline)" }}
               />
 
-              {/* Compact Inline Model Switcher */}
-              <div className="flex flex-col gap-0.5">
-                <div className="flex items-center justify-between px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                  <span>切换模型</span>
-                  <span className="max-w-[136px] truncate text-[var(--ink-tertiary)]">
-                    {hoveredModelLabel}
-                  </span>
+              {/* Model Family Segmented Tabs */}
+              {visibleHoverFamilyTabs.length > 1 ? (
+                <div
+                  role="tablist"
+                  aria-label="模型品牌切换"
+                  className="grid gap-0.5 rounded-[9px] p-0.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    gridTemplateColumns: `repeat(${visibleHoverFamilyTabs.length}, minmax(0, 1fr))`,
+                  }}
+                >
+                  {visibleHoverFamilyTabs.map((tab) => {
+                    const active = effectiveHoverFamily === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onMouseDown={(e) => {
+                          if (composerActive) e.preventDefault();
+                        }}
+                        onClick={() => setHoverFamilyTab(tab.id)}
+                        className={cn(
+                          "tp-press flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
+                          active
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        <ModelFamilyIcon family={tab.id} size={11} />
+                        <span className="truncate">{tab.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
+              ) : null}
 
-                {hoverModelOptions.length > 0 ? (
-                  <div className="flex max-h-[196px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                    {hoverModelOptions.map((opt) => {
-                      const isCurrent =
-                        opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
-                      return (
-                        <button
-                          key={`${opt.engine}:${opt.model}`}
-                          type="button"
-                          onMouseDown={(e) => {
-                            if (composerActive) e.preventDefault();
-                          }}
-                          onClick={() => {
-                            if (!isCurrent || opt.engine !== hoveredBot.engine) {
-                              void onUpdateBot(hoveredBot.id, {
-                                engine: opt.engine,
-                                model: opt.model,
-                              });
-                            }
-                          }}
-                          className={cn(
-                            "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px] outline-none transition-colors focus:outline-none",
-                            isCurrent
-                              ? "font-medium text-[var(--ink-primary)]"
-                              : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                          )}
-                          style={
-                            isCurrent
-                              ? { background: "var(--bg-active)" }
-                              : undefined
+              {/* Models List for Active Family */}
+              {hoverModelOptions.length > 0 ? (
+                <div className="flex max-h-[176px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {hoverModelOptions.map((opt) => {
+                    const isCurrent =
+                      opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
+                    return (
+                      <button
+                        key={`${opt.engine}:${opt.model}`}
+                        type="button"
+                        onMouseDown={(e) => {
+                          if (composerActive) e.preventDefault();
+                        }}
+                        onClick={() => {
+                          if (!isCurrent || opt.engine !== hoveredBot.engine) {
+                            void onUpdateBot(hoveredBot.id, {
+                              engine: opt.engine,
+                              model: opt.model,
+                            });
                           }
-                        >
-                          <ModelFamilyIcon family={opt.family} size={12} />
-                          <span className="min-w-0 flex-1 truncate">{opt.label}</span>
-                          {isCurrent ? (
-                            <Check
-                              size={12}
-                              strokeWidth={2.2}
-                              className="shrink-0 text-[var(--ink-primary)]"
-                            />
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="px-2 py-2 text-center text-[11.5px] text-[var(--ink-muted)]">
-                    暂无已连接模型
-                  </div>
-                )}
+                        }}
+                        className={cn(
+                          "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px] outline-none transition-colors focus:outline-none",
+                          isCurrent
+                            ? "font-medium text-[var(--ink-primary)]"
+                            : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                        )}
+                        style={
+                          isCurrent
+                            ? { background: "var(--bg-active)" }
+                            : undefined
+                        }
+                      >
+                        <ModelFamilyIcon family={opt.family} size={12} />
+                        <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                        {isCurrent ? (
+                          <Check
+                            size={12}
+                            strokeWidth={2.2}
+                            className="shrink-0 text-[var(--ink-primary)]"
+                          />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="px-2 py-2 text-center text-[11.5px] text-[var(--ink-muted)]">
+                  暂无已连接模型
+                </div>
+              )}
+
+              <div
+                className="h-[0.5px] w-full shrink-0"
+                style={{ background: "var(--edge-hairline)" }}
+              />
+
+              {/* Thinking Effort Segmented Control */}
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考深度</span>
+                <div
+                  role="radiogroup"
+                  aria-label="思考深度"
+                  className="grid flex-1 grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
+                  style={{ background: "var(--bg-subtle)" }}
+                >
+                  {EFFORT_OPTIONS.map((opt) => {
+                    const active = hoveredEffort === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onMouseDown={(e) => {
+                          if (composerActive) e.preventDefault();
+                        }}
+                        onClick={() => {
+                          if (hoveredEffort !== opt.value) {
+                            void onUpdateBot(hoveredBot.id, { effortLevel: opt.value });
+                          }
+                        }}
+                        className={cn(
+                          "tp-press flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 px-1 text-[11px] outline-none transition-all",
+                          active
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>,
             document.body,

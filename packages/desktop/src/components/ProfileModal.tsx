@@ -111,7 +111,7 @@ function AvatarCircle({
             color: "var(--ink-secondary)",
             border: "0.5px solid var(--edge-hairline)",
             fontSize: Math.round(size * 0.34),
-            fontWeight: 600,
+            fontWeight: 500,
             letterSpacing: "-0.02em",
           }}
         >
@@ -399,7 +399,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
               />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="truncate" style={{ fontSize: 18, fontWeight: 620, color: "var(--ink-primary)" }}>
+                  <div className="truncate" style={{ fontSize: 18, fontWeight: 550, color: "var(--ink-primary)" }}>
                     {friend.name}
                   </div>
                   {statusBadge ? (
@@ -407,7 +407,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                       className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5"
                       style={{
                         fontSize: 11,
-                        fontWeight: 560,
+                        fontWeight: 500,
                         background: statusBadge.bg,
                         color: statusBadge.color,
                       }}
@@ -460,7 +460,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
             {/* Shared groups & projects */}
             <div className="flex flex-col gap-3">
               <div>
-                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
                   <Users size={13} />
                   <span>共同群聊（{sharedGroups.length}）</span>
                 </div>
@@ -479,7 +479,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                         className="tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 cursor-pointer"
                         style={{
                           fontSize: 12,
-                          fontWeight: 520,
+                          fontWeight: 500,
                           background: "var(--bg-panel)",
                           border: "0.5px solid var(--edge-hairline)",
                           color: "var(--ink-primary)",
@@ -494,7 +494,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
               </div>
 
               <div>
-                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                <div className="mb-2 flex items-center gap-1.5" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
                   <FolderKanban size={13} />
                   <span>共同项目（{sharedProjects.length}）</span>
                 </div>
@@ -508,7 +508,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                         className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1"
                         style={{
                           fontSize: 12,
-                          fontWeight: 520,
+                          fontWeight: 500,
                           background: "var(--bg-panel)",
                           border: "0.5px solid var(--edge-hairline)",
                           color: "var(--ink-primary)",
@@ -604,7 +604,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
         {/* Name */}
         <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             昵称
           </label>
           <input
@@ -618,7 +618,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
         {/* Bio */}
         <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             个人简介 / 签名
           </label>
           <textarea
@@ -633,7 +633,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
         {/* Presence */}
         <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             在线状态
           </label>
           <div className="flex items-center gap-2">
@@ -649,7 +649,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                   )}
                   style={{
                     fontSize: 12.5,
-                    fontWeight: selected ? 600 : 480,
+                    fontWeight: selected ? 500 : 400,
                     background: selected ? "var(--ink-primary)" : "var(--bg-panel)",
                     color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
                     border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
@@ -669,7 +669,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
           style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+            <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
               <QrCode size={13.5} style={{ color: "var(--ink-secondary)" }} />
               <span>扫码加好友</span>
             </div>
@@ -714,7 +714,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
               )}
             </div>
             <div className="min-w-0 flex-1">
-              <div style={{ fontSize: 12.5, fontWeight: 540, color: "var(--ink-primary)" }}>
+              <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                 使用 3pace 扫一扫添加好友
               </div>
               <div className="mt-1" style={{ fontSize: 11.5, lineHeight: 1.5, color: "var(--ink-tertiary)" }}>
@@ -738,7 +738,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
         {residentBots.length > 0 ? (
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                 对外展示主力 Bot（可选）
               </span>
               <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
@@ -756,7 +756,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                     className="tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 cursor-pointer transition-colors"
                     style={{
                       fontSize: 12,
-                      fontWeight: selected ? 600 : 480,
+                      fontWeight: selected ? 500 : 400,
                       background: selected ? "var(--ink-primary)" : "var(--bg-panel)",
                       color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
                       border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",

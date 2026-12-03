@@ -4,7 +4,7 @@ export function SettingsGroup({ title, hint, children }: { title: string; hint?:
   return (
     <section className="flex flex-col">
       <div className="mb-2 flex items-baseline justify-between">
-        <h3 style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>{title}</h3>
+        <h3 style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>{title}</h3>
         {hint ? <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{hint}</span> : null}
       </div>
       <div

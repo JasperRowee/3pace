@@ -35,12 +35,12 @@ import {
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { FilePreviewModal } from "../../components/FilePreviewModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
-import { Markdown } from "../../lib/markdown.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
+import { StreamingMarkdown } from "./StreamingMarkdown.tsx";
 
 export interface MessageBubbleRowProps {
   msg: Message;
@@ -53,6 +53,7 @@ export interface MessageBubbleRowProps {
   isSearchMatch?: boolean;
   isActiveSearchMatch?: boolean;
   isFlashHighlighted?: boolean;
+  isStreaming?: boolean;
   showWakeMember?: boolean;
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
@@ -747,6 +748,7 @@ export function MessageBubbleRow({
   isSearchMatch = false,
   isActiveSearchMatch = false,
   isFlashHighlighted = false,
+  isStreaming = false,
   showWakeMember = false,
   onReply,
   onTogglePin,
@@ -1225,7 +1227,9 @@ export function MessageBubbleRow({
               className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
               style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
             >
-              {hasTextBody ? <Markdown text={bodyText} /> : null}
+              {hasTextBody ? (
+                <StreamingMarkdown text={bodyText} isStreaming={isStreaming} />
+              ) : null}
               {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
                 <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
                   <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", marginBottom: 2 }}>

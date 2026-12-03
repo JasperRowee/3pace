@@ -282,7 +282,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
       {/* Group name */}
       <div>
-        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           群名称
         </label>
         <input
@@ -298,7 +298,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
       {/* Project selector + inline create */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between">
-          <label style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>所属项目</label>
+          <label style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>所属项目</label>
           <button
             type="button"
             onClick={() => setShowInlineProject((v) => !v)}
@@ -361,7 +361,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
       {/* Group Bots */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             群内机器人{selectedProject ? `（可用 ${inProjectBots.length}）` : ""}
           </span>
         </div>
@@ -420,7 +420,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
       {/* Group Friends */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
-        <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           好友成员{selectedProject ? `（项目内 ${inProjectFriends.length}）` : ""}
         </span>
         {inProjectFriends.length === 0 ? (

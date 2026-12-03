@@ -92,7 +92,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
   return (
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
       <div>
-        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           项目名称
         </label>
         <input
@@ -106,7 +106,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
       </div>
 
       <div>
-        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           项目简介
         </label>
         <input
@@ -121,7 +121,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
       {/* Initial friends */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>初始成员（拉好友）</span>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>初始成员（拉好友）</span>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberFriendIds.length}</span>
         </div>
         {snapshot.friends.length === 0 ? (
@@ -155,7 +155,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
       {/* Project bots */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberBotIds.length}</span>
         </div>
         {snapshot.bots.length === 0 ? (

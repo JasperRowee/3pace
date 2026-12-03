@@ -1601,6 +1601,31 @@ export function ChatStream({
   const showDiscussionExecutePill =
     activeDiscussion.enabled && Boolean(lastMessage && lastMessage.role === "bot") && !isThreadBusy;
 
+  const streamingMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (messages.length === 0) return ids;
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const seenBotIds = new Set<string>();
+    for (let i = messages.length - 1; i > lastUserIdx; i -= 1) {
+      const m = messages[i];
+      if (!m || m.role !== "bot") continue;
+      const bid = m.senderBotId ?? (!group ? dmBot?.id : undefined);
+      if (!bid || seenBotIds.has(bid)) continue;
+      seenBotIds.add(bid);
+      const b = botMap.get(bid);
+      if (b && (b.busy || b.turnPhase === "thinking")) {
+        ids.add(m.id);
+      }
+    }
+    return ids;
+  }, [messages, group, dmBot, botMap]);
+
   // Whisper-quiet recipient hint when typing in a group
   const groupRecipientHint = (() => {
     if (!group) return null;
@@ -1664,11 +1689,12 @@ export function ChatStream({
 
         <div
           className="transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-          style={
-            rightFloatingInset > 0
-              ? { transform: `translateX(-${Math.round(rightFloatingInset / 2)}px)` }
-              : undefined
-          }
+          style={{
+            transform:
+              rightFloatingInset > 0
+                ? `translateX(-${Math.round(rightFloatingInset / 2)}px)`
+                : "translateX(0px)",
+          }}
         >
           <TopRoomPill
             thread={thread}
@@ -1828,8 +1854,8 @@ export function ChatStream({
       {/* Sleek 32px Pinned Message Banner below Top Bar */}
       {pinnedMessages.length > 0 && latestPinned ? (
         <div
-          className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6 transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-          style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset + 24 } : undefined}
+          className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ paddingRight: rightFloatingInset + 24 }}
         >
           <button
             type="button"
@@ -1864,8 +1890,8 @@ export function ChatStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleStreamScroll}
-        className="flex-1 overflow-y-auto transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-        style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset } : undefined}
+        className="flex-1 overflow-y-auto transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ paddingRight: rightFloatingInset }}
       >
         <div
           className={cn(
@@ -1894,6 +1920,7 @@ export function ChatStream({
               isSearchMatch={searchMatchSet.has(msg.id)}
               isActiveSearchMatch={activeSearchMatchId === msg.id}
               isFlashHighlighted={flashMessageId === msg.id}
+              isStreaming={streamingMessageIds.has(msg.id)}
               showWakeMember={wakeMemberMessageIds.has(msg.id)}
               onReply={(m) => {
                 setReplyTo(m);
@@ -1920,8 +1947,8 @@ export function ChatStream({
 
       {/* Composer Footer */}
       <footer
-        className="shrink-0 pb-4 transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-        style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset } : undefined}
+        className="shrink-0 pb-4 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ paddingRight: rightFloatingInset }}
       >
         <div className={COLUMN}>
           {isRemovedByPeer ? (

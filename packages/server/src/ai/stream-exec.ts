@@ -12,8 +12,11 @@ export type CliStreamEvent =
   | { kind: "status"; statusText: string }
   | { kind: "session"; sessionId: string };
 
+export type CliEffortLevel = "low" | "medium" | "high" | "max";
+
 export interface RunCliEngineOptions {
   model?: string;
+  effortLevel?: CliEffortLevel | null;
   env?: Record<string, string>;
   cwd?: string;
   addDirs?: string[];
@@ -492,14 +495,25 @@ export function buildCliEngineArgs(
   prompt: string,
   options?: Pick<
     RunCliEngineOptions,
-    "model" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "claudeMcpConfigPath" | "codexConfigOverrides"
+    "model" | "effortLevel" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "claudeMcpConfigPath" | "codexConfigOverrides"
   >,
 ): string[] {
   const imageFlags = options?.imagePaths?.length ? options.imagePaths.flatMap((p) => ["-i", p]) : [];
   const resumeId = options?.resumeSessionId?.trim() || "";
   const validCwd = resolveExistingDir(options?.cwd);
   const validAddDirs = resolveExistingDirs(options?.addDirs);
-  const codexOverrides = (options?.codexConfigOverrides ?? []).flatMap((ov) => ["-c", ov]);
+  const rawOverrides = options?.codexConfigOverrides ?? [];
+  const codexOverrides = rawOverrides.flatMap((ov) => ["-c", ov]);
+  const rawEffort = typeof options?.effortLevel === "string" ? options.effortLevel.trim().toLowerCase() : "";
+  const validEffort: CliEffortLevel | null =
+    rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "max"
+      ? rawEffort
+      : null;
+  const hasCodexEffortOverride = rawOverrides.some((ov) => /^\s*model_reasoning_effort\s*=/i.test(ov));
+  const codexEffortFlags =
+    validEffort && !hasCodexEffortOverride
+      ? ["-c", `model_reasoning_effort=${validEffort === "max" ? "xhigh" : validEffort}`]
+      : [];
   const claudeMcpFlags =
     options?.claudeMcpConfigPath && fs.existsSync(options.claudeMcpConfigPath)
       ? ["--mcp-config", options.claudeMcpConfigPath]
@@ -515,9 +529,9 @@ export function buildCliEngineArgs(
     const cwdFlags = validCwd ? ["-C", validCwd] : [];
     const addDirFlags = validAddDirs.flatMap((dir) => ["--add-dir", dir]);
     if (resumeId) {
-      return ["exec", ...codexOverrides, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
+      return ["exec", ...codexOverrides, ...codexEffortFlags, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
     }
-    return ["exec", ...codexOverrides, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
+    return ["exec", ...codexOverrides, ...codexEffortFlags, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
   }
   if (engine === "claude") {
     const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
@@ -530,6 +544,7 @@ export function buildCliEngineArgs(
       "--include-partial-messages",
       "--permission-mode",
       permissionMode,
+      ...(validEffort ? ["--effort", validEffort] : []),
       ...claudeMcpFlags,
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
@@ -542,6 +557,7 @@ export function buildCliEngineArgs(
       "--output-format",
       "stream-json",
       ...(options?.autoApprove !== false ? ["--dangerously-skip-permissions"] : []),
+      ...(validEffort ? ["--effort", validEffort] : []),
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
       ...(options?.model ? ["--model", options.model] : []),
@@ -641,6 +657,10 @@ export async function runCliEngine(
   });
 }
 
+function isOpenAiReasoningModel(model: string): boolean {
+  return /^(?:o1|o3|o4|gpt-5|gpt-6|codex|deepseek-r|qwq)|reasoning|think/i.test(model.trim());
+}
+
 export async function runOpenAiStream(
   creds: { apiKey: string; baseUrl: string; model: string },
   systemContext: string,
@@ -648,18 +668,33 @@ export async function runOpenAiStream(
   signal: AbortSignal,
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
+  options?: { effortLevel?: CliEffortLevel | null },
 ): Promise<string> {
+  const messages: Array<{ role: "system" | "user"; content: string }> = [];
+  if (systemContext.trim()) {
+    messages.push({ role: "system", content: systemContext });
+  }
+  messages.push({ role: "user", content: userPrompt });
+
+  const rawEffort = typeof options?.effortLevel === "string" ? options.effortLevel.trim().toLowerCase() : "";
+  const validEffort: CliEffortLevel | null =
+    rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "max"
+      ? rawEffort
+      : null;
+
+  const requestBody: Record<string, unknown> = {
+    model: creds.model,
+    stream: true,
+    messages,
+  };
+  if (validEffort && isOpenAiReasoningModel(creds.model)) {
+    requestBody.reasoning_effort = validEffort === "max" ? "high" : validEffort;
+  }
+
   const res = await fetch(`${creds.baseUrl}/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.apiKey}` },
-    body: JSON.stringify({
-      model: creds.model,
-      stream: true,
-      messages: [
-        { role: "system", content: systemContext },
-        { role: "user", content: userPrompt },
-      ],
-    }),
+    body: JSON.stringify(requestBody),
     signal,
   });
   if (!res.ok || !res.body) throw new Error(`OpenAI API HTTP ${res.status}`);

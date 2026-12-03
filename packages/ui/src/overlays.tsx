@@ -92,6 +92,7 @@ export interface SplitPaneProps {
   minWidth?: number;
   maxWidth?: number;
   onWidthChange: (w: number) => void;
+  onDraggingChange?: (dragging: boolean) => void;
   className?: string;
   children: ReactNode;
 }
@@ -102,6 +103,7 @@ export function SplitPane({
   minWidth = 200,
   maxWidth = 640,
   onWidthChange,
+  onDraggingChange,
   className,
   children,
 }: SplitPaneProps) {
@@ -120,6 +122,7 @@ export function SplitPane({
     const startX = e.clientX;
     const startWidth = width;
     setDragging(true);
+    onDraggingChange?.(true);
 
     const prevCursor = document.body.style.cursor;
     const prevSelect = document.body.style.userSelect;
@@ -133,6 +136,7 @@ export function SplitPane({
     };
     const onUp = () => {
       setDragging(false);
+      onDraggingChange?.(false);
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevSelect;
       window.removeEventListener("pointermove", onMove);

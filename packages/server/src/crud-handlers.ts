@@ -155,6 +155,15 @@ export function handleEntityMutations(store: ThreePaceStore) {
           id,
           name,
           description: body.description ?? "",
+          ...(body.avatarUrl !== undefined
+            ? { avatarUrl: typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null }
+            : {}),
+          ...(body.avatarIcon !== undefined
+            ? { avatarIcon: typeof body.avatarIcon === "string" && body.avatarIcon.trim() ? body.avatarIcon.trim() : null }
+            : {}),
+          ...(body.avatarColor !== undefined
+            ? { avatarColor: typeof body.avatarColor === "string" && body.avatarColor.trim() ? body.avatarColor.trim() : null }
+            : {}),
           sharedMarkdown,
           memberFriendIds,
           botIds: mergedBotIds,
@@ -181,6 +190,15 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const prevPolicy = { ...DEFAULT_PROJECT_POLICY, ...(project.contentPolicy ?? {}) };
         const prevNormDocs = project.normDocs;
         Object.assign(project, body, { id: project.id, updatedAt: now });
+        if ("avatarUrl" in body) {
+          project.avatarUrl = typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
+        }
+        if ("avatarIcon" in body) {
+          project.avatarIcon = typeof body.avatarIcon === "string" && body.avatarIcon.trim() ? body.avatarIcon.trim() : null;
+        }
+        if ("avatarColor" in body) {
+          project.avatarColor = typeof body.avatarColor === "string" && body.avatarColor.trim() ? body.avatarColor.trim() : null;
+        }
         if (Array.isArray(body.memberFriendIds)) {
           project.memberFriendIds = [...new Set(body.memberFriendIds)];
         }
@@ -484,7 +502,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           allowedCallers: ["*"],
           allowChatAndRead: sec.readDefaultAllow,
           allowDocAndSheetWrite: true,
-          allowShellExecution: false,
+          allowShellExecution: true,
           allowMiniAppWrite: !sec.writeConfirmCard,
           allowBrowserControl: false,
           allowOsControl: false,

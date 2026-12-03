@@ -186,7 +186,7 @@ function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): R
       );
     } else if (m[2]) {
       out.push(
-        <strong key={key} style={{ fontWeight: 650 }}>
+        <strong key={key} style={{ fontWeight: 550 }}>
           {renderInlineMarkdown(tok.slice(2, -2), key, isDark)}
         </strong>,
       );
@@ -356,7 +356,7 @@ function RichDocMarkdown({
           borderBottom: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #F1F3F4",
           paddingBottom: 6,
         },
-        2: { fontSize: 20, fontWeight: 650, margin: "18px 0 8px" },
+        2: { fontSize: 20, fontWeight: 550, margin: "18px 0 8px" },
         3: { fontSize: 16.5, fontWeight: 600, margin: "14px 0 6px" },
         4: { fontSize: 14.5, fontWeight: 600, margin: "12px 0 4px" },
       };

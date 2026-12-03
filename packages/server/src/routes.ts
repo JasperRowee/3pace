@@ -47,17 +47,27 @@ import {
 import { RemoteAccessManager, checkApiBearerAuth } from "./runtime/remote-access.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
-import { getSystemPermissionsStatus, requestMacPermission } from "./system-permissions.ts";
+import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
 
 const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:15300",
   "http://localhost:15300",
+  "threepace-app://local",
 ]);
 
 export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   const origin = req.headers.origin;
-  if (origin && (ALLOWED_ORIGINS.has(origin) || /^http:\/\/(127\.0\.0\.1|localhost|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+):(15300|19300)$/.test(origin))) {
+  if (
+    origin &&
+    (ALLOWED_ORIGINS.has(origin) ||
+      /^threepace-app:\/\//.test(origin) ||
+      /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin) ||
+      /^https?:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:(15300|19300))?$/.test(
+        origin,
+      ) ||
+      /^https?:\/\/[a-z0-9.-]+\.ts\.net(:(15300|19300))?$/i.test(origin))
+  ) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
   } else {
@@ -193,7 +203,7 @@ export function createRequestHandler(
       }
 
       if (method === "GET" && pathname === "/api/system/permissions") {
-        sendJson(res, 200, getSystemPermissionsStatus());
+        sendJson(res, 200, await getSystemPermissionsStatusAsync());
         return;
       }
 

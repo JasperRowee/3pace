@@ -3,6 +3,7 @@ import { loadStoredEngines } from "../ai/engines.ts";
 import { buildSystemContext, runSinglePrompt } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { checkPlanRemindersAndResets } from "./plans.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./push-notify.ts";
 
 function matchCronField(expr: string, value: number): boolean {
@@ -175,6 +176,11 @@ export class RoutineScheduler {
   }
 
   public async tick(now = new Date()): Promise<void> {
+    try {
+      checkPlanRemindersAndResets(this.store, now.getTime());
+    } catch {
+      // Isolate plan reminder/reset errors from routine scheduling
+    }
     const snap = this.store.getSnapshot();
     for (const routine of snap.routines) {
       if (!routine.enabled || this.runningIds.has(routine.id)) continue;

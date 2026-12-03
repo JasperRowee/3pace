@@ -226,7 +226,7 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
       {/* Peer Node Card Input + Explicit Lookup Button */}
       <div>
-        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           对方节点名片（iroh://...）
         </label>
         <div className="flex items-center gap-2">
@@ -291,14 +291,14 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
           />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate" style={{ fontSize: 14.5, fontWeight: 620, color: "var(--ink-primary)" }}>
+              <span className="truncate" style={{ fontSize: 14.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                 {resolvedName}
               </span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                 style={{
                   fontSize: 11,
-                  fontWeight: 540,
+                  fontWeight: 500,
                   background: "var(--bg-elevated)",
                   color: statusInfo.color,
                   border: "0.5px solid var(--edge-hairline)",
@@ -330,7 +330,7 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
             <WifiOff size={14} />
           </div>
           <div className="min-w-0 flex-1">
-            <div style={{ fontSize: 13, fontWeight: 560, color: "var(--ink-primary)" }}>
+            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
               {fallbackName}
               <span className="ml-2 font-normal" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                 暂未在线
@@ -345,7 +345,7 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
 
       {/* Greeting Input + Primary Send Friend Request Button */}
       <div>
-        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+        <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           打招呼附言
         </label>
         <input

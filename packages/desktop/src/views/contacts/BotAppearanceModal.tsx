@@ -197,7 +197,7 @@ export function BotAppearanceModal({
               />
             </div>
             <div className="min-w-0">
-              <div className="truncate" style={{ fontSize: 16.5, fontWeight: 650, color: "var(--ink-primary)" }}>
+              <div className="truncate" style={{ fontSize: 16.5, fontWeight: 550, color: "var(--ink-primary)" }}>
                 {draftName.trim() || bot.name}
               </div>
               <div className="mt-0.5 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>

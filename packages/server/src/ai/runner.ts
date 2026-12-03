@@ -110,6 +110,7 @@ export function prepareCollabMcpBridge(
       },
     };
     fs.writeFileSync(claudeMcpConfigPath, JSON.stringify(payload, null, 2), "utf8");
+    env.THREEPACE_MCP_CONFIG_PATH = claudeMcpConfigPath;
   } catch {
     claudeMcpConfigPath = undefined;
   }
@@ -164,8 +165,39 @@ export function resolveThreadExecutionWorkspace(
   return { cwd, addDirs };
 }
 
-export function resolveBotAutoApprove(bot: Bot): boolean {
-  return Boolean(bot.callPolicy?.allowShellExecution || bot.callPolicy?.allowDocAndSheetWrite);
+export function resolveBotAutoApprove(
+  bot: Bot,
+  snap?: AppBootstrapSnapshot,
+  threadId?: string,
+): boolean {
+  if (snap && threadId) {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    const group = snap.groups.find(
+      (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+    );
+    const activeRhythm = group?.activeRhythmId
+      ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId)
+      : undefined;
+    const activeWorkflow = group?.activeWorkflowId
+      ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId)
+      : undefined;
+    if (
+      group?.requirePlanApproval ||
+      activeRhythm?.requirePlanApproval ||
+      activeWorkflow?.requirePlanApproval ||
+      activeRhythm?.execution === "confirm_first"
+    ) {
+      return false;
+    }
+  }
+  const policy = bot.callPolicy;
+  if (bot.isRemoteFriendBot) {
+    return Boolean(policy?.allowShellExecution);
+  }
+  if (policy && policy.allowShellExecution === false && policy.allowDocAndSheetWrite === false) {
+    return false;
+  }
+  return true;
 }
 
 function emitTurnCompleteOnce(run: ActiveRun, info: TurnCompleteInfo): void {
@@ -644,9 +676,10 @@ export function buildSystemContext(
         "Available fixed teammates:",
         teammateSummary,
         "How to execute and collaborate:",
-        "- For heavy coding, research, or parallel multi-part execution, DEFAULT to `spawn_workers({ workers: [{ role, engine?, model?, task, resumeSessionId? }] })` (freely choose worker count and models) so you and fixed teammates stay responsive to chat, inspect, and dispatch. Temporary workers inherit Project Memory automatically, run concurrently without polluting the contacts/groups list, and return their outputs to resume you automatically. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
+        "- CRITICAL RULE: Unless the user explicitly names a specific fixed teammate (e.g. `@Taffy` / \"让 Taffy 来\"), you MUST ALWAYS use `spawn_workers` for parallel tasks, multi-page testing, audits, research, or multi-part execution — NEVER write `@Teammate` in your reply text or call `coordinate_bots` as a substitute for ephemeral workers.",
+        "- For heavy coding, research, audits, multi-page testing, or parallel multi-part execution, call `spawn_workers({ workers: [{ role, engine?, model?, task, resumeSessionId? }] })` (freely choose worker count and models) so you and fixed teammates stay responsive to chat, inspect, and dispatch. Temporary workers inherit Project Memory automatically, run concurrently without polluting the contacts/groups list, and return their outputs to resume you automatically. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
         "- Call `list_bots` / `list_rooms` to inspect fixed teammates and rooms.",
-        "- Call `coordinate_bots({ botIds, message, groupId? })` when you specifically need to delegate to another real fixed teammate asynchronously. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
+        "- ONLY call `coordinate_bots({ botIds, message, groupId? })` when the user explicitly requests a specific fixed teammate by name/role. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
         "- Call `assignment_status` to check delegated work or worker status, or `post_to_room` to post into another room.",
         `- If MCP tools are unavailable in your runtime, you may call the local bridge at ${collabServerUrl}/api/internal/collab/* (env THREEPACE_SERVER_URL, THREEPACE_THREAD_ID, THREEPACE_BOT_ID) or output a fallback line: [[dispatch: <群名或groupId> | <指令>]].`,
       ].join("\n"),
@@ -868,6 +901,7 @@ export async function runSinglePrompt(
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
     disableCollabMcp?: boolean;
+    rawPromptMode?: boolean;
     resumeSessionId?: string;
     onSessionId?: (sessionId: string) => void;
     run?: StreamRunHandle;
@@ -885,16 +919,22 @@ export async function runSinglePrompt(
   const effectiveCwd = opts.cwd ?? workspace.cwd;
   const effectiveAddDirs = opts.addDirs ?? workspace.addDirs;
   const effectiveAutoApprove =
-    typeof opts.autoApprove === "boolean" ? opts.autoApprove : resolveBotAutoApprove(opts.bot);
+    typeof opts.autoApprove === "boolean"
+      ? opts.autoApprove
+      : resolveBotAutoApprove(opts.bot, snapNow, opts.threadId);
 
   let effectiveSystemContext = opts.systemContext;
-  const aboutMe = settings.profile.aboutMe?.trim();
-  if (aboutMe && !effectiveSystemContext.includes("[About the User")) {
-    const userName = snapNow.me.name || "User";
-    effectiveSystemContext = `${effectiveSystemContext}\n\n[About the User (${userName})]\n${aboutMe}`;
+  if (!opts.rawPromptMode) {
+    const aboutMe = settings.profile.aboutMe?.trim();
+    if (aboutMe && !effectiveSystemContext.includes("[About the User")) {
+      const userName = snapNow.me.name || "User";
+      effectiveSystemContext = `${effectiveSystemContext}\n\n[About the User (${userName})]\n${aboutMe}`;
+    }
   }
 
-  const fullPrompt = `${effectiveSystemContext}\n\n[User Request]\n${opts.userPrompt}`;
+  const fullPrompt = opts.rawPromptMode
+    ? opts.userPrompt
+    : `${effectiveSystemContext}\n\n[User Request]\n${opts.userPrompt}`;
 
   const cliCandidates: CliEngineId[] = [];
   if (
@@ -936,6 +976,7 @@ export async function runSinglePrompt(
           run.controller.signal,
           onDelta,
           opts.onActivity,
+          { effortLevel: opts.bot.effortLevel },
         );
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -948,6 +989,7 @@ export async function runSinglePrompt(
               run.controller.signal,
               onDelta,
               opts.onActivity,
+              { effortLevel: opts.bot.effortLevel },
             );
           } catch (fbErr) {
             errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
@@ -1010,6 +1052,7 @@ export async function runSinglePrompt(
       try {
         const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
           model: primaryModelForEng,
+          effortLevel: opts.bot.effortLevel,
           env: cliEnv,
           cwd: effectiveCwd,
           addDirs: effectiveAddDirs,
@@ -1046,6 +1089,7 @@ export async function runSinglePrompt(
     try {
       const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
         model: primaryModelForEng,
+        effortLevel: opts.bot.effortLevel,
         env: cliEnv,
         cwd: effectiveCwd,
         addDirs: effectiveAddDirs,
@@ -1079,6 +1123,7 @@ export async function runSinglePrompt(
       try {
         const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
           model: fallbackSpec.model,
+          effortLevel: opts.bot.effortLevel,
           env: cliEnv,
           cwd: effectiveCwd,
           addDirs: effectiveAddDirs,
@@ -1117,6 +1162,7 @@ export async function runSinglePrompt(
         run.controller.signal,
         onDelta,
         opts.onActivity,
+        { effortLevel: opts.bot.effortLevel },
       );
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));

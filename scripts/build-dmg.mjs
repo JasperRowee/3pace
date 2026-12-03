@@ -232,19 +232,45 @@ if (!fs.existsSync(tailnetBinSrc) && fs.existsSync(path.join(tailnetDir, "go.mod
     },
   );
 }
+function resolveCodesignIdentity() {
+  if (process.env.THREEPACE_CODESIGN_IDENTITY) {
+    return process.env.THREEPACE_CODESIGN_IDENTITY.trim();
+  }
+  try {
+    const out = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = out.split(/\r?\n/);
+    const devId = lines.find((l) => l.includes("Developer ID Application:"));
+    const appleDev = lines.find((l) => l.includes("Apple Development:"));
+    const pick = devId || appleDev;
+    if (pick) {
+      const m = pick.match(/"([^"]+)"/);
+      if (m?.[1]) return m[1];
+    }
+  } catch {
+    // Fallback to ad-hoc signing when keychain lookup is unavailable
+  }
+  return "-";
+}
+
+const CODESIGN_IDENTITY = resolveCodesignIdentity();
+console.log(`[build-dmg] Using codesign identity: ${CODESIGN_IDENTITY}`);
+
 if (fs.existsSync(tailnetBinSrc)) {
   const tailnetBinDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-tailnet");
   fs.mkdirSync(path.dirname(tailnetBinDest), { recursive: true });
   fs.copyFileSync(tailnetBinSrc, tailnetBinDest);
   fs.chmodSync(tailnetBinDest, 0o755);
-  execFileSync("codesign", ["--force", "--sign", "-", tailnetBinDest], { stdio: "inherit" });
+  execFileSync("codesign", ["--force", "--sign", CODESIGN_IDENTITY, tailnetBinDest], { stdio: "inherit" });
   console.log(`[build-dmg] Bundled & signed embedded sidecar at ${tailnetBinDest}`);
 } else {
   console.warn(`[build-dmg] Warning: embedded sidecar not found at ${tailnetBinSrc}; skipping bundle`);
 }
 
-// 6. Ad-hoc sign the app bundle
-execFileSync("codesign", ["--force", "--deep", "--sign", "-", APP_DEST], { stdio: "inherit" });
+// 6. Sign the app bundle (prefers real Apple signing identity so macOS TCC permissions persist across upgrades)
+execFileSync("codesign", ["--force", "--deep", "--sign", CODESIGN_IDENTITY, APP_DEST], { stdio: "inherit" });
 
 // 6b. Mandatory pre-DMG verification of bundled @number0/iroh native addon
 const bundledPlatDir = path.join(irohDestDir, platPkgName);

@@ -53,6 +53,12 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  /** Optional custom project logo image (data URL or remote URL) */
+  avatarUrl?: string | null;
+  /** Optional Lucide icon identifier for the project logo */
+  avatarIcon?: string | null;
+  /** Optional accent color hex for the project logo */
+  avatarColor?: string | null;
   /** Shared .md knowledge & rules injected into every Group inside this Project */
   sharedMarkdown: string;
   /** Ordered project specifications & memory slots (e.g. 项目记忆、设计规范、架构规范) */
@@ -191,7 +197,7 @@ export interface Bot {
   /** Live surface the bot is currently touching (opens its live screen on click) */
   activeSurface?: "file" | "terminal" | "web" | null;
   /** Thinking effort level for CLI / reasoning models */
-  effortLevel?: "low" | "medium" | "high";
+  effortLevel?: "low" | "medium" | "high" | "max";
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;
@@ -736,6 +742,8 @@ export interface ModelBenchmarkEntry {
   vendor?: string | null;
   /** Official AA slug for linking to https://artificialanalysis.ai/models/<slug> */
   aaSlug?: string | null;
+  /** Reasoning effort tier on AA leaderboard (e.g. "Max", "Xhigh", "High", "Medium", "Low", "Minimal") */
+  effortTier?: string | null;
   localTasksCount: number;
   localApprovalRate: number;
   avgDurationSec: number;
@@ -829,5 +837,14 @@ export type ServerEvent =
       text?: string;
       url?: string;
       script?: string;
+      at: number;
+    }
+  | {
+      type: "plan_reminder";
+      planId: string;
+      title: string;
+      dueAt: number;
+      remindBeforeMin: number;
+      linkedThreadId?: string | null;
       at: number;
     };

@@ -45,9 +45,110 @@ function probeDesktopDownloadsAccess(): "granted" | "not_granted" {
   return checkedAny ? "granted" : "not_granted";
 }
 
-export function probeMacPermissions(): MacPermissionItem[] {
+type PermissionStatus = MacPermissionItem["status"];
+
+interface AsyncMacProbeCache {
+  accessibility: PermissionStatus;
+  screen_recording: PermissionStatus;
+  automation: PermissionStatus;
+  checkedAt: number;
+}
+
+const PROBE_CACHE_TTL_MS = 5_000;
+let macProbeCache: AsyncMacProbeCache | null = null;
+let macProbeInFlight: Promise<AsyncMacProbeCache> | null = null;
+
+async function probeAccessibilityAsync(): Promise<PermissionStatus> {
+  try {
+    const { stdout } = await execFileAsync(
+      "/usr/bin/osascript",
+      ["-l", "JavaScript", "-e", 'ObjC.import("ApplicationServices"); $.AXIsProcessTrusted() ? "granted" : "not_granted"'],
+      { timeout: 1_200 },
+    );
+    return stdout.trim() === "granted" ? "granted" : "not_granted";
+  } catch {
+    return "not_granted";
+  }
+}
+
+async function probeScreenRecordingAsync(): Promise<PermissionStatus> {
+  try {
+    const script = [
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("Foundation");',
+      "var ref = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, $.kCGNullWindowID);",
+      "var arr = ObjC.deepUnwrap(ObjC.castRefToObject(ref));",
+      'var ok = Array.isArray(arr) && arr.some(function(w){ return w.kCGWindowName && w.kCGWindowOwnerName !== "Window Server" && w.kCGWindowOwnerName !== "Control Center" && w.kCGWindowOwnerName !== "Dock"; });',
+      'ok ? "granted" : "not_granted"',
+    ].join(" ");
+    const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
+      timeout: 1_200,
+    });
+    return stdout.trim() === "granted" ? "granted" : "not_granted";
+  } catch {
+    return "not_granted";
+  }
+}
+
+async function probeAutomationAsync(): Promise<PermissionStatus> {
+  try {
+    await execFileAsync(
+      "/usr/bin/osascript",
+      ["-e", 'tell application "System Events" to get name of first process whose frontmost is true'],
+      { timeout: 1_200 },
+    );
+    return "granted";
+  } catch {
+    return "not_granted";
+  }
+}
+
+async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache> {
+  const now = Date.now();
+  if (!force && macProbeCache && now - macProbeCache.checkedAt < PROBE_CACHE_TTL_MS) {
+    return macProbeCache;
+  }
+  if (process.platform !== "darwin" || process.env.THREE_PACE_TEST_MODE === "1") {
+    macProbeCache = {
+      accessibility: "prompt",
+      screen_recording: "prompt",
+      automation: "prompt",
+      checkedAt: now,
+    };
+    return macProbeCache;
+  }
+  if (macProbeInFlight && !force) {
+    return macProbeInFlight;
+  }
+  const job = Promise.all([
+    probeAccessibilityAsync(),
+    probeScreenRecordingAsync(),
+    probeAutomationAsync(),
+  ]).then(([accessibility, screen_recording, automation]) => {
+    const next: AsyncMacProbeCache = {
+      accessibility,
+      screen_recording,
+      automation,
+      checkedAt: Date.now(),
+    };
+    macProbeCache = next;
+    return next;
+  }).finally(() => {
+    if (macProbeInFlight === job) {
+      macProbeInFlight = null;
+    }
+  });
+  macProbeInFlight = job;
+  return job;
+}
+
+export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPermissionItem[] {
   const fullDiskStatus = probeFullDiskAccess();
   const foldersStatus = probeDesktopDownloadsAccess();
+  const effectiveCache = cached ?? macProbeCache;
+  if (!effectiveCache && process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1") {
+    void refreshMacProbesAsync(false).catch(() => {});
+  }
 
   return [
     {
@@ -62,7 +163,7 @@ export function probeMacPermissions(): MacPermissionItem[] {
       id: "accessibility",
       label: "辅助功能",
       description: "允许桌面自动化点击、键盘输入与窗口编排（高危操作仍需确认卡审批）",
-      status: "prompt",
+      status: effectiveCache?.accessibility ?? "not_granted",
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
       canPrompt: true,
     },
@@ -70,7 +171,7 @@ export function probeMacPermissions(): MacPermissionItem[] {
       id: "screen_recording",
       label: "屏幕录制与截图",
       description: "支持采集屏幕或应用窗口快照，供多模态视觉排查与界面核对",
-      status: "prompt",
+      status: effectiveCache?.screen_recording ?? "not_granted",
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
       canPrompt: true,
     },
@@ -78,7 +179,7 @@ export function probeMacPermissions(): MacPermissionItem[] {
       id: "automation",
       label: "自动化 (Apple Events)",
       description: "通过 AppleScript 联动本地终端、浏览器与 macOS 原生应用",
-      status: "prompt",
+      status: effectiveCache?.automation ?? "not_granted",
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
       canPrompt: true,
     },
@@ -153,6 +254,19 @@ export function getSystemPermissionsStatus(): {
   };
 }
 
+export async function getSystemPermissionsStatusAsync(): Promise<{
+  ok: true;
+  permissions: MacPermissionItem[];
+  environments: RuntimeEnvironmentStatus[];
+}> {
+  const cached = await refreshMacProbesAsync(false);
+  return {
+    ok: true,
+    permissions: probeMacPermissions(cached),
+    environments: probeRuntimeEnvironments(),
+  };
+}
+
 export async function requestMacPermission(
   permissionIdRaw: unknown,
 ): Promise<
@@ -195,9 +309,10 @@ export async function requestMacPermission(
     }
   }
 
+  const refreshed = await refreshMacProbesAsync(true);
   return {
     ok: true,
     openedUrl: item.settingsUrl,
-    permissions: probeMacPermissions(),
+    permissions: probeMacPermissions(refreshed),
   };
 }

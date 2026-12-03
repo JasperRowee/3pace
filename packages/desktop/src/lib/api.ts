@@ -48,12 +48,21 @@ export interface ModelLabJudgeResult {
   error?: string;
 }
 
+export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
+export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
+
 export interface ModelLabCandidateInput {
   id: string;
   engine: AiEngineId;
   model: string;
   label: string;
   accountProfileId?: string | null;
+  skillIds?: string[];
+  rhythmId?: string | null;
+  effortLevel?: ModelLabEffortLevel | null;
+  systemPromptMode?: ModelLabSystemPromptMode;
+  customSystemPrompt?: string | null;
+  sourceBotId?: string | null;
 }
 
 export interface ModelLabCandidateResult {
@@ -67,6 +76,20 @@ export interface ModelLabCandidateResult {
   charCount: number;
   ok: boolean;
   error?: string;
+  effortLevel?: ModelLabEffortLevel | null;
+  systemPromptMode?: ModelLabSystemPromptMode;
+  customSystemPrompt?: string | null;
+  sourceBotId?: string | null;
+  sourceBotName?: string | null;
+  skillIds?: string[];
+  skillNames?: string[];
+  rhythmId?: string | null;
+  rhythmName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
+  metricsEstimated?: boolean;
 }
 
 export interface EnginesStatusResponse {
@@ -457,6 +480,9 @@ export const desktopApi = {
   }) => reqJson("/api/projects", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
 
   patchProject: (projectId: string, patch: Partial<Project>) =>
+    reqJson(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  updateProject: (projectId: string, patch: Partial<Project>) =>
     reqJson(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
   deleteProject: (projectId: string) =>

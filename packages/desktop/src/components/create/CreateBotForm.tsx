@@ -315,7 +315,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
       {/* Model Selector: Dynamic Connected-Only Pure-White Panel */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>模型</span>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>模型</span>
           {currentChoice ? (
             <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
               <span
@@ -348,7 +348,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                     className={cn(
                       "inline-flex h-9 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2 text-[12px] cursor-pointer outline-none transition-colors -mb-[1px]",
                       active
-                        ? "border-[#111315] font-semibold text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
+                        ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
                         : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                     )}
                   >
@@ -398,7 +398,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
       <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between gap-3">
           <div className="flex flex-col">
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>归属模式</span>
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>归属模式</span>
             <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
               {affiliationMode === "resident"
                 ? "可跨项目自由拉入任意群聊"
@@ -480,7 +480,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
               staticOnly
             />
             <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: botInk(color) }} />
-            <span className="truncate" style={{ fontSize: 12.5, fontWeight: 520, color: "var(--ink-primary)" }}>
+            <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
               形象 · {SHAPE_LABELS[shape] ?? shape}
             </span>
           </div>

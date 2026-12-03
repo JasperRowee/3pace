@@ -473,109 +473,229 @@ export function ChatDetailScreen({
               <ArrowLeft size={19.5} strokeWidth={2.1} />
             </button>
 
-            {/* Center-Left Majority: Bot Avatars Strip (or Friend Avatar) */}
-            {headerBots.length > 0 ? (
+            {/* Center Area:
+                - 3+ Bots: Horizontal-only scrollable bot avatar strip + subtle divider + room name
+                - 0-2 Bots (1v1 AI / Friend DM / small group): Compact paired avatar(s) + title + subtitle */}
+            {headerBots.length >= 3 ? (
+              <>
+                <div
+                  className="tp-no-scrollbar"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    height: 36,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    overflowX: "auto",
+                    overflowY: "hidden",
+                    touchAction: "pan-x",
+                    overscrollBehaviorX: "contain",
+                    WebkitOverflowScrolling: "touch",
+                    padding: "0 2px",
+                  }}
+                >
+                  {headerBots.map((bot) => {
+                    const botBusy = Boolean(bot.busy || streamingBotIds.has(bot.id));
+                    const isSelected = selectedHeaderBotId === bot.id;
+                    return (
+                      <button
+                        key={bot.id}
+                        type="button"
+                        aria-label={`${bot.name}${botBusy ? "（执行中）" : ""}`}
+                        onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
+                        style={{
+                          position: "relative",
+                          width: 32,
+                          height: 32,
+                          borderRadius: 999,
+                          padding: 0,
+                          border: isSelected
+                            ? "1.5px solid var(--m-ink)"
+                            : botBusy
+                              ? "1.5px solid #16A34A"
+                              : "1px solid transparent",
+                          background: "transparent",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <BotAvatar bot={bot} size={28} showBusyDot />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span
+                  aria-hidden="true"
+                  style={{ width: 1, height: 16, background: "var(--m-hairline)", flexShrink: 0 }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedHeaderBotId(null);
+                    setInspectorOpen(true);
+                  }}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: "0 2px",
+                    flexShrink: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    cursor: "pointer",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: 660,
+                      letterSpacing: "-0.015em",
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: 96,
+                    }}
+                  >
+                    {thread.title}
+                  </span>
+                </button>
+              </>
+            ) : (
               <div
-                className="tp-no-scrollbar"
                 style={{
                   flex: 1,
                   minWidth: 0,
                   display: "flex",
                   alignItems: "center",
-                  gap: 6,
-                  overflowX: "auto",
-                  padding: "2px 1px",
+                  gap: 9,
+                  overflow: "hidden",
                 }}
               >
-                {headerBots.map((bot) => {
-                  const botBusy = Boolean(bot.busy || streamingBotIds.has(bot.id));
-                  const isSelected = selectedHeaderBotId === bot.id;
-                  return (
-                    <button
-                      key={bot.id}
-                      type="button"
-                      aria-label={`${bot.name}${botBusy ? "（执行中）" : ""}`}
-                      onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
-                      style={{
-                        position: "relative",
-                        width: 32,
-                        height: 32,
-                        borderRadius: 999,
-                        padding: 0,
-                        border: isSelected
-                          ? "1.5px solid var(--m-ink)"
-                          : botBusy
-                            ? "1.5px solid #16A34A"
-                            : "1px solid transparent",
-                        background: "transparent",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                        cursor: "pointer",
-                      }}
-                    >
-                      <BotAvatar bot={bot} size={28} showBusyDot />
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 7 }}>
-                {thread.kind === "group" ? (
-                  <GroupAvatar members={groupBots} size={28} label={thread.title} />
+                {headerBots.length > 0 ? (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    {headerBots.map((bot) => {
+                      const botBusy = Boolean(bot.busy || streamingBotIds.has(bot.id));
+                      const isSelected = selectedHeaderBotId === bot.id;
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          aria-label={`${bot.name}${botBusy ? "（执行中）" : ""}`}
+                          onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
+                          style={{
+                            position: "relative",
+                            width: 34,
+                            height: 34,
+                            borderRadius: 999,
+                            padding: 0,
+                            border: isSelected
+                              ? "1.5px solid var(--m-ink)"
+                              : botBusy
+                                ? "1.5px solid #16A34A"
+                                : "1px solid transparent",
+                            background: "transparent",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <BotAvatar bot={bot} size={30} showBusyDot />
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : thread.kind === "group" ? (
+                  <GroupAvatar members={groupBots} size={32} label={thread.title} />
                 ) : (
                   <PersonAvatar
                     name={targetFriend?.name ?? thread.title}
                     avatarUrl={targetFriend?.avatarUrl}
-                    size={28}
+                    size={32}
                     online={targetFriend?.status === "online"}
                   />
                 )}
-                {thread.kind === "friend_dm" && (
-                  <span style={{ fontSize: 11, color: targetFriend?.status === "online" ? "#16A34A" : "var(--m-ink-3)", fontWeight: 550 }}>
-                    {targetFriend?.status === "online" ? "在线" : "离线"}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (headerBots.length === 1 && headerBots[0]) {
+                      setSelectedHeaderBotId((prev) => (prev === headerBots[0]!.id ? null : headerBots[0]!.id));
+                    } else {
+                      setSelectedHeaderBotId(null);
+                      setInspectorOpen(true);
+                    }
+                  }}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "flex-start",
+                    justifyContent: "center",
+                    gap: 1,
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 15,
+                      fontWeight: 700,
+                      letterSpacing: "-0.02em",
+                      color: "var(--m-ink)",
+                      lineHeight: 1.2,
+                      maxWidth: "100%",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {thread.title}
                   </span>
-                )}
+                  {headerBots.length === 1 && headerBots[0] ? (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        fontSize: 11,
+                        fontWeight: 550,
+                        color: "var(--m-ink-3)",
+                        lineHeight: 1.15,
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span>{headerBots[0].model || headerBots[0].engine}</span>
+                      <ChevronDown size={10.5} style={{ opacity: 0.7, flexShrink: 0 }} />
+                    </span>
+                  ) : thread.kind === "friend_dm" ? (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 550,
+                        color: targetFriend?.status === "online" ? "#16A34A" : "var(--m-ink-3)",
+                        lineHeight: 1.15,
+                      }}
+                    >
+                      {targetFriend?.status === "online" ? "在线" : "离线"}
+                    </span>
+                  ) : null}
+                </button>
               </div>
             )}
-
-            {/* Center-Right: Divider + Room Name */}
-            <span
-              aria-hidden="true"
-              style={{ width: 1, height: 15, background: "var(--m-hairline)", flexShrink: 0 }}
-            />
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedHeaderBotId(null);
-                setInspectorOpen(true);
-              }}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: "0 2px",
-                flexShrink: 0,
-                display: "inline-flex",
-                alignItems: "center",
-                cursor: "pointer",
-              }}
-            >
-              <span
-                style={{
-                  fontSize: 13.5,
-                  fontWeight: 660,
-                  letterSpacing: "-0.015em",
-                  color: "var(--m-ink)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: 96,
-                }}
-              >
-                {thread.title}
-              </span>
-            </button>
 
             {/* Right: Details Button inside the same unified pill */}
             <button

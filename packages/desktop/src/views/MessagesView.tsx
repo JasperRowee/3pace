@@ -1,4 +1,4 @@
-import { SplitPane } from "@3pace/ui";
+import { SplitPane, cn } from "@3pace/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatStream } from "./messages/ChatStream.tsx";
 import {
@@ -48,6 +48,10 @@ export function MessagesView() {
   const menuCounts = useRightMenuCounts();
 
   const [rightSidebarMode, setRightSidebarMode] = useState<RightSidebarMode>("none");
+  const [lastSidebarPanel, setLastSidebarPanel] = useState<"room" | "stage">("room");
+  const [hasOpenedRoom, setHasOpenedRoom] = useState(false);
+  const [hasOpenedStage, setHasOpenedStage] = useState(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [detailSection, setDetailSection] = useState<RoomDetailSection>("overview");
   const [openStageTabs, setOpenStageTabs] = useState<StageTabKind[]>([]);
   const [activeStageTab, setActiveStageTab] = useState<StageTabKind>("terminal");
@@ -78,6 +82,18 @@ export function MessagesView() {
   } | null>(null);
 
   const sidebarOpen = rightSidebarMode !== "none";
+  const activePanel: "room" | "stage" =
+    rightSidebarMode === "none" ? lastSidebarPanel : rightSidebarMode;
+
+  useEffect(() => {
+    if (rightSidebarMode === "room") {
+      setLastSidebarPanel("room");
+      setHasOpenedRoom(true);
+    } else if (rightSidebarMode === "stage") {
+      setLastSidebarPanel("stage");
+      setHasOpenedStage(true);
+    }
+  }, [rightSidebarMode]);
 
   // Close popover whenever sidebar closes
   useEffect(() => {
@@ -257,50 +273,87 @@ export function MessagesView() {
         />
       </div>
 
-      {/* Mutually-Exclusive Right Sidebars: Room Sidebar OR Stage Sidebar */}
-      {sidebarOpen ? (
-        <SplitPane
-          side="right"
-          width={detailWidth}
-          minWidth={DETAIL_MIN_W}
-          maxWidth={DETAIL_MAX_W}
-          onWidthChange={handleDetailWidthChange}
-        >
-          <div
-            aria-label={rightSidebarMode === "room" ? "群聊侧边栏" : "展示侧边栏"}
-            className="h-full w-full"
-            style={{
-              background: "var(--bg-canvas)",
-              borderLeft: "0.5px solid var(--edge-hairline)",
-            }}
+      {/* Smoothly-Animated Right Sidebar: keeps Room & Stage mounted once opened to eliminate flicker */}
+      <div
+        aria-hidden={!sidebarOpen}
+        className={cn(
+          "relative h-full shrink-0 overflow-hidden",
+          !isResizingSidebar &&
+            "transition-[width,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+          !sidebarOpen && "pointer-events-none",
+        )}
+        style={{
+          width: sidebarOpen ? detailWidth : 0,
+          opacity: sidebarOpen ? 1 : 0,
+        }}
+      >
+        {hasOpenedRoom || hasOpenedStage || sidebarOpen ? (
+          <SplitPane
+            side="right"
+            width={detailWidth}
+            minWidth={DETAIL_MIN_W}
+            maxWidth={DETAIL_MAX_W}
+            onWidthChange={handleDetailWidthChange}
+            onDraggingChange={setIsResizingSidebar}
           >
-            {rightSidebarMode === "room" ? (
-              <RoomDetailSidebar
-                section={detailSection}
-                onSectionChange={setDetailSection}
-                onClose={() => setRightSidebarMode("none")}
-                onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
-                onMentionBot={handleMentionBot}
-                onInsertIntoComposer={handleInsertIntoComposer}
-              />
-            ) : (
-              <StageSidebar
-                openTabs={openStageTabs}
-                activeTab={activeStageTab}
-                onSelectTab={setActiveStageTab}
-                onAddTab={(tab) => openStageTab(tab)}
-                onCloseTab={closeStageTab}
-                onClose={() => setRightSidebarMode("none")}
-                focusedDocId={focusedDocId}
-                focusedReviewId={focusedReviewId}
-                focusedBotId={focusedBotId}
-                onSelectBotFocus={setFocusedBotId}
-                onSelectFileFocus={handleSelectFileFocus}
-              />
-            )}
-          </div>
-        </SplitPane>
-      ) : null}
+            <div
+              aria-label={activePanel === "room" ? "群聊侧边栏" : "展示侧边栏"}
+              className="relative h-full w-full overflow-hidden"
+              style={{
+                background: "var(--bg-canvas)",
+                borderLeft: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {hasOpenedRoom || rightSidebarMode === "room" ? (
+                <div
+                  aria-hidden={activePanel !== "room"}
+                  className={cn(
+                    "absolute inset-0 h-full w-full transition-[opacity,visibility] duration-[180ms] ease-out",
+                    activePanel === "room"
+                      ? "visible z-10 opacity-100 pointer-events-auto"
+                      : "invisible z-0 opacity-0 pointer-events-none",
+                  )}
+                >
+                  <RoomDetailSidebar
+                    section={detailSection}
+                    onSectionChange={setDetailSection}
+                    onClose={() => setRightSidebarMode("none")}
+                    onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
+                    onMentionBot={handleMentionBot}
+                    onInsertIntoComposer={handleInsertIntoComposer}
+                  />
+                </div>
+              ) : null}
+
+              {hasOpenedStage || rightSidebarMode === "stage" ? (
+                <div
+                  aria-hidden={activePanel !== "stage"}
+                  className={cn(
+                    "absolute inset-0 h-full w-full transition-[opacity,visibility] duration-[180ms] ease-out",
+                    activePanel === "stage"
+                      ? "visible z-10 opacity-100 pointer-events-auto"
+                      : "invisible z-0 opacity-0 pointer-events-none",
+                  )}
+                >
+                  <StageSidebar
+                    openTabs={openStageTabs}
+                    activeTab={activeStageTab}
+                    onSelectTab={setActiveStageTab}
+                    onAddTab={(tab) => openStageTab(tab)}
+                    onCloseTab={closeStageTab}
+                    onClose={() => setRightSidebarMode("none")}
+                    focusedDocId={focusedDocId}
+                    focusedReviewId={focusedReviewId}
+                    focusedBotId={focusedBotId}
+                    onSelectBotFocus={setFocusedBotId}
+                    onSelectFileFocus={handleSelectFileFocus}
+                  />
+                </div>
+              ) : null}
+            </div>
+          </SplitPane>
+        ) : null}
+      </div>
     </div>
   );
 }

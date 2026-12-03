@@ -196,7 +196,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <span style={{ fontSize: 18.5, fontWeight: 650, color: "var(--ink-primary)" }}>{bot.name}</span>
+                <span style={{ fontSize: 18.5, fontWeight: 550, color: "var(--ink-primary)" }}>{bot.name}</span>
                 <Badge tone={bot.busy ? "online" : "neutral"}>{bot.title || "AI 成员"}</Badge>
 
                 {/* Crisp Affiliation Badge */}

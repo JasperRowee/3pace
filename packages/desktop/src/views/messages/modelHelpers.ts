@@ -72,6 +72,7 @@ export function formatModelLabel(rawId?: string | null, preferredLabel?: string 
 export function formatEffortLabel(effort?: Bot["effortLevel"] | null): string {
   if (effort === "low") return "低";
   if (effort === "high") return "高";
+  if (effort === "max") return "最高";
   return "标准";
 }
 

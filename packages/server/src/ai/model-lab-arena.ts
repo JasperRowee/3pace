@@ -13,12 +13,19 @@ import { formatModelDisplayName, resolveAccountExecutionContext } from "./engine
 import { runSinglePrompt } from "./runner.ts";
 import type { StreamRunHandle } from "./stream-exec.ts";
 
+export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
+export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
+
 export interface ModelLabCandidateInput {
   id: string;
   engine: AiEngineId;
   model: string;
   label: string;
   accountProfileId?: string | null;
+  effortLevel?: ModelLabEffortLevel | null;
+  systemPromptMode?: ModelLabSystemPromptMode;
+  customSystemPrompt?: string | null;
+  sourceBotId?: string | null;
   skillIds?: string[];
   rhythmId?: string | null;
 }
@@ -57,6 +64,11 @@ export interface ModelLabArenaResultItem {
   engine: AiEngineId;
   model: string;
   label: string;
+  effortLevel?: ModelLabEffortLevel | null;
+  systemPromptMode?: ModelLabSystemPromptMode;
+  customSystemPrompt?: string | null;
+  sourceBotId?: string | null;
+  sourceBotName?: string | null;
   skillIds?: string[];
   skillNames: string[];
   rhythmId?: string | null;
@@ -406,41 +418,72 @@ export async function runModelLabArena(
           : undefined;
       const rhythmName = matchedRhythm?.name ?? matchedCustomWorkflow?.name ?? null;
 
-      const ctxParts: string[] = [
-        `You are ${label} (${engine} · ${model}) participating in a side-by-side Model Lab benchmark.`,
-      ];
+      const rawEffort = typeof cand.effortLevel === "string" ? cand.effortLevel.trim().toLowerCase() : "";
+      const effortLevel: ModelLabEffortLevel | null =
+        rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "max"
+          ? rawEffort
+          : null;
+      const systemPromptMode: ModelLabSystemPromptMode =
+        cand.systemPromptMode === "none" ||
+        cand.systemPromptMode === "default" ||
+        cand.systemPromptMode === "bot" ||
+        cand.systemPromptMode === "custom"
+          ? cand.systemPromptMode
+          : "default";
+      const sourceBotId =
+        typeof cand.sourceBotId === "string" && cand.sourceBotId.trim() ? cand.sourceBotId.trim() : null;
+      const sourceBot = sourceBotId ? (snap.bots ?? []).find((b) => b.id === sourceBotId) : undefined;
+      const sourceBotName = sourceBot?.name ?? null;
+      const customSystemPrompt =
+        typeof cand.customSystemPrompt === "string" && cand.customSystemPrompt.trim()
+          ? cand.customSystemPrompt.trim()
+          : null;
 
-      if (effectivePreset?.slotSkillMap) {
-        const compiledModules: string[] = [];
-        const seen = new Set<string>();
-        for (const [slotName, skId] of Object.entries(effectivePreset.slotSkillMap)) {
-          if (!skId || seen.has(skId)) continue;
-          seen.add(skId);
-          const sk = (snap.skills ?? []).find((s) => s.id === skId && s.installed);
-          if (!sk) continue;
-          const compiled = compileSkillForModel(sk, model, engine);
-          if (compiled.trim()) {
-            compiledModules.push(`### [${slotName}] ${sk.name}\n${compiled}`);
+      const isRawPromptMode = systemPromptMode === "none";
+      const ctxParts: string[] = [];
+
+      if (!isRawPromptMode) {
+        const defaultPrompt = `You are ${label} (${engine} · ${model}) participating in a side-by-side Model Lab benchmark.`;
+        const basePrompt =
+          systemPromptMode === "bot"
+            ? sourceBot?.systemPrompt?.trim() || defaultPrompt
+            : systemPromptMode === "custom"
+              ? customSystemPrompt || defaultPrompt
+              : defaultPrompt;
+        ctxParts.push(basePrompt);
+
+        if (effectivePreset?.slotSkillMap) {
+          const compiledModules: string[] = [];
+          const seen = new Set<string>();
+          for (const [slotName, skId] of Object.entries(effectivePreset.slotSkillMap)) {
+            if (!skId || seen.has(skId)) continue;
+            seen.add(skId);
+            const sk = (snap.skills ?? []).find((s) => s.id === skId && s.installed);
+            if (!sk) continue;
+            const compiled = compileSkillForModel(sk, model, engine);
+            if (compiled.trim()) {
+              compiledModules.push(`### [${slotName}] ${sk.name}\n${compiled}`);
+            }
+          }
+          if (compiledModules.length > 0) {
+            ctxParts.push(`[Active Thinking Modules — Auto-invoke when situation matches]\n${compiledModules.join("\n\n")}`);
           }
         }
-        if (compiledModules.length > 0) {
-          ctxParts.push(`[Active Thinking Modules — Auto-invoke when situation matches]\n${compiledModules.join("\n\n")}`);
+
+        if (compiledSkillPreview) {
+          ctxParts.push(`[Equipped Bot Skills]\n${compiledSkillPreview}`);
         }
-      }
 
-      if (compiledSkillPreview) {
-        ctxParts.push(`[Equipped Bot Skills]\n${compiledSkillPreview}`);
-      }
-
-      if (matchedRhythm) {
-        ctxParts.push(compileRhythmDirective(matchedRhythm));
-      } else if (matchedCustomWorkflow) {
-        const stepLines = (matchedCustomWorkflow.steps ?? [])
-          .map((st, sIdx) => `${sIdx + 1}. ${st.title}: ${st.instruction}`)
-          .join("\n");
-        ctxParts.push(
-          `[Active Workflow: ${matchedCustomWorkflow.name}]\n${matchedCustomWorkflow.description ? `${matchedCustomWorkflow.description}\n` : ""}${stepLines}`,
-        );
+        if (matchedRhythm) {
+          ctxParts.push(compileRhythmDirective(matchedRhythm));
+        } else if (matchedCustomWorkflow) {
+          const stepLines = (matchedCustomWorkflow.steps ?? [])
+            .map((st, sIdx) => `${sIdx + 1}. ${st.title}: ${st.instruction}`)
+            .join("\n");
+          ctxParts.push(
+            `[Active Workflow: ${matchedCustomWorkflow.name}]\n${matchedCustomWorkflow.description ? `${matchedCustomWorkflow.description}\n` : ""}${stepLines}`,
+          );
+        }
       }
 
       const tempBot: Bot = {
@@ -453,9 +496,10 @@ export async function runModelLabArena(
         engine,
         model,
         accountProfileId: cand.accountProfileId ?? null,
+        ...(effortLevel ? { effortLevel } : {}),
         memoryGeneral: "",
         memoryOwnerPrivate: "",
-        systemPrompt: ctxParts[0]!,
+        systemPrompt: ctxParts[0] ?? "",
         callPolicy: {
           allowedCallers: ["*"],
           allowChatAndRead: true,
@@ -473,8 +517,8 @@ export async function runModelLabArena(
         createdAt: startedAt,
       };
 
-      const systemContext = ctxParts.join("\n\n");
-      const inputTokens = estimateTokenCount(`${systemContext}\n\n${prompt}`);
+      const systemContext = isRawPromptMode ? "" : ctxParts.join("\n\n");
+      const inputTokens = estimateTokenCount(systemContext ? `${systemContext}\n\n${prompt}` : prompt);
       const runHandle: StreamRunHandle = { controller: new AbortController() };
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -513,6 +557,7 @@ export async function runModelLabArena(
             systemContext,
             userPrompt: prompt,
             disableCollabMcp: true,
+            rawPromptMode: isRawPromptMode,
             run: runHandle,
           });
           workPromise.catch(() => {});
@@ -530,6 +575,11 @@ export async function runModelLabArena(
           engine,
           model,
           label,
+          ...(effortLevel ? { effortLevel } : {}),
+          systemPromptMode,
+          ...(customSystemPrompt ? { customSystemPrompt } : {}),
+          ...(sourceBotId ? { sourceBotId } : {}),
+          ...(sourceBotName ? { sourceBotName } : {}),
           ...(requestedSkillIds.length > 0 ? { skillIds: requestedSkillIds } : {}),
           skillNames,
           ...(rawRhythmId ? { rhythmId: rawRhythmId } : {}),
@@ -558,6 +608,11 @@ export async function runModelLabArena(
           engine,
           model,
           label,
+          ...(effortLevel ? { effortLevel } : {}),
+          systemPromptMode,
+          ...(customSystemPrompt ? { customSystemPrompt } : {}),
+          ...(sourceBotId ? { sourceBotId } : {}),
+          ...(sourceBotName ? { sourceBotName } : {}),
           ...(requestedSkillIds.length > 0 ? { skillIds: requestedSkillIds } : {}),
           skillNames,
           ...(rawRhythmId ? { rhythmId: rawRhythmId } : {}),

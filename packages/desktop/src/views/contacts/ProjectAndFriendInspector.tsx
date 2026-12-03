@@ -19,6 +19,7 @@ import {
   Hash,
   Lock,
   MessageSquare,
+  Pencil,
   Plus,
   Radio,
   Save,
@@ -26,10 +27,12 @@ import {
   ShieldAlert,
   Trash2,
   Unlock,
+  UserMinus,
   UserPlus,
   Users,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { applyBotExclusiveAffiliation } from "./botAffiliation.ts";
@@ -124,6 +127,16 @@ export function ProjectInspector({
   const [newGroupName, setNewGroupName] = useState("");
   const [creatingGroup, setCreatingGroup] = useState(false);
 
+  // Project Logo modal state
+  const [logoModalOpen, setLogoModalOpen] = useState(false);
+
+  // Formal Friend invite / remove confirmation modal state
+  const [inviteFriendsOpen, setInviteFriendsOpen] = useState(false);
+  const [selectedInviteIds, setSelectedInviteIds] = useState<string[]>([]);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [removeFriendTarget, setRemoveFriendTarget] = useState<Friend | null>(null);
+  const [removeFriendBusy, setRemoveFriendBusy] = useState(false);
+
   useEffect(() => {
     setProjMd(project.sharedMarkdown ?? "");
     setMdSaved(false);
@@ -131,6 +144,10 @@ export function ProjectInspector({
     setMdMode("preview");
     setConfirmDelete(false);
     setDeleting(false);
+    setLogoModalOpen(false);
+    setInviteFriendsOpen(false);
+    setSelectedInviteIds([]);
+    setRemoveFriendTarget(null);
   }, [project.id, project.sharedMarkdown]);
 
   const projectGroups = useMemo(
@@ -181,8 +198,22 @@ export function ProjectInspector({
     [eligibleBots, mq],
   );
 
-  const visibleFriends = snapshot.friends.filter(
-    (f) => !mq || (f.name ?? "").toLowerCase().includes(mq) || (f.note ?? "").toLowerCase().includes(mq),
+  const projectFriends = useMemo(
+    () => snapshot.friends.filter((f) => memberFriendIds.includes(f.id)),
+    [snapshot.friends, memberFriendIds],
+  );
+
+  const visibleProjectFriends = useMemo(
+    () =>
+      projectFriends.filter(
+        (f) => !mq || (f.name ?? "").toLowerCase().includes(mq) || (f.note ?? "").toLowerCase().includes(mq),
+      ),
+    [projectFriends, mq],
+  );
+
+  const nonMemberFriends = useMemo(
+    () => snapshot.friends.filter((f) => !memberFriendIds.includes(f.id)),
+    [snapshot.friends, memberFriendIds],
   );
 
   const toggleProjectBot = (botId: string) => {
@@ -214,12 +245,29 @@ export function ProjectInspector({
     }
   };
 
-  const toggleProjectFriend = (friendId: string) => {
-    const exists = memberFriendIds.includes(friendId);
-    const nextIds = exists
-      ? memberFriendIds.filter((id) => id !== friendId)
-      : [...memberFriendIds, friendId];
-    void updateProject(project.id, { memberFriendIds: nextIds });
+  const handleConfirmInviteFriends = async () => {
+    if (selectedInviteIds.length === 0 || inviteBusy) return;
+    setInviteBusy(true);
+    try {
+      const nextIds = Array.from(new Set<string>([...memberFriendIds, ...selectedInviteIds]));
+      await updateProject(project.id, { memberFriendIds: nextIds });
+      setSelectedInviteIds([]);
+      setInviteFriendsOpen(false);
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const handleConfirmRemoveFriend = async () => {
+    if (!removeFriendTarget || removeFriendBusy) return;
+    setRemoveFriendBusy(true);
+    try {
+      const nextIds = memberFriendIds.filter((id) => id !== removeFriendTarget.id);
+      await updateProject(project.id, { memberFriendIds: nextIds });
+      setRemoveFriendTarget(null);
+    } finally {
+      setRemoveFriendBusy(false);
+    }
   };
 
   const handleCreateProjectGroup = async () => {
@@ -272,14 +320,35 @@ export function ProjectInspector({
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <h2 style={{ fontSize: 19, fontWeight: 650, letterSpacing: "-0.015em", margin: 0 }}>{project.name}</h2>
-              <Badge>项目空间</Badge>
+          <div className="flex min-w-0 items-start gap-3.5">
+            <button
+              type="button"
+              onClick={() => setLogoModalOpen(true)}
+              title="点击编辑项目标识"
+              className="tp-press group relative shrink-0 rounded-[12px] focus:outline-none"
+            >
+              <ProjectLogo project={project} size={44} />
+              <span
+                className="pointer-events-none absolute -right-1 -bottom-1 flex h-[18px] w-[18px] items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 group-focus:opacity-100"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-xs)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Pencil size={9.5} strokeWidth={2} />
+              </span>
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2.5">
+                <h2 style={{ fontSize: 19, fontWeight: 650, letterSpacing: "-0.015em", margin: 0 }}>{project.name}</h2>
+                <Badge>项目空间</Badge>
+              </div>
+              <p className="mt-1" style={{ fontSize: 13, color: "var(--ink-tertiary)", margin: 0 }}>
+                {project.description || "项目内所有关联群聊与常驻 AI 成员自动共享同一份 3pace.md 上下文与权限护栏。"}
+              </p>
             </div>
-            <p className="mt-1" style={{ fontSize: 13, color: "var(--ink-tertiary)", margin: 0 }}>
-              {project.description || "项目内所有关联群聊与常驻 AI 成员自动共享同一份 3pace.md 上下文与权限护栏。"}
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -371,9 +440,9 @@ export function ProjectInspector({
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>项目专属成员与全局常驻成员</div>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>项目成员与协作好友</div>
             <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-              其他项目的专属成员已自动隐藏；本项目专属成员仅服务于此项目，全局常驻成员可自由调配
+              管理参与本项目的协作好友、可调配的全局常驻 Bot，以及仅归属此项目的专属成员
             </div>
           </div>
 
@@ -393,8 +462,201 @@ export function ProjectInspector({
           </div>
         </div>
 
-        {/* Section 1: 本项目专属成员 */}
+        {/* Section 1 (TOP): 项目协作好友 */}
         <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              <Users size={11.5} />
+              <span>项目协作好友 ({projectFriends.length})</span>
+            </span>
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => {
+                setSelectedInviteIds([]);
+                setInviteFriendsOpen(true);
+              }}
+            >
+              <UserPlus size={11.5} />
+              <span>+ 邀请好友</span>
+            </Button>
+          </div>
+
+          {projectFriends.length === 0 ? (
+            <div
+              className="rounded-[12px] px-3.5 py-2.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px dashed var(--edge-hairline)",
+                fontSize: 12,
+                color: "var(--ink-muted)",
+              }}
+            >
+              {snapshot.friends.length === 0
+                ? "暂未添加好友，可在「通讯录 → 好友」通过节点名片添加后再邀请加入本项目。"
+                : "暂无协作好友，点击右上角「+ 邀请好友」将好友加入此项目。"}
+            </div>
+          ) : visibleProjectFriends.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>没有匹配的项目协作好友</div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {visibleProjectFriends.map((fr) => {
+                const status = fr.status ?? "online";
+                return (
+                  <div
+                    key={fr.id}
+                    className="flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      boxShadow: "var(--shadow-xs)",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={status === "online"} />
+                      <div className="min-w-0">
+                        <div
+                          className="truncate"
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          {fr.name}
+                        </div>
+                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {fr.note || (status === "online" ? "在线" : "离线")}
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setRemoveFriendTarget(fr)}
+                      className="tp-press inline-flex h-[24px] shrink-0 items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: "var(--bg-card)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        fontSize: 11,
+                        fontWeight: 500,
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <UserMinus size={10.5} />
+                      <span>移出</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Section 2 (MIDDLE): 全局常驻成员 */}
+        <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+          <div className="mb-2 flex items-center justify-between">
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              全局常驻成员 ({selectedResidentBotIds.length}/{eligibleBots.filter((b) => !b.exclusiveProjectId).length})
+            </span>
+            <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+              轻点勾选加入本项目，或设为本项目专属
+            </span>
+          </div>
+
+          {visibleResidentBots.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+              {mq ? "没有匹配的全局常驻成员" : "当前没有可调配的全局常驻成员"}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {visibleResidentBots.map((bot) => {
+                const selected = selectedResidentBotIds.includes(bot.id);
+                const isBusy = affiliationBusyId === bot.id;
+                return (
+                  <div
+                    key={bot.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={selected}
+                    onClick={() => toggleProjectBot(bot.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        toggleProjectBot(bot.id);
+                      }
+                    }}
+                    className="tp-press group flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5 text-left transition-colors"
+                    style={{
+                      background: selected ? "var(--bg-elevated)" : "var(--bg-subtle)",
+                      border: selected ? "0.5px solid var(--edge-hairline)" : "0.5px solid transparent",
+                      boxShadow: selected ? "var(--shadow-xs)" : "none",
+                      opacity: selected ? 1 : 0.86,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <BotAvatar bot={bot} size={28} />
+                      <div className="min-w-0">
+                        <div
+                          className="truncate"
+                          style={{
+                            fontSize: 13,
+                            fontWeight: selected ? 600 : 500,
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          {bot.name}
+                        </div>
+                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {bot.title || bot.model}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleSetExclusive(bot.id, project.id);
+                        }}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        title="设为仅属于本项目的专属成员，并自动从其他项目中移出"
+                        className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                        style={{
+                          background: "var(--bg-card)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 10.5,
+                          fontWeight: 520,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        <Lock size={10} />
+                        <span>设为本项目专属</span>
+                      </button>
+
+                      <span
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                        style={{
+                          background: selected ? "var(--status-online)" : "transparent",
+                          border: selected ? "none" : "1px solid var(--edge-strong)",
+                          color: selected ? "#ffffff" : "transparent",
+                        }}
+                      >
+                        {selected ? <Check size={10} strokeWidth={2.8} /> : null}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Section 3 (BOTTOM): 本项目专属成员 */}
+        <div className="flex flex-col gap-2 pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
               <Lock size={11.5} />
@@ -415,7 +677,7 @@ export function ProjectInspector({
                 color: "var(--ink-muted)",
               }}
             >
-              暂无专属成员。可在下方任意常驻成员右侧点击「设为本项目专属」将其唯一绑定到此项目。
+              暂无专属成员。可在上方任意全局常驻成员右侧点击「设为本项目专属」将其唯一绑定到此项目。
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -517,170 +779,6 @@ export function ProjectInspector({
                       </button>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Section 2: 全局常驻成员（可调配） */}
-        <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-          <div className="mb-2 flex items-center justify-between">
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)" }}>
-              全局常驻成员（可调配） ({selectedResidentBotIds.length}/{eligibleBots.filter((b) => !b.exclusiveProjectId).length})
-            </span>
-            <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-              轻点勾选加入本项目，或设为本项目专属
-            </span>
-          </div>
-
-          {visibleResidentBots.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {mq ? "没有匹配的全局常驻成员" : "当前没有可调配的全局常驻成员"}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {visibleResidentBots.map((bot) => {
-                const selected = selectedResidentBotIds.includes(bot.id);
-                const isBusy = affiliationBusyId === bot.id;
-                return (
-                  <div
-                    key={bot.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={selected}
-                    onClick={() => toggleProjectBot(bot.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        toggleProjectBot(bot.id);
-                      }
-                    }}
-                    className="tp-press group flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5 text-left transition-colors"
-                    style={{
-                      background: selected ? "var(--bg-elevated)" : "var(--bg-subtle)",
-                      border: selected ? "0.5px solid var(--edge-hairline)" : "0.5px solid transparent",
-                      boxShadow: selected ? "var(--shadow-xs)" : "none",
-                      opacity: selected ? 1 : 0.86,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <BotAvatar bot={bot} size={28} />
-                      <div className="min-w-0">
-                        <div
-                          className="truncate"
-                          style={{
-                            fontSize: 13,
-                            fontWeight: selected ? 600 : 500,
-                            color: "var(--ink-primary)",
-                          }}
-                        >
-                          {bot.name}
-                        </div>
-                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                          {bot.title || bot.model}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleSetExclusive(bot.id, project.id);
-                        }}
-                        onKeyDown={(e) => e.stopPropagation()}
-                        title="设为仅属于本项目的专属成员，并自动从其他项目中移出"
-                        className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                        style={{
-                          background: "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          fontSize: 10.5,
-                          fontWeight: 520,
-                          color: "var(--ink-secondary)",
-                        }}
-                      >
-                        <Lock size={10} />
-                        <span>设为本项目专属</span>
-                      </button>
-
-                      <span
-                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
-                        style={{
-                          background: selected ? "var(--status-online)" : "transparent",
-                          border: selected ? "none" : "1px solid var(--edge-strong)",
-                          color: selected ? "#ffffff" : "transparent",
-                        }}
-                      >
-                        {selected ? <Check size={10} strokeWidth={2.8} /> : null}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Friends Subtle-Fill Rows */}
-        <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-          <div className="mb-2 flex items-center justify-between">
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)" }}>
-              项目协作好友 ({memberFriendIds.length}/{snapshot.friends.length})
-            </span>
-          </div>
-          {snapshot.friends.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>暂未添加好友，可在「好友」栏通过节点名片添加。</div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
-              {visibleFriends.map((fr) => {
-                const selected = memberFriendIds.includes(fr.id);
-                const status = fr.status ?? "online";
-                return (
-                  <button
-                    key={fr.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => toggleProjectFriend(fr.id)}
-                    className="tp-press flex items-center justify-between gap-2.5 rounded-[12px] px-3 py-2 text-left transition-colors"
-                    style={{
-                      background: selected ? "var(--bg-elevated)" : "var(--bg-subtle)",
-                      border: selected ? "0.5px solid var(--edge-hairline)" : "0.5px solid transparent",
-                      boxShadow: selected ? "var(--shadow-xs)" : "none",
-                      opacity: selected ? 1 : 0.82,
-                    }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={26} online={status === "online"} />
-                      <div className="min-w-0">
-                        <div
-                          className="truncate"
-                          style={{
-                            fontSize: 13,
-                            fontWeight: selected ? 600 : 500,
-                            color: "var(--ink-primary)",
-                          }}
-                        >
-                          {fr.name}
-                        </div>
-                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                          {fr.note || (status === "online" ? "在线" : "离线")}
-                        </div>
-                      </div>
-                    </div>
-                    <span
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
-                      style={{
-                        background: selected ? "var(--status-online)" : "transparent",
-                        color: selected ? "#ffffff" : "transparent",
-                      }}
-                    >
-                      {selected ? <Check size={10} strokeWidth={2.8} /> : null}
-                    </span>
-                  </button>
                 );
               })}
             </div>
@@ -899,6 +997,135 @@ export function ProjectInspector({
             />
           </label>
         </div>
+      </Modal>
+
+      {/* Project Logo Editor Modal */}
+      <ProjectLogoModal
+        open={logoModalOpen}
+        project={project}
+        onClose={() => setLogoModalOpen(false)}
+        onSave={async (patch) => {
+          await updateProject(project.id, patch);
+        }}
+      />
+
+      {/* Invite Friends Modal */}
+      <Modal
+        open={inviteFriendsOpen}
+        onClose={() => {
+          if (!inviteBusy) setInviteFriendsOpen(false);
+        }}
+        title={`邀请好友加入「${project.name}」`}
+        subtitle="受邀好友将获得本项目的共享文档、群聊与 3pace.md 协同上下文权限。"
+        footer={
+          <>
+            <Button variant="ghost" disabled={inviteBusy} onClick={() => setInviteFriendsOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={selectedInviteIds.length === 0 || inviteBusy}
+              onClick={() => void handleConfirmInviteFriends()}
+            >
+              {inviteBusy
+                ? "邀请中…"
+                : selectedInviteIds.length > 0
+                  ? `确认邀请 (${selectedInviteIds.length})`
+                  : "确认邀请"}
+            </Button>
+          </>
+        }
+      >
+        {nonMemberFriends.length === 0 ? (
+          <div
+            className="rounded-[12px] px-4 py-6 text-center"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px dashed var(--edge-hairline)",
+              fontSize: 12.5,
+              color: "var(--ink-muted)",
+            }}
+          >
+            {snapshot.friends.length === 0
+              ? "通讯录里还没有好友，请先在「通讯录 → 好友」中添加好友。"
+              : "所有好友均已加入此项目。"}
+          </div>
+        ) : (
+          <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
+            {nonMemberFriends.map((fr) => {
+              const checked = selectedInviteIds.includes(fr.id);
+              const status = fr.status ?? "online";
+              return (
+                <button
+                  key={fr.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedInviteIds((prev) =>
+                      prev.includes(fr.id) ? prev.filter((id) => id !== fr.id) : [...prev, fr.id],
+                    )
+                  }
+                  className="tp-press flex items-center justify-between gap-3 rounded-[11px] px-3 py-2.5 text-left transition-colors"
+                  style={{
+                    background: checked ? "var(--bg-elevated)" : "var(--bg-subtle)",
+                    border: checked ? "0.5px solid var(--edge-strong)" : "0.5px solid transparent",
+                  }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={status === "online"} />
+                    <div className="min-w-0">
+                      <div className="truncate" style={{ fontSize: 13, fontWeight: 560, color: "var(--ink-primary)" }}>
+                        {fr.name}
+                      </div>
+                      <div className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        {fr.note || (status === "online" ? "在线" : "离线")}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      background: checked ? "var(--status-online)" : "transparent",
+                      border: checked ? "none" : "1px solid var(--edge-strong)",
+                      color: checked ? "#ffffff" : "transparent",
+                    }}
+                  >
+                    {checked ? <Check size={10} strokeWidth={2.8} /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
+
+      {/* Remove Friend Confirmation Modal */}
+      <Modal
+        open={Boolean(removeFriendTarget)}
+        onClose={() => {
+          if (!removeFriendBusy) setRemoveFriendTarget(null);
+        }}
+        title="移出项目协作好友"
+        footer={
+          <>
+            <Button variant="ghost" disabled={removeFriendBusy} onClick={() => setRemoveFriendTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={removeFriendBusy}
+              onClick={() => void handleConfirmRemoveFriend()}
+            >
+              {removeFriendBusy ? "移出中…" : "确认移出"}
+            </Button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 13.5, lineHeight: 1.6, color: "var(--ink-primary)", margin: 0 }}>
+          确认将「{removeFriendTarget?.name ?? ""}」移出项目「{project.name}」？
+        </p>
+        <p className="mt-2" style={{ fontSize: 12, color: "var(--ink-tertiary)", marginBottom: 0 }}>
+          移出后，该好友将不再作为本项目协作好友，可随时再次通过「+ 邀请好友」重新邀请。
+        </p>
       </Modal>
     </div>
   );

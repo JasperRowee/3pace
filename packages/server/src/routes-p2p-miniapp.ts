@@ -891,6 +891,12 @@ export function registerP2pAndMiniAppRoutes(
           : typeof body.dueAt === "number"
             ? body.dueAt
             : Number(body.dueAt),
+      remindBeforeMin:
+        body.remindBeforeMin === null || body.remindBeforeMin === undefined || body.remindBeforeMin === ""
+          ? null
+          : typeof body.remindBeforeMin === "number"
+            ? body.remindBeforeMin
+            : Number(body.remindBeforeMin),
       repeatRule: typeof body.repeatRule === "string" ? (body.repeatRule as PlanRepeatRule) : undefined,
       priority: typeof body.priority === "string" ? (body.priority as PlanPriority) : undefined,
       status: typeof body.status === "string" ? (body.status as PlanStatus) : undefined,
@@ -912,6 +918,13 @@ export function registerP2pAndMiniAppRoutes(
     if (body.note === null || typeof body.note === "string") patch.note = body.note;
     if (body.dueAt === null || typeof body.dueAt === "number" || typeof body.dueAt === "string") {
       patch.dueAt = body.dueAt === null || body.dueAt === "" ? null : Number(body.dueAt);
+    }
+    if (body.remindBeforeMin === null || typeof body.remindBeforeMin === "number" || typeof body.remindBeforeMin === "string") {
+      patch.remindBeforeMin =
+        body.remindBeforeMin === null || body.remindBeforeMin === "" ? null : Number(body.remindBeforeMin);
+    }
+    if (body.lastRemindedAt === null || typeof body.lastRemindedAt === "number") {
+      patch.lastRemindedAt = body.lastRemindedAt;
     }
     if (typeof body.repeatRule === "string") patch.repeatRule = body.repeatRule as PlanRepeatRule;
     if (typeof body.priority === "string") patch.priority = body.priority as PlanPriority;

@@ -3,6 +3,7 @@ import { BotAvatar, Button, PersonAvatar, cn } from "@3pace/ui";
 import { Bot as BotIcon, FolderKanban, MessageSquare, Plus, Search, Users, X } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
+import { ProjectLogo } from "../components/ProjectLogo.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreateModal.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BotInspector } from "./contacts/BotInspector.tsx";
@@ -73,7 +74,7 @@ export function ContactsView() {
         <BotAvatar bot={b} size={36} />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
-            <span className="truncate" style={{ fontSize: 13.5, fontWeight: 560 }}>
+            <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
               {b.name}
             </span>
             {aff.isExclusive ? (
@@ -82,7 +83,7 @@ export function ContactsView() {
                 style={{
                   maxWidth: 96,
                   fontSize: 10,
-                  fontWeight: 600,
+                  fontWeight: 500,
                   background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
                   color: "var(--status-online)",
                 }}
@@ -140,7 +141,7 @@ export function ContactsView() {
       >
         <div className="app-drag-region shrink-0 px-4 pt-6 pb-2.5">
           <div className="flex items-center justify-between gap-2">
-            <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 600 }}>
+            <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 550 }}>
               通讯录
             </h1>
             <div className="app-no-drag flex items-center gap-1">
@@ -233,18 +234,9 @@ export function ContactsView() {
                     onClick={() => setSelectedId(p.id)}
                     className={cn("tp-list-item", p.id === activeProject?.id && "tp-is-active")}
                   >
-                    <span
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                        color: "var(--ink-primary)",
-                      }}
-                    >
-                      <FolderKanban size={16} strokeWidth={1.6} />
-                    </span>
+                    <ProjectLogo project={p} size={36} />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 560 }}>
+                      <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
                         {p.name}
                       </span>
                       <span className="mt-0.5 block truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
@@ -267,7 +259,7 @@ export function ContactsView() {
                 <>
                   <div
                     className="tp-tabular px-2.5 pt-1.5 pb-1"
-                    style={{ fontSize: 11, fontWeight: 560, color: "var(--ink-tertiary)" }}
+                    style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
                   >
                     全局常驻 ({residentBots.length})
                   </div>
@@ -276,7 +268,7 @@ export function ContactsView() {
                     className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
                     style={{
                       fontSize: 11,
-                      fontWeight: 560,
+                      fontWeight: 500,
                       color: "var(--ink-tertiary)",
                       borderTop: "0.5px solid var(--edge-hairline)",
                     }}
@@ -317,7 +309,7 @@ export function ContactsView() {
                   >
                     <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={36} online={status === "online"} />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 560 }}>
+                      <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
                         {f.name}
                       </span>
                       <span className="mt-0.5 block truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>

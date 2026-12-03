@@ -262,7 +262,7 @@ html, body {
   font-family: var(--font-sans); font-size: 13px; color: var(--ink-tertiary);
 }
 .tp-tab:hover { color: var(--ink-primary); }
-.tp-tab.tp-is-active { color: var(--ink-primary); font-weight: 600; }
+.tp-tab.tp-is-active { color: var(--ink-primary); font-weight: 500; }
 .tp-tab.tp-is-active::after {
   content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: var(--ink-primary);
 }
@@ -288,8 +288,10 @@ h1, h2, h3, .tp-title { letter-spacing: -0.015em; text-wrap: balance; }
 .tp-md p, .tp-md li { text-wrap: pretty; }
 @keyframes tp-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .tp-rise { animation: tp-rise 320ms var(--ease-out) both; }
+@keyframes tp-stream-fade { from { opacity: 0; } to { opacity: 1; } }
+.tp-stream-fade { animation: tp-stream-fade 120ms ease-out both; }
 @media (prefers-reduced-motion: reduce) {
-  .tp-rise { animation: none; }
+  .tp-rise, .tp-stream-fade { animation: none; }
   .tp-btn:active, .tp-icon-btn:active, .tp-chip:active, .tp-round-btn:active, .tp-press:active { transform: none; }
 }
 
@@ -310,7 +312,7 @@ h1, h2, h3, .tp-title { letter-spacing: -0.015em; text-wrap: balance; }
 .tp-input:focus, .tp-textarea:focus { background: var(--bg-elevated); box-shadow: inset 0 0 0 1.5px var(--edge-strong); }
 .tp-input::placeholder, .tp-textarea::placeholder { color: var(--ink-muted); }
 .tp-label { display: block; font-size: 12.5px; color: var(--ink-tertiary); margin-bottom: 7px; }
-.tp-section-title { font-size: 13px; font-weight: 600; letter-spacing: -0.005em; color: var(--ink-primary); }
+.tp-section-title { font-size: 13px; font-weight: 500; letter-spacing: -0.005em; color: var(--ink-primary); }
 .tp-hint { font-size: 12.5px; line-height: 1.55; color: var(--ink-tertiary); }
 .tp-list-item {
   display: flex; width: 100%; align-items: center; gap: 12px; padding: 9px 10px; border: 0; border-radius: 12px;

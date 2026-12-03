@@ -175,9 +175,14 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
     expect(sonnet5).toBeDefined();
     expect(sonnet5.aaIntelligence).toBeNull();
 
-    // No duplicates across codex/openai or gemini/antigravity
-    expect(aaJson.models.filter((m) => m.model === "gpt-6.2-sol")).toHaveLength(1);
-    expect(aaJson.models.filter((m) => m.model === "gemini-4-neon")).toHaveLength(1);
+    // Multi-effort tiers are preserved distinctly, with zero duplicate (model, effortTier) across codex/openai or gemini/antigravity
+    const solRows = aaJson.models.filter((m) => m.model === "gpt-6.2-sol");
+    expect(solRows.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(solRows.map((m) => m.effortTier ?? "default")).size).toBe(solRows.length);
+
+    const neonRows = aaJson.models.filter((m) => m.model === "gemini-4-neon");
+    expect(neonRows.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(neonRows.map((m) => m.effortTier ?? "default")).size).toBe(neonRows.length);
   });
 
   it("formats model display names, parses AA SSR HTML leaderboard rows, and saves AA API key", async () => {

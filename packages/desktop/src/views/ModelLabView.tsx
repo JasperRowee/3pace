@@ -35,8 +35,10 @@ import { type DragEvent, useCallback, useEffect, useId, useMemo, useRef, useStat
 import {
   type ModelLabCandidateInput,
   type ModelLabCandidateResult,
+  type ModelLabEffortLevel,
   type ModelLabJudgeResult,
   type ModelLabJudgeScoreItem,
+  type ModelLabSystemPromptMode,
   desktopApi,
 } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -44,7 +46,82 @@ import { BrandLogo } from "./studio/BrandLogo.tsx";
 
 type ModelLabTab = "domain_scoreboard" | "blind_arena" | "history";
 type AaFilterMode = "all" | "local";
+type ModelFamilyFilter = "all" | "openai" | "anthropic" | "google" | "other";
 type ArenaCategoryId = "frontend" | "backend" | "mobile" | "debug" | "architecture" | "docs";
+
+const MODEL_FAMILY_FILTERS: ReadonlyArray<{ id: ModelFamilyFilter; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "openai", label: "OpenAI" },
+  { id: "anthropic", label: "Anthropic" },
+  { id: "google", label: "Google" },
+  { id: "other", label: "其他" },
+];
+
+const EFFORT_LEVEL_OPTIONS: ReadonlyArray<{ value: ModelLabEffortLevel | null; label: string }> = [
+  { value: null, label: "默认" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "max", label: "最高" },
+];
+
+const SYSTEM_PROMPT_MODE_OPTIONS: ReadonlyArray<{
+  value: ModelLabSystemPromptMode;
+  label: string;
+  hint: string;
+}> = [
+  { value: "none", label: "裸模型", hint: "不注入任何系统提示词，测试原始模型能力" },
+  { value: "default", label: "3pace 默认", hint: "使用 3pace 默认系统提示词" },
+  { value: "bot", label: "Bot 人设", hint: "复用指定 Bot 的角色设定与提示词" },
+  { value: "custom", label: "自定义", hint: "手动输入本槽位专属系统提示词" },
+];
+
+const ENGINE_PRIORITY: Record<string, number> = {
+  claude: 6,
+  codex: 5,
+  gemini: 4,
+  antigravity: 3,
+  "antigravity-acp": 2,
+  openai: 1,
+};
+
+function getEnginePriority(engine?: string | null): number {
+  if (!engine) return 0;
+  return ENGINE_PRIORITY[engine.toLowerCase()] ?? 0;
+}
+
+function formatEffortLevelShort(effort?: ModelLabEffortLevel | null): string | null {
+  switch (effort) {
+    case "low":
+      return "低";
+    case "medium":
+      return "中";
+    case "high":
+      return "高";
+    case "max":
+      return "最高";
+    default:
+      return null;
+  }
+}
+
+function formatSystemPromptModeBadge(
+  mode?: ModelLabSystemPromptMode | null,
+  botName?: string | null,
+): string | null {
+  switch (mode) {
+    case "none":
+      return "裸模型";
+    case "default":
+      return "3pace 默认";
+    case "bot":
+      return botName ? `Bot · ${botName}` : "Bot 人设";
+    case "custom":
+      return "自定义提示词";
+    default:
+      return null;
+  }
+}
 
 const AA_SCORE_BAR_MAX = 82;
 
@@ -982,6 +1059,91 @@ function ModelBrandLogo({
   );
 }
 
+type ExtendedBenchmarkEntry = ModelBenchmarkEntry & {
+  effortTier?: string | null;
+  baseModelKey?: string | null;
+};
+
+function resolveModelFamilyBucket(
+  model: string,
+  vendor?: string | null,
+  engine?: string | null,
+): Exclude<ModelFamilyFilter, "all"> {
+  const kind = resolveAiBrandIdentity(model, vendor, engine).kind;
+  if (kind === "openai") return "openai";
+  if (kind === "claude") return "anthropic";
+  if (kind === "gemini" || kind === "google") return "google";
+  return "other";
+}
+
+function normalizeEffortTierLabel(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return null;
+  switch (cleaned) {
+    case "max":
+      return "Max";
+    case "xhigh":
+    case "extra-high":
+    case "extra_high":
+      return "Xhigh";
+    case "high":
+      return "High";
+    case "medium":
+    case "med":
+      return "Medium";
+    case "low":
+      return "Low";
+    case "minimal":
+    case "min":
+      return "Minimal";
+    case "adaptive":
+      return "Adaptive";
+    case "thinking":
+      return "Thinking";
+    default:
+      return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+}
+
+function resolveEntryEffortTier(entry: ModelBenchmarkEntry): string | null {
+  const ext = entry as ExtendedBenchmarkEntry;
+  if (ext.effortTier) {
+    return normalizeEffortTierLabel(ext.effortTier);
+  }
+  const sources = [entry.displayName, entry.aaSlug, entry.model].filter(Boolean) as string[];
+  for (const src of sources) {
+    const parenMatch = src.match(/\((max|xhigh|extra[-_\s]?high|high|medium|low|minimal|adaptive|thinking)\)/i);
+    if (parenMatch?.[1]) {
+      return normalizeEffortTierLabel(parenMatch[1]);
+    }
+    if (!/\bqwen\d*[-_\s]*max$/i.test(src) && !/minimax$/i.test(src)) {
+      const suffixMatch = src.match(/[-_\s]+(max|xhigh|high|medium|low|minimal|adaptive)$/i);
+      if (suffixMatch?.[1]) {
+        return normalizeEffortTierLabel(suffixMatch[1]);
+      }
+    }
+  }
+  return null;
+}
+
+function stripEffortSuffixFromLabel(label: string, effortTier: string | null): string {
+  if (!effortTier) return label;
+  const stripped = label
+    .replace(/\s*\((?:max|xhigh|extra[-_\s]?high|high|medium|low|minimal|adaptive|thinking|reasoning)\)\s*$/i, "")
+    .trim();
+  return stripped || label;
+}
+
+function resolveEntryBaseModelKey(entry: ModelBenchmarkEntry): string {
+  const ext = entry as ExtendedBenchmarkEntry;
+  if (ext.baseModelKey?.trim()) {
+    return ext.baseModelKey.trim().toLowerCase();
+  }
+  const stem = normalizeModelStem(entry.displayName || entry.model || entry.aaSlug || "");
+  return stem || entry.id.trim().toLowerCase();
+}
+
 function normalizeModelStem(raw: string): string {
   let s = (raw ?? "")
     .trim()
@@ -1005,9 +1167,10 @@ function getCanonicalModelKey(entry: Pick<ModelBenchmarkEntry, "model" | "aaSlug
 
 function normalizeModelDedupeKey(entry: ModelBenchmarkEntry): string {
   const slug = (entry.aaSlug ?? "").trim().toLowerCase();
-  if (slug) return `slug:${slug}`;
+  const tier = (resolveEntryEffortTier(entry) ?? "").toLowerCase();
+  if (slug) return tier ? `slug:${slug}::${tier}` : `slug:${slug}`;
   const stem = normalizeModelStem(entry.displayName || entry.model || "");
-  return `stem:${stem || entry.id}`;
+  return tier ? `stem:${stem || entry.id}::${tier}` : `stem:${stem || entry.id}`;
 }
 
 function scoreEntryCompleteness(entry: ModelBenchmarkEntry): number {
@@ -1165,6 +1328,7 @@ function indexToPlanLetter(index: number): string {
 
 interface SelectableModelOption extends ModelLabCandidateInput {
   family: ModelFamily;
+  familyBucket: Exclude<ModelFamilyFilter, "all">;
   available: boolean;
   vendor?: string | null;
   canonicalKey: string;
@@ -1184,6 +1348,9 @@ const FALLBACK_LOCAL_MODELS: ReadonlyArray<{
 interface ScoreboardComputedRow {
   entry: ModelBenchmarkEntry;
   canonicalKey: string;
+  baseModelKey: string;
+  effortTier: string | null;
+  familyBucket: Exclude<ModelFamilyFilter, "all">;
   displayLabel: string;
   vendorLabel: string;
   baseScore: number;
@@ -1195,15 +1362,6 @@ interface ScoreboardComputedRow {
 
 interface ArenaResultWithMetrics extends ModelLabCandidateResult {
   slot?: string;
-  skillIds?: string[];
-  skillNames?: string[];
-  rhythmId?: string | null;
-  rhythmName?: string | null;
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
-  estimatedCostUsd?: number;
-  metricsEstimated?: boolean;
 }
 
 interface ModelLabArenaRunRecord {
@@ -1219,8 +1377,13 @@ interface ModelLabArenaRunRecord {
 interface ContenderSlotConfig {
   slotId: string;
   modelOptionId: string;
+  effortLevel: ModelLabEffortLevel | null;
+  systemPromptMode: ModelLabSystemPromptMode;
+  customSystemPrompt: string;
+  sourceBotId: string | null;
   skillIds: string[];
   rhythmId: string | null;
+  showExtensions?: boolean;
 }
 
 interface BlindPlanSlot {
@@ -1245,8 +1408,19 @@ function formatEstimatedCostUsd(usd?: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
+function formatAaTimeMin(min?: number | null): string | null {
+  if (typeof min !== "number" || !Number.isFinite(min) || min <= 0) return null;
+  if (min < 1) return `${Math.round(min * 60)}s`;
+  return `${min.toFixed(1)}m`;
+}
+
+function formatAaTtftSec(sec?: number | null): string | null {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return null;
+  return `${sec.toFixed(1)}s`;
+}
+
 const SCOREBOARD_GRID_TEMPLATE =
-  "88px minmax(216px, 2.2fr) minmax(228px, 2.05fr) 74px 80px 70px";
+  "82px minmax(200px, 2.1fr) minmax(196px, 1.85fr) 64px 70px 88px 60px";
 
 const EMPTY_DOMAIN_PREFS: ModelDomainPreferences = {
   customOrder: {},
@@ -1326,6 +1500,8 @@ export function ModelLabView() {
   const [aaModels, setAaModels] = useState<ModelBenchmarkEntry[]>(snapshot.models ?? []);
   const [activeDomain, setActiveDomain] = useState<ScoreboardDomainId>("overall");
   const [aaFilter, setAaFilter] = useState<AaFilterMode>("all");
+  const [aaFamilyFilter, setAaFamilyFilter] = useState<ModelFamilyFilter>("all");
+  const [showAllEffortTiers, setShowAllEffortTiers] = useState(false);
   const [syncingAa, setSyncingAa] = useState(false);
   const [aaMeta, setAaMeta] = useState<{ source?: string; updatedAt?: string; hasApiKey?: boolean }>({});
 
@@ -1368,6 +1544,7 @@ export function ModelLabView() {
   const [openSkillPickerSlotId, setOpenSkillPickerSlotId] = useState<string | null>(null);
   const [contenderPickerOpen, setContenderPickerOpen] = useState(false);
   const [contenderSearch, setContenderSearch] = useState("");
+  const [contenderFamilyFilter, setContenderFamilyFilter] = useState<ModelFamilyFilter>("all");
   const contenderPickerRef = useRef<HTMLDivElement | null>(null);
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
   const [savedRuns, setSavedRuns] = useState<ModelLabArenaRunRecord[]>([]);
@@ -1378,6 +1555,7 @@ export function ModelLabView() {
   const [judgeIds, setJudgeIds] = useState<string[]>([]);
   const [judgePickerOpen, setJudgePickerOpen] = useState(false);
   const [judgeSearch, setJudgeSearch] = useState("");
+  const [judgeFamilyFilter, setJudgeFamilyFilter] = useState<ModelFamilyFilter>("all");
   const judgePickerRef = useRef<HTMLDivElement | null>(null);
 
   const [blindPrompt, setBlindPrompt] = useState<string>(
@@ -1578,7 +1756,30 @@ export function ModelLabView() {
   }, [aaModels, engineStatuses]);
 
   const selectableModels = useMemo<SelectableModelOption[]>(() => {
-    const map = new Map<string, SelectableModelOption>();
+    // Deduplicate strictly by canonical normalized model ID, preferring:
+    // 1) available === true
+    // 2) higher engine priority: claude > codex > gemini > antigravity > antigravity-acp > openai
+    const byCanonicalId = new Map<string, SelectableModelOption>();
+
+    const upsertModel = (candidate: SelectableModelOption) => {
+      const canonicalId = candidate.model.trim().toLowerCase();
+      if (!canonicalId) return;
+      const existing = byCanonicalId.get(canonicalId);
+      if (!existing) {
+        byCanonicalId.set(canonicalId, candidate);
+        return;
+      }
+      if (candidate.available && !existing.available) {
+        byCanonicalId.set(canonicalId, candidate);
+        return;
+      }
+      if (
+        candidate.available === existing.available &&
+        getEnginePriority(candidate.engine) > getEnginePriority(existing.engine)
+      ) {
+        byCanonicalId.set(canonicalId, candidate);
+      }
+    };
 
     for (const eng of engineStatuses) {
       const opts =
@@ -1588,82 +1789,81 @@ export function ModelLabView() {
             ? [{ id: eng.defaultModel, label: eng.defaultModelLabel || eng.defaultModel }]
             : [];
       for (const m of opts) {
-        const key = `${eng.engine}::${m.id.toLowerCase()}`;
-        if (!map.has(key)) {
-          map.set(key, {
-            id: `cand_${eng.engine}_${m.id}`,
-            engine: eng.engine,
-            model: m.id,
-            label: formatCleanModelLabel(m.id, m.label),
-            accountProfileId: eng.activeAccountId ?? null,
-            family: detectModelFamily(m.id, eng.engine),
-            available: eng.available,
-            vendor: resolveAiBrandIdentity(m.id, null, eng.engine).vendorLabel,
-            canonicalKey: m.id.trim().toLowerCase(),
-          });
-        }
-      }
-    }
-
-    for (const bench of unifiedScoreboardEntries) {
-      const key = `${bench.engine}::${bench.model.toLowerCase()}`;
-      const existingByStem = Array.from(map.values()).find(
-        (x) => normalizeModelStem(x.model) === normalizeModelStem(bench.model) && x.available,
-      );
-      if (!map.has(key) && !existingByStem) {
-        map.set(key, {
-          id: `cand_${bench.engine}_${bench.model}`,
-          engine: bench.engine,
-          model: bench.model,
-          label: formatCleanModelLabel(bench.model, bench.displayName),
-          accountProfileId: null,
-          family: detectModelFamily(bench.model, bench.engine),
-          available: bench.connected,
-          vendor: bench.vendor ?? resolveAiBrandIdentity(bench.model, bench.vendor, bench.engine).vendorLabel,
-          canonicalKey: getCanonicalModelKey(bench),
+        const canonicalId = m.id.trim().toLowerCase();
+        if (!canonicalId) continue;
+        upsertModel({
+          id: `cand_${canonicalId}`,
+          engine: eng.engine,
+          model: m.id,
+          label: formatCleanModelLabel(m.id, m.label),
+          accountProfileId: eng.activeAccountId ?? null,
+          family: detectModelFamily(m.id, eng.engine),
+          familyBucket: resolveModelFamilyBucket(m.id, null, eng.engine),
+          available: eng.available,
+          vendor: resolveAiBrandIdentity(m.id, null, eng.engine).vendorLabel,
+          canonicalKey: canonicalId,
         });
       }
     }
 
-    if (map.size < 2) {
+    for (const bench of unifiedScoreboardEntries) {
+      const canonicalId = bench.model.trim().toLowerCase();
+      if (!canonicalId) continue;
+      if (byCanonicalId.has(canonicalId)) continue;
+      const benchStem = normalizeModelStem(bench.model || bench.displayName);
+      const existingByStem =
+        benchStem &&
+        Array.from(byCanonicalId.values()).some((x) => normalizeModelStem(x.model) === benchStem);
+      if (existingByStem) continue;
+      const cleanLabel = stripEffortSuffixFromLabel(
+        formatCleanModelLabel(bench.model, bench.displayName),
+        resolveEntryEffortTier(bench),
+      );
+      upsertModel({
+        id: `cand_${canonicalId}`,
+        engine: bench.engine,
+        model: bench.model,
+        label: cleanLabel,
+        accountProfileId: null,
+        family: detectModelFamily(bench.model, bench.engine),
+        familyBucket: resolveModelFamilyBucket(bench.model, bench.vendor, bench.engine),
+        available: bench.connected,
+        vendor: bench.vendor ?? resolveAiBrandIdentity(bench.model, bench.vendor, bench.engine).vendorLabel,
+        canonicalKey: canonicalId,
+      });
+    }
+
+    if (byCanonicalId.size < 2) {
       for (const fb of FALLBACK_LOCAL_MODELS) {
-        const key = `${fb.engine}::${fb.model.toLowerCase()}`;
-        if (!map.has(key)) {
-          map.set(key, {
-            id: `cand_${fb.engine}_${fb.model}`,
-            engine: fb.engine,
-            model: fb.model,
-            label: fb.label,
-            accountProfileId: null,
-            family: detectModelFamily(fb.model, fb.engine),
-            available: true,
-            vendor: fb.vendor,
-            canonicalKey: fb.model.toLowerCase(),
-          });
-        }
+        const canonicalId = fb.model.trim().toLowerCase();
+        upsertModel({
+          id: `cand_${canonicalId}`,
+          engine: fb.engine,
+          model: fb.model,
+          label: fb.label,
+          accountProfileId: null,
+          family: detectModelFamily(fb.model, fb.engine),
+          familyBucket: resolveModelFamilyBucket(fb.model, fb.vendor, fb.engine),
+          available: true,
+          vendor: fb.vendor,
+          canonicalKey: canonicalId,
+        });
       }
     }
 
-    return Array.from(map.values()).sort((a, b) => {
+    return Array.from(byCanonicalId.values()).sort((a, b) => {
       if (a.available !== b.available) return a.available ? -1 : 1;
       return a.label.localeCompare(b.label);
     });
   }, [engineStatuses, unifiedScoreboardEntries]);
 
-  // Default initial contenders (2-3 ready models)
+  // Prune any contender slot whose model no longer exists (never auto-populate default contenders)
   useEffect(() => {
     if (selectableModels.length === 0) return;
     setContenderSlots((prev) => {
+      if (prev.length === 0) return prev;
       const validPrev = prev.filter((slot) => selectableModels.some((m) => m.id === slot.modelOptionId));
-      if (validPrev.length >= 2) return validPrev;
-      const ready = selectableModels.filter((m) => m.available);
-      const pool = ready.length >= 2 ? ready : selectableModels;
-      return pool.slice(0, Math.min(3, Math.max(2, pool.length))).map((m, i) => ({
-        slotId: `slot_init_${i}_${m.id}`,
-        modelOptionId: m.id,
-        skillIds: [],
-        rhythmId: null,
-      }));
+      return validPrev.length === prev.length ? prev : validPrev;
     });
   }, [selectableModels]);
 
@@ -1714,10 +1914,14 @@ export function ModelLabView() {
 
     const baseRows = unifiedScoreboardEntries.map((entry) => {
       const canonicalKey = getCanonicalModelKey(entry);
-      const displayLabel = entry.displayName?.trim()
+      const effortTier = resolveEntryEffortTier(entry);
+      const baseModelKey = resolveEntryBaseModelKey(entry);
+      const rawDisplayLabel = entry.displayName?.trim()
         ? entry.displayName.trim()
         : formatCleanModelLabel(entry.model);
+      const displayLabel = stripEffortSuffixFromLabel(rawDisplayLabel, effortTier);
       const brand = resolveAiBrandIdentity(entry.model || displayLabel, entry.vendor, entry.engine);
+      const familyBucket = resolveModelFamilyBucket(entry.model || displayLabel, entry.vendor, entry.engine);
       const baseScore = computeDomainBaseScore(entry, activeDomain);
       const userDelta = lookupModelDelta(domainPrefs, entry, activeDomain);
       const effectiveScore = clampScore(baseScore + userDelta);
@@ -1726,6 +1930,9 @@ export function ModelLabView() {
       return {
         entry,
         canonicalKey,
+        baseModelKey,
+        effortTier,
+        familyBucket,
         displayLabel,
         vendorLabel: brand.vendorLabel,
         baseScore,
@@ -1761,6 +1968,9 @@ export function ModelLabView() {
     return finalSorted.map((r, idx) => ({
       entry: r.entry,
       canonicalKey: r.canonicalKey,
+      baseModelKey: r.baseModelKey,
+      effortTier: r.effortTier,
+      familyBucket: r.familyBucket,
       displayLabel: r.displayLabel,
       vendorLabel: r.vendorLabel,
       baseScore: r.baseScore,
@@ -1771,12 +1981,39 @@ export function ModelLabView() {
     }));
   }, [unifiedScoreboardEntries, domainPrefs, activeDomain]);
 
-  const displayedDomainRows = useMemo<ScoreboardComputedRow[]>(() => {
-    if (aaFilter === "local") {
-      return globalOrderedDomainRows.filter((r) => r.entry.connected);
+  const effortTierCountByBaseKey = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of globalOrderedDomainRows) {
+      counts.set(r.baseModelKey, (counts.get(r.baseModelKey) ?? 0) + 1);
     }
-    return globalOrderedDomainRows;
-  }, [globalOrderedDomainRows, aaFilter]);
+    return counts;
+  }, [globalOrderedDomainRows]);
+
+  const hasMultiEffortEntries = useMemo(
+    () => Array.from(effortTierCountByBaseKey.values()).some((c) => c > 1),
+    [effortTierCountByBaseKey],
+  );
+
+  const displayedDomainRows = useMemo<ScoreboardComputedRow[]>(() => {
+    let rows = globalOrderedDomainRows;
+    if (aaFilter === "local") {
+      rows = rows.filter((r) => r.entry.connected);
+    }
+    if (aaFamilyFilter !== "all") {
+      rows = rows.filter((r) => r.familyBucket === aaFamilyFilter);
+    }
+    if (!showAllEffortTiers) {
+      const seenBase = new Set<string>();
+      const topOnly: ScoreboardComputedRow[] = [];
+      for (const r of rows) {
+        if (seenBase.has(r.baseModelKey)) continue;
+        seenBase.add(r.baseModelKey);
+        topOnly.push(r);
+      }
+      rows = topOnly;
+    }
+    return rows;
+  }, [globalOrderedDomainRows, aaFilter, aaFamilyFilter, showAllEffortTiers]);
 
   const firstConnectedKeyInDomain = useMemo(
     () => globalOrderedDomainRows.find((r) => r.entry.connected)?.canonicalKey ?? null,
@@ -2015,6 +2252,7 @@ export function ModelLabView() {
 
   const availableSkills = useMemo(() => snapshot.skills ?? [], [snapshot.skills]);
   const availableRhythms = useMemo(() => snapshot.coreWorkflows ?? [], [snapshot.coreWorkflows]);
+  const availableBots = useMemo(() => snapshot.bots ?? [], [snapshot.bots]);
 
   const selectedContenders = useMemo(
     () =>
@@ -2026,8 +2264,13 @@ export function ModelLabView() {
             ...opt,
             slotId: slot.slotId,
             modelOptionId: slot.modelOptionId,
+            effortLevel: slot.effortLevel,
+            systemPromptMode: slot.systemPromptMode,
+            customSystemPrompt: slot.customSystemPrompt,
+            sourceBotId: slot.sourceBotId,
             skillIds: slot.skillIds,
             rhythmId: slot.rhythmId,
+            showExtensions: Boolean(slot.showExtensions),
           };
         })
         .filter((x): x is NonNullable<typeof x> => Boolean(x)),
@@ -2042,51 +2285,144 @@ export function ModelLabView() {
     [judgeIds, selectableModels],
   );
 
-  const availableContenderShortcutIds = useMemo(
-    () => selectableModels.filter((m) => m.available).map((m) => m.id),
-    [selectableModels],
-  );
-
   const filteredContenderOptions = useMemo(() => {
     const q = contenderSearch.trim().toLowerCase();
-    if (!q) return selectableModels;
-    return selectableModels.filter(
-      (m) =>
+    return selectableModels.filter((m) => {
+      if (contenderFamilyFilter !== "all" && m.familyBucket !== contenderFamilyFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         m.label.toLowerCase().includes(q) ||
         m.model.toLowerCase().includes(q) ||
-        (m.vendor ?? "").toLowerCase().includes(q),
-    );
-  }, [selectableModels, contenderSearch]);
+        (m.vendor ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [selectableModels, contenderSearch, contenderFamilyFilter]);
 
   const filteredJudgeOptions = useMemo(() => {
     const q = judgeSearch.trim().toLowerCase();
-    if (!q) return selectableModels;
-    return selectableModels.filter(
-      (m) =>
+    return selectableModels.filter((m) => {
+      if (judgeFamilyFilter !== "all" && m.familyBucket !== judgeFamilyFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         m.label.toLowerCase().includes(q) ||
         m.model.toLowerCase().includes(q) ||
-        (m.vendor ?? "").toLowerCase().includes(q),
-    );
-  }, [selectableModels, judgeSearch]);
+        (m.vendor ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [selectableModels, judgeSearch, judgeFamilyFilter]);
 
-  const addContenderSlot = (modelOptionId: string, skillIds: string[] = [], rhythmId: string | null = null) => {
+  const makeSlot = (
+    modelOptionId: string,
+    overrides?: Partial<Omit<ContenderSlotConfig, "slotId" | "modelOptionId">>,
+  ): ContenderSlotConfig => ({
+    slotId: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    modelOptionId,
+    effortLevel: overrides?.effortLevel ?? null,
+    systemPromptMode: overrides?.systemPromptMode ?? "none",
+    customSystemPrompt: overrides?.customSystemPrompt ?? "",
+    sourceBotId: overrides?.sourceBotId ?? null,
+    skillIds: overrides?.skillIds ? [...overrides.skillIds] : [],
+    rhythmId: overrides?.rhythmId ?? null,
+    showExtensions: overrides?.showExtensions ?? false,
+  });
+
+  const addContenderSlot = (
+    modelOptionId: string,
+    overrides?: Partial<Omit<ContenderSlotConfig, "slotId" | "modelOptionId">>,
+  ) => {
     setContenderSlots((prev) => {
       if (prev.length >= 12) return prev;
-      return [
-        ...prev,
-        {
-          slotId: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          modelOptionId,
-          skillIds: [...skillIds],
-          rhythmId,
-        },
-      ];
+      return [...prev, makeSlot(modelOptionId, overrides)];
     });
+  };
+
+  const applyQuickTemplate = (template: "flagships" | "effort_ab" | "prompt_ab") => {
+    const ready = selectableModels.filter((m) => m.available);
+    const pool = ready.length > 0 ? ready : selectableModels;
+    if (pool.length === 0) return;
+
+    if (template === "flagships") {
+      const pickFamily = (bucket: Exclude<ModelFamilyFilter, "all">) =>
+        pool.find((m) => m.familyBucket === bucket) ??
+        selectableModels.find((m) => m.familyBucket === bucket) ??
+        null;
+      const picks = [pickFamily("openai"), pickFamily("anthropic"), pickFamily("google")].filter(
+        (m): m is SelectableModelOption => Boolean(m),
+      );
+      const finalPicks = picks.length >= 2 ? picks : pool.slice(0, Math.min(3, pool.length));
+      setContenderSlots(finalPicks.map((m) => makeSlot(m.id, { effortLevel: null, systemPromptMode: "none" })));
+      showToast("已填充「三家旗舰对比」（裸模型 · 默认思考档）");
+      return;
+    }
+
+    const flagship =
+      pool.find((m) => m.familyBucket === "openai") ??
+      pool.find((m) => m.familyBucket === "anthropic") ??
+      pool.find((m) => m.familyBucket === "google") ??
+      pool[0]!;
+
+    if (template === "effort_ab") {
+      setContenderSlots([
+        makeSlot(flagship.id, { effortLevel: "low", systemPromptMode: "none" }),
+        makeSlot(flagship.id, { effortLevel: "medium", systemPromptMode: "none" }),
+        makeSlot(flagship.id, { effortLevel: "high", systemPromptMode: "none" }),
+      ]);
+      showToast(`已填充「${flagship.label}」低 / 中 / 高思考档位对比`);
+      return;
+    }
+
+    setContenderSlots([
+      makeSlot(flagship.id, { effortLevel: null, systemPromptMode: "none" }),
+      makeSlot(flagship.id, { effortLevel: null, systemPromptMode: "default" }),
+    ]);
+    showToast(`已填充「${flagship.label}」裸模型 vs 3pace 默认提示词对比`);
   };
 
   const removeContenderSlot = (slotId: string) => {
     setContenderSlots((prev) => prev.filter((s) => s.slotId !== slotId));
     setOpenSkillPickerSlotId((prev) => (prev === slotId ? null : prev));
+  };
+
+  const setSlotEffort = (slotId: string, effortLevel: ModelLabEffortLevel | null) => {
+    setContenderSlots((prev) => prev.map((s) => (s.slotId === slotId ? { ...s, effortLevel } : s)));
+  };
+
+  const setSlotPromptMode = (slotId: string, systemPromptMode: ModelLabSystemPromptMode) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => {
+        if (s.slotId !== slotId) return s;
+        return {
+          ...s,
+          systemPromptMode,
+          sourceBotId:
+            systemPromptMode === "bot"
+              ? (s.sourceBotId ?? availableBots[0]?.id ?? null)
+              : s.sourceBotId,
+        };
+      }),
+    );
+  };
+
+  const setSlotCustomSystemPrompt = (slotId: string, customSystemPrompt: string) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => (s.slotId === slotId ? { ...s, customSystemPrompt } : s)),
+    );
+  };
+
+  const setSlotSourceBotId = (slotId: string, sourceBotId: string | null) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => (s.slotId === slotId ? { ...s, sourceBotId } : s)),
+    );
+  };
+
+  const toggleSlotExtensions = (slotId: string) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => (s.slotId === slotId ? { ...s, showExtensions: !s.showExtensions } : s)),
+    );
   };
 
   const toggleSlotSkill = (slotId: string, skillId: string) => {
@@ -2176,7 +2512,7 @@ export function ModelLabView() {
     setRevealed(false);
 
     try {
-      const candidatePayload = selectedContenders.map((c) => ({
+      const candidatePayload: ModelLabCandidateInput[] = selectedContenders.map((c) => ({
         id: c.slotId,
         engine: c.engine,
         model: c.model,
@@ -2184,7 +2520,26 @@ export function ModelLabView() {
         accountProfileId: c.accountProfileId ?? null,
         skillIds: c.skillIds,
         rhythmId: c.rhythmId ?? null,
+        effortLevel: c.effortLevel ?? null,
+        systemPromptMode: c.systemPromptMode,
+        customSystemPrompt:
+          c.systemPromptMode === "custom" ? (c.customSystemPrompt.trim() || null) : null,
+        sourceBotId: c.systemPromptMode === "bot" ? (c.sourceBotId ?? null) : null,
       }));
+      const candidateMetaById = new Map(
+        selectedContenders.map((c) => [
+          c.slotId,
+          {
+            effortLevel: c.effortLevel,
+            systemPromptMode: c.systemPromptMode,
+            sourceBotId: c.sourceBotId,
+            sourceBotName:
+              c.systemPromptMode === "bot" && c.sourceBotId
+                ? (availableBots.find((b) => b.id === c.sourceBotId)?.name ?? null)
+                : null,
+          },
+        ]),
+      );
 
       const judgePayload: ModelLabCandidateInput[] = selectedJudges.map((j) => ({
         id: `judge_${j.id}`,
@@ -2194,30 +2549,20 @@ export function ModelLabView() {
         accountProfileId: j.accountProfileId ?? null,
       }));
 
-      const arenaHttpRes = await fetch("/api/model-lab/arena", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt,
-          domain: activeArenaCategoryMeta.scoreboardDomain,
-          candidates: candidatePayload,
-          judges: judgePayload.length > 0 ? judgePayload : undefined,
-        }),
+      const res = await desktopApi.runModelLabArena({
+        prompt,
+        domain: activeArenaCategoryMeta.scoreboardDomain,
+        thinkingPresetId: null,
+        candidates: candidatePayload,
+        judges: judgePayload.length > 0 ? judgePayload : undefined,
       });
-      const res = (await arenaHttpRes.json()) as {
-        ok: boolean;
-        runId?: string;
-        results?: ArenaResultWithMetrics[];
-        judgeResults?: ModelLabJudgeResult[];
-        error?: string;
-      };
 
       if (!res.ok && (!res.results || res.results.length === 0)) {
         setBlindError(res.error ?? "盲测未返回结果，请检查本机模型连接状态");
         return;
       }
 
-      const shuffled = [...(res.results ?? [])];
+      const shuffled: ArenaResultWithMetrics[] = [...(res.results ?? [])];
       for (let i = shuffled.length - 1; i > 0; i -= 1) {
         const j = Math.floor(Math.random() * (i + 1));
         const tmp = shuffled[i]!;
@@ -2228,12 +2573,20 @@ export function ModelLabView() {
       const slots: BlindPlanSlot[] = shuffled.map((r, idx) => {
         const letter = indexToPlanLetter(idx);
         const matchedOpt = selectableModels.find((m) => m.id === r.id || m.model === r.model);
+        const sentMeta = candidateMetaById.get(r.id);
         return {
           planLetter: letter,
           slotLabel: `方案 ${letter}`,
           result: {
             ...r,
             label: formatCleanModelLabel(r.model, r.label),
+            effortLevel: r.effortLevel !== undefined ? r.effortLevel : (sentMeta?.effortLevel ?? null),
+            systemPromptMode: r.systemPromptMode ?? sentMeta?.systemPromptMode ?? "none",
+            sourceBotId: r.sourceBotId !== undefined ? r.sourceBotId : (sentMeta?.sourceBotId ?? null),
+            sourceBotName:
+              r.sourceBotName ??
+              sentMeta?.sourceBotName ??
+              (r.sourceBotId ? (availableBots.find((b) => b.id === r.sourceBotId)?.name ?? null) : null),
           },
           vendor: matchedOpt?.vendor ?? null,
         };
@@ -2278,6 +2631,7 @@ export function ModelLabView() {
         const judgeRun = await desktopApi.runModelLabArena({
           prompt: judgePrompt,
           domain: activeArenaCategoryMeta.scoreboardDomain,
+          thinkingPresetId: null,
           candidates: judgePayload,
         });
 
@@ -2488,10 +2842,10 @@ export function ModelLabView() {
         <div className="mx-auto flex w-full max-w-[960px] flex-col">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
-              <h1 className="tp-title" style={{ fontSize: 23, fontWeight: 600, lineHeight: 1.18 }}>
+              <h1 className="tp-title" style={{ fontSize: 22, fontWeight: 500, lineHeight: 1.2 }}>
                 模型实验室
               </h1>
-              <p className="mt-1.5" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+              <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                 各领域按「我的顺位」自动优先派单；直接上下拖动行即可调整顺位，AA 指数仅作客观参考基准。
               </p>
             </div>
@@ -2504,7 +2858,7 @@ export function ModelLabView() {
                     background: "var(--bg-card)",
                     border: "0.5px solid var(--edge-hairline)",
                     fontSize: 11.5,
-                    fontWeight: 550,
+                    fontWeight: 500,
                     color: "var(--status-online)",
                   }}
                 >
@@ -2518,11 +2872,12 @@ export function ModelLabView() {
                     background: "var(--bg-card)",
                     border: "0.5px solid var(--edge-hairline)",
                     fontSize: 12,
+                    fontWeight: 400,
                     color: "var(--ink-secondary)",
                   }}
                 >
                   <span>默认助理「{assistantBot.name}」：</span>
-                  <span style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
+                  <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>
                     {formatCleanModelLabel(assistantBot.model)}
                   </span>
                 </div>
@@ -2556,7 +2911,7 @@ export function ModelLabView() {
                     className="tp-tabular ml-1.5 inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1"
                     style={{
                       fontSize: 10,
-                      fontWeight: 600,
+                      fontWeight: 500,
                       background: "var(--bg-subtle)",
                       color: "var(--ink-secondary)",
                     }}
@@ -2597,7 +2952,7 @@ export function ModelLabView() {
                         style={{
                           height: 28,
                           fontSize: 12,
-                          fontWeight: active ? 580 : 440,
+                          fontWeight: active ? 500 : 400,
                           padding: "0 11px",
                           display: "inline-flex",
                           alignItems: "center",
@@ -2620,41 +2975,8 @@ export function ModelLabView() {
                   })}
                 </div>
 
-                {/* Right Controls: Filter Toggle + Reset Domain + AA Key + Sync AA */}
+                {/* Right Controls: Reset Domain + AA Key + Sync AA */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <div
-                    className="inline-flex h-[28px] items-center rounded-full p-0.5"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    {(
-                      [
-                        ["all", `全部模型 (${unifiedScoreboardEntries.length})`],
-                        ["local", `仅本机可用 (${localAvailableCount})`],
-                      ] as const
-                    ).map(([mode, label]) => {
-                      const active = aaFilter === mode;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => setAaFilter(mode)}
-                          className="tp-press inline-flex h-[22px] items-center rounded-full px-2.5 transition-colors"
-                          style={{
-                            background: active ? "var(--bg-elevated)" : "transparent",
-                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                            fontSize: 11.5,
-                            fontWeight: active ? 560 : 430,
-                          }}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
                   {currentDomainHasCustomizations ? (
                     <Button
                       size="xs"
@@ -2694,7 +3016,7 @@ export function ModelLabView() {
                         }}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                             AA API Key（可选）
                           </span>
                           <button
@@ -2751,10 +3073,108 @@ export function ModelLabView() {
                 </div>
               </div>
 
+              {/* Filter Strip: Family Filter + Local Toggle + Effort Tiers Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="模型家族筛选">
+                  {MODEL_FAMILY_FILTERS.map((fam) => {
+                    const active = aaFamilyFilter === fam.id;
+                    return (
+                      <button
+                        key={fam.id}
+                        type="button"
+                        onClick={() => setAaFamilyFilter(fam.id)}
+                        className="tp-press inline-flex h-[25px] items-center rounded-full px-2.5 transition-colors"
+                        style={{
+                          background: active ? "var(--ink-primary)" : "var(--bg-card)",
+                          color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                          border: active
+                            ? "0.5px solid var(--ink-primary)"
+                            : "0.5px solid var(--edge-hairline)",
+                          fontSize: 11.5,
+                          fontWeight: active ? 500 : 400,
+                        }}
+                      >
+                        {fam.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Effort Tiers Toggle */}
+                  <div
+                    className="inline-flex h-[26px] items-center rounded-full p-0.5"
+                    style={{
+                      background: "var(--bg-card)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {(
+                      [
+                        [false, "仅看最高档"],
+                        [true, "展开全部思考档位"],
+                      ] as const
+                    ).map(([expanded, label]) => {
+                      const active = showAllEffortTiers === expanded;
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setShowAllEffortTiers(expanded)}
+                          className="tp-press inline-flex h-[20px] items-center rounded-full px-2.5 transition-colors"
+                          style={{
+                            background: active ? "var(--bg-elevated)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            fontSize: 11,
+                            fontWeight: active ? 500 : 400,
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* All vs Local Toggle */}
+                  <div
+                    className="inline-flex h-[26px] items-center rounded-full p-0.5"
+                    style={{
+                      background: "var(--bg-card)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {(
+                      [
+                        ["all", `全部 (${unifiedScoreboardEntries.length})`],
+                        ["local", `仅本机 (${localAvailableCount})`],
+                      ] as const
+                    ).map(([mode, label]) => {
+                      const active = aaFilter === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setAaFilter(mode)}
+                          className="tp-press inline-flex h-[20px] items-center rounded-full px-2.5 transition-colors"
+                          style={{
+                            background: active ? "var(--bg-elevated)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            fontSize: 11,
+                            fontWeight: active ? 500 : 400,
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               {/* Subtle Domain Context + Attribution Bar */}
               <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
                 <div className="flex flex-wrap items-center gap-2" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                  <span style={{ fontWeight: 550, color: "var(--ink-secondary)" }}>
+                  <span style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>
                     {activeDomainMeta.label}顺位说明：
                   </span>
                   <span>{activeDomainMeta.hint}。点击数值可直接改分，或用赞踩微调。</span>
@@ -2780,14 +3200,14 @@ export function ModelLabView() {
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
-                <div style={{ minWidth: 780 }}>
+                <div style={{ minWidth: 800 }}>
                   <div
                     className="grid items-center gap-3 px-4 py-2.5"
                     style={{
                       gridTemplateColumns: SCOREBOARD_GRID_TEMPLATE,
                       borderBottom: "0.5px solid var(--edge-hairline)",
                       fontSize: 11,
-                      fontWeight: 600,
+                      fontWeight: 500,
                       color: "var(--ink-muted)",
                     }}
                   >
@@ -2796,6 +3216,7 @@ export function ModelLabView() {
                     <div>{activeDomainMeta.label}能力值（可调）</div>
                     <div className="text-right">AA 参考</div>
                     <div className="text-right">参考成本</div>
+                    <div className="text-right">耗时 / TTFT</div>
                     <div className="text-right">本机</div>
                   </div>
 
@@ -2805,21 +3226,33 @@ export function ModelLabView() {
                       style={{ color: "var(--ink-tertiary)", fontSize: 12.5 }}
                     >
                       <span>
-                        {aaFilter === "local"
-                          ? "当前没有已连接本机的上榜模型，可切换至「全部模型」查看完整参考榜"
-                          : "暂无模型榜单数据，请点击右上角「同步 AA 参考分」"}
+                        {aaFamilyFilter !== "all"
+                          ? "当前家族筛选下暂无上榜模型，可切换至「全部」查看完整参考榜"
+                          : aaFilter === "local"
+                            ? "当前没有已连接本机的上榜模型，可切换至「全部」查看完整参考榜"
+                            : "暂无模型榜单数据，请点击右上角「同步 AA 参考分」"}
                       </span>
                     </div>
                   ) : (
                     <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                       {displayedDomainRows.map((row, idx) => {
-                        const { entry, canonicalKey, displayLabel, vendorLabel, userDelta, effectiveScore } = row;
+                        const {
+                          entry,
+                          canonicalKey,
+                          baseModelKey,
+                          effortTier,
+                          displayLabel,
+                          vendorLabel,
+                          userDelta,
+                          effectiveScore,
+                        } = row;
                         const rankNumber = idx + 1;
                         const isTopDispatch = entry.connected && canonicalKey === firstConnectedKeyInDomain;
                         const isDragging = draggedKey === canonicalKey;
                         const dropIndicator =
                           dragOverTarget?.key === canonicalKey ? dragOverTarget.position : null;
                         const isEditingScore = editingScoreKey === canonicalKey;
+                        const tierCount = effortTierCountByBaseKey.get(baseModelKey) ?? 1;
 
                         const aaRefScore =
                           entry.aaIntelligence != null && entry.aaIntelligence > 0
@@ -2827,6 +3260,8 @@ export function ModelLabView() {
                             : null;
                         const effectiveCost = resolveEffectiveCostUsd(entry);
                         const costLabel = effectiveCost != null ? `$${effectiveCost.toFixed(2)}` : "—";
+                        const timeLabel = formatAaTimeMin(entry.aaTimeMin);
+                        const ttftLabel = formatAaTtftSec(entry.aaTtftSec);
                         const metaParts = [vendorLabel, entry.contextWindow || null].filter(Boolean);
                         const aaHref = entry.aaSlug
                           ? `https://artificialanalysis.ai/models/${encodeURIComponent(entry.aaSlug).replace(/%2F/gi, "/")}`
@@ -2871,7 +3306,7 @@ export function ModelLabView() {
                                 className="tp-tabular"
                                 style={{
                                   fontSize: 12.5,
-                                  fontWeight: rankNumber <= 3 ? 650 : 500,
+                                  fontWeight: rankNumber <= 3 ? 500 : 400,
                                   color: rankNumber === 1 ? "var(--ink-primary)" : "var(--ink-secondary)",
                                   minWidth: 24,
                                 }}
@@ -2903,7 +3338,7 @@ export function ModelLabView() {
                               </div>
                             </div>
 
-                            {/* 2. Official Brand Logo + Model Name + Vendor & Context */}
+                            {/* 2. Official Brand Logo + Model Name + Effort Tier Pill + Vendor & Context */}
                             <div className="flex min-w-0 items-center gap-2.5">
                               <ModelBrandLogo
                                 model={entry.model || displayLabel}
@@ -2915,17 +3350,55 @@ export function ModelLabView() {
                                 <div className="flex items-center gap-1.5">
                                   <span
                                     className="truncate"
-                                    style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                                    style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
                                   >
                                     {displayLabel}
                                   </span>
+
+                                  {effortTier ? (
+                                    <span
+                                      className="shrink-0 rounded-full px-1.5 py-0.5"
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: 500,
+                                        lineHeight: 1.1,
+                                        background: "var(--bg-subtle)",
+                                        color: "var(--ink-secondary)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                      title={`AA 评测思考档位：${effortTier}`}
+                                    >
+                                      {effortTier}
+                                    </span>
+                                  ) : null}
+
+                                  {!showAllEffortTiers && hasMultiEffortEntries && tierCount > 1 ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setShowAllEffortTiers(true);
+                                      }}
+                                      className="tp-tabular shrink-0 rounded-full px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                      style={{
+                                        fontSize: 9.5,
+                                        fontWeight: 400,
+                                        lineHeight: 1.1,
+                                        color: "var(--ink-muted)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                      title={`该模型共有 ${tierCount} 个思考档位，点击展开全部`}
+                                    >
+                                      +{tierCount - 1} 档
+                                    </button>
+                                  ) : null}
 
                                   {row.isManualOrder ? (
                                     <span
                                       className="shrink-0 rounded px-1.5 py-0.5"
                                       style={{
                                         fontSize: 10,
-                                        fontWeight: 550,
+                                        fontWeight: 500,
                                         background: "var(--bg-subtle)",
                                         color: "var(--ink-secondary)",
                                         border: "0.5px solid var(--edge-hairline)",
@@ -2952,14 +3425,14 @@ export function ModelLabView() {
 
                                 <div
                                   className="mt-0.5 flex items-center gap-1.5 truncate"
-                                  style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                                  style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
                                 >
                                   <span>{metaParts.join(" · ")}</span>
                                   {isTopDispatch ? (
                                     <span
                                       style={{
                                         color: "var(--status-online)",
-                                        fontWeight: 560,
+                                        fontWeight: 500,
                                       }}
                                     >
                                       · 优先派单
@@ -3007,7 +3480,7 @@ export function ModelLabView() {
                                     height: 24,
                                     padding: "0 6px",
                                     fontSize: 12,
-                                    fontWeight: 600,
+                                    fontWeight: 500,
                                   }}
                                 />
                               ) : (
@@ -3021,7 +3494,7 @@ export function ModelLabView() {
                                   className="tp-tabular inline-flex h-[22px] min-w-[30px] items-center justify-end rounded px-1 transition-colors hover:bg-[var(--bg-elevated)]"
                                   style={{
                                     fontSize: 12.5,
-                                    fontWeight: 620,
+                                    fontWeight: 500,
                                     color: "var(--ink-primary)",
                                   }}
                                 >
@@ -3034,7 +3507,7 @@ export function ModelLabView() {
                                   className="tp-tabular inline-flex h-[18px] min-w-[26px] items-center justify-center rounded-full px-1.5"
                                   style={{
                                     fontSize: 10.5,
-                                    fontWeight: 600,
+                                    fontWeight: 500,
                                     background:
                                       userDelta > 0
                                         ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
@@ -3086,6 +3559,7 @@ export function ModelLabView() {
                               className="tp-tabular text-right"
                               style={{
                                 fontSize: 12,
+                                fontWeight: 400,
                                 color: aaRefScore !== null ? "var(--ink-tertiary)" : "var(--ink-muted)",
                               }}
                             >
@@ -3097,18 +3571,43 @@ export function ModelLabView() {
                               className="tp-tabular text-right"
                               style={{
                                 fontSize: 12,
+                                fontWeight: 400,
                                 color: costLabel === "—" ? "var(--ink-muted)" : "var(--ink-tertiary)",
                               }}
                             >
                               {costLabel}
                             </div>
 
-                            {/* 6. 本机 */}
+                            {/* 6. 耗时 / TTFT */}
+                            <div
+                              className="tp-tabular flex flex-col items-end justify-center leading-tight"
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: 400,
+                                color: timeLabel || ttftLabel ? "var(--ink-tertiary)" : "var(--ink-muted)",
+                              }}
+                              title="AA 基准单任务耗时 / 首字延迟 (TTFT)"
+                            >
+                              {timeLabel || ttftLabel ? (
+                                <>
+                                  <span>{timeLabel ?? "—"}</span>
+                                  {ttftLabel ? (
+                                    <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                                      TTFT {ttftLabel}
+                                    </span>
+                                  ) : null}
+                                </>
+                              ) : (
+                                <span>—</span>
+                              )}
+                            </div>
+
+                            {/* 7. 本机 */}
                             <div className="flex items-center justify-end">
                               {entry.connected ? (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  style={{ fontSize: 11.5, fontWeight: 550, color: "var(--ink-secondary)" }}
+                                  style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}
                                 >
                                   <span
                                     className="h-1.5 w-1.5 rounded-full"
@@ -3176,10 +3675,10 @@ export function ModelLabView() {
                 {/* 1. Target Domain Selection */}
                 <div className="flex flex-col gap-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-secondary)" }}>
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
                       评测领域
                     </span>
-                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
                       本轮盲测采纳的打分将对应调校「{activeArenaCategoryMeta.scoreboardLabel}」能力榜
                     </span>
                   </div>
@@ -3193,7 +3692,7 @@ export function ModelLabView() {
                           type="button"
                           onClick={() => handleSelectArenaCategory(cat.id)}
                           className={`tp-chip${active ? " tp-is-active" : ""}`}
-                          style={{ height: 27, fontSize: 12, fontWeight: active ? 560 : 430, padding: "0 11px" }}
+                          style={{ height: 27, fontSize: 12, fontWeight: active ? 500 : 400, padding: "0 11px" }}
                         >
                           {cat.label}
                         </button>
@@ -3202,232 +3701,451 @@ export function ModelLabView() {
                   </div>
                 </div>
 
-                {/* 2. Unlimited Contenders (参赛配置：模型 + 多选技能 + 工作流) */}
+                {/* 2. Experiment Contenders (参赛模型与控制变量) */}
                 <div
-                  className="flex flex-col gap-2.5 pt-3"
+                  className="flex flex-col gap-3 pt-3.5"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-secondary)" }}>
-                        参赛槽位
+                      <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        参赛模型与控制变量
                       </span>
-                      <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                        已配置 {selectedContenders.length} 个（支持同模型配不同技能或工作流 A/B 对比，将随机打乱为方案 A / B / C…）
+                      <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                        {selectedContenders.length > 0
+                          ? `已配置 ${selectedContenders.length} 组（可重复添加同一模型对比思考档位或提示词）`
+                          : "默认不注入任何系统提示词或思考模板，按需自由组合对照实验"}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      {availableContenderShortcutIds.length >= 2 ? (
+                    {selectedContenders.length > 0 ? (
+                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() =>
-                            setContenderSlots(
-                              availableContenderShortcutIds.slice(0, 12).map((id, i) => ({
-                                slotId: `slot_all_${i}_${id}`,
-                                modelOptionId: id,
-                                skillIds: [],
-                                rhythmId: null,
-                              })),
-                            )
-                          }
-                          className="tp-press inline-flex h-[24px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 520,
-                            color: "var(--ink-secondary)",
-                            border: "0.5px solid var(--edge-hairline)",
-                            background: "var(--bg-elevated)",
+                          onClick={() => {
+                            setContenderSlots([]);
+                            setOpenSkillPickerSlotId(null);
                           }}
+                          className="tp-press inline-flex h-[24px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}
                         >
-                          一键全选本机可用主力模型 ({availableContenderShortcutIds.length})
+                          清空槽位
                         </button>
-                      ) : null}
-                      {selectedContenders.length > 2 ? (
-                        <button
-                          type="button"
-                          onClick={() => setContenderSlots((prev) => prev.slice(0, 2))}
-                          className="tp-press inline-flex h-[24px] items-center rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{ fontSize: 11, color: "var(--ink-tertiary)" }}
-                        >
-                          仅留前 2 个
-                        </button>
-                      ) : null}
-                    </div>
+                      </div>
+                    ) : null}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {selectedContenders.map((m, slotIdx) => {
-                      const isSkillPickerOpen = openSkillPickerSlotId === m.slotId;
-                      return (
-                        <div
-                          key={m.slotId}
-                          className="flex flex-col gap-2 rounded-[12px] p-2.5"
+                  {selectedContenders.length === 0 ? (
+                    <div
+                      className="flex flex-col items-center justify-center gap-3 rounded-[13px] px-5 py-6 text-center"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px dashed var(--edge-strong)",
+                      }}
+                    >
+                      <div className="flex flex-col gap-1">
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          选择至少 2 个参赛槽位开始对照实验
+                        </span>
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                          支持跨厂商盲测，或同模型对比不同思考档位、系统提示词与技能挂载
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => applyQuickTemplate("flagships")}
+                          className="tp-press inline-flex h-[28px] items-center rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
                           style={{
-                            background: "var(--bg-elevated)",
+                            background: "var(--bg-card)",
                             border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 11.5,
+                            fontWeight: 500,
+                            color: "var(--ink-primary)",
                           }}
                         >
-                          {/* Slot Header: Model + Duplicate + Remove */}
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className="tp-tabular inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] px-1"
+                          三家旗舰对比
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyQuickTemplate("effort_ab")}
+                          className="tp-press inline-flex h-[28px] items-center rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-card)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 11.5,
+                            fontWeight: 400,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          同模型思考档位对比
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyQuickTemplate("prompt_ab")}
+                          className="tp-press inline-flex h-[28px] items-center rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-card)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 11.5,
+                            fontWeight: 400,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          裸模型 vs 3pace 默认提示词
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {selectedContenders.map((m, slotIdx) => {
+                        const isSkillPickerOpen = openSkillPickerSlotId === m.slotId;
+                        const extCount = m.skillIds.length + (m.rhythmId ? 1 : 0);
+                        const extensionsVisible = m.showExtensions || extCount > 0;
+
+                        return (
+                          <div
+                            key={m.slotId}
+                            className="flex flex-col gap-2.5 rounded-[12px] p-3"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {/* Slot Header: Index + Brand Logo + Model Name + Duplicate + Remove */}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className="tp-tabular inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-[5px] px-1"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    fontSize: 10,
+                                    fontWeight: 500,
+                                    color: "var(--ink-muted)",
+                                  }}
+                                >
+                                  #{slotIdx + 1}
+                                </span>
+                                <ModelBrandLogo model={m.model} vendor={m.vendor} engine={m.engine} size="sm" />
+                                <span
+                                  className="truncate"
+                                  style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                                >
+                                  {m.label}
+                                </span>
+                                {m.available ? (
+                                  <span
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{ background: "var(--status-online)" }}
+                                    title="本机可用"
+                                  />
+                                ) : null}
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    addContenderSlot(m.modelOptionId, {
+                                      effortLevel: m.effortLevel,
+                                      systemPromptMode: m.systemPromptMode,
+                                      customSystemPrompt: m.customSystemPrompt,
+                                      sourceBotId: m.sourceBotId,
+                                      skillIds: m.skillIds,
+                                      rhythmId: m.rhythmId,
+                                      showExtensions: m.showExtensions,
+                                    })
+                                  }
+                                  title="复制此槽位配置（便于修改思考档位或提示词做对照实验）"
+                                  className="inline-flex h-5 items-center gap-1 rounded-full px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                                >
+                                  <Copy size={10.5} />
+                                  <span>复制</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeContenderSlot(m.slotId)}
+                                  aria-label={`移除参赛槽位 ${m.label}`}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{ color: "var(--ink-muted)" }}
+                                >
+                                  <X size={11.5} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Control 1: Thinking Effort Segmented Pills */}
+                            <div className="flex items-center justify-between gap-2">
+                              <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                思考档位
+                              </span>
+                              <div
+                                className="inline-flex items-center rounded-full p-0.5"
                                 style={{
-                                  background: "var(--bg-subtle)",
-                                  fontSize: 10,
-                                  fontWeight: 600,
-                                  color: "var(--ink-muted)",
+                                  background: "var(--bg-card)",
+                                  border: "0.5px solid var(--edge-hairline)",
                                 }}
                               >
-                                #{slotIdx + 1}
-                              </span>
-                              <ModelBrandLogo model={m.model} vendor={m.vendor} engine={m.engine} size="sm" />
-                              <span
-                                className="truncate"
-                                style={{ fontSize: 12, fontWeight: 560, color: "var(--ink-primary)" }}
-                              >
-                                {m.label}
-                              </span>
-                              {m.available ? (
-                                <span
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{ background: "var(--status-online)" }}
-                                  title="本机可用"
+                                {EFFORT_LEVEL_OPTIONS.map((opt) => {
+                                  const active = m.effortLevel === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.label}
+                                      type="button"
+                                      onClick={() => setSlotEffort(m.slotId, opt.value)}
+                                      className="tp-press inline-flex h-[20px] items-center rounded-full px-2 transition-colors"
+                                      style={{
+                                        background: active ? "var(--ink-primary)" : "transparent",
+                                        color: active ? "var(--bg-canvas)" : "var(--ink-tertiary)",
+                                        fontSize: 10.5,
+                                        fontWeight: active ? 500 : 400,
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {/* Control 2: System Prompt Mode Segmented Pills */}
+                            <div className="flex flex-col gap-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                  系统提示词
+                                </span>
+                                <div
+                                  className="inline-flex items-center rounded-full p-0.5"
+                                  style={{
+                                    background: "var(--bg-card)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                  }}
+                                >
+                                  {SYSTEM_PROMPT_MODE_OPTIONS.map((opt) => {
+                                    const active = m.systemPromptMode === opt.value;
+                                    return (
+                                      <button
+                                        key={opt.value}
+                                        type="button"
+                                        title={opt.hint}
+                                        onClick={() => setSlotPromptMode(m.slotId, opt.value)}
+                                        className="tp-press inline-flex h-[20px] items-center rounded-full px-2 transition-colors"
+                                        style={{
+                                          background: active ? "var(--ink-primary)" : "transparent",
+                                          color: active ? "var(--bg-canvas)" : "var(--ink-tertiary)",
+                                          fontSize: 10.5,
+                                          fontWeight: active ? 500 : 400,
+                                        }}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {m.systemPromptMode === "bot" ? (
+                                <select
+                                  value={m.sourceBotId ?? ""}
+                                  onChange={(e) =>
+                                    setSlotSourceBotId(m.slotId, e.target.value ? e.target.value : null)
+                                  }
+                                  aria-label={`${m.label} 选择 Bot 人设`}
+                                  className="tp-input w-full"
+                                  style={{
+                                    height: 26,
+                                    fontSize: 11,
+                                    padding: "0 22px 0 8px",
+                                    background: "var(--bg-card)",
+                                  }}
+                                >
+                                  {availableBots.length === 0 ? (
+                                    <option value="">暂无可用 Bot</option>
+                                  ) : (
+                                    availableBots.map((b) => (
+                                      <option key={b.id} value={b.id}>
+                                        Bot：{b.name} ({formatCleanModelLabel(b.model)})
+                                      </option>
+                                    ))
+                                  )}
+                                </select>
+                              ) : m.systemPromptMode === "custom" ? (
+                                <textarea
+                                  rows={2}
+                                  value={m.customSystemPrompt}
+                                  onChange={(e) => setSlotCustomSystemPrompt(m.slotId, e.target.value)}
+                                  placeholder="输入该槽位专属 System Prompt…"
+                                  className="tp-textarea w-full"
+                                  style={{
+                                    fontSize: 11.5,
+                                    lineHeight: 1.45,
+                                    padding: "6px 8px",
+                                    background: "var(--bg-card)",
+                                  }}
                                 />
                               ) : null}
                             </div>
 
-                            <div className="flex shrink-0 items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => addContenderSlot(m.modelOptionId, m.skillIds, m.rhythmId)}
-                                title="复制此模型新增对比槽位（用于同模型不同技能/工作流 A/B 测试）"
-                                className="inline-flex h-5 items-center gap-1 rounded-full px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                                style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}
-                              >
-                                <Copy size={10.5} />
-                                <span>复制</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => removeContenderSlot(m.slotId)}
-                                aria-label={`移除参赛槽位 ${m.label}`}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)]"
-                                style={{ color: "var(--ink-muted)" }}
-                              >
-                                <X size={11.5} />
-                              </button>
-                            </div>
-                          </div>
-
-                          {/* Slot Controls: Workflow/Rhythm Dropdown + Multi-select Skills */}
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <select
-                              value={m.rhythmId ?? ""}
-                              onChange={(e) => setSlotRhythm(m.slotId, e.target.value ? e.target.value : null)}
-                              aria-label={`${m.label} 工作流`}
-                              className="tp-input"
-                              style={{
-                                height: 24,
-                                fontSize: 11,
-                                padding: "0 20px 0 7px",
-                                maxWidth: 165,
-                                background: "var(--bg-card)",
-                              }}
-                            >
-                              <option value="">工作流：默认无</option>
-                              {availableRhythms.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  工作流：{r.name}
-                                </option>
-                              ))}
-                            </select>
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOpenSkillPickerSlotId((prev) => (prev === m.slotId ? null : m.slotId))
-                              }
-                              className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
-                              style={{
-                                fontSize: 11,
-                                color: m.skillIds.length > 0 ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                                background: m.skillIds.length > 0 ? "var(--bg-subtle)" : "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              <Plus size={10.5} />
-                              <span>
-                                技能{m.skillIds.length > 0 ? ` (${m.skillIds.length})` : ""}
-                              </span>
-                            </button>
-
-                            {m.skillIds.map((sid) => {
-                              const sk = availableSkills.find((s) => s.id === sid);
-                              if (!sk) return null;
-                              return (
-                                <span
-                                  key={sid}
-                                  className="inline-flex h-[22px] items-center gap-1 rounded-full px-2"
-                                  style={{
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    fontSize: 10.5,
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  <span className="max-w-[96px] truncate">{sk.name}</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleSlotSkill(m.slotId, sid)}
-                                    aria-label={`移除技能 ${sk.name}`}
-                                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-inherit opacity-70 hover:opacity-100 cursor-pointer"
-                                  >
-                                    <X size={9.5} />
-                                  </button>
-                                </span>
-                              );
-                            })}
-                          </div>
-
-                          {/* Compact Multi-Select Skills Pill Drawer */}
-                          {isSkillPickerOpen ? (
+                            {/* Control 3: Collapsible Optional Skills & Workflow */}
                             <div
-                              className="flex flex-wrap gap-1 rounded-[9px] p-2"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
+                              className="flex flex-col gap-1.5 pt-1.5"
+                              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                             >
-                              {availableSkills.length === 0 ? (
-                                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                                  当前工作区暂无可用技能
-                                </span>
+                              {!extensionsVisible ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSlotExtensions(m.slotId)}
+                                  className="inline-flex w-fit items-center gap-1 rounded-full py-0.5 transition-colors hover:text-[var(--ink-primary)]"
+                                  style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
+                                >
+                                  <Plus size={10.5} />
+                                  <span>挂载技能 / 工作流</span>
+                                </button>
                               ) : (
-                                availableSkills.map((sk) => {
-                                  const selected = m.skillIds.includes(sk.id);
-                                  return (
-                                    <button
-                                      key={sk.id}
-                                      type="button"
-                                      onClick={() => toggleSlotSkill(m.slotId, sk.id)}
-                                      className={`tp-chip${selected ? " tp-is-active" : ""}`}
-                                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                                <>
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <select
+                                        value={m.rhythmId ?? ""}
+                                        onChange={(e) =>
+                                          setSlotRhythm(m.slotId, e.target.value ? e.target.value : null)
+                                        }
+                                        aria-label={`${m.label} 工作流`}
+                                        className="tp-input"
+                                        style={{
+                                          height: 24,
+                                          fontSize: 11,
+                                          padding: "0 20px 0 7px",
+                                          maxWidth: 165,
+                                          background: "var(--bg-card)",
+                                        }}
+                                      >
+                                        <option value="">工作流：无</option>
+                                        {availableRhythms.map((r) => (
+                                          <option key={r.id} value={r.id}>
+                                            工作流：{r.name}
+                                          </option>
+                                        ))}
+                                      </select>
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setOpenSkillPickerSlotId((prev) =>
+                                            prev === m.slotId ? null : m.slotId,
+                                          )
+                                        }
+                                        className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 400,
+                                          color:
+                                            m.skillIds.length > 0
+                                              ? "var(--ink-primary)"
+                                              : "var(--ink-tertiary)",
+                                          background:
+                                            m.skillIds.length > 0 ? "var(--bg-subtle)" : "var(--bg-card)",
+                                          border: "0.5px solid var(--edge-hairline)",
+                                        }}
+                                      >
+                                        <Plus size={10.5} />
+                                        <span>
+                                          技能{m.skillIds.length > 0 ? ` (${m.skillIds.length})` : ""}
+                                        </span>
+                                      </button>
+                                    </div>
+
+                                    {extCount === 0 ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          toggleSlotExtensions(m.slotId);
+                                          setOpenSkillPickerSlotId((prev) =>
+                                            prev === m.slotId ? null : prev,
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                                        style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                                      >
+                                        <span>收起</span>
+                                      </button>
+                                    ) : null}
+                                  </div>
+
+                                  {m.skillIds.length > 0 ? (
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      {m.skillIds.map((sid) => {
+                                        const sk = availableSkills.find((s) => s.id === sid);
+                                        if (!sk) return null;
+                                        return (
+                                          <span
+                                            key={sid}
+                                            className="inline-flex h-[21px] items-center gap-1 rounded-full px-2"
+                                            style={{
+                                              background: "var(--bg-subtle)",
+                                              border: "0.5px solid var(--edge-hairline)",
+                                              fontSize: 10.5,
+                                              color: "var(--ink-secondary)",
+                                            }}
+                                          >
+                                            <span className="max-w-[96px] truncate">{sk.name}</span>
+                                            <button
+                                              type="button"
+                                              onClick={() => toggleSlotSkill(m.slotId, sid)}
+                                              aria-label={`移除技能 ${sk.name}`}
+                                              className="inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 text-inherit opacity-70 hover:opacity-100"
+                                            >
+                                              <X size={9.5} />
+                                            </button>
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : null}
+
+                                  {isSkillPickerOpen ? (
+                                    <div
+                                      className="flex flex-wrap gap-1 rounded-[9px] p-2"
+                                      style={{
+                                        background: "var(--bg-card)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
                                     >
-                                      {selected ? <Check size={10} className="mr-1 inline" /> : null}
-                                      <span>{sk.name}</span>
-                                    </button>
-                                  );
-                                })
+                                      {availableSkills.length === 0 ? (
+                                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                          当前工作区暂无可用技能
+                                        </span>
+                                      ) : (
+                                        availableSkills.map((sk) => {
+                                          const selected = m.skillIds.includes(sk.id);
+                                          return (
+                                            <button
+                                              key={sk.id}
+                                              type="button"
+                                              onClick={() => toggleSlotSkill(m.slotId, sk.id)}
+                                              className={`tp-chip${selected ? " tp-is-active" : ""}`}
+                                              style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                                            >
+                                              {selected ? <Check size={10} className="mr-1 inline" /> : null}
+                                              <span>{sk.name}</span>
+                                            </button>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                  ) : null}
+                                </>
                               )}
                             </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                  </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
+                  {/* Add Contender Picker (with Family Filter Tabs) */}
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="relative" ref={contenderPickerRef}>
                       <Button
@@ -3439,12 +4157,12 @@ export function ModelLabView() {
                         }}
                       >
                         <Plus size={12} />
-                        <span>添加参赛槽位</span>
+                        <span>添加参赛模型</span>
                       </Button>
 
                       {contenderPickerOpen ? (
                         <div
-                          className="absolute left-0 z-30 mt-2 flex w-[300px] flex-col gap-2 rounded-[14px] p-3"
+                          className="absolute left-0 z-30 mt-2 flex w-[332px] flex-col gap-2 rounded-[14px] p-3"
                           style={{
                             background: "var(--bg-elevated)",
                             border: "0.5px solid var(--edge-strong)",
@@ -3468,58 +4186,93 @@ export function ModelLabView() {
                             />
                           </div>
 
-                          <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto pr-0.5">
-                            {filteredContenderOptions.map((opt) => {
-                              const count = contenderSlots.filter((s) => s.modelOptionId === opt.id).length;
+                          {/* Family Filter Tabs */}
+                          <div className="flex flex-wrap items-center gap-1">
+                            {MODEL_FAMILY_FILTERS.map((fam) => {
+                              const active = contenderFamilyFilter === fam.id;
                               return (
                                 <button
-                                  key={opt.id}
+                                  key={fam.id}
                                   type="button"
-                                  onClick={() => addContenderSlot(opt.id)}
-                                  className="flex items-center justify-between gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                  onClick={() => setContenderFamilyFilter(fam.id)}
+                                  className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
                                   style={{
-                                    background: count > 0 ? "var(--bg-subtle)" : "transparent",
+                                    background: active ? "var(--ink-primary)" : "var(--bg-card)",
+                                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                    border: active
+                                      ? "0.5px solid var(--ink-primary)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                    fontSize: 10.5,
+                                    fontWeight: active ? 500 : 400,
                                   }}
                                 >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <ModelBrandLogo
-                                      model={opt.model}
-                                      vendor={opt.vendor}
-                                      engine={opt.engine}
-                                      size="sm"
-                                    />
-                                    <div className="min-w-0">
-                                      <div
-                                        className="truncate"
-                                        style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-primary)" }}
-                                      >
-                                        {opt.label}
-                                      </div>
-                                      <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                                        {opt.vendor || opt.engine}
-                                        {opt.available ? " · 本机可用" : " · 未连接"}
-                                      </div>
-                                    </div>
-                                  </div>
-
-                                  {count > 0 ? (
-                                    <span
-                                      className="tp-tabular shrink-0 rounded-full px-1.5 py-0.5"
-                                      style={{
-                                        fontSize: 10,
-                                        fontWeight: 600,
-                                        background: "var(--bg-card)",
-                                        color: "var(--ink-secondary)",
-                                      }}
-                                    >
-                                      x{count}
-                                    </span>
-                                  ) : (
-                                    <Plus size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-                                  )}
+                                  {fam.label}
                                 </button>
                               );
                             })}
+                          </div>
+
+                          <div className="flex max-h-[250px] flex-col gap-0.5 overflow-y-auto pr-0.5">
+                            {filteredContenderOptions.length === 0 ? (
+                              <div
+                                className="py-6 text-center"
+                                style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                              >
+                                该筛选下暂无匹配模型
+                              </div>
+                            ) : (
+                              filteredContenderOptions.map((opt) => {
+                                const count = contenderSlots.filter((s) => s.modelOptionId === opt.id).length;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => addContenderSlot(opt.id)}
+                                    className="flex items-center justify-between gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                    style={{
+                                      background: count > 0 ? "var(--bg-subtle)" : "transparent",
+                                    }}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <ModelBrandLogo
+                                        model={opt.model}
+                                        vendor={opt.vendor}
+                                        engine={opt.engine}
+                                        size="sm"
+                                      />
+                                      <div className="min-w-0">
+                                        <div
+                                          className="truncate"
+                                          style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
+                                        >
+                                          {opt.label}
+                                        </div>
+                                        <div style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                          {opt.vendor || opt.engine}
+                                          {opt.available ? " · 本机可用" : " · 未连接"}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    {count > 0 ? (
+                                      <span
+                                        className="tp-tabular shrink-0 rounded-full px-1.5 py-0.5"
+                                        style={{
+                                          fontSize: 10,
+                                          fontWeight: 500,
+                                          background: "var(--bg-card)",
+                                          color: "var(--ink-secondary)",
+                                        }}
+                                      >
+                                        +{count}
+                                      </span>
+                                    ) : (
+                                      <Plus size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                                    )}
+                                  </button>
+                                );
+                              })
+                            )}
                           </div>
                         </div>
                       ) : null}
@@ -3529,14 +4282,14 @@ export function ModelLabView() {
 
                 {/* 3. Flexible Judges (评委设置) */}
                 <div
-                  className="flex flex-col gap-2.5 pt-3"
+                  className="flex flex-col gap-2.5 pt-3.5"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-secondary)" }}>
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
                       评委设置
                     </span>
-                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
                       {!userScoresEnabled && selectedJudges.length === 0
                         ? "当前为纯匿名阅读模式，不设评分环节，生成后可随时揭晓身份"
                         : !userScoresEnabled && selectedJudges.length > 0
@@ -3574,8 +4327,10 @@ export function ModelLabView() {
                         }}
                       >
                         <ModelBrandLogo model={j.model} vendor={j.vendor} engine={j.engine} size="sm" />
-                        <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>AI 评委</span>
-                        <span style={{ fontWeight: 550 }}>{j.label}</span>
+                        <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                          AI 评委
+                        </span>
+                        <span style={{ fontWeight: 500 }}>{j.label}</span>
                         <button
                           type="button"
                           onClick={() => toggleJudgeId(j.id)}
@@ -3604,7 +4359,7 @@ export function ModelLabView() {
 
                       {judgePickerOpen ? (
                         <div
-                          className="absolute left-0 z-30 mt-2 flex w-[300px] flex-col gap-2 rounded-[14px] p-3"
+                          className="absolute left-0 z-30 mt-2 flex w-[332px] flex-col gap-2 rounded-[14px] p-3"
                           style={{
                             background: "var(--bg-elevated)",
                             border: "0.5px solid var(--edge-strong)",
@@ -3628,46 +4383,81 @@ export function ModelLabView() {
                             />
                           </div>
 
-                          <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto pr-0.5">
-                            {filteredJudgeOptions.map((opt) => {
-                              const checked = judgeIds.includes(opt.id);
+                          {/* Family Filter Tabs */}
+                          <div className="flex flex-wrap items-center gap-1">
+                            {MODEL_FAMILY_FILTERS.map((fam) => {
+                              const active = judgeFamilyFilter === fam.id;
                               return (
                                 <button
-                                  key={opt.id}
+                                  key={fam.id}
                                   type="button"
-                                  onClick={() => toggleJudgeId(opt.id)}
-                                  className="flex items-center justify-between gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                  onClick={() => setJudgeFamilyFilter(fam.id)}
+                                  className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
                                   style={{
-                                    background: checked ? "var(--bg-subtle)" : "transparent",
+                                    background: active ? "var(--ink-primary)" : "var(--bg-card)",
+                                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                    border: active
+                                      ? "0.5px solid var(--ink-primary)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                    fontSize: 10.5,
+                                    fontWeight: active ? 500 : 400,
                                   }}
                                 >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <ModelBrandLogo
-                                      model={opt.model}
-                                      vendor={opt.vendor}
-                                      engine={opt.engine}
-                                      size="sm"
-                                    />
-                                    <div className="min-w-0">
-                                      <div
-                                        className="truncate"
-                                        style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-primary)" }}
-                                      >
-                                        {opt.label}
-                                      </div>
-                                      <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                                        {opt.vendor || opt.engine}
-                                        {opt.available ? " · 本机可用" : " · 未连接"}
-                                      </div>
-                                    </div>
-                                  </div>
-
-                                  {checked ? (
-                                    <Check size={13} style={{ color: "var(--ink-primary)", flexShrink: 0 }} />
-                                  ) : null}
+                                  {fam.label}
                                 </button>
                               );
                             })}
+                          </div>
+
+                          <div className="flex max-h-[250px] flex-col gap-0.5 overflow-y-auto pr-0.5">
+                            {filteredJudgeOptions.length === 0 ? (
+                              <div
+                                className="py-6 text-center"
+                                style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                              >
+                                该筛选下暂无匹配模型
+                              </div>
+                            ) : (
+                              filteredJudgeOptions.map((opt) => {
+                                const checked = judgeIds.includes(opt.id);
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => toggleJudgeId(opt.id)}
+                                    className="flex items-center justify-between gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                    style={{
+                                      background: checked ? "var(--bg-subtle)" : "transparent",
+                                    }}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <ModelBrandLogo
+                                        model={opt.model}
+                                        vendor={opt.vendor}
+                                        engine={opt.engine}
+                                        size="sm"
+                                      />
+                                      <div className="min-w-0">
+                                        <div
+                                          className="truncate"
+                                          style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
+                                        >
+                                          {opt.label}
+                                        </div>
+                                        <div style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                          {opt.vendor || opt.engine}
+                                          {opt.available ? " · 本机可用" : " · 未连接"}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    {checked ? (
+                                      <Check size={13} style={{ color: "var(--ink-primary)", flexShrink: 0 }} />
+                                    ) : null}
+                                  </button>
+                                );
+                              })
+                            )}
                           </div>
                         </div>
                       ) : null}
@@ -3677,15 +4467,15 @@ export function ModelLabView() {
 
                 {/* 4. Curated Question Bank + Custom Questions + Prompt Box */}
                 <div
-                  className="flex flex-col gap-2.5 pt-3"
+                  className="flex flex-col gap-2.5 pt-3.5"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-secondary)" }}>
+                      <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
                         盲测题库与提示词
                       </span>
-                      <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
                         点击填充典型实战题，或直接输入真实业务问题
                       </span>
                     </div>
@@ -3705,7 +4495,7 @@ export function ModelLabView() {
                         className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
                           fontSize: 11,
-                          fontWeight: 540,
+                          fontWeight: 500,
                           color: "var(--ink-secondary)",
                           background: "var(--bg-elevated)",
                           border: "0.5px solid var(--edge-hairline)",
@@ -3833,7 +4623,7 @@ export function ModelLabView() {
                                 className="inline-flex h-[15px] items-center rounded-full px-1.5"
                                 style={{
                                   fontSize: 9.5,
-                                  fontWeight: 560,
+                                  fontWeight: 500,
                                   lineHeight: 1,
                                   background: active
                                     ? "color-mix(in srgb, currentColor 14%, transparent)"
@@ -3940,10 +4730,10 @@ export function ModelLabView() {
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h2 style={{ fontSize: 14.5, fontWeight: 600, color: "var(--ink-primary)", margin: 0 }}>
+                      <h2 style={{ fontSize: 14.5, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
                         身份揭晓与综合均分汇总
                       </h2>
-                      <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-tertiary)" }}>
+                      <p style={{ margin: "2px 0 0", fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                         按本轮综合均分排序；可自主决定是否采纳我的打分或 AI 评委均分计入「{activeArenaCategoryMeta.scoreboardLabel}」能力榜。
                       </p>
                     </div>
@@ -3979,12 +4769,12 @@ export function ModelLabView() {
                             "74px minmax(180px, 1.8fr) 82px minmax(150px, 1.5fr) 84px 86px",
                           borderBottom: "0.5px solid var(--edge-hairline)",
                           fontSize: 11,
-                          fontWeight: 600,
+                          fontWeight: 500,
                           color: "var(--ink-muted)",
                         }}
                       >
                         <div>方案</div>
-                        <div>真实模型</div>
+                        <div>真实模型与配置</div>
                         <div className="text-right">我的打分</div>
                         <div>各 AI 评委打分</div>
                         <div className="text-right">综合均分</div>
@@ -3992,116 +4782,153 @@ export function ModelLabView() {
                       </div>
 
                       <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
-                        {arenaScoreSummary.sortedRows.map((item, rankIdx) => (
-                          <div
-                            key={item.slot.result.id}
-                            className="grid items-center gap-3 px-3.5 py-2.5"
-                            style={{
-                              gridTemplateColumns:
-                                "74px minmax(180px, 1.8fr) 82px minmax(150px, 1.5fr) 84px 86px",
-                              borderColor: "var(--edge-hairline)",
-                            }}
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="tp-tabular"
-                                style={{
-                                  fontSize: 12,
-                                  fontWeight: rankIdx === 0 ? 650 : 520,
-                                  color: rankIdx === 0 ? "var(--ink-primary)" : "var(--ink-secondary)",
-                                }}
-                              >
-                                {item.slot.slotLabel}
-                              </span>
-                            </div>
-
-                            <div className="flex min-w-0 items-center gap-2">
-                              <ModelBrandLogo
-                                model={item.slot.result.model}
-                                vendor={item.slot.vendor}
-                                engine={item.slot.result.engine}
-                                size="sm"
-                              />
-                              <span
-                                className="truncate"
-                                style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}
-                              >
-                                {item.slot.result.label}
-                              </span>
-                            </div>
-
+                        {arenaScoreSummary.sortedRows.map((item, rankIdx) => {
+                          const effortText = formatEffortLevelShort(item.slot.result.effortLevel);
+                          const promptModeText = formatSystemPromptModeBadge(
+                            item.slot.result.systemPromptMode,
+                            item.slot.result.sourceBotName,
+                          );
+                          return (
                             <div
-                              className="tp-tabular text-right"
+                              key={item.slot.result.id}
+                              className="grid items-center gap-3 px-3.5 py-2.5"
                               style={{
-                                fontSize: 12.5,
-                                fontWeight: item.myScore !== null ? 580 : 420,
-                                color: item.myScore !== null ? "var(--ink-primary)" : "var(--ink-muted)",
+                                gridTemplateColumns:
+                                  "74px minmax(180px, 1.8fr) 82px minmax(150px, 1.5fr) 84px 86px",
+                                borderColor: "var(--edge-hairline)",
                               }}
                             >
-                              {item.myScore !== null ? item.myScore : "—"}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {item.perJudge.length === 0 ? (
-                                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>—</span>
-                              ) : (
-                                item.perJudge.map((pj) => (
-                                  <span
-                                    key={pj.judgeId}
-                                    className="tp-tabular inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                                    style={{
-                                      background: "var(--bg-card)",
-                                      border: "0.5px solid var(--edge-hairline)",
-                                      fontSize: 11,
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                    title={pj.comment ? `${pj.judgeLabel}：${pj.comment}` : pj.judgeLabel}
-                                  >
-                                    <ModelBrandLogo model={pj.model} engine={pj.engine} size="sm" />
-                                    <span>{pj.score !== null ? pj.score : "—"}</span>
-                                  </span>
-                                ))
-                              )}
-                            </div>
-
-                            <div
-                              className="tp-tabular text-right"
-                              style={{
-                                fontSize: 13,
-                                fontWeight: item.combinedAvg !== null ? 650 : 430,
-                                color: item.combinedAvg !== null ? "var(--ink-primary)" : "var(--ink-muted)",
-                              }}
-                            >
-                              {item.combinedAvg !== null ? item.combinedAvg.toFixed(1) : "—"}
-                            </div>
-
-                            <div className="flex justify-end">
-                              {arenaScoreSummary.canAdopt && item.adoptedScore !== null ? (
+                              <div className="flex items-center gap-1.5">
                                 <span
-                                  className="tp-tabular inline-flex h-[20px] min-w-[32px] items-center justify-center rounded-full px-2"
+                                  className="tp-tabular"
                                   style={{
-                                    fontSize: 11,
-                                    fontWeight: 600,
-                                    background:
-                                      item.previewDelta > 0
-                                        ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                                        : "var(--bg-subtle)",
-                                    color:
-                                      item.previewDelta > 0
-                                        ? "var(--status-online)"
-                                        : item.previewDelta < 0
-                                          ? "var(--ink-secondary)"
-                                          : "var(--ink-muted)",
+                                    fontSize: 12,
+                                    fontWeight: rankIdx === 0 ? 500 : 400,
+                                    color: rankIdx === 0 ? "var(--ink-primary)" : "var(--ink-secondary)",
                                   }}
                                 >
-                                  {item.previewDelta > 0 ? `+${item.previewDelta}` : item.previewDelta}
+                                  {item.slot.slotLabel}
                                 </span>
-                              ) : (
-                                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>—</span>
-                              )}
+                              </div>
+
+                              <div className="flex min-w-0 items-center gap-2">
+                                <ModelBrandLogo
+                                  model={item.slot.result.model}
+                                  vendor={item.slot.vendor}
+                                  engine={item.slot.result.engine}
+                                  size="sm"
+                                />
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span
+                                    className="truncate"
+                                    style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                                  >
+                                    {item.slot.result.label}
+                                  </span>
+                                  {effortText ? (
+                                    <span
+                                      className="rounded-full px-1.5 py-0.5"
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: 500,
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        color: "var(--ink-secondary)",
+                                      }}
+                                    >
+                                      思考: {effortText}
+                                    </span>
+                                  ) : null}
+                                  {promptModeText ? (
+                                    <span
+                                      className="rounded-full px-1.5 py-0.5"
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: 400,
+                                        background: "var(--bg-card)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        color: "var(--ink-tertiary)",
+                                      }}
+                                    >
+                                      {promptModeText}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </div>
+
+                              <div
+                                className="tp-tabular text-right"
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: item.myScore !== null ? 500 : 400,
+                                  color: item.myScore !== null ? "var(--ink-primary)" : "var(--ink-muted)",
+                                }}
+                              >
+                                {item.myScore !== null ? item.myScore : "—"}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {item.perJudge.length === 0 ? (
+                                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>—</span>
+                                ) : (
+                                  item.perJudge.map((pj) => (
+                                    <span
+                                      key={pj.judgeId}
+                                      className="tp-tabular inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                                      style={{
+                                        background: "var(--bg-card)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        fontSize: 11,
+                                        color: "var(--ink-secondary)",
+                                      }}
+                                      title={pj.comment ? `${pj.judgeLabel}：${pj.comment}` : pj.judgeLabel}
+                                    >
+                                      <ModelBrandLogo model={pj.model} engine={pj.engine} size="sm" />
+                                      <span>{pj.score !== null ? pj.score : "—"}</span>
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+
+                              <div
+                                className="tp-tabular text-right"
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: item.combinedAvg !== null ? 500 : 400,
+                                  color: item.combinedAvg !== null ? "var(--ink-primary)" : "var(--ink-muted)",
+                                }}
+                              >
+                                {item.combinedAvg !== null ? item.combinedAvg.toFixed(1) : "—"}
+                              </div>
+
+                              <div className="flex justify-end">
+                                {arenaScoreSummary.canAdopt && item.adoptedScore !== null ? (
+                                  <span
+                                    className="tp-tabular inline-flex h-[20px] min-w-[32px] items-center justify-center rounded-full px-2"
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: 500,
+                                      background:
+                                        item.previewDelta > 0
+                                          ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                                          : "var(--bg-subtle)",
+                                      color:
+                                        item.previewDelta > 0
+                                          ? "var(--status-online)"
+                                          : item.previewDelta < 0
+                                            ? "var(--ink-secondary)"
+                                            : "var(--ink-muted)",
+                                    }}
+                                  >
+                                    {item.previewDelta > 0 ? `+${item.previewDelta}` : item.previewDelta}
+                                  </span>
+                                ) : (
+                                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>—</span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
@@ -4158,7 +4985,7 @@ export function ModelLabView() {
                         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
                       >
                         <Loader2 size={18} className="animate-spin" style={{ color: "var(--ink-tertiary)" }} />
-                        <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}>
+                        <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
                           {label} 匿名生成中…
                         </div>
                       </div>
@@ -4175,6 +5002,11 @@ export function ModelLabView() {
                     const isOutputExpanded = Boolean(expandedOutputIds[result.id]);
                     const skillTags = result.skillNames ?? [];
                     const workflowTag = result.rhythmName ?? null;
+                    const effortText = formatEffortLevelShort(result.effortLevel);
+                    const promptModeText = formatSystemPromptModeBadge(
+                      result.systemPromptMode,
+                      result.sourceBotName,
+                    );
                     const hasTokens =
                       typeof result.inputTokens === "number" || typeof result.outputTokens === "number";
                     const hasCost = typeof result.estimatedCostUsd === "number";
@@ -4209,7 +5041,7 @@ export function ModelLabView() {
                                     background: "var(--bg-subtle)",
                                     border: "0.5px solid var(--edge-hairline)",
                                     fontSize: 12,
-                                    fontWeight: 650,
+                                    fontWeight: 500,
                                     color: "var(--ink-primary)",
                                   }}
                                 >
@@ -4220,11 +5052,11 @@ export function ModelLabView() {
                               <div className="min-w-0">
                                 <div
                                   className="truncate"
-                                  style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)" }}
+                                  style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
                                 >
                                   {revealed ? result.label : slotLabel}
                                 </div>
-                                <div className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                <div className="tp-tabular" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
                                   {revealed
                                     ? `${slotLabel} · ${result.charCount} 字`
                                     : `${result.charCount} 字`}
@@ -4239,17 +5071,18 @@ export function ModelLabView() {
                             ) : null}
                           </div>
 
-                          {/* Crisp Metrics Strip: Latency · Input/Output Tokens · Estimated Cost USD · Skill & Workflow Tags */}
+                          {/* Crisp Metrics & Controlled Variables Strip */}
                           <div
                             className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[9px] px-2.5 py-1.5"
                             style={{
                               background: "var(--bg-elevated)",
                               border: "0.5px solid var(--edge-hairline)",
                               fontSize: 11,
+                              fontWeight: 400,
                               color: "var(--ink-secondary)",
                             }}
                           >
-                            <span className="tp-tabular font-medium text-[var(--ink-primary)]">
+                            <span className="tp-tabular" style={{ fontWeight: 500, color: "var(--ink-primary)" }}>
                               耗时 {(result.durationMs / 1000).toFixed(1)}s
                             </span>
                             {hasTokens ? (
@@ -4276,34 +5109,65 @@ export function ModelLabView() {
                                 </span>
                               </>
                             ) : null}
-                            {workflowTag ? (
+                            {revealed && effortText ? (
                               <span
                                 className="inline-flex h-[18px] items-center rounded-full px-2"
                                 style={{
                                   background: "var(--bg-subtle)",
                                   border: "0.5px solid var(--edge-hairline)",
                                   fontSize: 10,
-                                  fontWeight: 540,
+                                  fontWeight: 500,
+                                  color: "var(--ink-primary)",
+                                }}
+                              >
+                                思考：{effortText}
+                              </span>
+                            ) : null}
+                            {revealed && promptModeText ? (
+                              <span
+                                className="inline-flex h-[18px] items-center rounded-full px-2"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10,
+                                  fontWeight: 400,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                {promptModeText}
+                              </span>
+                            ) : null}
+                            {revealed && workflowTag ? (
+                              <span
+                                className="inline-flex h-[18px] items-center rounded-full px-2"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10,
+                                  fontWeight: 500,
                                   color: "var(--ink-primary)",
                                 }}
                               >
                                 工作流：{workflowTag}
                               </span>
                             ) : null}
-                            {skillTags.map((skName) => (
-                              <span
-                                key={skName}
-                                className="inline-flex h-[18px] items-center rounded-full px-2"
-                                style={{
-                                  background: "var(--bg-card)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                  fontSize: 10,
-                                  color: "var(--ink-secondary)",
-                                }}
-                              >
-                                技能：{skName}
-                              </span>
-                            ))}
+                            {revealed
+                              ? skillTags.map((skName) => (
+                                  <span
+                                    key={skName}
+                                    className="inline-flex h-[18px] items-center rounded-full px-2"
+                                    style={{
+                                      background: "var(--bg-card)",
+                                      border: "0.5px solid var(--edge-hairline)",
+                                      fontSize: 10,
+                                      fontWeight: 400,
+                                      color: "var(--ink-secondary)",
+                                    }}
+                                  >
+                                    技能：{skName}
+                                  </span>
+                                ))
+                              : null}
                           </div>
 
                           {/* Output Text (Expandable) */}
@@ -4374,7 +5238,7 @@ export function ModelLabView() {
                                     {revealed ? (
                                       <ModelBrandLogo model={pj.model} engine={pj.engine} size="sm" />
                                     ) : null}
-                                    <span className="shrink-0" style={{ fontWeight: 560 }}>
+                                    <span className="shrink-0" style={{ fontWeight: 500 }}>
                                       {revealed ? pj.judgeLabel : `AI 评委 ${jIdx + 1}`}
                                     </span>
                                     {pj.comment ? (
@@ -4383,7 +5247,7 @@ export function ModelLabView() {
                                       </span>
                                     ) : null}
                                   </div>
-                                  <span className="tp-tabular shrink-0" style={{ fontWeight: 620 }}>
+                                  <span className="tp-tabular shrink-0" style={{ fontWeight: 500 }}>
                                     {pj.score !== null ? `${pj.score} 分` : "—"}
                                   </span>
                                 </div>
@@ -4393,7 +5257,7 @@ export function ModelLabView() {
 
                           {userScoresEnabled ? (
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span style={{ fontSize: 11.5, fontWeight: 540, color: "var(--ink-secondary)" }}>
+                              <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
                                 我的打分
                               </span>
 
@@ -4460,11 +5324,11 @@ export function ModelLabView() {
             <section className="flex flex-col gap-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 style={{ fontSize: 15, fontWeight: 600, color: "var(--ink-primary)", margin: 0 }}>
+                  <h2 style={{ fontSize: 15, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
                     实验记录
                   </h2>
-                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-tertiary)" }}>
-                    自动保存最近 100 次盲测结果（含提示词、技能/工作流配置、耗时、Token 与费用估算），点击任意记录即可立即加载完整并排输出。
+                  <p style={{ margin: "2px 0 0", fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                    自动保存最近 100 次盲测结果（含提示词、思考档位、系统提示词模式、技能/工作流、耗时、Token 与费用估算），点击任意记录即可加载并排输出。
                   </p>
                 </div>
 
@@ -4493,7 +5357,7 @@ export function ModelLabView() {
                   style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
                 >
                   <Clock size={20} style={{ color: "var(--ink-muted)" }} />
-                  <div style={{ fontSize: 13.5, fontWeight: 560, color: "var(--ink-secondary)" }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
                     暂无实验记录
                   </div>
                   <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
@@ -4513,10 +5377,7 @@ export function ModelLabView() {
                       (acc, r) => acc + (typeof r.estimatedCostUsd === "number" ? r.estimatedCostUsd : 0),
                       0,
                     );
-                    const modelPreview = (run.results ?? [])
-                      .slice(0, 4)
-                      .map((r) => formatCleanModelLabel(r.model, r.label))
-                      .join(" · ");
+                    const previewItems = (run.results ?? []).slice(0, 4);
 
                     return (
                       <div
@@ -4581,7 +5442,7 @@ export function ModelLabView() {
                             className="line-clamp-2"
                             style={{
                               fontSize: 13,
-                              fontWeight: 540,
+                              fontWeight: 500,
                               lineHeight: 1.45,
                               color: "var(--ink-primary)",
                             }}
@@ -4589,13 +5450,43 @@ export function ModelLabView() {
                             {run.prompt}
                           </div>
 
-                          {modelPreview ? (
-                            <div
-                              className="truncate"
-                              style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
-                            >
-                              {modelPreview}
-                              {contestantCount > 4 ? ` 等 ${contestantCount} 项` : ""}
+                          {previewItems.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {previewItems.map((r, rIdx) => {
+                                const eff = formatEffortLevelShort(r.effortLevel);
+                                const pMode = formatSystemPromptModeBadge(
+                                  r.systemPromptMode,
+                                  r.sourceBotName,
+                                );
+                                const tags = [eff ? `思考:${eff}` : null, pMode].filter(Boolean);
+                                return (
+                                  <span
+                                    key={`${run.id}_${r.id}_${rIdx}`}
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                                    style={{
+                                      background: "var(--bg-elevated)",
+                                      border: "0.5px solid var(--edge-hairline)",
+                                      fontSize: 10.5,
+                                      fontWeight: 400,
+                                      color: "var(--ink-secondary)",
+                                    }}
+                                  >
+                                    <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>
+                                      {formatCleanModelLabel(r.model, r.label)}
+                                    </span>
+                                    {tags.length > 0 ? (
+                                      <span style={{ color: "var(--ink-muted)" }}>
+                                        · {tags.join(" · ")}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                );
+                              })}
+                              {contestantCount > 4 ? (
+                                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                  等 {contestantCount} 项
+                                </span>
+                              ) : null}
                             </div>
                           ) : null}
                         </div>

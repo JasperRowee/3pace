@@ -8,7 +8,7 @@ export function PageHeader({ title, subtitle, actions, children }: { title: stri
     <header className="app-drag-region shrink-0 px-8 pt-7 pb-4">
       <div className="flex items-end justify-between gap-6">
         <div className="min-w-0">
-          <h1 className="tp-title" style={{ fontSize: 24, fontWeight: 600, lineHeight: 1.15 }}>
+          <h1 className="tp-title" style={{ fontSize: 24, fontWeight: 550, lineHeight: 1.15 }}>
             {title}
           </h1>
           {subtitle ? (
@@ -33,7 +33,7 @@ export function EmptyState({ icon, title, body, action, className }: { icon?: Re
           {icon}
         </div>
       ) : null}
-      <div style={{ fontSize: 16, fontWeight: 600, letterSpacing: "-0.01em" }}>{title}</div>
+      <div style={{ fontSize: 16, fontWeight: 500, letterSpacing: "-0.01em" }}>{title}</div>
       <p className="mt-2" style={{ fontSize: 13.5, lineHeight: 1.6, color: "var(--ink-tertiary)", textWrap: "pretty" }}>
         {body}
       </p>
@@ -48,7 +48,7 @@ export function ListPane({ title, actions, tabs, children, footer }: { title: st
     <aside className="flex h-full w-[272px] shrink-0 flex-col select-none" style={{ background: "var(--bg-panel)", borderRight: "0.5px solid var(--edge-hairline)" }}>
       <div className="app-drag-region shrink-0 px-4 pt-6 pb-3">
         <div className="flex items-center justify-between gap-2">
-          <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 600 }}>
+          <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 550 }}>
             {title}
           </h1>
           {actions ? <div className="app-no-drag flex items-center gap-1">{actions}</div> : null}

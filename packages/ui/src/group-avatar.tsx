@@ -1,6 +1,7 @@
+import { useId } from "react";
 import { renderAvatarSvg } from "grok-bot-avatar-engine";
 import { Users } from "lucide-react";
-import { BotAvatar, botLook, type BotAvatarSource } from "./avatar";
+import { botLook, type BotAvatarSource } from "./avatar";
 import { cn } from "./cn";
 
 /* A group's composite face: its first four bots overlapping, each cut out of the ones behind it along
@@ -48,44 +49,36 @@ function mascotOutline(svg: string): string {
 
 const round = (v: number) => Math.round(v * 1000) / 1000;
 
-function cutoutFor(faces: readonly Face[], index: number, ring: number): string | undefined {
-  const own = faces[index];
-  const front = faces.slice(index + 1);
-  if (!own || front.length === 0) return undefined;
-  const { left, top, size } = own.box;
-  const strokeWidth = round(Math.max(1.5, ring * 2));
-  const mascots = front
-    .filter((f) => f.outline !== null)
-    .map((f) => {
-      // Strip fills/strokes from inner paths and apply crisp vector non-scaling-stroke cutout (zero jagged blur edges)
-      const vectorCut = (f.outline ?? "")
-        .replace(/\sfill="[^"]*"/g, "")
-        .replace(/\sstroke="[^"]*"/g, "")
-        .replace(/\sstroke-width="[^"]*"/g, "")
-        .replace(
-          /<path\b/g,
-          `<path fill="#000" stroke="#000" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"`,
-        );
-      return `<svg x="${f.box.left - left}" y="${f.box.top - top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${vectorCut}</svg>`;
-    });
-  const photos = front
-    .filter((f) => f.outline === null)
-    .map(({ slot }) => `<circle cx="${slot.left + slot.size / 2 - left}" cy="${slot.top + slot.size / 2 - top}" r="${slot.size / 2 + ring}" fill="#000"/>`);
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${size * MASK_SCALE}" height="${size * MASK_SCALE}" viewBox="0 0 ${size} ${size}" shape-rendering="geometricPrecision">` +
-    `<defs><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="${size}" height="${size}">` +
-    `<rect width="${size}" height="${size}" fill="#fff"/>` +
-    (mascots.length ? `<g>${mascots.join("")}</g>` : "") +
-    photos.join("") +
-    `</mask></defs><rect width="${size}" height="${size}" mask="url(#cut)"/></svg>`;
-  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
-}
-
+const mascotSvgCache = new Map<string, string>();
 const outlineCache = new Map<string, string | null>();
-const cutoutCache = new Map<string, string | undefined>();
 
 function hasPhoto(bot: BotAvatarSource): boolean {
   return Boolean(bot.avatarUrl) && bot.avatarCrop !== "mascot";
+}
+
+function mascotSvgOf(bot: BotAvatarSource, size: number, id: string): string {
+  const look = botLook(bot);
+  const seed = bot.id || bot.agentId || bot.name || "bot";
+  const key = JSON.stringify([seed, look.shape, look.ink, size, id]);
+  if (!mascotSvgCache.has(key)) {
+    let svg = "";
+    try {
+      svg = renderAvatarSvg({
+        agentId: seed,
+        seed,
+        shape: look.shape,
+        color: look.ink,
+        state: "happy",
+        size,
+        isStatic: true,
+        id,
+      });
+    } catch {
+      svg = "";
+    }
+    mascotSvgCache.set(key, svg);
+  }
+  return mascotSvgCache.get(key) ?? "";
 }
 
 function outlineOf(bot: BotAvatarSource, size: number, id: string): string | null {
@@ -94,17 +87,46 @@ function outlineOf(bot: BotAvatarSource, size: number, id: string): string | nul
   const seed = bot.id || bot.agentId || bot.name || "bot";
   const key = JSON.stringify([seed, look.shape, look.ink, size, id]);
   if (!outlineCache.has(key)) {
-    let outline: string | null = null;
-    try {
-      outline = mascotOutline(
-        renderAvatarSvg({ agentId: seed, seed, shape: look.shape, color: look.ink, state: "happy", size, isStatic: true, id }),
-      );
-    } catch {
-      outline = null;
-    }
-    outlineCache.set(key, outline);
+    const raw = mascotSvgOf(bot, size, id);
+    outlineCache.set(key, raw ? mascotOutline(raw) : null);
   }
   return outlineCache.get(key) ?? null;
+}
+
+/** Builds a native inline SVG cutout path string for mask layers (zero CSS data-URI bitmap resampling). */
+function buildNativeMaskContent(
+  faces: readonly Face[],
+  index: number,
+  ring: number,
+  canvasSize: number,
+): string | null {
+  const front = faces.slice(index + 1);
+  if (front.length === 0) return null;
+  const strokeWidth = round(Math.max(1.6, ring * 2));
+  const mascots = front
+    .filter((f) => f.outline !== null)
+    .map((f) => {
+      const vectorCut = (f.outline ?? "")
+        .replace(/\sfill="[^"]*"/g, "")
+        .replace(/\sstroke="[^"]*"/g, "")
+        .replace(/\sstroke-width="[^"]*"/g, "")
+        .replace(
+          /<path\b/g,
+          `<path fill="#000" stroke="#000" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"`,
+        );
+      return `<svg x="${f.box.left}" y="${f.box.top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${vectorCut}</svg>`;
+    });
+  const photos = front
+    .filter((f) => f.outline === null)
+    .map(
+      ({ slot }) =>
+        `<circle cx="${slot.left + slot.size / 2}" cy="${slot.top + slot.size / 2}" r="${slot.size / 2 + ring}" fill="#000"/>`,
+    );
+  return (
+    `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="#fff"/>` +
+    (mascots.length ? `<g>${mascots.join("")}</g>` : "") +
+    photos.join("")
+  );
 }
 
 export interface GroupAvatarProps {
@@ -115,54 +137,104 @@ export interface GroupAvatarProps {
 }
 
 export function GroupAvatar({ members, size, label, className }: GroupAvatarProps) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const shown = members.slice(0, GROUP_AVATAR_FACES);
   const slots = slotsFor(shown.length, size);
-  const ring = Math.max(1, size / 16);
+  const ring = Math.max(1.1, size / 16);
   const faces: Face[] = shown.map((bot, i) => {
     const slot = slots[i]!;
     const fill = hasPhoto(bot) ? 1 : MASCOT_FILL;
     const box = shown.length === 1 ? slot : boxFor(slot, fill);
-    return { slot, box, outline: i === 0 ? null : outlineOf(bot, box.size, `group-face-${i}`) };
+    return { slot, box, outline: i === 0 ? null : outlineOf(bot, box.size, `gf-${uid}-${i}`) };
   });
+
+  if (shown.length === 0) {
+    return (
+      <span
+        role={label ? "img" : undefined}
+        aria-label={label}
+        aria-hidden={label ? undefined : true}
+        className={cn("relative inline-flex shrink-0 items-center justify-center rounded-full", className)}
+        style={{
+          position: "relative",
+          display: "inline-flex",
+          flexShrink: 0,
+          alignItems: "center",
+          justifyContent: "center",
+          borderRadius: "9999px",
+          width: size,
+          height: size,
+          background: "var(--bg-raised, var(--m-subtle))",
+        }}
+      >
+        <Users size={Math.round(size * 0.5)} style={{ color: "var(--ink-tertiary, var(--m-ink-3))" }} />
+      </span>
+    );
+  }
+
+  // Render entire composite group avatar inside ONE native inline <svg> with native <defs><mask>
+  // so WebKit/iOS WKWebView composites transparent cutouts at full 3x Retina vector anti-aliasing.
+  const defsHtml: string[] = [];
+  const layersHtml: string[] = [];
+
+  shown.forEach((bot, i) => {
+    const { box, slot } = faces[i]!;
+    const maskId = `gmask-${uid}-${i}`;
+    const maskInner = buildNativeMaskContent(faces, i, ring, size);
+    if (maskInner) {
+      defsHtml.push(
+        `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${size}" height="${size}">${maskInner}</mask>`,
+      );
+    }
+    const maskAttr = maskInner ? ` mask="url(#${maskId})"` : "";
+
+    if (hasPhoto(bot) && bot.avatarUrl) {
+      const clipId = `gclip-${uid}-${i}`;
+      const cx = slot.left + slot.size / 2;
+      const cy = slot.top + slot.size / 2;
+      const r = slot.size / 2;
+      defsHtml.push(`<clipPath id="${clipId}"><circle cx="${cx}" cy="${cy}" r="${r}"/></clipPath>`);
+      const safeHref = bot.avatarUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+      layersHtml.push(
+        `<g${maskAttr}><image href="${safeHref}" x="${slot.left}" y="${slot.top}" width="${slot.size}" height="${slot.size}" preserveAspectRatio="xMidYMid slice" clip-path="url(#${clipId})"/></g>`,
+      );
+    } else {
+      const rawSvg = mascotSvgOf(bot, box.size, `ga-${uid}-${i}`);
+      layersHtml.push(
+        `<g${maskAttr}><svg x="${box.left}" y="${box.top}" width="${box.size}" height="${box.size}" overflow="visible">${rawSvg}</svg></g>`,
+      );
+    }
+  });
+
+  const innerSvgHtml = `${defsHtml.length ? `<defs>${defsHtml.join("")}</defs>` : ""}${layersHtml.join("")}`;
+
   return (
     <span
       role={label ? "img" : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
       className={cn("relative inline-flex shrink-0 items-center justify-center rounded-full", className)}
-      style={{ width: size, height: size, background: shown.length === 0 ? "var(--bg-raised)" : undefined }}
+      style={{
+        position: "relative",
+        display: "inline-flex",
+        flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "9999px",
+        width: size,
+        height: size,
+        overflow: "visible",
+      }}
     >
-      {shown.length === 0 ? <Users size={Math.round(size * 0.5)} style={{ color: "var(--ink-tertiary)" }} /> : null}
-      {shown.map((bot, i) => {
-        const { box } = faces[i]!;
-        const key = JSON.stringify([shown.map((b) => b.id).slice(i), ring, size]);
-        if (!cutoutCache.has(key)) cutoutCache.set(key, cutoutFor(faces, i, ring));
-        const cutout = cutoutCache.get(key);
-        return (
-          <span
-            key={bot.id ?? i}
-            className="absolute flex"
-            style={{
-              left: box.left,
-              top: box.top,
-              width: box.size,
-              height: box.size,
-              ...(cutout
-                ? {
-                    maskImage: cutout,
-                    WebkitMaskImage: cutout,
-                    maskSize: "100% 100%",
-                    WebkitMaskSize: "100% 100%",
-                    maskRepeat: "no-repeat",
-                    WebkitMaskRepeat: "no-repeat",
-                  }
-                : {}),
-            }}
-          >
-            <BotAvatar bot={bot} state="happy" size={box.size} fill={MASCOT_FILL} playing={false} staticOnly bleed={false} />
-          </span>
-        );
-      })}
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        shapeRendering="geometricPrecision"
+        style={{ width: size, height: size, display: "block", overflow: "visible" }}
+        dangerouslySetInnerHTML={{ __html: innerSvgHtml }}
+      />
     </span>
   );
 }
@@ -180,13 +252,33 @@ export function PersonAvatar({ name, avatarUrl, size, online, className }: Perso
   const initials = name.trim().slice(0, 2).toUpperCase() || "?";
   const dot = Math.max(7, Math.round(size * 0.24));
   return (
-    <span className={cn("relative inline-flex shrink-0", className)} style={{ width: size, height: size }}>
+    <span
+      className={cn("relative inline-flex shrink-0", className)}
+      style={{ position: "relative", display: "inline-flex", flexShrink: 0, width: size, height: size }}
+    >
       {avatarUrl ? (
-        <img src={avatarUrl} alt={name} className="h-full w-full object-cover" style={{ borderRadius: "32%" }} />
+        <img
+          src={avatarUrl}
+          alt={name}
+          className="h-full w-full object-cover"
+          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block", borderRadius: "32%" }}
+        />
       ) : (
         <span
           className="flex h-full w-full items-center justify-center"
-          style={{ borderRadius: "32%", background: "var(--bg-raised)", color: "var(--ink-secondary)", fontSize: Math.round(size * 0.36), fontWeight: 550, letterSpacing: "-0.02em" }}
+          style={{
+            display: "flex",
+            width: "100%",
+            height: "100%",
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: "32%",
+            background: "var(--bg-raised, var(--m-subtle))",
+            color: "var(--ink-secondary, var(--m-ink-2))",
+            fontSize: Math.round(size * 0.36),
+            fontWeight: 550,
+            letterSpacing: "-0.02em",
+          }}
         >
           {initials}
         </span>
@@ -201,7 +293,7 @@ export function PersonAvatar({ name, avatarUrl, size, online, className }: Perso
             height: dot,
             borderRadius: "50%",
             background: "var(--status-online)",
-            border: "2px solid var(--bg-panel)",
+            border: "2px solid var(--bg-panel, var(--m-surface))",
           }}
         />
       ) : null}

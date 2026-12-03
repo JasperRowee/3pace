@@ -27,6 +27,7 @@ export interface ParsedAaLeaderboardRow {
   model: string;
   aaSlug: string;
   displayName: string;
+  effortTier?: string | null;
   vendor: string;
   engine: AiEngineId;
   aaIntelligence: number | null;
@@ -49,6 +50,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "claude-fable-5-2",
     aaSlug: "claude-fable-5-2",
     displayName: "Claude Fable 5.2 (Max)",
+    effortTier: "Max",
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 65,
@@ -61,6 +63,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "gpt-6.2-astra",
     aaSlug: "gpt-6-2-astra",
     displayName: "GPT-6.2 Astra (Max)",
+    effortTier: "Max",
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 62,
@@ -73,6 +76,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "gemini-4-neon",
     aaSlug: "gemini-4-neon",
     displayName: "Gemini 4 Neon (Xhigh)",
+    effortTier: "Xhigh",
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 62,
@@ -82,9 +86,23 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "gpt-6.2-astra",
+    aaSlug: "gpt-6-2-astra-high",
+    displayName: "GPT-6.2 Astra (High)",
+    effortTier: "High",
+    vendor: "OpenAI",
+    engine: "codex",
+    aaIntelligence: 60,
+    aaCostToRunUsd: 2.45,
+    aaTimeMin: 11.8,
+    aaTtftSec: 112.4,
+    contextWindow: "1M",
+  },
+  {
     model: "gemini-4-carbon",
     aaSlug: "gemini-4-carbon",
     displayName: "Gemini 4 Carbon (High)",
+    effortTier: "High",
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 60,
@@ -97,6 +115,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "claude-opus-5-5",
     aaSlug: "claude-opus-5-5",
     displayName: "Claude Opus 5.5 (Max)",
+    effortTier: "Max",
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 59,
@@ -106,9 +125,23 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "gemini-4-neon",
+    aaSlug: "gemini-4-neon-high",
+    displayName: "Gemini 4 Neon (High)",
+    effortTier: "High",
+    vendor: "Google",
+    engine: "gemini",
+    aaIntelligence: 59,
+    aaCostToRunUsd: 3.85,
+    aaTimeMin: 15.1,
+    aaTtftSec: 39.8,
+    contextWindow: "1M",
+  },
+  {
     model: "gpt-6.2-sol",
     aaSlug: "gpt-6-2-sol",
     displayName: "GPT-6.2 Sol (Max)",
+    effortTier: "Max",
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 57,
@@ -118,9 +151,36 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "claude-opus-5-5",
+    aaSlug: "claude-opus-5-5-high",
+    displayName: "Claude Opus 5.5 (High)",
+    effortTier: "High",
+    vendor: "Anthropic",
+    engine: "claude",
+    aaIntelligence: 57,
+    aaCostToRunUsd: 6.18,
+    aaTimeMin: 16.4,
+    aaTtftSec: 184.2,
+    contextWindow: "1M",
+  },
+  {
+    model: "gpt-6.2-astra",
+    aaSlug: "gpt-6-2-astra-medium",
+    displayName: "GPT-6.2 Astra (Medium)",
+    effortTier: "Medium",
+    vendor: "OpenAI",
+    engine: "codex",
+    aaIntelligence: 56,
+    aaCostToRunUsd: 1.32,
+    aaTimeMin: 7.4,
+    aaTtftSec: 58.6,
+    contextWindow: "1M",
+  },
+  {
     model: "claude-sonnet-5-5",
     aaSlug: "claude-sonnet-5-5",
     displayName: "Claude Sonnet 5.5 (Max)",
+    effortTier: "Max",
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 55,
@@ -130,9 +190,36 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "gemini-4-neon",
+    aaSlug: "gemini-4-neon-medium",
+    displayName: "Gemini 4 Neon (Medium)",
+    effortTier: "Medium",
+    vendor: "Google",
+    engine: "gemini",
+    aaIntelligence: 55,
+    aaCostToRunUsd: 2.04,
+    aaTimeMin: 9.3,
+    aaTtftSec: 22.4,
+    contextWindow: "1M",
+  },
+  {
+    model: "gpt-6.2-sol",
+    aaSlug: "gpt-6-2-sol-high",
+    displayName: "GPT-6.2 Sol (High)",
+    effortTier: "High",
+    vendor: "OpenAI",
+    engine: "codex",
+    aaIntelligence: 55,
+    aaCostToRunUsd: 0.68,
+    aaTimeMin: 7.1,
+    aaTtftSec: 64.2,
+    contextWindow: "1M",
+  },
+  {
     model: "gemini-4-hydrogen",
     aaSlug: "gemini-4-hydrogen",
     displayName: "Gemini 4 Hydrogen (Xhigh)",
+    effortTier: "Xhigh",
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 54,
@@ -142,9 +229,23 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "claude-opus-5-5",
+    aaSlug: "claude-opus-5-5-medium",
+    displayName: "Claude Opus 5.5 (Medium)",
+    effortTier: "Medium",
+    vendor: "Anthropic",
+    engine: "claude",
+    aaIntelligence: 53,
+    aaCostToRunUsd: 3.42,
+    aaTimeMin: 10.2,
+    aaTtftSec: 92.5,
+    contextWindow: "1M",
+  },
+  {
     model: "gpt-6.1-terra",
     aaSlug: "gpt-6-1-terra",
     displayName: "GPT-6.1 Terra (Max)",
+    effortTier: "Max",
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 51,
@@ -154,9 +255,23 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
+    model: "gpt-6.2-sol",
+    aaSlug: "gpt-6-2-sol-medium",
+    displayName: "GPT-6.2 Sol (Medium)",
+    effortTier: "Medium",
+    vendor: "OpenAI",
+    engine: "codex",
+    aaIntelligence: 51,
+    aaCostToRunUsd: 0.39,
+    aaTimeMin: 4.5,
+    aaTtftSec: 31.8,
+    contextWindow: "1M",
+  },
+  {
     model: "gemini-4-argon",
     aaSlug: "gemini-4-argon",
     displayName: "Gemini 4 Argon (High)",
+    effortTier: "High",
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 51,
@@ -169,6 +284,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "kimi-k3-1-pro",
     aaSlug: "kimi-k3-1-pro",
     displayName: "Kimi K3.1 Pro",
+    effortTier: null,
     vendor: "Moonshot",
     engine: "openai",
     aaIntelligence: 47,
@@ -181,6 +297,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "qwen4-max",
     aaSlug: "qwen4-max",
     displayName: "Qwen4 Max",
+    effortTier: null,
     vendor: "Alibaba",
     engine: "openai",
     aaIntelligence: 43,
@@ -193,6 +310,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "step-5",
     aaSlug: "step-5",
     displayName: "Step 5",
+    effortTier: null,
     vendor: "StepFun",
     engine: "openai",
     aaIntelligence: 40,
@@ -205,6 +323,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "claude-haiku-5-5",
     aaSlug: "claude-haiku-5-5",
     displayName: "Claude Haiku 5.5 (Max)",
+    effortTier: "Max",
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 37,
@@ -217,6 +336,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "grok-4-7",
     aaSlug: "grok-4-7",
     displayName: "Grok 4.7 (Xhigh)",
+    effortTier: "Xhigh",
     vendor: "xAI",
     engine: "openai",
     aaIntelligence: 35,
@@ -229,6 +349,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "deepseek-v4-1-flash-1017",
     aaSlug: "deepseek-v4-1-flash-1017",
     displayName: "DeepSeek V4.1 Flash",
+    effortTier: null,
     vendor: "DeepSeek",
     engine: "openai",
     aaIntelligence: 32,
@@ -241,6 +362,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "glm-5-3",
     aaSlug: "glm-5-3",
     displayName: "GLM-5.3 (Max)",
+    effortTier: "Max",
     vendor: "Zhipu",
     engine: "openai",
     aaIntelligence: 32,
@@ -253,6 +375,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "minimax-m3-1-flash",
     aaSlug: "minimax-m3-1-flash",
     displayName: "MiniMax M3.1 Flash",
+    effortTier: null,
     vendor: "MiniMax",
     engine: "openai",
     aaIntelligence: 29,
@@ -265,6 +388,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     model: "gpt-6-luna",
     aaSlug: "gpt-6-luna",
     displayName: "GPT-6 Luna (Max)",
+    effortTier: "Max",
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 28,
@@ -360,6 +484,33 @@ function decodeHtmlText(rawHtml: string): string {
     .replace(/\s+,/g, ",")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function extractAaEffortTier(displayName: string, aaSlug?: string | null): string | null {
+  const cleanName = (displayName ?? "").trim();
+  const parenMatch = cleanName.match(/\((Max|Xhigh|High|Medium|Low|Minimal)\)/i);
+  if (parenMatch?.[1]) {
+    const raw = parenMatch[1];
+    return raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+  }
+  const trailingWord = cleanName.match(/^(.*?)\s+(Max|Xhigh|High|Medium|Low|Minimal)$/i);
+  if (trailingWord?.[1] && trailingWord[2]) {
+    const base = trailingWord[1].trim();
+    const raw = trailingWord[2];
+    const isModelTierMax = raw.toLowerCase() === "max" && (/\bqwen\d*$/i.test(base) || /minimax$/i.test(base));
+    if (!isModelTierMax) {
+      return raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+    }
+  }
+  const cleanSlug = (aaSlug ?? "").trim().toLowerCase();
+  if (cleanSlug && !/\bqwen\d*[-_]?max$/i.test(cleanSlug) && !/minimax$/i.test(cleanSlug)) {
+    const slugMatch = cleanSlug.match(/[-_](max|xhigh|high|medium|low|minimal)$/);
+    if (slugMatch?.[1]) {
+      const raw = slugMatch[1];
+      return raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+    }
+  }
+  return null;
 }
 
 export function cleanAaModelDisplayName(rawName: string): string {
@@ -474,9 +625,11 @@ export function parseArtificialAnalysisLeaderboardHtml(html: string): ParsedAaLe
 
     const model = canonicalModelIdFromSlug(aaSlug);
     const displayName = cleanAaModelDisplayName(rawNameSource) || formatModelDisplayName(model);
+    const effortTier = extractAaEffortTier(displayName, aaSlug);
     const stem = normalizeModelStem(model) || normalizeModelStem(aaSlug);
-    if (!stem || seenStems.has(stem)) continue;
-    seenStems.add(stem);
+    const dedupKey = stem ? `${stem}::${(effortTier ?? "default").toLowerCase()}` : "";
+    if (!dedupKey || seenStems.has(dedupKey)) continue;
+    seenStems.add(dedupKey);
 
     const aaIntelligence = parseNullableMetric(decodeHtmlText(intHtml), { integer: true });
     const aaCostToRunUsd = parseNullableMetric(decodeHtmlText(costHtml), { stripCurrency: true });
@@ -489,6 +642,7 @@ export function parseArtificialAnalysisLeaderboardHtml(html: string): ParsedAaLe
       model,
       aaSlug,
       displayName,
+      effortTier,
       vendor,
       engine,
       aaIntelligence,
@@ -498,7 +652,7 @@ export function parseArtificialAnalysisLeaderboardHtml(html: string): ParsedAaLe
       contextWindow,
     });
 
-    if (rows.length >= 40) break;
+    if (rows.length >= 80) break;
   }
 
   return rows;
@@ -566,11 +720,16 @@ function parseAaV2JsonItems(rawItems: unknown[]): ParsedAaLeaderboardRow[] {
           : null;
 
     const { vendor, engine } = inferVendorAndEngine(aaSlug, displayName, creatorName);
+    const effortTier =
+      typeof item.effortTier === "string" && item.effortTier.trim()
+        ? item.effortTier.trim()
+        : extractAaEffortTier(displayName, aaSlug);
 
     candidates.push({
       model,
       aaSlug,
       displayName,
+      effortTier,
       vendor,
       engine,
       aaIntelligence: intelligenceRaw !== null ? Math.round(intelligenceRaw) : null,
@@ -593,13 +752,14 @@ function parseAaV2JsonItems(rawItems: unknown[]): ParsedAaLeaderboardRow[] {
   });
 
   const deduped: ParsedAaLeaderboardRow[] = [];
-  const seenStems = new Set<string>();
+  const seenKeys = new Set<string>();
   for (const row of candidates) {
     const stem = normalizeModelStem(row.model) || normalizeModelStem(row.aaSlug);
-    if (!stem || seenStems.has(stem)) continue;
-    seenStems.add(stem);
+    const dedupKey = stem ? `${stem}::${(row.effortTier ?? "default").toLowerCase()}` : "";
+    if (!dedupKey || seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
     deduped.push(row);
-    if (deduped.length >= 40) break;
+    if (deduped.length >= 80) break;
   }
   return deduped;
 }
@@ -758,21 +918,31 @@ function assembleBenchmarkEntries(
   }
 
   // Preserve local usage telemetry across syncs
+  const existingByKey = new Map<string, ModelBenchmarkEntry>();
   const existingByStem = new Map<string, ModelBenchmarkEntry>();
   for (const prev of existingModels) {
     const stem = normalizeModelStem(prev.model);
-    if (stem && !existingByStem.has(stem)) existingByStem.set(stem, prev);
+    if (!stem) continue;
+    const prevTier = prev.effortTier ?? extractAaEffortTier(prev.displayName, prev.aaSlug);
+    const key = `${stem}::${(prevTier ?? "default").toLowerCase()}`;
+    if (!existingByKey.has(key)) existingByKey.set(key, prev);
+    if (!existingByStem.has(stem)) existingByStem.set(stem, prev);
   }
 
+  const seenRowKeys = new Set<string>();
   const seenStems = new Set<string>();
   const out: ModelBenchmarkEntry[] = [];
 
   for (const row of rows) {
     const stem = normalizeModelStem(row.model) || normalizeModelStem(row.aaSlug);
-    if (!stem || seenStems.has(stem)) continue;
+    const effortTier = row.effortTier ?? extractAaEffortTier(row.displayName, row.aaSlug);
+    const dedupKey = stem ? `${stem}::${(effortTier ?? "default").toLowerCase()}` : "";
+    if (!dedupKey || seenRowKeys.has(dedupKey)) continue;
+    seenRowKeys.add(dedupKey);
+    const isFirstForStem = !seenStems.has(stem);
     seenStems.add(stem);
 
-    const prev = existingByStem.get(stem);
+    const prev = existingByKey.get(dedupKey) ?? (isFirstForStem ? existingByStem.get(stem) : undefined);
     const localEngine = connectedStemToEngine.get(stem);
     const connected = Boolean(localEngine);
     const effectiveEngine = localEngine ?? row.engine;
@@ -785,9 +955,11 @@ function assembleBenchmarkEntries(
           ? Number((row.aaTimeMin * 60).toFixed(1))
           : 0;
     const costPerTaskUsd = row.aaCostToRunUsd ?? prev?.costPerTaskUsd ?? 0;
+    const baseId = `mdl_${row.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+    const generatedId = effortTier ? `${baseId}_${effortTier.toLowerCase()}` : baseId;
 
     out.push({
-      id: prev?.id || `mdl_${row.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
+      id: prev?.id || generatedId,
       engine: effectiveEngine,
       model: row.model,
       displayName: row.displayName,
@@ -802,6 +974,7 @@ function assembleBenchmarkEntries(
       contextWindow: row.contextWindow,
       vendor: row.vendor,
       aaSlug: row.aaSlug,
+      effortTier,
       localTasksCount,
       localApprovalRate,
       avgDurationSec,

@@ -1379,17 +1379,19 @@ export function RightDock({
     };
   }, [sidebarOpen, popoverOpen, popoverAnchorRef, onPopoverOpenChange]);
 
-  // Mode 1: Right-Anchored Floating Stack (Unified 296px 2×2 Tool Card + 296px Task Pill / 296px Task Card)
-  if (!sidebarOpen) {
-    return (
+  const showFloating = !sidebarOpen && floatingVisible;
+
+  return (
+    <>
+      {/* Mode 1: Right-Anchored Floating Stack — kept mounted and faded/slid out when sidebar opens */}
       <aside
         aria-label="右侧菜单"
-        aria-hidden={!floatingVisible}
+        aria-hidden={!showFloating}
         className={cn(
-          "app-no-drag absolute top-[62px] right-[20px] z-20 flex w-[296px] flex-col gap-2.5 transition-all duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
-          floatingVisible
+          "app-no-drag absolute top-[62px] right-[20px] z-20 flex w-[296px] flex-col gap-2.5 transition-[opacity,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+          showFloating
             ? "translate-x-0 opacity-100 pointer-events-auto"
-            : "translate-x-[28px] opacity-0 pointer-events-none [&_*]:pointer-events-none",
+            : "translate-x-[24px] opacity-0 pointer-events-none [&_*]:pointer-events-none",
         )}
       >
         <RightMenuBody
@@ -1401,33 +1403,31 @@ export function RightDock({
           isPopover={false}
         />
       </aside>
-    );
-  }
 
-  // Mode 2: Floating Popover triggered by Top-Right「菜单」Button when a sidebar is open
-  if (!popoverOpen) return null;
-
-  return (
-    <aside
-      ref={popoverRef}
-      aria-label="菜单浮层"
-      className="app-no-drag pointer-events-auto absolute top-[54px] right-4 z-40 w-[304px] rounded-[18px] p-2"
-      style={{
-        background: "var(--bg-elevated)",
-        border: "0.5px solid var(--edge-strong)",
-        boxShadow: "var(--shadow-popover)",
-      }}
-    >
-      <RightMenuBody
-        tasksExpanded={tasksExpanded}
-        onTasksExpandedChange={onTasksExpandedChange}
-        activeStageTab={activeStageTab}
-        onSelectStageTab={onSelectStageTab}
-        focusedBotId={focusedBotId}
-        isPopover={true}
-        onClosePopover={() => onPopoverOpenChange(false)}
-      />
-    </aside>
+      {/* Mode 2: Floating Popover triggered by Top-Right「菜单」Button when a sidebar is open */}
+      {sidebarOpen && popoverOpen ? (
+        <aside
+          ref={popoverRef}
+          aria-label="菜单浮层"
+          className="app-no-drag pointer-events-auto absolute top-[54px] right-4 z-40 w-[304px] rounded-[18px] p-2"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-strong)",
+            boxShadow: "var(--shadow-popover)",
+          }}
+        >
+          <RightMenuBody
+            tasksExpanded={tasksExpanded}
+            onTasksExpandedChange={onTasksExpandedChange}
+            activeStageTab={activeStageTab}
+            onSelectStageTab={onSelectStageTab}
+            focusedBotId={focusedBotId}
+            isPopover={true}
+            onClosePopover={() => onPopoverOpenChange(false)}
+          />
+        </aside>
+      ) : null}
+    </>
   );
 }
 

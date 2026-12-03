@@ -3,10 +3,10 @@ import { Button, cn } from "@3pace/ui";
 import { FileCode2, FileText, FolderGit2, Globe, Lock, PenTool, Plus, Presentation, Search, Table2 } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
+import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-
-type WallTab = "all" | "private" | "shared" | "code";
+import type { DocsNavFilter } from "./DocsLeftTree.tsx";
 
 const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
@@ -367,36 +367,50 @@ function FolderThumbnail({ folder }: { folder: MountedFolder }) {
 }
 
 export function DocsCardWall({
+  navFilter = { kind: "all" },
   onOpenDoc,
   onOpenFolder,
 }: {
+  navFilter?: DocsNavFilter;
   onOpenDoc: (doc: DocItem) => void;
   onOpenFolder: (folder: MountedFolder) => void;
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
-  const [tab, setTab] = useState<WallTab>("all");
   const [query, setQuery] = useState("");
+
+  const activeProject =
+    navFilter.kind === "project"
+      ? snapshot.projects.find((p) => p.id === navFilter.projectId) ?? null
+      : null;
 
   const q = query.trim().toLowerCase();
   const docs = snapshot.docs
     .filter((d) => {
-      if (tab === "private" && d.visibility !== "private") return false;
-      if (tab === "shared" && d.visibility !== "shared") return false;
-      if (tab === "code") return false;
+      if (navFilter.kind === "private" && d.visibility !== "private") return false;
+      if (navFilter.kind === "shared" && d.visibility !== "shared") return false;
+      if (navFilter.kind === "project" && d.projectId !== navFilter.projectId) return false;
       return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
     })
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
   const folders =
-    tab === "all" || tab === "code"
+    navFilter.kind === "all"
       ? snapshot.mountedFolders.filter((f) => !q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q))
-      : [];
+      : navFilter.kind === "project"
+        ? snapshot.mountedFolders.filter(
+            (f) => f.projectId === navFilter.projectId && (!q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q)),
+          )
+        : [];
 
   const handleMountFolder = async () => {
     const picked = await window.threePace?.pickFolder?.();
     if (picked) {
       const name = picked.split("/").filter(Boolean).pop() || picked;
-      await desktopApi.mountFolder({ rootPath: picked, name });
+      await desktopApi.mountFolder({
+        rootPath: picked,
+        name,
+        projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+      });
       await refreshSnapshot();
     }
   };
@@ -406,6 +420,7 @@ export function DocsCardWall({
     const created = await desktopApi.createDoc({
       title: `未命名${label}`,
       kind,
+      projectId: navFilter.kind === "project" ? navFilter.projectId : null,
       visibility: "private",
     });
     await refreshSnapshot();
@@ -414,62 +429,69 @@ export function DocsCardWall({
     }
   };
 
+  const headerTitle =
+    navFilter.kind === "private"
+      ? "我的文档"
+      : navFilter.kind === "shared"
+        ? "共享给我"
+        : navFilter.kind === "project"
+          ? activeProject?.name ?? "项目文档"
+          : "全部文档";
+
+  const headerSubtitle =
+    navFilter.kind === "private"
+      ? "仅自己可见的私有文档、表格、白板与幻灯片。"
+      : navFilter.kind === "shared"
+        ? "已与项目或好友共享的协作文档。"
+        : navFilter.kind === "project"
+          ? activeProject?.description || "该项目下的共享文档、表格与挂载代码目录。"
+          : "所有文档、表格、白板、幻灯片和挂载的本地代码目录都在这里，点开即可编辑或召唤 AI 协同。";
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
-        <div className="mx-auto flex w-full max-w-[1040px] flex-col">
-          <div className="flex flex-wrap items-end justify-between gap-6">
-            <div className="min-w-0">
-              <h1 className="tp-title" style={{ fontSize: 23, fontWeight: 600, lineHeight: 1.18 }}>
-                文档
-              </h1>
-              <p className="mt-1.5" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
-                所有文档、表格、白板、幻灯片和挂载的本地代码目录都在这里，点开即可编辑或召唤 AI 协同。
-              </p>
+    <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+      <header className="app-drag-region shrink-0 px-8 pt-6 pb-4" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
+        <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              {activeProject ? <ProjectLogo project={activeProject} size={36} /> : null}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 600, lineHeight: 1.2 }}>
+                    {headerTitle}
+                  </h1>
+                  <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    {docs.length + folders.length}
+                  </span>
+                </div>
+                <p className="mt-1 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)", margin: 0 }}>
+                  {headerSubtitle}
+                </p>
+              </div>
             </div>
+
             <div className="app-no-drag flex shrink-0 items-center gap-2">
+              <div
+                className="flex h-[30px] w-[204px] items-center gap-2 rounded-full px-3"
+                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索文档…"
+                  className="min-w-0 flex-1 bg-transparent outline-none"
+                  style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                />
+              </div>
               <Button size="sm" variant="secondary" onClick={() => void handleQuickCreate("sheet")}>
                 <Table2 size={14} /> 新建表格
               </Button>
               <Button size="sm" variant="secondary" onClick={() => void handleMountFolder()}>
-                <FolderGit2 size={14} /> 挂载代码目录
+                <FolderGit2 size={14} /> 挂载代码
               </Button>
               <Button size="sm" variant="primary" onClick={() => void handleQuickCreate("doc")}>
                 <Plus size={14} /> 新建文档
               </Button>
-            </div>
-          </div>
-
-          <div
-            className="app-no-drag mt-5 flex flex-wrap items-center justify-between gap-4"
-            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-          >
-            <div className="flex items-center gap-6">
-              {(
-                [
-                  ["all", "全部"],
-                  ["private", "私有"],
-                  ["shared", "与我共享"],
-                  ["code", "本地代码"],
-                ] as const
-              ).map(([val, label]) => (
-                <button key={val} type="button" onClick={() => setTab(val)} className={cn("tp-tab", tab === val && "tp-is-active")}>
-                  {label}
-                </button>
-              ))}
-            </div>
-            <div
-              className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
-              style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索文档或代码目录…"
-                className="min-w-0 flex-1 bg-transparent outline-none"
-                style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
-              />
             </div>
           </div>
         </div>

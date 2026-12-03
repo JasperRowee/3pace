@@ -1,0 +1,382 @@
+import React, { useState } from "react";
+import { ChevronDown, ChevronUp, Gauge, RefreshCw } from "lucide-react";
+import { clampPct, formatResetDisplay, type QuotaResetCardRow } from "./types.ts";
+
+interface MobileQuotaStripProps {
+  quotaCards: QuotaResetCardRow[];
+  nowMs: number;
+  loading: boolean;
+  onRefresh: () => void;
+}
+
+function QuotaProgressBar({
+  label,
+  leftPct,
+  resetInfo,
+}: {
+  label: string;
+  leftPct: number;
+  resetInfo: { countdown: string; exact: string } | null;
+}) {
+  const isLow = leftPct < 20;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+        <span style={{ fontSize: 11.5, color: "var(--m-ink-2)" }}>{label}</span>
+        <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 550, color: isLow ? "#D97706" : "var(--m-ink)" }}>
+          剩 {leftPct}%
+          {resetInfo ? (
+            <span style={{ fontWeight: 400, color: "var(--m-ink-3)" }}>
+              {" "}
+              · {resetInfo.exact || resetInfo.countdown}
+            </span>
+          ) : null}
+        </span>
+      </div>
+      <div
+        style={{
+          height: 4,
+          borderRadius: 999,
+          background: "var(--m-subtle)",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            width: `${leftPct}%`,
+            height: "100%",
+            borderRadius: 999,
+            background: isLow ? "#D97706" : "var(--m-capsule-bg)",
+            transition: "width 240ms ease",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: MobileQuotaStripProps) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (quotaCards.length === 0) {
+    return (
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          padding: "8px 12px",
+          borderRadius: 14,
+          background: "var(--m-card-soft)",
+          border: "0.5px solid var(--m-hairline)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            minWidth: 0,
+            fontSize: 12,
+            color: "var(--m-ink-3)",
+          }}
+        >
+          <Gauge size={13} strokeWidth={1.7} style={{ flexShrink: 0 }} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {loading ? "正在获取模型额度状态…" : "连接模型账号后可在此追踪 5h / 7d 额度重置"}
+          </span>
+        </div>
+        <button
+          type="button"
+          aria-label="刷新额度"
+          disabled={loading}
+          onClick={onRefresh}
+          className="tp-tap"
+          style={{
+            width: 28,
+            height: 28,
+            minWidth: 28,
+            minHeight: 28,
+            borderRadius: 8,
+            border: "none",
+            background: "transparent",
+            color: "var(--m-ink-3)",
+            flexShrink: 0,
+          }}
+        >
+          <RefreshCw size={12.5} className={loading ? "tp-spin" : undefined} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      style={{
+        borderRadius: 16,
+        background: "var(--m-card-soft)",
+        border: "0.5px solid var(--m-border)",
+        overflow: "hidden",
+      }}
+    >
+      {/* Compact horizontal scrollable bar */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          padding: "7px 8px 7px 11px",
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flex: 1,
+            minWidth: 0,
+            border: "none",
+            background: "transparent",
+            padding: 0,
+            textAlign: "left",
+            cursor: "pointer",
+            WebkitTapHighlightColor: "transparent",
+          }}
+        >
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3.5,
+              fontSize: 11,
+              fontWeight: 550,
+              color: "var(--m-ink-3)",
+              flexShrink: 0,
+            }}
+          >
+            <Gauge size={12.5} strokeWidth={1.8} />
+            额度
+          </span>
+
+          <div
+            className="tp-no-scrollbar"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              flex: 1,
+              minWidth: 0,
+              overflowX: "auto",
+            }}
+          >
+            {quotaCards.map((row) => {
+              const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, true);
+              const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
+              const primary =
+                row.fiveHourLeft !== null
+                  ? { label: "5h", pct: row.fiveHourLeft, reset: fiveReset }
+                  : row.sevenDayLeft !== null
+                    ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
+                    : row.modelQuotas.length > 0
+                      ? {
+                          label: "池",
+                          pct: Math.min(...row.modelQuotas.map((m) => clampPct(m.leftPct))),
+                          reset: formatResetDisplay(row.modelQuotas[0]?.resetsAt, nowMs, true),
+                        }
+                      : null;
+
+              const isLow = primary !== null && primary.pct < 20;
+
+              return (
+                <span
+                  key={row.id}
+                  className="tp-tabular"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    flexShrink: 0,
+                    padding: "3px 8px",
+                    borderRadius: 999,
+                    background: "var(--m-surface)",
+                    border: "0.5px solid var(--m-hairline)",
+                    fontSize: 11.5,
+                    color: "var(--m-ink-2)",
+                  }}
+                >
+                  <span style={{ fontWeight: 600, color: "var(--m-ink)" }}>{row.engineTag}</span>
+                  {primary ? (
+                    <>
+                      <span style={{ color: "var(--m-ink-muted)" }}>·</span>
+                      <span style={{ color: isLow ? "#D97706" : "var(--m-ink-2)", fontWeight: isLow ? 600 : 450 }}>
+                        {primary.label} {primary.pct}%
+                      </span>
+                      {primary.reset ? (
+                        <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
+                          {primary.reset.countdown}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    <span style={{ color: "var(--m-ink-3)" }}>已连接</span>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </button>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+          <button
+            type="button"
+            aria-label="刷新额度状态"
+            disabled={loading}
+            onClick={onRefresh}
+            className="tp-tap"
+            style={{
+              width: 28,
+              height: 28,
+              minWidth: 28,
+              minHeight: 28,
+              borderRadius: 8,
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink-3)",
+            }}
+          >
+            <RefreshCw size={12} className={loading ? "tp-spin" : undefined} />
+          </button>
+          <button
+            type="button"
+            aria-label={expanded ? "收起额度详情" : "展开额度详情"}
+            onClick={() => setExpanded((v) => !v)}
+            className="tp-tap"
+            style={{
+              width: 28,
+              height: 28,
+              minWidth: 28,
+              minHeight: 28,
+              borderRadius: 8,
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink-3)",
+            }}
+          >
+            {expanded ? <ChevronUp size={13.5} /> : <ChevronDown size={13.5} />}
+          </button>
+        </div>
+      </div>
+
+      {/* Expandable detail panel */}
+      {expanded && (
+        <div
+          className="tp-panel-rise"
+          style={{
+            padding: "10px 11px 11px",
+            borderTop: "0.5px solid var(--m-hairline)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          {quotaCards.map((row) => {
+            const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, false);
+            const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
+            const hasWindows = row.fiveHourLeft !== null || row.sevenDayLeft !== null;
+
+            return (
+              <div
+                key={row.id}
+                style={{
+                  padding: "10px 11px",
+                  borderRadius: 12,
+                  background: "var(--m-surface)",
+                  border: "0.5px solid var(--m-hairline)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        flexShrink: 0,
+                        background: row.isLow ? "#D97706" : "#16A34A",
+                      }}
+                    />
+                    <span
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        color: "var(--m-ink)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {row.accountName}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 550,
+                        padding: "1.5px 6px",
+                        borderRadius: 5,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink-3)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {row.engineTag}
+                    </span>
+                  </div>
+                  {row.planLabel && (
+                    <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>{row.planLabel}</span>
+                  )}
+                </div>
+
+                {hasWindows && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                    {row.fiveHourLeft !== null && (
+                      <QuotaProgressBar label="5 小时窗口" leftPct={row.fiveHourLeft} resetInfo={fiveReset} />
+                    )}
+                    {row.sevenDayLeft !== null && (
+                      <QuotaProgressBar label="7 天窗口" leftPct={row.sevenDayLeft} resetInfo={sevenReset} />
+                    )}
+                  </div>
+                )}
+
+                {row.modelQuotas.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {row.modelQuotas.slice(0, 4).map((mq) => (
+                      <QuotaProgressBar
+                        key={mq.name}
+                        label={mq.name}
+                        leftPct={clampPct(mq.leftPct)}
+                        resetInfo={formatResetDisplay(mq.resetsAt, nowMs, true)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {!hasWindows && row.modelQuotas.length === 0 && (
+                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                    {row.resetLabel || "已连接就绪 · 按量计费或无固定重置窗口"}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

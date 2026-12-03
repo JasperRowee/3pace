@@ -21,6 +21,7 @@ export interface MobilePlanItem {
   title: string;
   note?: string;
   dueAt?: number | null;
+  remindBeforeMin?: number | null;
   repeatRule?: MobilePlanRepeatRule;
   priority: MobilePlanPriority;
   status: MobilePlanStatus;
@@ -120,8 +121,10 @@ export interface MobileApiClient {
     title: string;
     note?: string;
     dueAt?: number | null;
+    remindBeforeMin?: number | null;
     priority?: MobilePlanPriority;
     repeatRule?: MobilePlanRepeatRule;
+    linkedBotId?: string | null;
   }) => Promise<MobilePlanItem | null>;
   patchPlan: (
     planId: string,
@@ -131,7 +134,9 @@ export interface MobileApiClient {
       status?: MobilePlanStatus;
       priority?: MobilePlanPriority;
       dueAt?: number | null;
+      remindBeforeMin?: number | null;
       repeatRule?: MobilePlanRepeatRule;
+      linkedBotId?: string | null;
     },
   ) => Promise<MobilePlanItem | null>;
   deletePlan: (planId: string) => Promise<boolean>;

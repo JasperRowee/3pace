@@ -432,8 +432,18 @@ export function useStandaloneBridge({
     es.onerror = () => {
       setIsOffline(true);
     };
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void fetchAutoBootstrap();
+    };
+    window.addEventListener("visibilitychange", onResume);
+    window.addEventListener("online", onResume);
+    window.addEventListener("focus", onResume);
     return () => {
       es.close();
+      window.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("online", onResume);
+      window.removeEventListener("focus", onResume);
     };
   }, [propSnapshot, demoMode, effectiveApiBase, activePairToken, nativeConfig.isConnected, canUseRelativeOrigin, fetchAutoBootstrap]);
 

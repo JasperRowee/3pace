@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { ThreePaceStore } from "../db.ts";
+import { notifyPairedMobiles } from "./push-notify.ts";
 
 export const PLANS_FILENAME = "plans.json";
 
@@ -13,6 +15,8 @@ export interface PlanItem {
   title: string;
   note?: string;
   dueAt?: number | null;
+  remindBeforeMin?: number | null;
+  lastRemindedAt?: number | null;
   repeatRule?: PlanRepeatRule;
   priority: PlanPriority;
   status: PlanStatus;
@@ -27,6 +31,7 @@ export interface CreatePlanInput {
   title: string;
   note?: string;
   dueAt?: number | null;
+  remindBeforeMin?: number | null;
   repeatRule?: PlanRepeatRule;
   priority?: PlanPriority;
   status?: PlanStatus;
@@ -38,6 +43,8 @@ export interface UpdatePlanPatch {
   title?: string;
   note?: string | null;
   dueAt?: number | null;
+  remindBeforeMin?: number | null;
+  lastRemindedAt?: number | null;
   repeatRule?: PlanRepeatRule;
   priority?: PlanPriority;
   status?: PlanStatus;
@@ -85,6 +92,13 @@ function normalizeOptionalTimestamp(raw: unknown): number | null {
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
 }
 
+function normalizeOptionalRemindBeforeMin(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.min(7 * 24 * 60, Math.floor(num));
+}
+
 function normalizeOptionalId(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   const str = String(raw).trim();
@@ -105,6 +119,8 @@ function sanitizeStoredPlan(raw: unknown): PlanItem | null {
   const status = normalizeStatus(obj.status);
   const note = typeof obj.note === "string" && obj.note.trim() ? obj.note.trim() : undefined;
   const dueAt = normalizeOptionalTimestamp(obj.dueAt);
+  const remindBeforeMin = normalizeOptionalRemindBeforeMin(obj.remindBeforeMin);
+  const lastRemindedAt = normalizeOptionalTimestamp(obj.lastRemindedAt);
   const completedAt =
     status === "done" ? (normalizeOptionalTimestamp(obj.completedAt) ?? updatedAt) : null;
 
@@ -113,6 +129,8 @@ function sanitizeStoredPlan(raw: unknown): PlanItem | null {
     title,
     ...(note !== undefined ? { note } : {}),
     dueAt,
+    remindBeforeMin,
+    lastRemindedAt,
     repeatRule: normalizeRepeatRule(obj.repeatRule),
     priority: normalizePriority(obj.priority),
     status,
@@ -185,6 +203,8 @@ export function createPlan(dataDir: string, input: CreatePlanInput): PlanItem {
     title,
     ...(note !== undefined ? { note } : {}),
     dueAt: normalizeOptionalTimestamp(input.dueAt),
+    remindBeforeMin: normalizeOptionalRemindBeforeMin(input.remindBeforeMin),
+    lastRemindedAt: null,
     repeatRule: normalizeRepeatRule(input.repeatRule),
     priority: normalizePriority(input.priority),
     status,
@@ -228,6 +248,17 @@ export function updatePlan(dataDir: string, id: string, patch: UpdatePlanPatch):
   }
 
   const nextDueAt = patch.dueAt !== undefined ? normalizeOptionalTimestamp(patch.dueAt) : (current.dueAt ?? null);
+  const nextRemindBeforeMin =
+    patch.remindBeforeMin !== undefined
+      ? normalizeOptionalRemindBeforeMin(patch.remindBeforeMin)
+      : (current.remindBeforeMin ?? null);
+  const dueAtChanged = patch.dueAt !== undefined && nextDueAt !== (current.dueAt ?? null);
+  const nextLastRemindedAt =
+    patch.lastRemindedAt !== undefined
+      ? normalizeOptionalTimestamp(patch.lastRemindedAt)
+      : dueAtChanged
+        ? null
+        : (current.lastRemindedAt ?? null);
   const nextRepeatRule =
     patch.repeatRule !== undefined ? normalizeRepeatRule(patch.repeatRule) : (current.repeatRule ?? "none");
   const nextPriority = patch.priority !== undefined ? normalizePriority(patch.priority) : current.priority;
@@ -251,6 +282,8 @@ export function updatePlan(dataDir: string, id: string, patch: UpdatePlanPatch):
     title: nextTitle,
     ...(nextNote !== undefined ? { note: nextNote } : {}),
     dueAt: nextDueAt,
+    remindBeforeMin: nextRemindBeforeMin,
+    lastRemindedAt: nextLastRemindedAt,
     repeatRule: nextRepeatRule,
     priority: nextPriority,
     status: nextStatus,
@@ -276,4 +309,122 @@ export function deletePlan(dataDir: string, id: string): boolean {
 
   writePlansFileAtomic(dataDir, next);
   return true;
+}
+
+function localDayStartMs(ts: number): number {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function shouldResetRepeatedPlan(plan: PlanItem, now: number): boolean {
+  if (plan.status !== "done") return false;
+  const rule = plan.repeatRule ?? "none";
+  if (rule === "none") return false;
+  const refTs = plan.completedAt ?? plan.updatedAt ?? plan.createdAt;
+  const refDay = localDayStartMs(refTs);
+  const today = localDayStartMs(now);
+  if (today <= refDay) return false;
+  if (rule === "daily") return true;
+  if (rule === "weekdays") {
+    const dow = new Date(now).getDay();
+    return dow >= 1 && dow <= 5;
+  }
+  if (rule === "weekly") {
+    const diffDays = Math.round((today - refDay) / 86_400_000);
+    return diffDays >= 7;
+  }
+  return false;
+}
+
+export function checkPlanRemindersAndResets(
+  store: ThreePaceStore,
+  now = Date.now(),
+): { resetCount: number; remindedCount: number } {
+  const plans = readPlansFile(store.dataDir);
+  if (plans.length === 0) return { resetCount: 0, remindedCount: 0 };
+
+  let resetCount = 0;
+  let remindedCount = 0;
+  const todayStart = localDayStartMs(now);
+  const remindersToEmit: Array<{
+    planId: string;
+    title: string;
+    dueAt: number;
+    remindBeforeMin: number;
+    linkedThreadId: string | null;
+  }> = [];
+
+  for (const plan of plans) {
+    if (shouldResetRepeatedPlan(plan, now)) {
+      plan.status = "todo";
+      plan.completedAt = null;
+      plan.lastRemindedAt = null;
+      plan.updatedAt = now;
+      if (typeof plan.dueAt === "number" && plan.dueAt > 0 && plan.dueAt < todayStart) {
+        const orig = new Date(plan.dueAt);
+        const nowDate = new Date(now);
+        plan.dueAt = new Date(
+          nowDate.getFullYear(),
+          nowDate.getMonth(),
+          nowDate.getDate(),
+          orig.getHours(),
+          orig.getMinutes(),
+          orig.getSeconds(),
+        ).getTime();
+      }
+      resetCount += 1;
+    }
+
+    if (
+      plan.status === "todo" &&
+      typeof plan.dueAt === "number" &&
+      plan.dueAt > 0 &&
+      plan.remindBeforeMin !== null &&
+      plan.remindBeforeMin !== undefined
+    ) {
+      const triggerAt = plan.dueAt - plan.remindBeforeMin * 60_000;
+      const alreadyReminded = typeof plan.lastRemindedAt === "number" && plan.lastRemindedAt >= triggerAt;
+      if (now >= triggerAt && !alreadyReminded) {
+        plan.lastRemindedAt = now;
+        plan.updatedAt = now;
+        remindedCount += 1;
+        remindersToEmit.push({
+          planId: plan.id,
+          title: plan.title,
+          dueAt: plan.dueAt,
+          remindBeforeMin: plan.remindBeforeMin,
+          linkedThreadId: plan.linkedThreadId ?? null,
+        });
+      }
+    }
+  }
+
+  if (resetCount > 0 || remindedCount > 0) {
+    writePlansFileAtomic(store.dataDir, plans);
+  }
+
+  for (const rem of remindersToEmit) {
+    store.broadcast({
+      type: "plan_reminder",
+      planId: rem.planId,
+      title: rem.title,
+      dueAt: rem.dueAt,
+      remindBeforeMin: rem.remindBeforeMin,
+      linkedThreadId: rem.linkedThreadId,
+      at: now,
+    });
+    const leadLabel =
+      rem.remindBeforeMin === 0 ? "已到计划截止时间" : `距离截止还有 ${rem.remindBeforeMin} 分钟`;
+    void notifyPairedMobiles(
+      {
+        kind: "inbox",
+        title: `计划提醒 · ${rem.title}`,
+        body: leadLabel,
+        ...(rem.linkedThreadId ? { threadId: rem.linkedThreadId } : {}),
+      },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
+  }
+
+  return { resetCount, remindedCount };
 }

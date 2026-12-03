@@ -164,52 +164,38 @@ export function SheetToolbar({
 
   const iconBtnClass = (active = false) =>
     cn(
-      "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed",
+      "inline-flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed",
       active
-        ? isDark
-          ? "bg-[#1A73E8]/30 text-[#93C5FD]"
-          : "bg-[#D3E3FD] text-[#041E49]"
-        : isDark
-          ? "text-[#D1D5DB] hover:bg-white/10 hover:text-white"
-          : "text-[#444746] hover:bg-[#D3E3FD]/60 hover:text-[#1F1F1F]",
+        ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+        : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
     );
 
   const actionChipClass = (active = false) =>
     cn(
-      "inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-35 disabled:cursor-not-allowed",
+      "inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-35 disabled:cursor-not-allowed",
       active
-        ? isDark
-          ? "bg-[#1A73E8]/30 text-[#93C5FD]"
-          : "bg-[#D3E3FD] text-[#041E49]"
-        : isDark
-          ? "text-[#D1D5DB] hover:bg-white/10 hover:text-white"
-          : "text-[#444746] hover:bg-[#D3E3FD]/60 hover:text-[#1F1F1F]",
+        ? "bg-[var(--bg-raised)] text-[var(--ink-primary)] font-medium"
+        : "text-[var(--ink-secondary)] font-normal hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
     );
 
   const divider = (
     <span
-      className="mx-1 h-4 w-[1px] shrink-0"
-      style={{ background: isDark ? "rgba(255,255,255,0.12)" : "#D3D9E3" }}
+      className="mx-1.5 h-3.5 w-[0.5px] shrink-0"
+      style={{ background: "var(--edge-hairline)" }}
     />
   );
 
   return (
     <div ref={popoverContainerRef} className="shrink-0">
-      {/* Google Sheets Compact Pill Toolbar */}
+      {/* Unified Frameless Swiss Toolbar */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
         style={{
-          background: isDark ? "var(--bg-panel)" : "#FFFFFF",
-          borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+          background: "var(--bg-canvas)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
         }}
       >
-        <div
-          className="flex flex-wrap items-center gap-0.5 rounded-full px-2 py-1"
-          style={{
-            background: isDark ? "var(--bg-subtle)" : "rgba(237, 242, 250, 0.72)",
-            border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid rgba(211, 227, 253, 0.9)",
-          }}
-        >
+        <div className="flex flex-wrap items-center gap-0.5">
           {/* Undo / Redo */}
           <button
             type="button"
@@ -508,7 +494,7 @@ export function SheetToolbar({
         </div>
 
         {/* Right CSV Actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -523,49 +509,38 @@ export function SheetToolbar({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className={cn(
-              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer",
-              isDark
-                ? "border border-white/10 bg-white/5 text-[#E5E7EB] hover:bg-white/10"
-                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
-            )}
+            className={actionChipClass()}
           >
-            <Upload size={11.5} />
+            <Upload size={12.5} strokeWidth={1.65} />
             <span>导入 CSV</span>
           </button>
           <button
             type="button"
             onClick={onExportCsv}
-            className={cn(
-              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer",
-              isDark
-                ? "border border-white/10 bg-white/5 text-[#E5E7EB] hover:bg-white/10"
-                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
-            )}
+            className={actionChipClass()}
           >
-            <Download size={11.5} />
+            <Download size={12.5} strokeWidth={1.65} />
             <span>导出 CSV</span>
           </button>
         </div>
       </div>
 
-      {/* Crisp Google Sheets fx Formula Bar */}
+      {/* Crisp Swiss fx Formula Bar */}
       <div
         className="flex h-8 items-center"
         style={{
-          background: isDark ? "#18191C" : "#FFFFFF",
-          borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #DADCE0",
+          background: "var(--bg-canvas)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
         }}
       >
         {/* Active Coordinate Name Box */}
         <div
-          className="font-mono-code flex h-full w-[86px] shrink-0 items-center justify-center px-2 select-none"
+          className="font-mono-code flex h-full w-[82px] shrink-0 items-center justify-center px-2 select-none"
           style={{
-            borderRight: isDark ? "1px solid var(--edge-hairline)" : "1px solid #DADCE0",
+            borderRight: "0.5px solid var(--edge-hairline)",
             fontSize: 12,
-            fontWeight: 600,
-            color: isDark ? "#E5E7EB" : "#1F1F1F",
-            background: isDark ? "rgba(255,255,255,0.02)" : "#FFFFFF",
+            fontWeight: 500,
+            color: "var(--ink-primary)",
           }}
         >
           {coordLabel}
@@ -575,11 +550,11 @@ export function SheetToolbar({
         <div
           className="flex h-full w-9 shrink-0 items-center justify-center select-none"
           style={{
-            borderRight: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E8EAED",
-            color: isDark ? "#9CA3AF" : "#5F6368",
+            borderRight: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-tertiary)",
             fontFamily: "Georgia, serif",
             fontStyle: "italic",
-            fontWeight: 600,
+            fontWeight: 500,
             fontSize: 13.5,
           }}
         >
@@ -620,7 +595,7 @@ export function SheetToolbar({
           className="font-mono-code h-full flex-1 border-0 bg-transparent px-3 outline-none"
           style={{
             fontSize: 12.5,
-            color: isDark ? "#F3F4F6" : "#1F1F1F",
+            color: "var(--ink-primary)",
           }}
         />
       </div>

@@ -220,6 +220,8 @@ export interface BotAvatarProps {
   showBusyDot?: boolean;
   /** Draw the mascot past its box so its body, not its padding, fills the size. Off inside a group face. */
   bleed?: boolean;
+  /** Override or suppress (`null` / `""`) the native browser tooltip. Defaults to `bot?.name`. */
+  title?: string | null;
   className?: string;
   onClick?: () => void;
 }
@@ -227,7 +229,7 @@ export interface BotAvatarProps {
 export function BotAvatar({
   bot, size = 32, state, motion, motionKey, crop, avatarUrl, zoom, focusX, focusY,
   fill = DEFAULT_FILL, playing = true, staticOnly = false, followPointer = false, showBusyDot = false,
-  bleed = true, className, onClick,
+  bleed = true, title, className, onClick,
 }: BotAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const resolvedUrl = avatarUrl ?? bot?.avatarUrl ?? null;
@@ -245,10 +247,12 @@ export function BotAvatar({
   const safeY = clampAvatarFocus(focusY ?? bot?.avatarFocusY ?? 0.5);
   const dotSize = Math.max(7, Math.round(size * 0.24));
 
+  const resolvedTitle = title === undefined ? bot?.name : (title || undefined);
+
   return (
     <span
       onClick={onClick}
-      title={bot?.name}
+      title={resolvedTitle}
       className={cn("tp-bot-avatar", className)}
       style={{ position: "relative", width: size, height: size, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: onClick ? "pointer" : undefined }}
     >

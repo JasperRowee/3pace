@@ -524,7 +524,7 @@ export function LeftNavRail() {
                   className="tp-tabular absolute top-0.5 right-0.5 flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1"
                   style={{
                     fontSize: 9.5,
-                    fontWeight: 650,
+                    fontWeight: 500,
                     lineHeight: 1,
                     background: active ? "var(--bg-canvas)" : "var(--ink-primary)",
                     color: active ? "var(--ink-primary)" : "var(--bg-canvas)",

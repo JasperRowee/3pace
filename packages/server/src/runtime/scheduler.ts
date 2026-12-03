@@ -105,8 +105,8 @@ export async function executeRoutineNow(
     try {
       const sysCtx = buildSystemContext(snap, threadId, bot, Boolean(group), null);
       const miniAppsContext = (snap.miniApps ?? [])
-        .filter((a) => a.permissions?.allowAgentRead !== false)
-        .map((a) => `- ${a.name} (id=${a.id}, kind=${a.kind}, url=${a.url || "local"}, act=${a.permissions?.allowAgentAct !== false})`)
+        .filter((a) => a.permissions?.readDefaultAllow !== false)
+        .map((a) => `- ${a.name} (id=${a.id}, kind=${a.kind}, url=${a.url || "local"}, writeConfirm=${Boolean(a.permissions?.writeRequiresConfirm)})`)
         .join("\n");
       const routineSysCtx = miniAppsContext
         ? `${sysCtx}\n\n[可访问小程序列表]\n${miniAppsContext}`

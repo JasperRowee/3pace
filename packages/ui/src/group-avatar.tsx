@@ -25,8 +25,8 @@ const MASK_SCALE = 4;
 function slotsFor(count: number, size: number): Slot[] {
   if (count <= 0) return [];
   if (count === 1) return [{ left: 0, top: 0, size }];
-  // Keep a small optical safe margin so tall/pointed shapes (star, clover, etc.) never clip at top/bottom
-  const pad = Math.max(1.5, Math.round(size * 0.055));
+  // Generous optical safe margin so even 4-member groups and tall/pointed shapes never clip
+  const pad = Math.max(2.5, Math.round(size * 0.095));
   const usable = Math.max(8, size - pad * 2);
   const shown = Math.min(count, GROUP_AVATAR_FACES) as 2 | 3 | 4;
   const face = Math.round(usable * PACK_SCALE[shown]);

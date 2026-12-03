@@ -7,6 +7,26 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+function resolveMacBinary(absPath: string, fallbackName: string): string {
+  try {
+    if (process.platform === "darwin" && fs.existsSync(absPath)) {
+      return absPath;
+    }
+  } catch {
+    // ignore
+  }
+  return fallbackName;
+}
+
+const BIN_SCREENCAPTURE = () => resolveMacBinary("/usr/sbin/screencapture", "screencapture");
+const BIN_SIPS = () => resolveMacBinary("/usr/bin/sips", "sips");
+const BIN_PMSET = () => resolveMacBinary("/usr/bin/pmset", "pmset");
+const BIN_OSASCRIPT = () => resolveMacBinary("/usr/bin/osascript", "osascript");
+const BIN_CAFFEINATE = () => resolveMacBinary("/usr/bin/caffeinate", "caffeinate");
+const BIN_OPEN = () => resolveMacBinary("/usr/bin/open", "open");
+const BIN_PBCOPY = () => resolveMacBinary("/usr/bin/pbcopy", "pbcopy");
+const BIN_PBPASTE = () => resolveMacBinary("/usr/bin/pbpaste", "pbpaste");
+
 const MAX_AUDIT_ENTRIES = 30;
 const STATUS_CMD_TIMEOUT_MS = 1_500;
 const ACTION_CMD_TIMEOUT_MS = 5_000;
@@ -141,7 +161,7 @@ function parseBatteryOutput(stdout: string): RemoteControlBatteryInfo | null {
 async function readMacBattery(): Promise<RemoteControlBatteryInfo | null> {
   if (process.platform !== "darwin") return null;
   try {
-    const { stdout } = await execFileAsync("pmset", ["-g", "batt"], {
+    const { stdout } = await execFileAsync(BIN_PMSET(), ["-g", "batt"], {
       timeout: STATUS_CMD_TIMEOUT_MS,
       encoding: "utf8",
     });
@@ -155,7 +175,7 @@ async function readFrontmostApp(): Promise<string | null> {
   if (process.platform !== "darwin") return null;
   try {
     const { stdout } = await execFileAsync(
-      "osascript",
+      BIN_OSASCRIPT(),
       ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
       {
         timeout: STATUS_CMD_TIMEOUT_MS,
@@ -171,7 +191,7 @@ async function readFrontmostApp(): Promise<string | null> {
 
 async function readImageDimensions(filePath: string): Promise<{ width: number; height: number }> {
   try {
-    const { stdout } = await execFileAsync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
+    const { stdout } = await execFileAsync(BIN_SIPS(), ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
       timeout: 3_000,
       encoding: "utf8",
     });
@@ -315,6 +335,7 @@ export class RemoteControlManager {
   public async captureScreen(options?: {
     display?: number;
     scale?: number;
+    maxWidth?: number;
   }): Promise<ScreenCaptureResult> {
     if (process.platform !== "darwin") {
       throw new Error("当前仅支持 macOS 屏幕捕获");
@@ -334,7 +355,7 @@ export class RemoteControlManager {
       args.push(tmpFile);
 
       try {
-        await execFileAsync("screencapture", args, { timeout: CAPTURE_CMD_TIMEOUT_MS });
+        await execFileAsync(BIN_SCREENCAPTURE(), args, { timeout: CAPTURE_CMD_TIMEOUT_MS });
       } catch {
         throw new Error(SCREEN_RECORDING_HINT);
       }
@@ -348,6 +369,12 @@ export class RemoteControlManager {
 
       let targetMaxDim: number | null = null;
       if (
+        typeof options?.maxWidth === "number" &&
+        Number.isFinite(options.maxWidth) &&
+        options.maxWidth >= 160
+      ) {
+        targetMaxDim = Math.min(2560, Math.round(options.maxWidth));
+      } else if (
         typeof options?.scale === "number" &&
         Number.isFinite(options.scale) &&
         options.scale > 0 &&
@@ -362,7 +389,7 @@ export class RemoteControlManager {
 
       if (targetMaxDim && (maxDim === 0 || targetMaxDim < maxDim)) {
         try {
-          await execFileAsync("sips", ["-Z", String(targetMaxDim), tmpFile], {
+          await execFileAsync(BIN_SIPS(), ["-Z", String(targetMaxDim), tmpFile], {
             timeout: CAPTURE_CMD_TIMEOUT_MS,
           });
           dims = await readImageDimensions(tmpFile);
@@ -488,7 +515,7 @@ export class RemoteControlManager {
     }
 
     try {
-      const proc = spawn("caffeinate", ["-d", "-i"], {
+      const proc = spawn(BIN_CAFFEINATE(), ["-d", "-i"], {
         stdio: "ignore",
       });
       this.caffeinateProc = proc;
@@ -525,7 +552,7 @@ export class RemoteControlManager {
 
   private async handleLockScreen(): Promise<RemoteControlActionResult> {
     try {
-      await execFileAsync("pmset", ["displaysleepnow"], { timeout: ACTION_CMD_TIMEOUT_MS });
+      await execFileAsync(BIN_PMSET(), ["displaysleepnow"], { timeout: ACTION_CMD_TIMEOUT_MS });
       this.recordAction("lock_screen", "锁定屏幕", true);
       return { ok: true, action: "lock_screen", detail: "已锁定屏幕" };
     } catch (err) {
@@ -548,7 +575,7 @@ export class RemoteControlManager {
     }
     const rounded = Math.round(level);
     try {
-      await execFileAsync("osascript", ["-e", `set volume output volume ${rounded}`], {
+      await execFileAsync(BIN_OSASCRIPT(), ["-e", `set volume output volume ${rounded}`], {
         timeout: ACTION_CMD_TIMEOUT_MS,
       });
       this.recordAction("volume_set", `音量设为 ${rounded}%`, true);
@@ -572,7 +599,7 @@ export class RemoteControlManager {
     }
     const muted = body.muted;
     try {
-      await execFileAsync("osascript", ["-e", `set volume output muted ${muted ? "true" : "false"}`], {
+      await execFileAsync(BIN_OSASCRIPT(), ["-e", `set volume output muted ${muted ? "true" : "false"}`], {
         timeout: ACTION_CMD_TIMEOUT_MS,
       });
       this.recordAction("volume_mute", muted ? "已静音" : "取消静音", true);
@@ -602,7 +629,7 @@ export class RemoteControlManager {
     ].join("\n");
 
     try {
-      await execFileAsync("osascript", ["-l", "JavaScript", "-e", jxa], {
+      await execFileAsync(BIN_OSASCRIPT(), ["-l", "JavaScript", "-e", jxa], {
         timeout: ACTION_CMD_TIMEOUT_MS,
       });
       this.recordAction("media_toggle", "播放/暂停媒体", true);
@@ -636,7 +663,7 @@ export class RemoteControlManager {
       };
     }
     try {
-      await execFileAsync("open", ["-a", appName], { timeout: ACTION_CMD_TIMEOUT_MS });
+      await execFileAsync(BIN_OPEN(), ["-a", appName], { timeout: ACTION_CMD_TIMEOUT_MS });
       this.recordAction("open_app", `打开 ${appName}`, true);
       return { ok: true, action: "open_app", detail: `已打开 ${appName}` };
     } catch (err) {
@@ -664,7 +691,7 @@ export class RemoteControlManager {
       "end run",
     ].join("\n");
     try {
-      await execFileAsync("osascript", ["-e", script, appName], {
+      await execFileAsync(BIN_OSASCRIPT(), ["-e", script, appName], {
         timeout: ACTION_CMD_TIMEOUT_MS,
       });
       this.recordAction("quit_app", `退出 ${appName}`, true);
@@ -751,7 +778,7 @@ export class RemoteControlManager {
     const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
     try {
       await execFileAsync(
-        "osascript",
+        BIN_OSASCRIPT(),
         ["-l", "JavaScript", "-e", jxa, String(x), String(y), button],
         { timeout: ACTION_CMD_TIMEOUT_MS },
       );
@@ -809,7 +836,7 @@ export class RemoteControlManager {
 
     try {
       await execFileAsync(
-        "osascript",
+        BIN_OSASCRIPT(),
         ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
         { timeout: ACTION_CMD_TIMEOUT_MS },
       );
@@ -852,21 +879,21 @@ export class RemoteControlManager {
           '  tell application "System Events" to keystroke txt',
           "end run",
         ].join("\n");
-        await execFileAsync("osascript", ["-e", script, text], {
+        await execFileAsync(BIN_OSASCRIPT(), ["-e", script, text], {
           timeout: ACTION_CMD_TIMEOUT_MS,
         });
       } else {
         // Use clipboard paste for Unicode/Chinese/multiline text so macOS inputs it accurately
         let prevClipboard: string | null = null;
         try {
-          const prev = await execFileAsync("pbpaste", [], { timeout: 1_500, encoding: "utf8" });
+          const prev = await execFileAsync(BIN_PBPASTE(), [], { timeout: 1_500, encoding: "utf8" });
           prevClipboard = prev.stdout;
         } catch {
           prevClipboard = null;
         }
 
         await new Promise<void>((resolve, reject) => {
-          const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+          const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
           child.on("error", reject);
           child.on("close", (code) =>
             code === 0 ? resolve() : reject(new Error(`pbcopy exited with code ${code}`)),
@@ -875,7 +902,7 @@ export class RemoteControlManager {
         });
 
         await execFileAsync(
-          "osascript",
+          BIN_OSASCRIPT(),
           ["-e", 'tell application "System Events" to keystroke "v" using command down'],
           { timeout: ACTION_CMD_TIMEOUT_MS },
         );
@@ -884,7 +911,7 @@ export class RemoteControlManager {
           const restoreText = prevClipboard;
           const restoreTimer = setTimeout(() => {
             try {
-              const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+              const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
               child.stdin.end(restoreText, "utf8");
             } catch {
               // ignore
@@ -934,7 +961,7 @@ export class RemoteControlManager {
     }
 
     try {
-      await execFileAsync("osascript", ["-e", appleScript], {
+      await execFileAsync(BIN_OSASCRIPT(), ["-e", appleScript], {
         timeout: ACTION_CMD_TIMEOUT_MS,
       });
       this.recordAction("hotkey", `快捷键 ${keys}`, true);

@@ -84,10 +84,10 @@ export function StudioView() {
       <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
         <div className="mx-auto flex w-full max-w-[880px] flex-col">
           <div>
-            <h1 className="tp-title" style={{ fontSize: 23, fontWeight: 600, lineHeight: 1.18 }}>
+            <h1 className="tp-title" style={{ fontSize: 22, fontWeight: 500, lineHeight: 1.2 }}>
               连接应用与技能
             </h1>
-            <p className="mt-1.5" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+            <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
               连接常用外部应用与本地服务，一页配置思考模块方案与自适应技能。
             </p>
           </div>
@@ -108,6 +108,7 @@ export function StudioView() {
                 type="button"
                 onClick={() => setTab(val)}
                 className={`tp-tab${tab === val ? " tp-is-active" : ""}`}
+                style={{ fontWeight: tab === val ? 500 : 400 }}
               >
                 {label}
               </button>

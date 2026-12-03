@@ -54,19 +54,37 @@ const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:15300",
   "http://localhost:15300",
   "threepace-app://local",
+  "capacitor://localhost",
+  "ionic://localhost",
 ]);
 
-export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+export function applyCorsHeaders(
+  req: IncomingMessage,
+  res: ServerResponse,
+  customDomain?: string | null,
+): void {
   const origin = req.headers.origin;
+  let customOrigin: string | null = null;
+  if (customDomain && customDomain.trim()) {
+    try {
+      const normalized = /^https?:\/\//i.test(customDomain.trim())
+        ? customDomain.trim()
+        : `https://${customDomain.trim()}`;
+      customOrigin = new URL(normalized).origin;
+    } catch {
+      customOrigin = null;
+    }
+  }
   if (
     origin &&
     (ALLOWED_ORIGINS.has(origin) ||
-      /^threepace-app:\/\//.test(origin) ||
-      /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin) ||
-      /^https?:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:(15300|19300))?$/.test(
+      (customOrigin && origin === customOrigin) ||
+      /^threepace(?:-app)?:\/\//.test(origin) ||
+      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin) ||
+      /^https?:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:\d+)?$/.test(
         origin,
       ) ||
-      /^https?:\/\/[a-z0-9.-]+\.ts\.net(:(15300|19300))?$/i.test(origin))
+      /^https?:\/\/[a-z0-9.-]+\.ts\.net(:\d+)?$/i.test(origin))
   ) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
@@ -127,7 +145,8 @@ export function createRequestHandler(
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    applyCorsHeaders(req, res);
+    const remoteAccessCfg = remoteAccessMgr.getConfig();
+    applyCorsHeaders(req, res, remoteAccessCfg.customDomain);
     const method = (req.method || "GET").toUpperCase();
     if (method === "OPTIONS") {
       res.statusCode = 204;
@@ -138,7 +157,7 @@ export function createRequestHandler(
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const { pathname } = url;
 
-    const authCheck = checkApiBearerAuth(req, url, remoteAccessMgr.getConfig());
+    const authCheck = checkApiBearerAuth(req, url, remoteAccessCfg);
     if (!authCheck.allowed) {
       sendJson(res, authCheck.status ?? 401, {
         error: authCheck.error ?? "unauthorized",
@@ -251,13 +270,16 @@ export function createRequestHandler(
         if (method === "GET" && pathname === "/api/remote-control/screen") {
           const displayParam = url.searchParams.get("display");
           const scaleParam = url.searchParams.get("scale");
+          const widthParam = url.searchParams.get("width");
           const formatParam = url.searchParams.get("format");
           const display = displayParam !== null ? Number(displayParam) : undefined;
           const scale = scaleParam !== null ? Number(scaleParam) : undefined;
+          const maxWidth = widthParam !== null ? Number(widthParam) : undefined;
           try {
             const shot = await remoteControlMgr.captureScreen({
               display: Number.isFinite(display) ? display : undefined,
               scale: Number.isFinite(scale) ? scale : undefined,
+              maxWidth: Number.isFinite(maxWidth) ? maxWidth : undefined,
             });
             if (formatParam === "json") {
               sendJson(res, 200, {
@@ -271,6 +293,7 @@ export function createRequestHandler(
             } else {
               res.statusCode = 200;
               res.setHeader("Content-Type", shot.mime);
+              res.setHeader("Content-Length", String(shot.buffer.length));
               res.setHeader("Cache-Control", "no-store");
               res.end(shot.buffer);
             }
@@ -285,7 +308,13 @@ export function createRequestHandler(
         }
 
         if (method === "POST" && pathname === "/api/remote-control/action") {
-          const actionBody = await readJsonBody(req);
+          let actionBody: Record<string, unknown>;
+          try {
+            actionBody = await readJsonBody(req);
+          } catch {
+            sendJson(res, 400, { ok: false, error: "invalid_json", message: "请求体不是有效的 JSON" });
+            return;
+          }
           const result = await remoteControlMgr.executeAction(actionBody);
           sendJson(res, result.status ?? (result.ok ? 200 : 400), result);
           return;

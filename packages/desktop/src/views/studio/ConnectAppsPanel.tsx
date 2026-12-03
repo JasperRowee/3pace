@@ -325,7 +325,7 @@ export function ConnectAppsPanel() {
               <KeyRound size={14} strokeWidth={1.7} />
             </div>
             <div className="min-w-0">
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>
+              <div className="font-medium" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
                 连接 {totalCatalogCount}+ 常用应用与本机服务
               </div>
               <div
@@ -546,7 +546,7 @@ export function ConnectAppsPanel() {
                 className="flex items-center justify-between pb-1.5"
                 style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
               >
-                <h3 style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-secondary)", margin: 0 }}>
+                <h3 className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)", margin: 0 }}>
                   {category}
                 </h3>
                 <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
@@ -568,8 +568,8 @@ export function ConnectAppsPanel() {
                         <BrandLogo slug={app.slug} name={app.name} />
                         <div className="min-w-0 flex-1">
                           <div
-                            className="truncate"
-                            style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+                            className="truncate font-medium"
+                            style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
                           >
                             {app.name}
                           </div>
@@ -590,12 +590,12 @@ export function ConnectAppsPanel() {
                             disabled={isBusy}
                             onClick={() => void handleDisconnectApp(app)}
                             title="点击断开连接"
-                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 transition-colors"
+                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 font-medium transition-colors"
                             style={{
                               background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
                               color: "var(--status-online)",
                               fontSize: 11.5,
-                              fontWeight: 550,
+                              fontWeight: 500,
                             }}
                           >
                             <Check size={11.5} strokeWidth={2.4} />
@@ -607,7 +607,7 @@ export function ConnectAppsPanel() {
                             disabled={isBusy}
                             onClick={() => void handleReopenAuth(app)}
                             title="重新打开浏览器授权页面"
-                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3"
+                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 font-medium"
                             style={{
                               background: "var(--bg-subtle)",
                               color: "var(--ink-secondary)",
@@ -624,12 +624,12 @@ export function ConnectAppsPanel() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleConnectApp(app)}
-                            className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 transition-colors hover:bg-[var(--bg-raised)]"
+                            className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)]"
                             style={{
                               background: "var(--bg-subtle)",
                               color: "var(--ink-primary)",
                               fontSize: 12,
-                              fontWeight: 520,
+                              fontWeight: 500,
                             }}
                           >
                             {isBusy ? "请求中…" : "连接"}
@@ -652,7 +652,7 @@ export function ConnectAppsPanel() {
             className="flex items-center justify-between pb-1.5"
             style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+            <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
               自定义 MCP 服务
             </span>
             <Button size="xs" variant="ghost" onClick={() => setCustomOpen(true)}>

@@ -55,6 +55,14 @@ const SLUG_TO_SIMPLE_ICON_KEY: Record<string, string> = {
   googlephotos: "googlephotos",
   googleanalytics: "googleanalytics",
   googlemaps: "googlemaps",
+  googleforms: "googleforms",
+  googleads: "googleads",
+  googlecloud: "googlecloud",
+  gcp: "googlecloud",
+  googlesearchconsole: "googlesearchconsole",
+  googleclassroom: "googleclassroom",
+  googlegemini: "googlegemini",
+  gemini: "googlegemini",
   bigquery: "googlebigquery",
   googlebigquery: "googlebigquery",
   youtube: "youtube",
@@ -71,11 +79,17 @@ const SLUG_TO_SIMPLE_ICON_KEY: Record<string, string> = {
   coda: "coda",
   box: "box",
   calendly: "calendly",
+  cal: "caldotcom",
+  calcom: "caldotcom",
   miro: "miro",
   confluence: "confluence",
   obsidian: "obsidian",
   raycast: "raycast",
   things: "things",
+  basecamp: "basecamp",
+  evernote: "evernote",
+  loom: "loom",
+  typeform: "typeform",
 
   // Dev & Design
   github: "github",
@@ -84,8 +98,10 @@ const SLUG_TO_SIMPLE_ICON_KEY: Record<string, string> = {
   linear: "linear",
   jira: "jira",
   figma: "figma",
+  framer: "framer",
   sentry: "sentry",
   posthog: "posthog",
+  mixpanel: "mixpanel",
   vercel: "vercel",
   netlify: "netlify",
   render: "render",
@@ -95,6 +111,16 @@ const SLUG_TO_SIMPLE_ICON_KEY: Record<string, string> = {
   newrelic: "newrelic",
   circleci: "circleci",
   webflow: "webflow",
+  postman: "postman",
+  shortcut: "shortcut",
+  grafana: "grafana",
+  elastic: "elastic",
+  algolia: "algolia",
+  metabase: "metabase",
+  looker: "looker",
+  anthropic: "anthropic",
+  claude: "claude",
+  huggingface: "huggingface",
 
   // Messaging & Social
   discord: "discord",
@@ -108,22 +134,40 @@ const SLUG_TO_SIMPLE_ICON_KEY: Record<string, string> = {
   threads: "threads",
   zoom: "zoom",
   intercom: "intercom",
+  helpscout: "helpscout",
   wechat: "wechat",
+  spotify: "spotify",
+  twitch: "twitch",
+  medium: "medium",
+  substack: "substack",
+  hackernews: "ycombinator",
+  producthunt: "producthunt",
+  wikipedia: "wikipedia",
 
   // Business & Finance
   stripe: "stripe",
   hubspot: "hubspot",
   shopify: "shopify",
+  wordpress: "wordpress",
+  woocommerce: "woocommerce",
+  square: "square",
+  gumroad: "gumroad",
+  lemonsqueezy: "lemonsqueezy",
   quickbooks: "quickbooks",
   xero: "xero",
   zendesk: "zendesk",
   mailchimp: "mailchimp",
+  brevo: "brevo",
   resend: "resend",
   paypal: "paypal",
   binance: "binance",
 
   // Data & Cloud
   supabase: "supabase",
+  neon: "neon",
+  planetscale: "planetscale",
+  firebase: "firebase",
+  digitalocean: "digitalocean",
   postgres: "postgresql",
   postgresql: "postgresql",
   mysql: "mysql",
@@ -515,6 +559,110 @@ function renderOfficialBrandSvg(norm: string): ReactNode | null {
       <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <rect x="3" y="4" width="18" height="16" rx="4" fill="#1A8CFF" />
         <path d="M5.5 7.5L12 12.6L18.5 7.5" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  // Microsoft Outlook
+  if (norm === "outlook" || norm === "microsoftoutlook") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="8" y="4" width="13" height="16" rx="2.2" fill="#28A8EA" />
+        <path d="M8 9.2L14.5 13.4L21 9.2" stroke="#FFFFFF" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+        <rect x="3" y="6.5" width="10.5" height="11" rx="2" fill="#0078D4" />
+        <circle cx="8.25" cy="12" r="2.6" stroke="#FFFFFF" strokeWidth="1.6" />
+      </svg>
+    );
+  }
+
+  // Microsoft Excel
+  if (norm === "excel" || norm === "microsoftexcel") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="8.5" y="4" width="12.5" height="16" rx="2" fill="#21A366" />
+        <rect x="3" y="6.5" width="10.5" height="11" rx="2" fill="#107C41" />
+        <path d="M6.2 9.4l4.1 5.2M10.3 9.4l-4.1 5.2" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  // Microsoft Word
+  if (norm === "word" || norm === "microsoftword") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="8.5" y="4" width="12.5" height="16" rx="2" fill="#41A5EE" />
+        <rect x="3" y="6.5" width="10.5" height="11" rx="2" fill="#185ABD" />
+        <path d="M5.4 9.5l1.3 5 1.5-3.8 1.5 3.8 1.3-5" stroke="#FFFFFF" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  // Microsoft SharePoint
+  if (norm === "sharepoint" || norm === "microsoftsharepoint") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="13.5" cy="8.5" r="5" fill="#038387" />
+        <circle cx="16.8" cy="14.2" r="3.8" fill="#1A9BA1" />
+        <circle cx="11.5" cy="16.6" r="3" fill="#37C6D0" />
+        <rect x="3" y="7" width="10" height="10" rx="2" fill="#036C70" />
+        <path d="M6.5 14c.4.4 1 .6 1.7.6 1 0 1.6-.45 1.6-1.15 0-.65-.45-1-1.5-1.25-1.05-.25-1.65-.65-1.65-1.4 0-.8.7-1.35 1.7-1.35.65 0 1.2.2 1.55.5" stroke="#FFFFFF" strokeWidth="1.45" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  // Microsoft Azure
+  if (norm === "azure" || norm === "microsoftazure") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path fill="#0078D4" d="M10.4 4.2L4.2 18.8h4.5l4.3-10.2-2.6-4.4Z" />
+        <path fill="#50E6FF" d="M13.3 4.2l-2.9 6.7 4.7 5.2-6.1 2.7h10.8L13.3 4.2Z" />
+      </svg>
+    );
+  }
+
+  // Google Contacts
+  if (norm === "googlecontacts") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" fill="#1A73E8" />
+        <circle cx="12" cy="9.2" r="2.8" fill="#FFFFFF" />
+        <path d="M7.2 16.8c.75-2.2 2.6-3.4 4.8-3.4s4.05 1.2 4.8 3.4" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  // DocuSign
+  if (norm === "docusign") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#4C00FF" />
+        <path d="M7.5 14.5l3-6 2.5 4.2 1.5-2.2 2 4" stroke="#FFFFFF" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M7 17.5h10" stroke="#FFB800" strokeWidth="1.8" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  // Twilio
+  if (norm === "twilio") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" stroke="#F22F46" strokeWidth="2.4" />
+        <circle cx="9.6" cy="9.6" r="1.65" fill="#F22F46" />
+        <circle cx="14.4" cy="9.6" r="1.65" fill="#F22F46" />
+        <circle cx="9.6" cy="14.4" r="1.65" fill="#F22F46" />
+        <circle cx="14.4" cy="14.4" r="1.65" fill="#F22F46" />
+      </svg>
+    );
+  }
+
+  // OpenAI / ChatGPT
+  if (norm === "openai" || norm === "chatgpt") {
+    return (
+      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#111315"
+          d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"
+        />
       </svg>
     );
   }

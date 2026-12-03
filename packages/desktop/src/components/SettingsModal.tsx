@@ -28,7 +28,7 @@ export type SettingsTab = "general" | "permissions" | "ai" | "connect" | "voice"
 const TABS: Array<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: "general", label: "通用", Icon: SlidersHorizontal },
   { id: "permissions", label: "系统权限", Icon: ShieldCheck },
-  { id: "ai", label: "AI", Icon: Cpu },
+  { id: "ai", label: "模型与账号", Icon: Cpu },
   { id: "connect", label: "连接与手机", Icon: Smartphone },
   { id: "voice", label: "语音", Icon: Mic },
   { id: "security", label: "权限与密钥", Icon: Shield },
@@ -298,10 +298,10 @@ export function SettingsModal() {
                 key={id}
                 type="button"
                 onClick={() => setTab(id)}
-                className={`tp-row tp-press flex items-center gap-2.5 px-3 py-2 text-left ${active ? "tp-is-active" : ""}`}
+                className={`tp-row tp-press flex items-center gap-2.5 px-3 py-2 text-left ${active ? "tp-is-active font-medium" : ""}`}
                 style={{
                   fontSize: 13.5,
-                  fontWeight: active ? 600 : 450,
+                  fontWeight: active ? 500 : 400,
                   color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
                 }}
               >

@@ -51,7 +51,8 @@ import { BrandLogo } from "./studio/BrandLogo.tsx";
 
 type ModelLabTab = "tier_routing" | "blind_arena" | "domain_scoreboard" | "history";
 type AaFilterMode = "all" | "local";
-type ModelFamilyFilter = "all" | "openai" | "anthropic" | "google" | "other";
+type ModelFamilyFilter = "all" | "openai" | "anthropic" | "google";
+type SupportedPlatformBucket = Exclude<ModelFamilyFilter, "all">;
 type ArenaCategoryId = "frontend" | "backend" | "mobile" | "debug" | "architecture" | "docs";
 
 const MODEL_FAMILY_FILTERS: ReadonlyArray<{ id: ModelFamilyFilter; label: string }> = [
@@ -59,7 +60,6 @@ const MODEL_FAMILY_FILTERS: ReadonlyArray<{ id: ModelFamilyFilter; label: string
   { id: "openai", label: "OpenAI" },
   { id: "anthropic", label: "Anthropic" },
   { id: "google", label: "Google" },
-  { id: "other", label: "其他" },
 ];
 
 const EFFORT_LEVEL_OPTIONS: ReadonlyArray<{ value: ModelLabEffortLevel | null; label: string }> = [
@@ -146,14 +146,45 @@ const SCOREBOARD_DOMAINS: ReadonlyArray<{
 const ROUTING_DOMAINS: ReadonlyArray<{
   id: TierRoutingDomainId;
   label: string;
+  focus: string;
   hint: string;
 }> = [
-  { id: "default", label: "全局默认", hint: "未单独配置的板块自动继承此套四档顺位链" },
-  { id: "frontend", label: "前端", hint: "组件交互、布局细节、样式体系与流式渲染" },
-  { id: "backend", label: "后端", hint: "并发事务、接口契约、数据库与服务端架构" },
-  { id: "mobile", label: "移动端", hint: "iOS 手势、安全区适配、弱网同步与端侧体验" },
-  { id: "debug", label: "排查调试", hint: "调用链追踪、竞态复现、内存泄漏与根因定位" },
-  { id: "docs", label: "文档写作", hint: "技术规格、架构决策记录、周报提炼与台账核对" },
+  {
+    id: "default",
+    label: "全局默认",
+    focus: "全局默认：综合能力与成本均衡，作为通用任务的基准四档顺位链",
+    hint: "综合能力与成本均衡，作为通用任务的基准四档顺位链",
+  },
+  {
+    id: "frontend",
+    label: "前端",
+    focus: "前端：侧重组件交互、CSS 还原与流式渲染",
+    hint: "侧重组件交互、CSS 还原与流式渲染",
+  },
+  {
+    id: "backend",
+    label: "后端",
+    focus: "后端：侧重并发安全、SQLite 事务与接口契约",
+    hint: "侧重并发安全、SQLite 事务与接口契约",
+  },
+  {
+    id: "mobile",
+    label: "移动端",
+    focus: "移动端：侧重 iOS 手势、安全区适配与弱网同步",
+    hint: "侧重 iOS 手势、安全区适配与弱网同步",
+  },
+  {
+    id: "debug",
+    label: "排查调试",
+    focus: "排查调试：侧重调用链追踪、竞态复现与根因定位",
+    hint: "侧重调用链追踪、竞态复现与根因定位",
+  },
+  {
+    id: "docs",
+    label: "文档写作",
+    focus: "文档写作：侧重技术规格、ADR 决策记录与结构化表达",
+    hint: "侧重技术规格、ADR 决策记录与结构化表达",
+  },
 ];
 
 const ROUTING_TIERS: ReadonlyArray<{
@@ -187,14 +218,19 @@ function createEmptyDomainTierChainMap(): Record<ModelTierId, ModelTierSlot[]> {
   };
 }
 
+function filterSupportedTierSlots(slots?: readonly ModelTierSlot[] | null): ModelTierSlot[] {
+  if (!Array.isArray(slots)) return [];
+  return slots.filter((s) => Boolean(s?.model) && isSupportedOfficialModel(s.model, null, s.engine));
+}
+
 function normalizeTierRoutingConfig(raw?: ModelTierRoutingConfig | null): ModelTierRoutingConfig {
   const defaultChains = raw?.domains?.default;
   const domains: ModelTierRoutingConfig["domains"] = {
     default: {
-      flagship: Array.isArray(defaultChains?.flagship) ? defaultChains.flagship : [],
-      sub_flagship: Array.isArray(defaultChains?.sub_flagship) ? defaultChains.sub_flagship : [],
-      mainstream: Array.isArray(defaultChains?.mainstream) ? defaultChains.mainstream : [],
-      value: Array.isArray(defaultChains?.value) ? defaultChains.value : [],
+      flagship: filterSupportedTierSlots(defaultChains?.flagship),
+      sub_flagship: filterSupportedTierSlots(defaultChains?.sub_flagship),
+      mainstream: filterSupportedTierSlots(defaultChains?.mainstream),
+      value: filterSupportedTierSlots(defaultChains?.value),
     },
   };
   if (raw?.domains) {
@@ -202,7 +238,15 @@ function normalizeTierRoutingConfig(raw?: ModelTierRoutingConfig | null): ModelT
       if (dom.id === "default") continue;
       const custom = raw.domains[dom.id];
       if (custom && Object.keys(custom).length > 0) {
-        domains[dom.id] = { ...custom };
+        const filteredDom: Partial<Record<ModelTierId, ModelTierSlot[]>> = {};
+        for (const tier of ROUTING_TIERS) {
+          if (Array.isArray(custom[tier.id])) {
+            filteredDom[tier.id] = filterSupportedTierSlots(custom[tier.id]);
+          }
+        }
+        if (Object.keys(filteredDom).length > 0) {
+          domains[dom.id] = filteredDom;
+        }
       }
     }
   }
@@ -232,19 +276,133 @@ function hasDomainCustomOverride(
   return ROUTING_TIERS.some((t) => Array.isArray(override[t.id]));
 }
 
+function computeDomainTierSortScore(
+  slot: ModelTierSlot,
+  domainId: Exclude<TierRoutingDomainId, "default">,
+  tierId: ModelTierId,
+  baseIndex: number,
+  scoreboardEntries?: readonly ModelBenchmarkEntry[],
+  domainPrefs?: ModelDomainPreferences,
+): number {
+  const slotStem = normalizeModelStem(slot.model || slot.label);
+  const matchedEntry = scoreboardEntries?.find((entry) => {
+    const entryStem = normalizeModelStem(entry.model || entry.displayName);
+    return (
+      entry.model.toLowerCase() === slot.model.toLowerCase() ||
+      (Boolean(slotStem) && slotStem === entryStem)
+    );
+  });
+
+  const aaBase =
+    matchedEntry?.aaIntelligence != null && matchedEntry.aaIntelligence > 0
+      ? matchedEntry.aaIntelligence
+      : Math.max(25, 66 - baseIndex * 2.5);
+
+  const platform = resolveSupportedPlatformBucket(slot.model, matchedEntry?.vendor ?? null, slot.engine);
+  const modelLower = `${slot.model} ${slot.label}`.toLowerCase();
+  const isSonnet = /sonnet/.test(modelLower);
+  const isOpusOrFable = /(opus|fable)/.test(modelLower);
+  const isGeminiPro = /(neon|carbon|pro\b)/.test(modelLower);
+  const isFastValue = /(haiku|flash|mini|luna|argon|hydrogen)/.test(modelLower);
+
+  // Differentiated domain specialization across our 3 official platforms (OpenAI / Anthropic / Google)
+  let affinity = 0;
+  switch (domainId) {
+    case "frontend":
+      if (platform === "anthropic") affinity = 5.5 + (isSonnet && tierId !== "flagship" ? 2.2 : 0);
+      else if (platform === "google") affinity = 4.5 + (isGeminiPro ? 0.6 : 0);
+      else if (platform === "openai") affinity = 0;
+      break;
+    case "backend":
+      if (platform === "openai") affinity = 6.2;
+      else if (platform === "anthropic") affinity = 1.8;
+      else if (platform === "google") affinity = 0;
+      break;
+    case "mobile":
+      if (platform === "google") affinity = 6.5;
+      else if (platform === "anthropic") affinity = 2.4;
+      else if (platform === "openai") affinity = 0.5;
+      break;
+    case "debug":
+      if (platform === "openai") affinity = 5.4;
+      else if (platform === "anthropic") affinity = 4.2 + (isOpusOrFable ? 2.4 : 0);
+      else if (platform === "google") affinity = 0.5;
+      break;
+    case "docs":
+      if (platform === "anthropic") affinity = 6.8 + (isSonnet && tierId !== "flagship" ? 3.2 : 0);
+      else if (platform === "google") affinity = 3.8 + (isFastValue && tierId !== "flagship" ? 1.5 : 0);
+      else if (platform === "openai") affinity = 0;
+      break;
+    default:
+      affinity = 0;
+  }
+
+  const userDelta =
+    matchedEntry && domainPrefs
+      ? lookupModelDelta(domainPrefs, matchedEntry, domainId)
+      : 0;
+
+  return aaBase + affinity + userDelta;
+}
+
+function deriveAaDifferentiatedDomainSlots(
+  defaultSlots: readonly ModelTierSlot[],
+  domainId: Exclude<TierRoutingDomainId, "default">,
+  tierId: ModelTierId,
+  scoreboardEntries?: readonly ModelBenchmarkEntry[],
+  domainPrefs?: ModelDomainPreferences,
+): ModelTierSlot[] {
+  const supported = filterSupportedTierSlots(defaultSlots);
+  if (supported.length <= 1) return supported;
+
+  const scored = supported.map((slot, idx) => ({
+    slot,
+    idx,
+    score: computeDomainTierSortScore(slot, domainId, tierId, idx, scoreboardEntries, domainPrefs),
+  }));
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.idx - b.idx;
+  });
+
+  return scored.map((item) => item.slot);
+}
+
 function getEffectiveTierSlots(
   config: ModelTierRoutingConfig,
   domainId: TierRoutingDomainId,
   tierId: ModelTierId,
+  scoreboardEntries?: readonly ModelBenchmarkEntry[],
+  domainPrefs?: ModelDomainPreferences,
 ): { slots: ModelTierSlot[]; inherited: boolean } {
   if (domainId === "default") {
-    return { slots: config.domains.default?.[tierId] ?? [], inherited: false };
+    return {
+      slots: filterSupportedTierSlots(config.domains.default?.[tierId]),
+      inherited: false,
+    };
   }
   const override = config.domains[domainId]?.[tierId];
   if (Array.isArray(override)) {
-    return { slots: override, inherited: false };
+    return {
+      slots: filterSupportedTierSlots(override),
+      inherited: false,
+    };
   }
-  return { slots: config.domains.default?.[tierId] ?? [], inherited: true };
+  const defaultSlots = filterSupportedTierSlots(config.domains.default?.[tierId]);
+  if (domainId === "overall") {
+    return { slots: defaultSlots, inherited: true };
+  }
+  return {
+    slots: deriveAaDifferentiatedDomainSlots(
+      defaultSlots,
+      domainId,
+      tierId,
+      scoreboardEntries,
+      domainPrefs,
+    ),
+    inherited: true,
+  };
 }
 
 interface SlotLiveQuotaInfo {
@@ -330,7 +488,11 @@ function buildFallbackTierRoutingFromLocal(
   selectable: readonly SelectableModelOption[],
 ): ModelTierRoutingConfig {
   const ranked = [...models]
-    .filter((m) => m.connected || selectable.some((s) => s.model.toLowerCase() === m.model.toLowerCase()))
+    .filter(
+      (m) =>
+        isSupportedOfficialModel(m.model || m.displayName, m.vendor, m.engine) &&
+        (m.connected || selectable.some((s) => s.model.toLowerCase() === m.model.toLowerCase())),
+    )
     .sort((a, b) => (b.aaIntelligence ?? b.aaCoding ?? 0) - (a.aaIntelligence ?? a.aaCoding ?? 0));
 
   const seen = new Set<string>();
@@ -348,6 +510,7 @@ function buildFallbackTierRoutingFromLocal(
     });
   }
   for (const s of selectable) {
+    if (!isSupportedOfficialModel(s.model, s.vendor, s.engine)) continue;
     const key = s.model.trim().toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -1076,72 +1239,101 @@ function resolveAiBrandIdentity(
   vendor?: string | null,
   engine?: string | null,
 ): { kind: AiBrandKind; brandLogoSlug: string | null; vendorLabel: string } {
-  const hay = `${vendor ?? ""} ${model ?? ""} ${engine ?? ""}`.toLowerCase();
+  const vendorText = (vendor ?? "").trim().toLowerCase();
+  const modelText = (model ?? "").trim().toLowerCase();
+  const engineText = (engine ?? "").trim().toLowerCase();
+  const mvHay = `${vendorText} ${modelText}`.trim();
 
-  if (/(anthropic|claude|fable|opus|sonnet|haiku)/.test(hay)) {
-    return { kind: "claude", brandLogoSlug: "claude", vendorLabel: vendor?.trim() || "Anthropic" };
-  }
-  if (/(openai|\bgpt|\bo1\b|\bo3\b|\bo4\b|codex|astra|terra|luna)/.test(hay)) {
-    return { kind: "openai", brandLogoSlug: null, vendorLabel: vendor?.trim() || "OpenAI" };
-  }
-  if (/(gemini|antigravity)/.test(hay)) {
-    return { kind: "gemini", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Google" };
-  }
-  if (/(google|gemma)/.test(hay)) {
-    return { kind: "google", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Google" };
-  }
-  if (hay.includes("deepseek")) {
+  // 1. Check explicit third-party brands first on vendor + model ONLY (never let engine="openai" hijack them!)
+  if (mvHay.includes("deepseek")) {
     return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: vendor?.trim() || "DeepSeek" };
   }
-  if (/(qwen|alibaba|qwq)/.test(hay)) {
+  if (/(qwen|alibaba|qwq)/.test(mvHay)) {
     return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: vendor?.trim() || "Alibaba" };
   }
-  if (/(kimi|moonshot)/.test(hay)) {
+  if (/(kimi|moonshot)/.test(mvHay)) {
     return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: vendor?.trim() || "Moonshot" };
   }
-  if (/(grok|xai)/.test(hay)) {
+  if (/(grok|\bxai\b)/.test(mvHay)) {
     return { kind: "grok", brandLogoSlug: null, vendorLabel: vendor?.trim() || "xAI" };
   }
-  if (/(zhipu|glm|chatglm)/.test(hay)) {
+  if (/(zhipu|\bglm\b|glm[-_\s]?\d|chatglm)/.test(mvHay)) {
     return { kind: "zhipu", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Zhipu" };
   }
-  if (hay.includes("minimax")) {
+  if (mvHay.includes("minimax")) {
     return { kind: "minimax", brandLogoSlug: "minimax", vendorLabel: vendor?.trim() || "MiniMax" };
   }
-  if (/(stepfun|\bstep[-_\s]?\d)/.test(hay)) {
+  if (/(stepfun|\bstep[-_\s]?\d)/.test(mvHay)) {
     return { kind: "stepfun", brandLogoSlug: null, vendorLabel: vendor?.trim() || "StepFun" };
   }
-  if (/(meta|llama)/.test(hay)) {
+  if (/(\bmeta\b|llama)/.test(mvHay)) {
     return { kind: "meta", brandLogoSlug: "meta", vendorLabel: vendor?.trim() || "Meta" };
   }
-  if (/(mistral|codestral|pixtral)/.test(hay)) {
+  if (/(mistral|codestral|pixtral)/.test(mvHay)) {
     return { kind: "mistral", brandLogoSlug: "mistralai", vendorLabel: vendor?.trim() || "Mistral" };
   }
-  if (hay.includes("perplexity")) {
+  if (mvHay.includes("perplexity")) {
     return { kind: "perplexity", brandLogoSlug: "perplexity", vendorLabel: vendor?.trim() || "Perplexity" };
   }
-  if (/(nvidia|nemotron)/.test(hay)) {
+  if (/(nvidia|nemotron)/.test(mvHay)) {
     return { kind: "nvidia", brandLogoSlug: "nvidia", vendorLabel: vendor?.trim() || "NVIDIA" };
   }
-  if (/(cohere|command[-_\s]?[ra])/.test(hay)) {
+  if (/(cohere|command[-_\s]?[ra])/.test(mvHay)) {
     return { kind: "cohere", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Cohere" };
   }
-  if (/(amazon|\bnova\b|bedrock)/.test(hay)) {
+  if (/(amazon|\bnova\b|bedrock)/.test(mvHay)) {
     return { kind: "amazon", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Amazon" };
   }
-  if (/(bytedance|doubao|\bseed[-_\s]?\d)/.test(hay)) {
+  if (/(bytedance|doubao|\bseed[-_\s]?\d)/.test(mvHay)) {
     return { kind: "bytedance", brandLogoSlug: "bytedance", vendorLabel: vendor?.trim() || "ByteDance" };
   }
-  if (/(hunyuan|tencent)/.test(hay)) {
+  if (/(hunyuan|tencent)/.test(mvHay)) {
     return { kind: "tencent", brandLogoSlug: "tencenthy", vendorLabel: vendor?.trim() || "Tencent" };
   }
-  if (/(baidu|ernie)/.test(hay)) {
+  if (/(baidu|ernie)/.test(mvHay)) {
     return { kind: "baidu", brandLogoSlug: "baidu", vendorLabel: vendor?.trim() || "Baidu" };
   }
+  if (/(inkling|joyai|internlm|baichuan|\byi[-_\s]?\d)/.test(mvHay)) {
+    return {
+      kind: "other",
+      brandLogoSlug: null,
+      vendorLabel: vendor?.trim() || "Other",
+    };
+  }
+
+  // 2. Match our 3 official supported platforms strictly on vendor + model
+  if (/(\banthropic\b|\bclaude\b|claude[-_\s]|fable|opus|sonnet|haiku)/.test(mvHay)) {
+    return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
+  }
+  if (/(\bopenai\b|\bchatgpt\b|\bgpt\b|gpt[-_\s.]?\d|\bo1\b|\bo3\b|\bo4\b|\bcodex\b)/.test(mvHay)) {
+    return { kind: "openai", brandLogoSlug: null, vendorLabel: "OpenAI" };
+  }
+  if (/(\bgemini\b|gemini[-_\s]|antigravity)/.test(mvHay)) {
+    return { kind: "gemini", brandLogoSlug: null, vendorLabel: "Google" };
+  }
+  if (/(\bgoogle\b|\bgemma\b)/.test(mvHay)) {
+    return { kind: "google", brandLogoSlug: null, vendorLabel: "Google" };
+  }
+
+  // 3. Engine-based fallback ONLY for dedicated first-party engines (NEVER engine === "openai"!)
+  const hasExplicitThirdPartyVendor =
+    Boolean(vendorText) && !["other", "unknown", "official"].includes(vendorText);
+  if (!hasExplicitThirdPartyVendor) {
+    if (engineText === "claude") {
+      return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
+    }
+    if (engineText === "gemini" || engineText === "antigravity" || engineText === "antigravity-acp") {
+      return { kind: "gemini", brandLogoSlug: null, vendorLabel: "Google" };
+    }
+    if (engineText === "codex") {
+      return { kind: "openai", brandLogoSlug: null, vendorLabel: "OpenAI" };
+    }
+  }
+
   return {
     kind: "other",
-    brandLogoSlug: vendor?.trim() || model || "ai",
-    vendorLabel: vendor?.trim() || engine || "Model",
+    brandLogoSlug: null,
+    vendorLabel: vendor?.trim() || "Other",
   };
 }
 
@@ -1320,16 +1512,32 @@ type ExtendedBenchmarkEntry = ModelBenchmarkEntry & {
   baseModelKey?: string | null;
 };
 
-function resolveModelFamilyBucket(
+function resolveSupportedPlatformBucket(
   model: string,
   vendor?: string | null,
   engine?: string | null,
-): Exclude<ModelFamilyFilter, "all"> {
+): SupportedPlatformBucket | null {
   const kind = resolveAiBrandIdentity(model, vendor, engine).kind;
   if (kind === "openai") return "openai";
   if (kind === "claude") return "anthropic";
   if (kind === "gemini" || kind === "google") return "google";
-  return "other";
+  return null;
+}
+
+function isSupportedOfficialModel(
+  model: string,
+  vendor?: string | null,
+  engine?: string | null,
+): boolean {
+  return resolveSupportedPlatformBucket(model, vendor, engine) !== null;
+}
+
+function suggestTierForAaScore(score?: number | null): ModelTierId {
+  if (typeof score !== "number" || !Number.isFinite(score)) return "mainstream";
+  if (score >= 60) return "flagship";
+  if (score >= 55) return "sub_flagship";
+  if (score >= 43) return "mainstream";
+  return "value";
 }
 
 function normalizeEffortTierLabel(raw?: string | null): string | null {
@@ -1676,7 +1884,7 @@ function formatAaTtftSec(sec?: number | null): string | null {
 }
 
 const SCOREBOARD_GRID_TEMPLATE =
-  "82px minmax(200px, 2.1fr) minmax(196px, 1.85fr) 64px 70px 88px 60px";
+  "72px minmax(188px, 1.85fr) minmax(176px, 1.5fr) 46px 56px 72px minmax(184px, 1.15fr)";
 
 const EMPTY_DOMAIN_PREFS: ModelDomainPreferences = {
   customOrder: {},
@@ -1789,6 +1997,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const [promoteDomain, setPromoteDomain] = useState<TierRoutingDomainId>("default");
   const [promoteTier, setPromoteTier] = useState<ModelTierId>("flagship");
   const promotePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // AA Leaderboard -> Join Tier Routing Popover State
+  const [aaPromoteRowKey, setAaPromoteRowKey] = useState<string | null>(null);
+  const [aaPromoteDomain, setAaPromoteDomain] = useState<TierRoutingDomainId>("default");
+  const [aaPromoteTier, setAaPromoteTier] = useState<ModelTierId>("flagship");
+  const aaPromotePopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Engines & AA Benchmark Models
   const [engineStatuses, setEngineStatuses] = useState<EngineAccountStatus[]>([]);
@@ -1977,7 +2191,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       !judgePickerOpen &&
       !tierPickerTierId &&
       !editingSlotThresholdKey &&
-      !promoteSlotId
+      !promoteSlotId &&
+      !aaPromoteRowKey
     ) {
       return;
     }
@@ -2005,6 +2220,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       if (promoteSlotId && promotePopoverRef.current && !promotePopoverRef.current.contains(target)) {
         setPromoteSlotId(null);
       }
+      if (aaPromoteRowKey && aaPromotePopoverRef.current && !aaPromotePopoverRef.current.contains(target)) {
+        setAaPromoteRowKey(null);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -2014,6 +2232,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         setTierPickerTierId(null);
         setEditingSlotThresholdKey(null);
         setPromoteSlotId(null);
+        setAaPromoteRowKey(null);
       }
     };
     window.addEventListener("mousedown", handleOutside);
@@ -2029,11 +2248,16 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     tierPickerTierId,
     editingSlotThresholdKey,
     promoteSlotId,
+    aaPromoteRowKey,
   ]);
 
-  // Merge AA benchmark models + any locally configured engine models not yet on AA table
+  // Merge AA benchmark models + any locally configured engine models not yet on AA table,
+  // strictly scoped to our 3 official supported platforms: OpenAI (ChatGPT), Anthropic (Claude), Google (Gemini).
   const unifiedScoreboardEntries = useMemo<ModelBenchmarkEntry[]>(() => {
-    const deduped = deduplicateBenchmarkEntries(aaModels);
+    const supportedAa = aaModels.filter((entry) =>
+      isSupportedOfficialModel(entry.model || entry.displayName, entry.vendor, entry.engine),
+    );
+    const deduped = deduplicateBenchmarkEntries(supportedAa);
     const availableModelStems = new Set<string>();
     const extraLocalEntries: ModelBenchmarkEntry[] = [];
 
@@ -2046,6 +2270,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
             ? [{ id: eng.defaultModel, label: eng.defaultModelLabel || eng.defaultModel }]
             : [];
       for (const m of models) {
+        if (!isSupportedOfficialModel(m.id, null, eng.engine)) continue;
         const stem = normalizeModelStem(m.id);
         if (stem) availableModelStems.add(stem);
         const alreadyInAa = deduped.some(
@@ -2084,6 +2309,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   }, [aaModels, engineStatuses]);
 
   const selectableModels = useMemo<SelectableModelOption[]>(() => {
+    // Strictly scoped to OpenAI (ChatGPT), Anthropic (Claude), and Google (Gemini).
     // Deduplicate strictly by canonical normalized model ID, preferring:
     // 1) available === true
     // 2) higher engine priority: claude > codex > gemini > antigravity > antigravity-acp > openai
@@ -2119,6 +2345,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       for (const m of opts) {
         const canonicalId = m.id.trim().toLowerCase();
         if (!canonicalId) continue;
+        const familyBucket = resolveSupportedPlatformBucket(m.id, null, eng.engine);
+        if (!familyBucket) continue;
         upsertModel({
           id: `cand_${canonicalId}`,
           engine: eng.engine,
@@ -2126,7 +2354,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           label: formatCleanModelLabel(m.id, m.label),
           accountProfileId: eng.activeAccountId ?? null,
           family: detectModelFamily(m.id, eng.engine),
-          familyBucket: resolveModelFamilyBucket(m.id, null, eng.engine),
+          familyBucket,
           available: eng.available,
           vendor: resolveAiBrandIdentity(m.id, null, eng.engine).vendorLabel,
           canonicalKey: canonicalId,
@@ -2137,6 +2365,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     for (const bench of unifiedScoreboardEntries) {
       const canonicalId = bench.model.trim().toLowerCase();
       if (!canonicalId) continue;
+      const familyBucket = resolveSupportedPlatformBucket(
+        bench.model || bench.displayName,
+        bench.vendor,
+        bench.engine,
+      );
+      if (!familyBucket) continue;
       if (byCanonicalId.has(canonicalId)) continue;
       const benchStem = normalizeModelStem(bench.model || bench.displayName);
       const existingByStem =
@@ -2154,7 +2388,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         label: cleanLabel,
         accountProfileId: null,
         family: detectModelFamily(bench.model, bench.engine),
-        familyBucket: resolveModelFamilyBucket(bench.model, bench.vendor, bench.engine),
+        familyBucket,
         available: bench.connected,
         vendor: bench.vendor ?? resolveAiBrandIdentity(bench.model, bench.vendor, bench.engine).vendorLabel,
         canonicalKey: canonicalId,
@@ -2164,6 +2398,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     if (byCanonicalId.size < 2) {
       for (const fb of FALLBACK_LOCAL_MODELS) {
         const canonicalId = fb.model.trim().toLowerCase();
+        const familyBucket = resolveSupportedPlatformBucket(fb.model, fb.vendor, fb.engine);
+        if (!familyBucket) continue;
         upsertModel({
           id: `cand_${canonicalId}`,
           engine: fb.engine,
@@ -2171,7 +2407,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           label: fb.label,
           accountProfileId: null,
           family: detectModelFamily(fb.model, fb.engine),
-          familyBucket: resolveModelFamilyBucket(fb.model, fb.vendor, fb.engine),
+          familyBucket,
           available: true,
           vendor: fb.vendor,
           canonicalKey: canonicalId,
@@ -2260,7 +2496,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         : formatCleanModelLabel(entry.model);
       const displayLabel = stripEffortSuffixFromLabel(rawDisplayLabel, effortTier);
       const brand = resolveAiBrandIdentity(entry.model || displayLabel, entry.vendor, entry.engine);
-      const familyBucket = resolveModelFamilyBucket(entry.model || displayLabel, entry.vendor, entry.engine);
+      const familyBucket =
+        resolveSupportedPlatformBucket(entry.model || displayLabel, entry.vendor, entry.engine) ?? "openai";
       const baseScore = computeDomainBaseScore(entry, activeDomain);
       const userDelta = lookupModelDelta(domainPrefs, entry, activeDomain);
       const effectiveScore = clampScore(baseScore + userDelta);
@@ -2419,6 +2656,56 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       );
     },
     [displayedDomainRows, commitDomainReorder],
+  );
+
+  const handleToggleDispatchPriority = useCallback(
+    async (row: ScoreboardComputedRow) => {
+      const currentOrder = domainPrefs.customOrder?.[activeDomain] ?? [];
+      const firstKey = globalOrderedDomainRows[0]?.canonicalKey ?? null;
+      const isAlreadyPinnedTop =
+        currentOrder.length > 0 &&
+        findOrderIndexInCustomList(currentOrder, row.entry) === 0;
+
+      if (isAlreadyPinnedTop) {
+        const nextOrder = { ...(domainPrefs.customOrder ?? {}) };
+        delete nextOrder[activeDomain];
+        await persistDomainPrefs(
+          {
+            ...domainPrefs,
+            customOrder: nextOrder,
+          },
+          `已取消「${row.displayLabel}」手动优先，恢复按能力分排序`,
+        );
+        return;
+      }
+
+      if (firstKey === row.canonicalKey && currentOrder.length === 0) {
+        showToast(`「${row.displayLabel}」已是「${activeDomainMeta.label}」第 1 顺位`);
+        return;
+      }
+
+      const globalKeys = globalOrderedDomainRows.map((r) => r.canonicalKey);
+      const rest = globalKeys.filter((k) => k !== row.canonicalKey);
+      const nextKeys = [row.canonicalKey, ...rest];
+      await persistDomainPrefs(
+        {
+          ...domainPrefs,
+          customOrder: {
+            ...(domainPrefs.customOrder ?? {}),
+            [activeDomain]: nextKeys,
+          },
+        },
+        `已将「${row.displayLabel}」设为「${activeDomainMeta.label}」优先派单`,
+      );
+    },
+    [
+      domainPrefs,
+      activeDomain,
+      activeDomainMeta.label,
+      globalOrderedDomainRows,
+      persistDomainPrefs,
+      showToast,
+    ],
   );
 
   const handleAdjustModelScore = useCallback(
@@ -3287,7 +3574,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       updater: (currentSlots: ModelTierSlot[]) => ModelTierSlot[],
       feedback?: string,
     ) => {
-      const { slots: currentSlots } = getEffectiveTierSlots(tierRouting, domainId, tierId);
+      const { slots: currentSlots } = getEffectiveTierSlots(
+        tierRouting,
+        domainId,
+        tierId,
+        unifiedScoreboardEntries,
+        domainPrefs,
+      );
       const nextSlots = updater([...currentSlots]);
       const nextDomains: ModelTierRoutingConfig["domains"] = {
         ...tierRouting.domains,
@@ -3309,7 +3602,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         feedback,
       );
     },
-    [tierRouting, persistTierRouting],
+    [tierRouting, unifiedScoreboardEntries, domainPrefs, persistTierRouting],
   );
 
   const handleRestoreDomainInheritance = useCallback(
@@ -3325,7 +3618,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           ...tierRouting,
           domains: nextDomains,
         },
-        `「${domLabel}」已恢复继承全局默认`,
+        `「${domLabel}」已恢复 AA 领域推荐顺位`,
       );
     },
     [tierRouting, persistTierRouting],
@@ -3480,6 +3773,46 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         `已将「${cleanLabel}」设为「${domLabel} · ${tierLabel}」顺位 1`,
       );
       setPromoteSlotId(null);
+      setAaPromoteRowKey(null);
+    },
+    [updateTierSlotsForDomain],
+  );
+
+  const handleAddModelToTierEnd = useCallback(
+    async (
+      domainId: TierRoutingDomainId,
+      tierId: ModelTierId,
+      candidate: {
+        engine: AiEngineId;
+        model: string;
+        label: string;
+      },
+    ) => {
+      const domLabel = ROUTING_DOMAINS.find((d) => d.id === domainId)?.label ?? domainId;
+      const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
+      const cleanLabel = formatCleanModelLabel(candidate.model, candidate.label);
+
+      await updateTierSlotsForDomain(
+        domainId,
+        tierId,
+        (curr) => {
+          const already = curr.some(
+            (s) =>
+              s.engine === candidate.engine &&
+              s.model.trim().toLowerCase() === candidate.model.trim().toLowerCase(),
+          );
+          if (already) return curr;
+          const added: ModelTierSlot = {
+            id: makeTierSlotId(candidate.engine, candidate.model),
+            engine: candidate.engine,
+            model: candidate.model,
+            label: cleanLabel,
+          };
+          return [...curr, added];
+        },
+        `已将「${cleanLabel}」加入「${domLabel} · ${tierLabel}」备选链`,
+      );
+      setAaPromoteRowKey(null);
     },
     [updateTierSlotsForDomain],
   );
@@ -3622,73 +3955,99 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3">
           {tab === "tier_routing" ? (
             <section className="flex flex-col gap-4">
-              {/* Domain Selector Strip */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="路由板块切换">
-                  {ROUTING_DOMAINS.map((dom) => {
-                    const active = routingDomain === dom.id;
-                    const hasCustom = hasDomainCustomOverride(tierRouting, dom.id);
-                    return (
-                      <button
-                        key={dom.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => {
-                          setRoutingDomain(dom.id);
-                          setTierPickerTierId(null);
-                          setEditingSlotThresholdKey(null);
-                        }}
-                        className={`tp-chip${active ? " tp-is-active" : ""}`}
-                        style={{
-                          height: 28,
-                          fontSize: 12,
-                          fontWeight: active ? 500 : 400,
-                          padding: "0 11px",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                        }}
-                      >
-                        <span>{dom.label}</span>
-                        {hasCustom ? (
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{
-                              background: active ? "currentColor" : "var(--status-online)",
-                              opacity: active ? 0.85 : 1,
-                            }}
-                            title="该板块已独立自定义顺位（不继承全局默认）"
-                          />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
+              {/* Domain Selector Strip + Crisp 1-Line Domain Focus Subtitle */}
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="路由板块切换">
+                    {ROUTING_DOMAINS.map((dom) => {
+                      const active = routingDomain === dom.id;
+                      const hasCustom = hasDomainCustomOverride(tierRouting, dom.id);
+                      return (
+                        <button
+                          key={dom.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => {
+                            setRoutingDomain(dom.id);
+                            setTierPickerTierId(null);
+                            setEditingSlotThresholdKey(null);
+                          }}
+                          className={`tp-chip${active ? " tp-is-active" : ""}`}
+                          style={{
+                            height: 28,
+                            fontSize: 12,
+                            fontWeight: active ? 500 : 400,
+                            padding: "0 11px",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <span>{dom.label}</span>
+                          {hasCustom ? (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{
+                                background: active ? "currentColor" : "var(--status-online)",
+                                opacity: active ? 0.85 : 1,
+                              }}
+                              title="该板块已手动独立调整顺位"
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <div className="flex items-center gap-2">
-                  {routingDomain !== "default" && activeRoutingDomainHasOverride ? (
+                  <div className="flex items-center gap-2">
+                    {routingDomain !== "default" && activeRoutingDomainHasOverride ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={savingTierRouting}
+                        onClick={() => void handleRestoreDomainInheritance(routingDomain)}
+                        title={`清除「${activeRoutingDomainMeta.label}」手动调整，恢复 AA 领域推荐顺位`}
+                      >
+                        <RotateCcw size={12} />
+                        <span>恢复 AA 领域默认</span>
+                      </Button>
+                    ) : null}
+
                     <Button
                       size="xs"
-                      variant="ghost"
-                      disabled={savingTierRouting}
-                      onClick={() => void handleRestoreDomainInheritance(routingDomain)}
-                      title={`清除「${activeRoutingDomainMeta.label}」独立覆盖，恢复继承全局默认`}
+                      variant="secondary"
+                      disabled={resettingTierRouting || savingTierRouting}
+                      onClick={() => void handleResetTierRoutingByAa()}
                     >
-                      <RotateCcw size={12} />
-                      <span>恢复继承全局</span>
+                      <RotateCcw size={12} className={resettingTierRouting ? "animate-spin" : ""} />
+                      <span>{resettingTierRouting ? "重置中…" : "按 AA 榜单重置默认"}</span>
                     </Button>
-                  ) : null}
+                  </div>
+                </div>
 
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    disabled={resettingTierRouting || savingTierRouting}
-                    onClick={() => void handleResetTierRoutingByAa()}
+                {/* Crisp 1-line domain focus subtitle directly below the domain selector */}
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                  <p
+                    className="m-0 truncate"
+                    style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}
                   >
-                    <RotateCcw size={12} className={resettingTierRouting ? "animate-spin" : ""} />
-                    <span>{resettingTierRouting ? "重置中…" : "按 AA 榜单重置默认"}</span>
-                  </Button>
+                    {activeRoutingDomainMeta.focus}
+                  </p>
+                  {routingDomain !== "default" ? (
+                    <span
+                      className="inline-flex h-[20px] shrink-0 items-center rounded-full px-2"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 500,
+                        background: activeRoutingDomainHasOverride ? "var(--bg-subtle)" : "var(--bg-card)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: activeRoutingDomainHasOverride ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                      }}
+                    >
+                      {activeRoutingDomainHasOverride ? "已独立调整" : "AA 领域推荐顺位 · 修改自动独立"}
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
@@ -3778,35 +4137,16 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 </div>
               </div>
 
-              {/* Domain Inheritance Context Hint */}
-              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                <div className="flex items-center gap-2" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                  <span style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    {activeRoutingDomainMeta.label}
-                  </span>
-                  <span>·</span>
-                  <span>{activeRoutingDomainMeta.hint}</span>
-                </div>
-                {routingDomain !== "default" ? (
-                  <span
-                    className="inline-flex h-[20px] items-center rounded-full px-2"
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      background: activeRoutingDomainHasOverride ? "var(--bg-subtle)" : "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      color: activeRoutingDomainHasOverride ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                    }}
-                  >
-                    {activeRoutingDomainHasOverride ? "已独立配置" : "当前继承全局默认 · 任意修改将自动独立"}
-                  </span>
-                ) : null}
-              </div>
-
               {/* 4 Tier Cards */}
               <div className="flex flex-col gap-3.5">
                 {ROUTING_TIERS.map((tier) => {
-                  const { slots, inherited } = getEffectiveTierSlots(tierRouting, routingDomain, tier.id);
+                  const { slots, inherited } = getEffectiveTierSlots(
+                    tierRouting,
+                    routingDomain,
+                    tier.id,
+                    unifiedScoreboardEntries,
+                    domainPrefs,
+                  );
                   const isPickerOpen = tierPickerTierId === tier.id;
 
                   return (
@@ -3860,7 +4200,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                 color: "var(--ink-muted)",
                               }}
                             >
-                              继承全局
+                              AA 领域推荐
                             </span>
                           ) : null}
                           <span
@@ -4715,13 +5055,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
               {/* Drag-to-Rank Domain Capability Scoreboard */}
               <div
-                className="overflow-x-auto rounded-[15px]"
+                className="rounded-[15px]"
                 style={{
                   background: "var(--bg-card)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
-                <div style={{ minWidth: 800 }}>
+                <div style={{ minWidth: 820 }}>
                   <div
                     className="grid items-center gap-3 px-4 py-2.5"
                     style={{
@@ -4736,9 +5076,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                     <div>模型</div>
                     <div>{activeDomainMeta.label}能力值（可调）</div>
                     <div className="text-right">AA 参考</div>
-                    <div className="text-right">参考成本</div>
-                    <div className="text-right">耗时 / TTFT</div>
-                    <div className="text-right">本机</div>
+                    <div className="text-right">成本</div>
+                    <div className="text-right">耗时</div>
+                    <div className="text-right">派单优先级</div>
                   </div>
 
                   {displayedDomainRows.length === 0 ? (
@@ -4769,11 +5109,38 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                         } = row;
                         const rankNumber = idx + 1;
                         const isTopDispatch = entry.connected && canonicalKey === firstConnectedKeyInDomain;
+                        const isPinnedTop =
+                          (domainPrefs.customOrder?.[activeDomain]?.length ?? 0) > 0 &&
+                          findOrderIndexInCustomList(domainPrefs.customOrder?.[activeDomain] ?? [], entry) === 0;
+                        const isPriorityActive = isPinnedTop || isTopDispatch || rankNumber === 1;
                         const isDragging = draggedKey === canonicalKey;
                         const dropIndicator =
                           dragOverTarget?.key === canonicalKey ? dragOverTarget.position : null;
                         const isEditingScore = editingScoreKey === canonicalKey;
                         const tierCount = effortTierCountByBaseKey.get(baseModelKey) ?? 1;
+                        const isAaPromoteOpen = aaPromoteRowKey === entry.id;
+                        const openPromoteUpward = idx >= displayedDomainRows.length - 2 && displayedDomainRows.length > 3;
+
+                        const matchedRoutingDomain = mapScoreboardDomainToRoutingDomain(activeDomain);
+                        let existingTierTag: string | null = null;
+                        for (const tierMeta of ROUTING_TIERS) {
+                          const { slots: tierSlots } = getEffectiveTierSlots(
+                            tierRouting,
+                            matchedRoutingDomain,
+                            tierMeta.id,
+                            unifiedScoreboardEntries,
+                            domainPrefs,
+                          );
+                          const slotPos = tierSlots.findIndex(
+                            (s) =>
+                              s.model.trim().toLowerCase() === entry.model.trim().toLowerCase() ||
+                              normalizeModelStem(s.model) === normalizeModelStem(entry.model || displayLabel),
+                          );
+                          if (slotPos >= 0) {
+                            existingTierTag = `${tierMeta.code} #${slotPos + 1}`;
+                            break;
+                          }
+                        }
 
                         const aaRefScore =
                           entry.aaIntelligence != null && entry.aaIntelligence > 0
@@ -4949,14 +5316,26 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
                                 >
                                   <span>{metaParts.join(" · ")}</span>
-                                  {isTopDispatch ? (
+                                  {entry.connected ? (
                                     <span
-                                      style={{
-                                        color: "var(--status-online)",
-                                        fontWeight: 500,
-                                      }}
+                                      className="inline-flex items-center gap-1"
+                                      style={{ color: "var(--ink-tertiary)", fontWeight: 400 }}
                                     >
-                                      · 优先派单
+                                      <span>·</span>
+                                      <span
+                                        className="h-1.5 w-1.5 rounded-full"
+                                        style={{ background: "var(--status-online)" }}
+                                      />
+                                      <span>本机可用</span>
+                                    </span>
+                                  ) : null}
+                                  {existingTierTag ? (
+                                    <span
+                                      className="tp-tabular"
+                                      style={{ color: "var(--ink-secondary)", fontWeight: 500 }}
+                                      title={`已位于当前板块档次路由 ${existingTierTag}`}
+                                    >
+                                      · {existingTierTag}
                                     </span>
                                   ) : null}
                                 </div>
@@ -4966,7 +5345,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                             {/* 3. 领域能力值 + Progress Bar + Non-Emoji SVG ThumbsUp/ThumbsDown */}
                             <div className="flex items-center gap-2">
                               <div
-                                className="h-[5px] min-w-[52px] flex-1 overflow-hidden rounded-full"
+                                className="h-[5px] min-w-[44px] flex-1 overflow-hidden rounded-full"
                                 style={{ background: "var(--bg-subtle)" }}
                               >
                                 <div
@@ -5012,7 +5391,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                     setEditingScoreDraft(String(effectiveScore));
                                   }}
                                   title="点击直接输入该模型在当前领域的能力分 (1-100)"
-                                  className="tp-tabular inline-flex h-[22px] min-w-[30px] items-center justify-end rounded px-1 transition-colors hover:bg-[var(--bg-elevated)]"
+                                  className="tp-tabular inline-flex h-[22px] min-w-[28px] items-center justify-end rounded px-1 transition-colors hover:bg-[var(--bg-elevated)]"
                                   style={{
                                     fontSize: 12.5,
                                     fontWeight: 500,
@@ -5025,7 +5404,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                               {userDelta !== 0 ? (
                                 <span
-                                  className="tp-tabular inline-flex h-[18px] min-w-[26px] items-center justify-center rounded-full px-1.5"
+                                  className="tp-tabular inline-flex h-[18px] min-w-[24px] items-center justify-center rounded-full px-1.5"
                                   style={{
                                     fontSize: 10.5,
                                     fontWeight: 500,
@@ -5087,7 +5466,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                               {aaRefScore !== null ? aaRefScore : "—"}
                             </div>
 
-                            {/* 5. 参考成本 */}
+                            {/* 5. 成本 */}
                             <div
                               className="tp-tabular text-right"
                               style={{
@@ -5114,7 +5493,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   <span>{timeLabel ?? "—"}</span>
                                   {ttftLabel ? (
                                     <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                                      TTFT {ttftLabel}
+                                      {ttftLabel}
                                     </span>
                                   ) : null}
                                 </>
@@ -5123,22 +5502,216 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                               )}
                             </div>
 
-                            {/* 7. 本机 */}
-                            <div className="flex items-center justify-end">
-                              {entry.connected ? (
-                                <span
-                                  className="inline-flex items-center gap-1"
-                                  style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}
+                            {/* 7. 派单优先级（优先切换 + 加入档次） */}
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleDispatchPriority(row)}
+                                className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors"
+                                style={{
+                                  background: isPriorityActive
+                                    ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                                    : "var(--bg-elevated)",
+                                  border: isPriorityActive
+                                    ? "0.5px solid color-mix(in srgb, var(--status-online) 34%, transparent)"
+                                    : "0.5px solid var(--edge-hairline)",
+                                  fontSize: 11,
+                                  fontWeight: isPriorityActive ? 500 : 400,
+                                  color: isPriorityActive
+                                    ? "var(--status-online)"
+                                    : "var(--ink-secondary)",
+                                }}
+                                title={
+                                  isPinnedTop
+                                    ? "点击取消手动置顶，恢复按能力分排序"
+                                    : `将「${displayLabel}」置顶为「${activeDomainMeta.label}」第 1 派单顺位`
+                                }
+                              >
+                                {isPriorityActive ? <Check size={10.5} strokeWidth={2.4} /> : null}
+                                <span>{isPriorityActive ? "优先派单" : "设为优先"}</span>
+                              </button>
+
+                              <div
+                                className="relative"
+                                ref={isAaPromoteOpen ? aaPromotePopoverRef : undefined}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isAaPromoteOpen) {
+                                      setAaPromoteRowKey(null);
+                                    } else {
+                                      setAaPromoteRowKey(entry.id);
+                                      setAaPromoteDomain(matchedRoutingDomain);
+                                      setAaPromoteTier(suggestTierForAaScore(entry.aaIntelligence));
+                                    }
+                                  }}
+                                  className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                                  style={{
+                                    background: isAaPromoteOpen ? "var(--ink-primary)" : "var(--bg-card)",
+                                    color: isAaPromoteOpen ? "var(--bg-canvas)" : "var(--ink-primary)",
+                                    border: isAaPromoteOpen
+                                      ? "0.5px solid var(--ink-primary)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                    fontSize: 11,
+                                    fontWeight: 500,
+                                  }}
+                                  title={`将「${displayLabel}」加入指定板块的档次路由`}
                                 >
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: "var(--status-online)" }}
-                                  />
-                                  <span>可用</span>
-                                </span>
-                              ) : (
-                                <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>—</span>
-                              )}
+                                  <Plus size={10.5} />
+                                  <span>加入档次</span>
+                                </button>
+
+                                {isAaPromoteOpen ? (
+                                  <div
+                                    className={`absolute right-0 z-30 flex w-[276px] flex-col gap-2.5 rounded-[13px] p-3 ${
+                                      openPromoteUpward ? "bottom-full mb-1.5" : "top-full mt-1.5"
+                                    }`}
+                                    style={{
+                                      background: "var(--bg-elevated)",
+                                      border: "0.5px solid var(--edge-strong)",
+                                      boxShadow: "var(--shadow-float)",
+                                    }}
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span
+                                        className="truncate"
+                                        style={{
+                                          fontSize: 12,
+                                          fontWeight: 500,
+                                          color: "var(--ink-primary)",
+                                        }}
+                                      >
+                                        加入档次路由 · {displayLabel}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setAaPromoteRowKey(null)}
+                                        className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                                        style={{ color: "var(--ink-muted)" }}
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </div>
+
+                                    <div className="flex flex-col gap-1.5">
+                                      <span
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 500,
+                                          color: "var(--ink-tertiary)",
+                                        }}
+                                      >
+                                        选择板块
+                                      </span>
+                                      <div className="flex flex-wrap gap-1">
+                                        {ROUTING_DOMAINS.map((dom) => {
+                                          const domActive = aaPromoteDomain === dom.id;
+                                          return (
+                                            <button
+                                              key={dom.id}
+                                              type="button"
+                                              onClick={() => setAaPromoteDomain(dom.id)}
+                                              className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
+                                              style={{
+                                                background: domActive
+                                                  ? "var(--ink-primary)"
+                                                  : "var(--bg-card)",
+                                                color: domActive
+                                                  ? "var(--bg-canvas)"
+                                                  : "var(--ink-secondary)",
+                                                border: domActive
+                                                  ? "0.5px solid var(--ink-primary)"
+                                                  : "0.5px solid var(--edge-hairline)",
+                                                fontSize: 11,
+                                                fontWeight: domActive ? 500 : 400,
+                                              }}
+                                            >
+                                              {dom.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex flex-col gap-1.5">
+                                      <span
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 500,
+                                          color: "var(--ink-tertiary)",
+                                        }}
+                                      >
+                                        选择档次
+                                      </span>
+                                      <div className="grid grid-cols-2 gap-1.5">
+                                        {ROUTING_TIERS.map((tier) => {
+                                          const tierActive = aaPromoteTier === tier.id;
+                                          return (
+                                            <button
+                                              key={tier.id}
+                                              type="button"
+                                              onClick={() => setAaPromoteTier(tier.id)}
+                                              className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors"
+                                              style={{
+                                                background: tierActive
+                                                  ? "var(--ink-primary)"
+                                                  : "var(--bg-card)",
+                                                color: tierActive
+                                                  ? "var(--bg-canvas)"
+                                                  : "var(--ink-secondary)",
+                                                border: tierActive
+                                                  ? "0.5px solid var(--ink-primary)"
+                                                  : "0.5px solid var(--edge-hairline)",
+                                                fontSize: 11.5,
+                                                fontWeight: tierActive ? 500 : 400,
+                                              }}
+                                            >
+                                              <span className="tp-tabular" style={{ opacity: 0.72 }}>
+                                                {tier.code}
+                                              </span>
+                                              <span>{tier.label}</span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                                      <Button
+                                        size="xs"
+                                        variant="secondary"
+                                        disabled={savingTierRouting}
+                                        onClick={() =>
+                                          void handleAddModelToTierEnd(aaPromoteDomain, aaPromoteTier, {
+                                            engine: entry.engine,
+                                            model: entry.model,
+                                            label: displayLabel,
+                                          })
+                                        }
+                                      >
+                                        追加末尾
+                                      </Button>
+                                      <Button
+                                        size="xs"
+                                        variant="primary"
+                                        disabled={savingTierRouting}
+                                        onClick={() =>
+                                          void handlePromoteModelToRank1(aaPromoteDomain, aaPromoteTier, {
+                                            engine: entry.engine,
+                                            model: entry.model,
+                                            label: displayLabel,
+                                          })
+                                        }
+                                      >
+                                        设为顺位 1
+                                      </Button>
+                                    </div>
+                                  </div>
+                                ) : null}
+                              </div>
                             </div>
                           </div>
                         );

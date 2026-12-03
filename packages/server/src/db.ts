@@ -43,7 +43,18 @@ const LEGACY_CATEGORY_RENAMES: Record<string, string> = {
 const LEGACY_SUPERPOWERS_PREFIX_RE = /^super\s*powers?\s*[·•:\-—]?\s*/i;
 const LEGACY_SUPERPOWERS_RE = /super\s*powers?/gi;
 
-function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number): void {
+const LEGACY_BUILTIN_PRESET_IDS = new Set<string>([
+  "preset_rigorous_fullstack",
+  "preset_lightweight_guard",
+  "preset_superpowers_strict",
+  "preset_superpowers_default",
+]);
+
+function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number): boolean {
+  let migrated = false;
+  const defaultBuiltInSkills = createBuiltInPresetSkills(now);
+  const defaultBuiltInById = new Map(defaultBuiltInSkills.map((s) => [s.id, s]));
+
   if (Array.isArray(snap.skills)) {
     let hasBuiltInSkills = false;
     for (const sk of snap.skills) {
@@ -55,66 +66,111 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
           .replace(/\s{2,}/g, " ")
           .trim() || "工程规范";
         if (sk.name === "模块化方案规划" || sk.name === "方案规划") sk.name = "模块化架构规划";
+        migrated = true;
       }
       if (typeof sk.author === "string" && /super\s*powers?/i.test(sk.author)) {
         sk.author = "内置工程规范";
+        migrated = true;
       }
-      const isBuiltIn = Boolean(sk.isSuperpowerPreset || (typeof sk.id === "string" && sk.id.startsWith("sk_sp_")));
+      const isBuiltIn = Boolean(
+        sk.isSuperpowerPreset ||
+          (typeof sk.id === "string" && (sk.id.startsWith("sk_sp_") || sk.id.startsWith("sk_builtin_"))),
+      );
       if (isBuiltIn) {
         hasBuiltInSkills = true;
         if (typeof sk.category === "string" && LEGACY_CATEGORY_RENAMES[sk.category]) {
           sk.category = LEGACY_CATEGORY_RENAMES[sk.category]!;
+          migrated = true;
+        }
+        const tpl = defaultBuiltInById.get(sk.id);
+        if (tpl && (!Array.isArray(sk.modelRules) || sk.modelRules.length < 3)) {
+          const existingTargets = new Set((sk.modelRules ?? []).map((r) => `${r.targetType}:${r.targetValue}`));
+          const nextRules = [...(sk.modelRules ?? [])];
+          for (const rule of tpl.modelRules ?? []) {
+            const key = `${rule.targetType}:${rule.targetValue}`;
+            if (!existingTargets.has(key)) {
+              nextRules.push(structuredClone(rule));
+              existingTargets.add(key);
+              migrated = true;
+            }
+          }
+          sk.modelRules = nextRules;
         }
       }
     }
 
     if (hasBuiltInSkills) {
-      const defaults = createBuiltInPresetSkills(now);
-      for (const starterId of ["sk_builtin_frontend", "sk_builtin_backend"]) {
-        if (!snap.skills.some((s) => s.id === starterId)) {
-          const tpl = defaults.find((d) => d.id === starterId);
-          if (tpl) snap.skills.push(tpl);
+      for (const tpl of defaultBuiltInSkills) {
+        if (!snap.skills.some((s) => s.id === tpl.id)) {
+          snap.skills.push(structuredClone(tpl));
+          migrated = true;
         }
       }
     }
   }
 
   if (Array.isArray(snap.thinkingPresets)) {
-    for (const preset of snap.thinkingPresets) {
-      if (!preset || typeof preset !== "object") continue;
-      const rawName = String(preset.name ?? "");
-      if (
-        /super\s*powers?/i.test(rawName) ||
-        rawName === "全栈工程思维" ||
-        rawName === "严谨工程"
-      ) {
-        preset.name = "全栈严谨模式";
-      } else if (rawName === "轻量审慎护栏" || rawName.startsWith("轻量快反")) {
-        preset.name = "轻量快反";
-      }
-      if (typeof preset.description === "string" && /super\s*powers?/i.test(preset.description)) {
-        preset.description = preset.description.replace(LEGACY_SUPERPOWERS_RE, "严谨工程").replace(/\s{2,}/g, " ").trim();
-      }
-      if (preset.isBuiltIn && preset.slotSkillMap && typeof preset.slotSkillMap === "object") {
-        const nextMap: Record<string, string | null> = {};
-        for (const [slot, skId] of Object.entries(preset.slotSkillMap)) {
-          const mappedSlot = LEGACY_CATEGORY_RENAMES[slot] ?? slot;
-          if (!(mappedSlot in nextMap) || (nextMap[mappedSlot] === null && skId)) {
-            nextMap[mappedSlot] = skId;
+    const hasLegacyBuiltIn = snap.thinkingPresets.some(
+      (p) =>
+        Boolean(p && typeof p === "object") &&
+        (LEGACY_BUILTIN_PRESET_IDS.has(p.id) ||
+          (p.isBuiltIn === true && p.id !== "preset_none" && p.id !== "preset_all_in") ||
+          /super\s*powers?/i.test(String(p.name ?? "")) ||
+          p.name === "全栈严谨模式" ||
+          p.name === "轻量快反"),
+    );
+
+    if (hasLegacyBuiltIn) {
+      const [defaultNone, defaultAllIn] = createDefaultThinkingPresets(now);
+      const existingNone = snap.thinkingPresets.find((p) => p.id === "preset_none");
+      const existingAllIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
+      const customPresets = snap.thinkingPresets.filter(
+        (p) =>
+          p &&
+          typeof p === "object" &&
+          p.id !== "preset_none" &&
+          p.id !== "preset_all_in" &&
+          !LEGACY_BUILTIN_PRESET_IDS.has(p.id) &&
+          !p.isBuiltIn &&
+          !/super\s*powers?/i.test(String(p.name ?? "")) &&
+          p.name !== "全栈严谨模式" &&
+          p.name !== "轻量快反",
+      );
+      snap.thinkingPresets = [
+        existingNone ?? defaultNone!,
+        existingAllIn ?? defaultAllIn!,
+        ...customPresets,
+      ];
+      migrated = true;
+    } else {
+      const allIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
+      if (allIn && allIn.isBuiltIn) {
+        const [, defaultAllIn] = createDefaultThinkingPresets(now);
+        allIn.slotSkillMap ??= {};
+        for (const [slot, skId] of Object.entries(defaultAllIn!.slotSkillMap)) {
+          if (!(slot in allIn.slotSkillMap) && skId && snap.skills?.some((s) => s.id === skId)) {
+            allIn.slotSkillMap[slot] = skId;
+            migrated = true;
           }
         }
-        if (preset.name === "全栈严谨模式") {
-          if (!("前端" in nextMap) && snap.skills?.some((s) => s.id === "sk_builtin_frontend")) {
-            nextMap["前端"] = "sk_builtin_frontend";
-          }
-          if (!("后端" in nextMap) && snap.skills?.some((s) => s.id === "sk_builtin_backend")) {
-            nextMap["后端"] = "sk_builtin_backend";
-          }
-        }
-        preset.slotSkillMap = nextMap;
       }
     }
   }
+
+  if (snap.activeThinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(snap.activeThinkingPresetId)) {
+    snap.activeThinkingPresetId = "preset_all_in";
+    migrated = true;
+  }
+  if (Array.isArray(snap.groups)) {
+    for (const grp of snap.groups) {
+      if (grp?.thinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(grp.thinkingPresetId)) {
+        grp.thinkingPresetId = "preset_all_in";
+        migrated = true;
+      }
+    }
+  }
+
+  return migrated;
 }
 
 export function buildDefaultProjectNormDocs(project: Project, now = Date.now()): ProjectNormDoc[] {
@@ -155,7 +211,7 @@ function localizeCoreWorkflowDescriptions(workflows: CoreWorkflowRhythm[]): bool
   return changed;
 }
 
-function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string): void {
+function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string): boolean {
   const now = Date.now();
   if (Array.isArray(snap.friends)) {
     for (const f of snap.friends) {
@@ -165,7 +221,7 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
     }
   }
 
-  sanitizeLegacySkillAndPresets(snap, now);
+  const migratedPresetsOrSkills = sanitizeLegacySkillAndPresets(snap, now);
 
   if (hasLegacyFakeAaScores(snap.models)) {
     snap.models = buildBundledAaModels(dataDir, { getSnapshot: () => snap }, snap.models ?? []);
@@ -235,6 +291,7 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
   }
 
   snap.taskLines ??= [];
+  return migratedPresetsOrSkills;
 }
 
 const ENTITY_COLLECTIONS = [
@@ -571,10 +628,18 @@ export class ThreePaceStore {
     );
     const lackedNorms = (loaded.projects ?? []).some((p) => !Array.isArray(p.normDocs) || p.normDocs.length === 0);
     const hadNoHistoryTasks = (loaded.taskLines ?? []).filter((t) => t.source === "history").length === 0;
-    normalizeSnapshotEntities(loaded, this.dataDir);
+    const migratedPresetsOrSkills = normalizeSnapshotEntities(loaded, this.dataDir);
     const importedHistoryNow =
       hadNoHistoryTasks && (loaded.taskLines ?? []).some((t) => t.source === "history");
-    if (hadFakeAa || lackedCoreWf || hadEnglishWfDesc || lackedNorms || !modelDomainPrefsRow || importedHistoryNow) {
+    if (
+      hadFakeAa ||
+      lackedCoreWf ||
+      hadEnglishWfDesc ||
+      lackedNorms ||
+      !modelDomainPrefsRow ||
+      importedHistoryNow ||
+      migratedPresetsOrSkills
+    ) {
       this.persistFullSnapshot(loaded);
     }
     return loaded;

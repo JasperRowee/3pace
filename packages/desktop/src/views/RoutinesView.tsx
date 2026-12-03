@@ -1,4 +1,4 @@
-import type { EngineAccountStatus } from "@3pace/shared";
+import type { RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
 import { Clock, ListChecks, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -6,11 +6,8 @@ import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
-import { QuotaResetStrip } from "./plans/QuotaResetStrip.tsx";
 import {
   LOCAL_TZ,
-  buildConnectedQuotaCards,
-  extractQuotaMilestones,
   fromDateKey,
   type PlanDraft,
   type PlanItem,
@@ -37,7 +34,6 @@ export function RoutinesView() {
   // Plans state
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
-  const [submittingQuick, setSubmittingQuick] = useState(false);
   const [savingPlanModal, setSavingPlanModal] = useState(false);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
 
@@ -53,8 +49,10 @@ export function RoutinesView() {
     linkedBotId: "",
   });
 
-  // Routines modal & action state
-  const [createRoutineOpen, setCreateRoutineOpen] = useState(false);
+  // Routines modal & action state (supports both create & edit)
+  const [routineModalOpen, setRoutineModalOpen] = useState(false);
+  const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
+  const [savingRoutine, setSavingRoutine] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [deletingRoutineId, setDeletingRoutineId] = useState<string | null>(null);
   const [routineName, setRoutineName] = useState("");
@@ -64,10 +62,6 @@ export function RoutinesView() {
   const [scheduleLabel, setScheduleLabel] = useState("工作日 09:00");
   const [channel, setChannel] = useState<"in_app" | "telegram" | "webhook">("in_app");
   const [prompt, setPrompt] = useState("");
-
-  // Quota state
-  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
-  const [loadingQuotas, setLoadingQuotas] = useState(false);
 
   const defaultBotId = useMemo(() => {
     if (snapshot.me.assistantBotId && snapshot.bots.some((b) => b.id === snapshot.me.assistantBotId)) {
@@ -97,33 +91,9 @@ export function RoutinesView() {
     }
   }, []);
 
-  const loadEngines = useCallback(async () => {
-    setLoadingQuotas(true);
-    try {
-      const res = await fetch(`${API_ORIGIN}/api/ai/engines`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { engines?: EngineAccountStatus[] };
-      if (Array.isArray(data.engines)) {
-        setEngines(data.engines);
-      }
-    } catch {
-      // ignore network error
-    } finally {
-      setLoadingQuotas(false);
-    }
-  }, []);
-
   useEffect(() => {
     void loadPlans();
-    void loadEngines();
-    const onEnginesUpdated = () => {
-      void loadEngines();
-    };
-    window.addEventListener("3pace:engines-updated", onEnginesUpdated);
-    return () => {
-      window.removeEventListener("3pace:engines-updated", onEnginesUpdated);
-    };
-  }, [loadPlans, loadEngines]);
+  }, [loadPlans]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -136,45 +106,9 @@ export function RoutinesView() {
     }
   }, [activeTab, loadPlans]);
 
-  const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
-  const quotaMilestones = useMemo(() => extractQuotaMilestones(quotaCards, nowMs), [quotaCards, nowMs]);
   const pendingTodoCount = useMemo(() => plans.filter((p) => p.status !== "done").length, [plans]);
 
   // ── Plan Handlers ──────────────────────────────────────────────────────────
-
-  const handleQuickAddPlan = async (title: string, selectedDateKey: string | null) => {
-    const clean = title.trim();
-    if (!clean || submittingQuick) return;
-    setSubmittingQuick(true);
-    try {
-      let dueAt: number | null = null;
-      if (selectedDateKey) {
-        const d = fromDateKey(selectedDateKey);
-        d.setHours(18, 0, 0, 0);
-        dueAt = d.getTime();
-      }
-      const res = await fetch(`${API_ORIGIN}/api/plans`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: clean,
-          dueAt,
-          remindBeforeMin: null,
-          priority: "normal",
-          repeatRule: "none",
-          linkedBotId: defaultBotId || null,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
-        if (data.ok && data.plan) {
-          setPlans((prev) => [data.plan!, ...prev]);
-        }
-      }
-    } finally {
-      setSubmittingQuick(false);
-    }
-  };
 
   const openNewPlanModal = (prefillTitle = "", prefillDateKey: string | null = null) => {
     let dueAt: number | null = null;
@@ -232,7 +166,6 @@ export function RoutinesView() {
         if (res.ok) {
           const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
           if (data.ok && data.plan) {
-            // Preserve remindBeforeMin optimistically if server omits optional field
             const merged: PlanItem = {
               ...data.plan,
               remindBeforeMin:
@@ -342,7 +275,31 @@ export function RoutinesView() {
   // ── Routine Handlers ───────────────────────────────────────────────────────
 
   const hasBots = snapshot.bots.length > 0;
-  const canSaveRoutine = Boolean(routineName.trim() && prompt.trim());
+  const canSaveRoutine = Boolean(routineName.trim() && prompt.trim() && !savingRoutine);
+
+  const openCreateRoutineModal = () => {
+    setEditingRoutineId(null);
+    setRoutineName("");
+    setPrompt("");
+    setRoutineBotId(defaultBotId);
+    setTargetGroupId("none");
+    setCronExpr("0 9 * * 1-5");
+    setScheduleLabel("工作日 09:00");
+    setChannel("in_app");
+    setRoutineModalOpen(true);
+  };
+
+  const openEditRoutineModal = (rt: RoutineItem) => {
+    setEditingRoutineId(rt.id);
+    setRoutineName(rt.name);
+    setPrompt(rt.prompt);
+    setRoutineBotId(rt.botId || defaultBotId);
+    setTargetGroupId(rt.targetGroupId ?? "none");
+    setCronExpr(rt.cronExpr);
+    setScheduleLabel(rt.scheduleLabel);
+    setChannel(rt.channel);
+    setRoutineModalOpen(true);
+  };
 
   const handleRunNow = async (id: string) => {
     setRunningId(id);
@@ -353,6 +310,16 @@ export function RoutinesView() {
 
   const handleToggleRoutine = async (id: string, enabled: boolean) => {
     await updateRoutine(id, { enabled });
+  };
+
+  const handleUpdateRoutine = async (id: string, patch: Partial<RoutineItem>) => {
+    await updateRoutine(id, patch);
+  };
+
+  const handleBatchToggleRoutines = async (ids: string[], enabled: boolean) => {
+    if (ids.length === 0) return;
+    await Promise.all(ids.map((id) => desktopApi.patchRoutine(id, { enabled })));
+    await refreshSnapshot();
   };
 
   const handleDeleteRoutine = async (id: string) => {
@@ -369,23 +336,38 @@ export function RoutinesView() {
     }
   };
 
-  const handleCreateRoutine = async () => {
+  const handleSaveRoutine = async () => {
     if (!canSaveRoutine) return;
-    await desktopApi.createRoutine({
-      name: routineName.trim(),
-      botId: routineBotId || snapshot.me.assistantBotId || snapshot.bots[0]!.id,
-      targetGroupId: targetGroupId === "none" ? null : targetGroupId,
-      scheduleLabel,
-      cronExpr,
-      timezone: LOCAL_TZ,
-      channel,
-      prompt: prompt.trim(),
-      enabled: true,
-    });
-    setRoutineName("");
-    setPrompt("");
-    setCreateRoutineOpen(false);
-    await refreshSnapshot();
+    setSavingRoutine(true);
+    try {
+      const resolvedBotId = routineBotId || snapshot.me.assistantBotId || snapshot.bots[0]?.id || "";
+      const payload = {
+        name: routineName.trim(),
+        botId: resolvedBotId,
+        targetGroupId: targetGroupId === "none" ? null : targetGroupId,
+        scheduleLabel: scheduleLabel.trim() || cronExpr.trim(),
+        cronExpr: cronExpr.trim(),
+        timezone: LOCAL_TZ,
+        channel,
+        prompt: prompt.trim(),
+      };
+
+      if (editingRoutineId) {
+        await updateRoutine(editingRoutineId, payload);
+      } else {
+        await desktopApi.createRoutine({
+          ...payload,
+          enabled: true,
+        });
+        await refreshSnapshot();
+      }
+      setRoutineModalOpen(false);
+      setEditingRoutineId(null);
+      setRoutineName("");
+      setPrompt("");
+    } finally {
+      setSavingRoutine(false);
+    }
   };
 
   return (
@@ -399,7 +381,7 @@ export function RoutinesView() {
                 className="tp-title"
                 style={{
                   fontSize: 24,
-                  fontWeight: 550,
+                  fontWeight: 500,
                   lineHeight: 1.15,
                   letterSpacing: "-0.02em",
                   color: "var(--ink-primary)",
@@ -408,7 +390,7 @@ export function RoutinesView() {
                 计划
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                工作待办、Bot 定时任务与账号额度重置节奏
+                工作待办与 Bot 定时任务
               </p>
             </div>
 
@@ -418,7 +400,7 @@ export function RoutinesView() {
                   <Plus size={14} /> 新建待办
                 </Button>
               ) : hasBots ? (
-                <Button size="sm" variant="primary" onClick={() => setCreateRoutineOpen(true)}>
+                <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
                   <Plus size={14} /> 新建定时任务
                 </Button>
               ) : null}
@@ -467,6 +449,7 @@ export function RoutinesView() {
                         className="tp-tabular rounded-full px-1.5"
                         style={{
                           fontSize: 11,
+                          fontWeight: 400,
                           background: selected ? "var(--bg-subtle)" : "transparent",
                           color: "var(--ink-muted)",
                         }}
@@ -485,14 +468,6 @@ export function RoutinesView() {
       {/* Centered Scrollable Body */}
       <div className="flex-1 overflow-y-auto px-6 pb-12">
         <div className="mx-auto flex w-full max-w-[840px] flex-col gap-5">
-          {/* External Compact Quota Reset Strip (visible across both tabs) */}
-          <QuotaResetStrip
-            quotaCards={quotaCards}
-            nowMs={nowMs}
-            loading={loadingQuotas}
-            onRefresh={() => void loadEngines()}
-          />
-
           {activeTab === "plans" ? (
             <WeekPlansTab
               plans={plans}
@@ -501,10 +476,7 @@ export function RoutinesView() {
               bots={snapshot.bots}
               defaultBotId={defaultBotId}
               defaultBotName={defaultBotName}
-              quotaMilestones={quotaMilestones}
               dispatchingId={dispatchingId}
-              submittingQuick={submittingQuick}
-              onQuickAdd={handleQuickAddPlan}
               onOpenNewModal={openNewPlanModal}
               onOpenEditModal={openEditPlanModal}
               onTogglePlan={handleTogglePlan}
@@ -517,13 +489,15 @@ export function RoutinesView() {
               bots={snapshot.bots}
               groups={snapshot.groups}
               nowMs={nowMs}
-              quotaMilestones={quotaMilestones}
               runningId={runningId}
               deletingRoutineId={deletingRoutineId}
               onRunNow={handleRunNow}
               onToggleRoutine={handleToggleRoutine}
+              onUpdateRoutine={handleUpdateRoutine}
+              onBatchToggleRoutines={handleBatchToggleRoutines}
+              onEditRoutine={openEditRoutineModal}
               onDeleteRoutine={handleDeleteRoutine}
-              onOpenCreate={() => setCreateRoutineOpen(true)}
+              onOpenCreate={openCreateRoutineModal}
               onGoToMessages={() => setActiveSection("messages")}
             />
           )}
@@ -540,19 +514,19 @@ export function RoutinesView() {
         onSave={handleSavePlanDraft}
       />
 
-      {/* Create Routine Modal */}
+      {/* Create / Edit Routine Modal */}
       <Modal
-        open={createRoutineOpen}
-        onClose={() => setCreateRoutineOpen(false)}
-        title="新建定时任务"
+        open={routineModalOpen}
+        onClose={() => setRoutineModalOpen(false)}
+        title={editingRoutineId ? "编辑定时任务" : "新建定时任务"}
         subtitle={`按 ${LOCAL_TZ} 时区自动运行并投递结果。`}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setCreateRoutineOpen(false)}>
+            <Button variant="ghost" onClick={() => setRoutineModalOpen(false)}>
               取消
             </Button>
-            <Button variant="primary" disabled={!canSaveRoutine} onClick={() => void handleCreateRoutine()}>
-              保存任务
+            <Button variant="primary" disabled={!canSaveRoutine} onClick={() => void handleSaveRoutine()}>
+              {savingRoutine ? "保存中…" : editingRoutineId ? "保存修改" : "保存任务"}
             </Button>
           </>
         }

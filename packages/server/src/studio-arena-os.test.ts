@@ -508,12 +508,35 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
   it("7. Enforces clean Chinese presets, Core Workflow Rhythms, Project NormDocs sync, Group Model Routing, and Read-Only Parallel Discussion", async () => {
     const boot = (await api<AppBootstrapSnapshot>("/api/bootstrap")).body;
 
-    // Zero "Superpowers" in built-in skills & presets; clean Chinese names + 前端/后端 starter skills
+    // Zero "Superpowers" in built-in skills & presets; 2 clean built-in presets ("无", "全能默认") + all 10 skill slots with claude/gpt/gemini rules
     expect(boot.skills.every((s) => !s.name.toLowerCase().includes("superpowers"))).toBe(true);
     expect(boot.skills.every((s) => !s.author.toLowerCase().includes("superpowers"))).toBe(true);
-    expect(boot.skills.some((s) => s.category === "前端" && s.author === "内置工程规范")).toBe(true);
-    expect(boot.skills.some((s) => s.category === "后端" && s.author === "内置工程规范")).toBe(true);
-    expect(boot.thinkingPresets?.map((p) => p.name)).toEqual(["全栈严谨模式", "轻量快反"]);
+    expect(boot.thinkingPresets?.map((p) => p.id)).toEqual(["preset_none", "preset_all_in"]);
+    expect(boot.thinkingPresets?.map((p) => p.name)).toEqual(["无", "全能默认"]);
+    const nonePreset = boot.thinkingPresets!.find((p) => p.id === "preset_none")!;
+    const allInPreset = boot.thinkingPresets!.find((p) => p.id === "preset_all_in")!;
+    expect(Object.keys(nonePreset.slotSkillMap)).toHaveLength(0);
+    expect(Object.keys(allInPreset.slotSkillMap)).toHaveLength(10);
+    const expectedSlotSkills = [
+      "sk_builtin_frontend",
+      "sk_builtin_backend",
+      "sk_builtin_mobile",
+      "sk_builtin_ui_design",
+      "sk_sp_planning",
+      "sk_sp_debugging",
+      "sk_sp_tdd",
+      "sk_sp_code_review",
+      "sk_builtin_docs",
+      "sk_builtin_research_ops",
+    ];
+    for (const skId of expectedSlotSkills) {
+      const sk = boot.skills.find((s) => s.id === skId);
+      expect(sk, `Missing built-in skill ${skId}`).toBeDefined();
+      const families = new Set((sk?.modelRules ?? []).filter((r) => r.targetType === "family").map((r) => r.targetValue));
+      expect(families.has("claude"), `${skId} missing claude rule`).toBe(true);
+      expect(families.has("gpt"), `${skId} missing gpt rule`).toBe(true);
+      expect(families.has("gemini"), `${skId} missing gemini rule`).toBe(true);
+    }
 
     // Persist customThinkingCategories via POST /api/thinking-presets
     const catSave = await api<{ ok: boolean; customThinkingCategories: string[] }>("/api/thinking-presets", {

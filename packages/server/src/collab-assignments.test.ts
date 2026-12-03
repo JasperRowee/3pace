@@ -5,12 +5,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ActionCardPayload, AssignmentItem, CoreWorkflowRhythm, EngineAccountStatus, Message, ModelTierRoutingConfig } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { resolveModelForTier } from "./ai/aa-sync.ts";
-import { buildSystemContext, prepareCollabMcpBridge, resolveBotAutoApprove } from "./ai/runner.ts";
+import { resolveModelForTier, resolveTopModelsForTier } from "./ai/aa-sync.ts";
+import { buildSystemContext, parseStructuredWorkflowPlan, prepareCollabMcpBridge, resolveBotAutoApprove } from "./ai/runner.ts";
 import { buildCliEngineArgs } from "./ai/stream-exec.ts";
 import { postThreadMessage, resolveActionCard } from "./chat-engine.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
-import { listAssignments, notifyAssignmentOutcome, spawnWorkers } from "./runtime/assignments.ts";
+import { approveLiveTaskCard, listAssignments, notifyAssignmentOutcome, spawnWorkers } from "./runtime/assignments.ts";
 import { probeMacPermissions } from "./system-permissions.ts";
 
 describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
@@ -738,7 +738,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
         default: {
           sub_flagship: [
             { id: "slot_1", engine: "claude", model: "claude-opus-5-5", label: "Claude Opus 5.5" },
-            { id: "slot_2", engine: "openai", model: "deepseek-v4-1-flash-1017", label: "DeepSeek V4.1 Flash" },
+            { id: "slot_2", engine: "openai", model: "gpt-6-luna", label: "GPT-6 Luna" },
           ],
         },
       },
@@ -778,7 +778,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
         label: "OpenAI",
         cliInstalled: false,
         apiKeyConfigured: true,
-        defaultModel: "deepseek-v4-1-flash-1017",
+        defaultModel: "gpt-6-luna",
         available: true,
         quota: {
           fiveHourUsedPct: 0,
@@ -793,7 +793,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       },
     ];
     const resolved = resolveModelForTier(srv.store, "default", "sub_flagship", { engineStatuses: mockStatuses });
-    expect(resolved.slot?.model).toBe("deepseek-v4-1-flash-1017");
+    expect(resolved.slot?.model).toBe("gpt-6-luna");
     expect(resolved.fallbackReason).toContain("5h配额不足");
 
     // spawnWorkers resolves modelTier automatically when worker omits explicit model
@@ -816,15 +816,25 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       });
     }
 
-    // Reset restores AA defaults
+    // Reset restores AA defaults with differentiated chains across all 6 domains
     const resetTier = await api<{ ok: boolean; config: ModelTierRoutingConfig }>("/api/model-lab/tier-routing/reset", {
       method: "POST",
       body: JSON.stringify({}),
     });
     expect(resetTier.status).toBe(200);
     expect(resetTier.body.config.defaultThresholds).toEqual({ fiveHourMinPct: 15, sevenDayMinPct: 10 });
+    for (const dom of ["default", "frontend", "backend", "mobile", "debug", "docs"] as const) {
+      expect(resetTier.body.config.domains[dom]?.flagship?.length).toBeGreaterThan(0);
+      expect(resetTier.body.config.domains[dom]?.sub_flagship?.length).toBeGreaterThan(0);
+      expect(resetTier.body.config.domains[dom]?.mainstream?.length).toBeGreaterThan(0);
+      expect(resetTier.body.config.domains[dom]?.value?.length).toBeGreaterThan(0);
+    }
+    // Differentiated domain leaders: frontend flagship != backend flagship
+    expect(resetTier.body.config.domains.frontend?.flagship?.[0]?.model).not.toBe(
+      resetTier.body.config.domains.backend?.flagship?.[0]?.model,
+    );
 
-    // 4) Decoupled resolveBotAutoApprove + buildSystemContext directives + Instant Live Task Card lifecycle
+    // 4) Decoupled resolveBotAutoApprove + buildSystemContext directives + Server-Enforced Workflow Orchestrator
     await api(`/api/groups/${group.id}`, {
       method: "PATCH",
       body: JSON.stringify({ requirePlanApproval: true }),
@@ -850,12 +860,16 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     expect(sysCtxVerify).toContain("Execute directly without pausing");
     expect(sysCtxVerify).toContain("gpt-6.2-astra");
 
-    // Instant Live Task Card: created immediately on turn start, removed on Lead completion while TaskLine archives as "done"
+    // Server-Enforced Workflow Orchestrator:
+    // 1) Instant Live Task Card created with ZERO bottom placeholder bubble leaked during planning!
+    // 2) approvalMode: "on" FORCES awaiting_approval even if Lead ignores MCP and returns plain text!
     let releaseTurn!: () => void;
     const turnGate = new Promise<void>((r) => {
       releaseTurn = r;
     });
     let sawInstantCardDuringTurn = false;
+    let sawLeakedEmptyPlaceholder = false;
+    const msgCountBefore = (srv.store.getSnapshot().messagesByThread[group.threadId] ?? []).length;
     postThreadMessage(
       srv.store,
       group.threadId,
@@ -863,28 +877,170 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       {
         customRunner: async () => {
           const midMsgs = srv.store.getSnapshot().messagesByThread[group.threadId] ?? [];
-          sawInstantCardDuringTurn = midMsgs.some(
+          const added = midMsgs.slice(msgCountBefore);
+          sawInstantCardDuringTurn = added.some(
             (m) => m.kind === "task_card" && m.liveTaskCard?.leadBotId === leadBot.id && m.liveTaskCard.phase === "dispatching",
           );
+          sawLeakedEmptyPlaceholder = added.some(
+            (m) => m.role === "bot" && m.kind === "text",
+          );
           await turnGate;
-          return "最终交付结果已完成。";
+          return '```json\n{"title":"架构升级并行方案","workers":[{"role":"后端改造","task":"实现并行队列"},{"role":"前端适配","task":"更新实时任务卡"}]}\n```';
         },
       },
     );
-    // Wait briefly for runner to enter customRunner
     await new Promise((r) => setTimeout(r, 40));
     expect(sawInstantCardDuringTurn).toBe(true);
+    expect(sawLeakedEmptyPlaceholder).toBe(false);
     releaseTurn();
     await new Promise((r) => setTimeout(r, 80));
 
+    // Must be paused in awaiting_approval (zero bypass!) with NO leaked bot text bubble
+    const gatedSnap = srv.store.getSnapshot();
+    const gatedTl = gatedSnap.taskLines.find(
+      (t) => t.threadId === group.threadId && t.liveTaskCard?.title === "架构升级并行方案",
+    );
+    expect(gatedTl).toBeDefined();
+    expect(gatedTl?.status).toBe("waiting_user");
+    expect(gatedTl?.liveTaskCard?.phase).toBe("awaiting_approval");
+    expect(gatedTl?.liveTaskCard?.workers).toHaveLength(2);
+    expect(gatedSnap.bots.find((b) => b.id === leadBot.id)?.busy).toBe(false);
+
+    // Approve -> workers execute -> Lead delivers ONE clean final message -> task_card removed & TaskLine done!
+    const approveResult = approveLiveTaskCard(srv.store, gatedTl!.id, {
+      triggerAsync: true,
+      customWorkerRunner: async ({ role }) => `${role} 已完成交付`,
+      leadCustomRunner: async () => "最终汇总交付完成：后端与前端升级已全部落地。",
+    });
+    expect(approveResult.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 140));
+
     const finalSnap = srv.store.getSnapshot();
     const remainingLeadCards = (finalSnap.messagesByThread[group.threadId] ?? []).filter(
-      (m) => m.kind === "task_card" && m.liveTaskCard?.leadBotId === leadBot.id && m.liveTaskCard.title.includes("拆单并行执行架构升级"),
+      (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === gatedTl!.id,
     );
     expect(remainingLeadCards).toHaveLength(0);
-    const archivedTl = finalSnap.taskLines.find(
-      (t) => t.threadId === group.threadId && t.title.includes("拆单并行执行架构升级"),
-    );
+    const archivedTl = finalSnap.taskLines.find((t) => t.id === gatedTl!.id);
     expect(archivedTl?.status).toBe("done");
+    expect(archivedTl?.liveTaskCard?.phase).toBe("completed");
+    expect(finalSnap.bots.find((b) => b.id === leadBot.id)?.busy).toBe(false);
+    const deliveryMsgs = (finalSnap.messagesByThread[group.threadId] ?? [])
+      .slice(msgCountBefore)
+      .filter((m) => m.role === "bot" && m.kind === "text" && m.senderBotId === leadBot.id);
+    expect(deliveryMsgs).toHaveLength(1);
+    expect(deliveryMsgs[0]?.text).toContain("最终汇总交付完成");
+  });
+
+  it("10. Server-enforced self_claim, solo+approval, resolveTopModelsForTier diversity, and legacy thinkingPreset migration preserving custom presets", async () => {
+    const snap = srv.store.getSnapshot();
+    const group = snap.groups[0]!;
+    const leadBot = snap.bots[0]!;
+
+    // 1) resolveTopModelsForTier picks 3 distinct cross-family contenders (Anthropic / OpenAI / Google)
+    const contenders = resolveTopModelsForTier(srv.store, "frontend", "sub_flagship", 3);
+    expect(contenders).toHaveLength(3);
+    const engines = new Set(contenders.map((c) => c.engine));
+    expect(engines.size).toBe(3);
+
+    // 2) parseStructuredWorkflowPlan handles both JSON fences and numbered fallback lists
+    const jsonPlan = parseStructuredWorkflowPlan(
+      '```json\n{"title":"自领拆分","claimTasks":[{"title":"接口","prompt":"实现接口"},{"title":"单测","prompt":"补齐单测"}],"workerCount":2}\n```',
+      "self_claim",
+      "fallback",
+      "raw req",
+    );
+    expect(jsonPlan.title).toBe("自领拆分");
+    expect(jsonPlan.claimTasks).toHaveLength(2);
+    expect(jsonPlan.workerCount).toBe(2);
+
+    const fallbackPlan = parseStructuredWorkflowPlan(
+      "1. 梳理状态机：确认审批门禁边界\n2. 补齐回归测试：验证全流程闭环",
+      "solo",
+      "fallback",
+      "raw req",
+    );
+    expect(fallbackPlan.steps).toHaveLength(2);
+    expect(fallbackPlan.steps[0]?.title).toBe("梳理状态机");
+
+    // 3) Solo + approvalMode === "on" (rhythmId: "daily"): forces awaiting_approval with NO leaked placeholder, then executes on approve
+    const beforeSoloCount = (srv.store.getSnapshot().messagesByThread[group.threadId] ?? []).length;
+    postThreadMessage(
+      srv.store,
+      group.threadId,
+      { text: "梳理权限模型并补齐边界测试", targetBotId: leadBot.id, rhythmId: "daily" },
+      {
+        customRunner: async () =>
+          '```json\n{"title":"权限模型边界加固","steps":[{"title":"审计现有策略","prompt":"检查权限边界"},{"title":"补充单测","prompt":"跑通回归"}]}\n```',
+      },
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const soloGatedSnap = srv.store.getSnapshot();
+    const soloTl = soloGatedSnap.taskLines.find(
+      (t) => t.threadId === group.threadId && t.liveTaskCard?.title === "权限模型边界加固",
+    );
+    expect(soloTl).toBeDefined();
+    expect(soloTl?.status).toBe("waiting_user");
+    expect(soloTl?.liveTaskCard?.mode).toBe("solo");
+    expect(soloTl?.liveTaskCard?.phase).toBe("awaiting_approval");
+    expect(soloTl?.liveTaskCard?.steps).toHaveLength(2);
+    const leakedSoloMsgs = (soloGatedSnap.messagesByThread[group.threadId] ?? [])
+      .slice(beforeSoloCount)
+      .filter((m) => m.role === "bot" && m.kind === "text");
+    expect(leakedSoloMsgs).toHaveLength(0);
+
+    approveLiveTaskCard(srv.store, soloTl!.id, {
+      triggerAsync: true,
+      leadCustomRunner: async () => "已完成权限模型审计与单测补充。",
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const soloDoneSnap = srv.store.getSnapshot();
+    expect(soloDoneSnap.taskLines.find((t) => t.id === soloTl!.id)?.status).toBe("done");
+    expect(
+      (soloDoneSnap.messagesByThread[group.threadId] ?? []).some(
+        (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === soloTl!.id,
+      ),
+    ).toBe(false);
+    const soloDelivered = (soloDoneSnap.messagesByThread[group.threadId] ?? [])
+      .slice(beforeSoloCount)
+      .filter((m) => m.role === "bot" && m.kind === "text" && m.senderBotId === leadBot.id);
+    expect(soloDelivered).toHaveLength(1);
+    expect(soloDelivered[0]?.text).toContain("已完成权限模型审计");
+
+    // 4) Legacy thinkingPresets migration preserves custom user presets while migrating built-ins to [preset_none, preset_all_in]
+    srv.store.mutate("inject_legacy_presets_for_migration_test", (draft) => {
+      draft.thinkingPresets = [
+        {
+          id: "preset_rigorous_fullstack",
+          name: "全栈严谨模式",
+          slotSkillMap: { 前端: "sk_builtin_frontend" },
+          isBuiltIn: true,
+          updatedAt: Date.now(),
+        },
+        {
+          id: "preset_lightweight_guard",
+          name: "轻量快反",
+          slotSkillMap: { 排查调试: "sk_sp_debugging" },
+          isBuiltIn: true,
+          updatedAt: Date.now(),
+        },
+        {
+          id: "preset_user_custom_1",
+          name: "我的专属自定义方案",
+          slotSkillMap: { 后端: "sk_builtin_backend" },
+          isBuiltIn: false,
+          updatedAt: Date.now(),
+        },
+      ];
+      draft.activeThinkingPresetId = "preset_rigorous_fullstack";
+    });
+    const migratedSnap = srv.store.getSnapshot();
+    expect(migratedSnap.thinkingPresets?.map((p) => p.id)).toEqual([
+      "preset_none",
+      "preset_all_in",
+      "preset_user_custom_1",
+    ]);
+    expect(migratedSnap.activeThinkingPresetId).toBe("preset_all_in");
   });
 });

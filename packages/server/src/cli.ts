@@ -4,7 +4,8 @@ import { startThreePaceServer } from "./index.ts";
 async function main(): Promise<void> {
   const port = Number(process.env.PORT || SERVER_PORT);
   const host = process.env.HOST || "0.0.0.0";
-  const running = await startThreePaceServer({ port, host });
+  const dataDir = process.env.THREE_PACE_DATA_DIR?.trim() || undefined;
+  const running = await startThreePaceServer({ port, host, ...(dataDir ? { dataDir } : {}) });
   console.log(`[@3pace/server] listening on ${running.baseUrl} (SQLite WAL: ${running.store.dbPath})`);
 
   // Open SSE streams and the P2P endpoint can keep close() waiting forever, which left the server running after

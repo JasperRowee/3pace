@@ -233,7 +233,8 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
       </tbody></table>
     `;
     const parsedRows = parseArtificialAnalysisLeaderboardHtml(sampleHtml);
-    expect(parsedRows).toHaveLength(4);
+    // Strictly filtered to SUPPORTED_VENDORS (OpenAI, Anthropic, Google) — Qwen4 Max (Alibaba) excluded!
+    expect(parsedRows).toHaveLength(3);
     expect(parsedRows[0]).toMatchObject({
       model: "claude-fable-5-2",
       displayName: "Claude Fable 5.2 (Max)",
@@ -248,15 +249,7 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
     expect(parsedRows[1]?.model).toBe("gpt-6.2-astra");
     expect(parsedRows[1]?.displayName).toBe("GPT-6.2 Astra (Max)");
     expect(parsedRows[2]?.displayName).toBe("Gemini 4 Neon (Xhigh)");
-    expect(parsedRows[3]).toMatchObject({
-      model: "qwen4-max",
-      displayName: "Qwen4 Max",
-      vendor: "Alibaba",
-      aaIntelligence: 43,
-      aaCostToRunUsd: null,
-      aaTimeMin: null,
-      contextWindow: "984k",
-    });
+    expect(parsedRows.some((r) => r.model === "qwen4-max")).toBe(false);
 
     // Save AA API key & test live HTML sync via mock HTTP server
     const keyRes = await fetch(`${srv.baseUrl}/api/model-lab/aa-key`, {
@@ -337,9 +330,14 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
 
     const statusRes = await fetch(`${srv.baseUrl}/api/engines/status`);
     const statusJson = (await statusRes.json()) as { engines: EngineAccountStatus[] };
+    const codex = statusJson.engines.find((e) => e.engine === "codex")!;
+    const claude = statusJson.engines.find((e) => e.engine === "claude")!;
     const antigravity = statusJson.engines.find((e) => e.engine === "antigravity")!;
     const gemini = statusJson.engines.find((e) => e.engine === "gemini")!;
-    expect(antigravity.label).toBe("Antigravity (Gemini)");
+    expect(codex.label).toBe("ChatGPT");
+    expect(claude.label).toBe("Claude");
+    expect(antigravity.label).toBe("Gemini");
+    expect(gemini.label).toBe("Gemini");
     expect(antigravity.available).toBe(gemini.available);
     // Zero fabricated "5h 剩余 100%" when no real live 5h window was returned
     expect(antigravity.quota?.fiveHourAvailable).toBe(false);

@@ -421,14 +421,17 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
     expect(enableBody.remoteControlEnabled).toBe(true);
     expect(loadRemoteAccessConfig(dataDir).remoteControlEnabled).toBe(true);
 
-    // 5. GET /api/remote-control/status returns live system status when enabled
+    // 5. GET /api/remote-control/status succeeds over tsnet / mobile proxy headers with Bearer token & CORS
     const statusRes = await fetch(`${srv.baseUrl}/api/remote-control/status`, {
       headers: {
-        "cf-connecting-ip": "203.0.113.10",
+        Origin: "capacitor://localhost",
+        "X-Forwarded-For": "100.88.12.34",
+        "Tailscale-User-Login": "user@example.com",
         Authorization: `Bearer ${connectBody.pairToken}`,
       },
     });
     expect(statusRes.status).toBe(200);
+    expect(statusRes.headers.get("access-control-allow-origin")).toBe("capacitor://localhost");
     const statusBody = (await statusRes.json()) as {
       ok: boolean;
       enabled: boolean;
@@ -451,6 +454,18 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
     expect(statusBody.memory.totalBytes).toBeGreaterThan(0);
     expect(statusBody.caffeinateActive).toBe(false);
     expect(Array.isArray(statusBody.recentActions)).toBe(true);
+
+    // 5b. Invalid JSON body on /api/remote-control/action returns 400 (never 500)
+    const badJsonAction = await fetch(`${srv.baseUrl}/api/remote-control/action`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "100.88.12.34",
+        Authorization: `Bearer ${connectBody.pairToken}`,
+      },
+      body: "{not-valid-json",
+    });
+    expect(badJsonAction.status).toBe(400);
 
     // 6. Action payload validation returns 400 cleanly
     const unknownAction = await fetch(`${srv.baseUrl}/api/remote-control/action`, {

@@ -28,6 +28,7 @@ import {
   extractPerBotTaskInstructions,
   postThreadMessage,
 } from "./chat-engine.ts";
+import { approveLiveTaskCard } from "./runtime/assignments.ts";
 import { ThreePaceStore } from "./db.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
 import { P2pSyncCoordinator } from "./p2p/sync.ts";
@@ -511,94 +512,96 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     expect(parsedMap.get(adioo.id)).toContain("实现高并发队列与单元测试");
     expect(parsedMap.get(iris.id)).toContain("完善任务悬浮卡片动效");
 
-    // (A) Parallel dispatch: Lead Bot assigns to @Adioo and @Iris -> BOTH run concurrently & update parent TaskLine!
-    let inFlightSubBots = 0;
-    let maxConcurrentSubBots = 0;
-    let releaseSubBots!: () => void;
-    const subBarrier = new Promise<void>((resolve) => {
-      releaseSubBots = resolve;
-    });
-    const subPrompts: Record<string, string> = {};
+    // (A) Server-enforced parallel workflow: even when Lead mentions @Adioo and @Iris in a numbered list,
+    // fixed group teammates MUST NOT be woken by legacy Bot-to-Bot text handoffs!
+    // Instead, server parses the numbered fallback plan, pauses in awaiting_approval (zero bypass),
+    // and executes ephemeral workers upon approval.
+    const fixedTeammatesWoken: string[] = [];
 
     postThreadMessage(
       store,
       threadId,
       { text: "请并行推进 v2 协同升级", rhythmId: "parallel" },
       {
-        customRunner: async ({ bot, userPrompt }) => {
-          if (bot.id === simon.id) {
-            return "拆解并行子任务：\n1. @Adioo：实现后端派单队列\n2. @Iris：更新任务卡片状态";
+        customRunner: async ({ bot }) => {
+          if (bot.id !== simon.id) {
+            fixedTeammatesWoken.push(bot.id);
           }
-          subPrompts[bot.id] = userPrompt;
-          inFlightSubBots += 1;
-          maxConcurrentSubBots = Math.max(maxConcurrentSubBots, inFlightSubBots);
-          if (inFlightSubBots === 2) {
-            releaseSubBots();
-          }
-          await subBarrier;
-          inFlightSubBots -= 1;
-          return `${bot.name} 子任务已完成`;
+          return "拆解并行子任务：\n1. @Adioo：实现后端派单队列\n2. @Iris：更新任务卡片状态";
         },
       },
     );
 
-    // Wait until both sub-bots enter concurrently and complete
     await waitForCondition(() => {
       const tl = store.getSnapshot().taskLines.find((t) => t.threadId === threadId);
-      return Boolean(tl && tl.steps.length === 3 && tl.status === "done");
+      return Boolean(tl && tl.status === "waiting_user" && tl.liveTaskCard?.phase === "awaiting_approval");
     });
 
-    expect(maxConcurrentSubBots).toBe(2);
-    expect(subPrompts[adioo.id]).toContain("实现后端派单队列");
-    expect(subPrompts[iris.id]).toContain("更新任务卡片状态");
-
+    // Zero fixed teammates woken, zero leaked bot text bubble!
+    expect(fixedTeammatesWoken).toEqual([]);
     const parallelTl = store.getSnapshot().taskLines.find((t) => t.threadId === threadId)!;
-    expect(parallelTl.steps).toHaveLength(3);
-    expect(parallelTl.steps.every((s) => s.status === "done")).toBe(true);
-    expect(parallelTl.progressPct).toBe(100);
-    expect(parallelTl.subagents).toHaveLength(2);
-    expect(parallelTl.subagents.every((sub) => sub.status === "done")).toBe(true);
+    expect(parallelTl.liveTaskCard?.mode).toBe("parallel");
+    expect(parallelTl.liveTaskCard?.workers).toHaveLength(2);
+    expect(parallelTl.liveTaskCard?.workers?.[0]?.task).toContain("实现后端派单队列");
+    expect(parallelTl.liveTaskCard?.workers?.[1]?.task).toContain("更新任务卡片状态");
 
-    // (B) True "arena" dispatch (rhythmId: "blind-pk"): dispatches up to 3 distinct group bots in parallel!
-    const arenaBotsRan = new Set<string>();
-    let arenaInFlight = 0;
-    let arenaMaxConcurrent = 0;
-    let releaseArena!: () => void;
-    const arenaBarrier = new Promise<void>((resolve) => {
-      releaseArena = resolve;
+    const workerRolesRan: string[] = [];
+    approveLiveTaskCard(store, parallelTl.id, {
+      triggerAsync: true,
+      customWorkerRunner: async ({ role }) => {
+        workerRolesRan.push(role);
+        return `${role} 临时代理已完成`;
+      },
+      leadCustomRunner: async () => "并行升级已由临时执行代理全部完成并汇总交付。",
     });
 
-    const arenaRes = postThreadMessage(
+    await waitForCondition(() => {
+      const tl = store.getSnapshot().taskLines.find((t) => t.id === parallelTl.id);
+      return tl?.status === "done";
+    });
+    expect(workerRolesRan).toHaveLength(2);
+    expect(fixedTeammatesWoken).toEqual([]);
+
+    // (B) Server-enforced Blind mode (rhythmId: "blind-pk"): immediately spawns 2-3 distinct contenders
+    // as ephemeral workers (NOT waking fixed group teammates!) and attaches blindResult to final message.
+    const blindModelsRan = new Set<string>();
+    const blindRes = postThreadMessage(
       store,
       threadId,
       { text: "对比三种缓存淘汰架构方案", rhythmId: "blind-pk" },
       {
-        customRunner: async ({ bot }) => {
-          arenaBotsRan.add(bot.id);
-          arenaInFlight += 1;
-          arenaMaxConcurrent = Math.max(arenaMaxConcurrent, arenaInFlight);
-          if (arenaInFlight === 3) releaseArena();
-          await arenaBarrier;
-          arenaInFlight -= 1;
-          return `${bot.name} 的独立盲选方案`;
+        customRunner: async ({ bot, userPrompt }) => {
+          if (userPrompt.startsWith("[Worker ")) {
+            const match = userPrompt.match(/· ([^\]]+)\]/);
+            if (match?.[1]) blindModelsRan.add(match[1]);
+            return `${match?.[1] ?? "contender"} 的独立盲评架构方案`;
+          }
+          if (bot.id !== simon.id) {
+            fixedTeammatesWoken.push(bot.id);
+          }
+          return "盲评综合对比结论：推荐方案 A。";
         },
       },
     );
 
-    expect(arenaRes.ok).toBe(true);
-    const arenaTaskLine = "taskLine" in arenaRes ? arenaRes.taskLine : undefined;
-    expect(arenaTaskLine?.steps).toHaveLength(3);
-
+    expect(blindRes.ok).toBe(true);
     await waitForCondition(() => {
-      const tl = store.getSnapshot().taskLines.find((t) => t.id === arenaTaskLine?.id);
+      const tl = store.getSnapshot().taskLines.find(
+        (t) => t.threadId === threadId && t.liveTaskCard?.mode === "blind",
+      );
       return tl?.status === "done";
     });
 
-    expect(arenaBotsRan.size).toBe(3);
-    expect(arenaMaxConcurrent).toBe(3);
-    const arenaTl = store.getSnapshot().taskLines.find((t) => t.id === arenaTaskLine?.id)!;
-    expect(arenaTl.steps.filter((s) => s.status === "done")).toHaveLength(3);
-    expect(arenaTl.progressPct).toBe(100);
+    expect(fixedTeammatesWoken).toEqual([]);
+    expect(blindModelsRan.size).toBeGreaterThanOrEqual(2);
+    const blindTl = store.getSnapshot().taskLines.find(
+      (t) => t.threadId === threadId && t.liveTaskCard?.mode === "blind",
+    )!;
+    expect(blindTl.liveTaskCard?.phase).toBe("completed");
+    expect(blindTl.liveTaskCard?.blindResult?.rankings?.length).toBeGreaterThanOrEqual(2);
+    const finalMsgs = store.getSnapshot().messagesByThread[threadId] ?? [];
+    expect(finalMsgs.some((m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === blindTl.id)).toBe(false);
+    expect(finalMsgs.some((m) => m.kind === "text" && Boolean(m.blindResult?.rankings?.length))).toBe(true);
 
     // (C) Live TaskLine tracking on single turn: running (0/1) -> failed on manual stop
     const stopThreadId = simon.dmThreadId;

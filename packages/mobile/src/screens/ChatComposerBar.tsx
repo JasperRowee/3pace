@@ -35,6 +35,12 @@ export interface ChatComposerBarProps {
   onWorkModeChange?: (mode: MobileComposerWorkMode) => void;
   onUploadAttachment?: (file: File) => Promise<ChatAttachment | null>;
   onStop?: () => void;
+  /** Integrated upward-growing drawer rendered inside the composer rounded card */
+  topDrawer?: React.ReactNode;
+  /** Fires with the slash query when draft starts with `/` (e.g. "" for `/`, "com" for `/com`), or null otherwise */
+  onSlashQueryChange?: (query: string | null) => void;
+  /** Increment to clear the current draft (e.g. after executing a slash command) */
+  clearDraftSignal?: number;
   onSend: (
     text: string,
     capsule: FileContextCapsule | null,
@@ -68,6 +74,9 @@ export function ChatComposerBar({
   onWorkModeChange,
   onUploadAttachment,
   onStop,
+  topDrawer,
+  onSlashQueryChange,
+  clearDraftSignal,
   onSend,
 }: ChatComposerBarProps) {
   const [draft, setDraft] = useState("");
@@ -137,6 +146,24 @@ export function ChatComposerBar({
     el.style.height = "auto";
     el.style.height = `${Math.min(108, Math.max(24, el.scrollHeight))}px`;
   }, [draft]);
+
+  const lastClearSignalRef = useRef<number | undefined>(clearDraftSignal);
+  useEffect(() => {
+    if (clearDraftSignal !== undefined && clearDraftSignal !== lastClearSignalRef.current) {
+      lastClearSignalRef.current = clearDraftSignal;
+      setDraft("");
+    }
+  }, [clearDraftSignal]);
+
+  useEffect(() => {
+    if (!onSlashQueryChange) return;
+    if (disabled) {
+      onSlashQueryChange(null);
+      return;
+    }
+    const m = /^\/([^\s]*)$/.exec(draft);
+    onSlashQueryChange(m ? (m[1] ?? "") : null);
+  }, [draft, disabled, onSlashQueryChange]);
 
   const mentionMatch = useMemo(() => {
     if (disabled || mentionCandidates.length === 0) return null;
@@ -208,7 +235,14 @@ export function ChatComposerBar({
   }, [replyingTo]);
 
   return (
-    <div className="tp-composer-safe-bottom" style={{ background: "var(--m-canvas)" }}>
+    <div
+      className="tp-composer-safe-bottom"
+      style={{
+        background: "var(--m-canvas)",
+        position: "relative",
+        zIndex: topDrawer ? 50 : undefined,
+      }}
+    >
       {/* Context Doc/Sheet Picker Popover */}
       {pickerOpen && !disabled && (
         <div
@@ -330,8 +364,19 @@ export function ChatComposerBar({
         </div>
       )}
 
-      {/* Floating Rounded Composer Card */}
-      <div className="tp-composer-card" style={{ opacity: disabled ? 0.65 : 1 }}>
+      {/* Floating Rounded Composer Card (with optional integrated upward-growing drawer) */}
+      <div
+        className="tp-composer-card"
+        style={{
+          opacity: disabled ? 0.65 : 1,
+          overflow: "hidden",
+        }}
+      >
+        {topDrawer && (
+          <div className="tp-hairline-b" style={{ margin: "-2px -2px 4px", paddingBottom: 2 }}>
+            {topDrawer}
+          </div>
+        )}
         <input
           ref={fileInputRef}
           type="file"

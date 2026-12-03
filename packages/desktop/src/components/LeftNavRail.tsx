@@ -31,6 +31,17 @@ import { createPortal } from "react-dom";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
 import { ModelFamilyIcon } from "../views/messages/ComposerControls.tsx";
+import {
+  AccountDetailModal,
+  clampQuotaPct,
+  formatQuotaResetCountdown,
+  getPlatformFamily,
+  getPlatformName,
+  hasLiveQuotaSignal,
+  isGeminiFamilyEngine,
+  normalizeAccountDisplayName,
+  resolveUnifiedEngineQuota,
+} from "./AccountDetailModal.tsx";
 
 const RAIL_ITEMS: Array<{
   id: NavSection;
@@ -49,77 +60,13 @@ const RAIL_ITEMS: Array<{
 ];
 
 const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
-  "claude",
   "codex",
+  "claude",
   "antigravity",
   "gemini",
-  "openai",
   "antigravity-acp",
+  "openai",
 ];
-
-function isGeminiEngine(engine: AiEngineId): boolean {
-  return engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini";
-}
-
-function normalizeQuotaAccountName(
-  engine: AiEngineId,
-  rawName: string,
-  isDefault?: boolean,
-): string {
-  const trimmed = rawName.trim();
-  if (isGeminiEngine(engine)) {
-    const lower = trimmed.toLowerCase();
-    if (
-      !trimmed ||
-      lower === "gemini" ||
-      lower === "gemini cli" ||
-      lower === "antigravity" ||
-      lower === "antigravity acp" ||
-      lower === "antigravity-acp" ||
-      lower.includes("gemini 默认") ||
-      lower.includes("antigravity 默认") ||
-      trimmed === "默认本机账号" ||
-      (isDefault && trimmed.includes("默认"))
-    ) {
-      return "Gemini";
-    }
-  }
-  return trimmed;
-}
-
-function getEngineTag(engine: AiEngineId): string {
-  switch (engine) {
-    case "claude":
-      return "Claude";
-    case "codex":
-      return "Codex";
-    case "antigravity":
-    case "antigravity-acp":
-    case "gemini":
-      return "Gemini";
-    case "openai":
-      return "OpenAI";
-    default:
-      return String(engine);
-  }
-}
-
-function clampPct(val: number): number {
-  if (!Number.isFinite(val)) return 0;
-  return Math.max(0, Math.min(100, Math.round(val)));
-}
-
-function hasLiveQuotaWindow(q: EngineQuotaReading | undefined): boolean {
-  if (!q) return false;
-  return Boolean(q.fiveHourAvailable || q.sevenDayAvailable || (q.modelQuotas && q.modelQuotas.length > 0));
-}
-
-function inferModelFamily(engine: AiEngineId, label?: string): ModelFamily {
-  const key = `${engine} ${label ?? ""}`.toLowerCase();
-  if (key.includes("claude") || key.includes("anthropic")) return "claude";
-  if (key.includes("gemini") || key.includes("antigravity")) return "gemini";
-  return "gpt";
-}
 
 interface QuotaBarSlot {
   pct: number;
@@ -128,6 +75,8 @@ interface QuotaBarSlot {
 
 interface QuotaRow {
   id: string;
+  engine: EngineAccountStatus;
+  account: EngineAccountProfile;
   accountName: string;
   engineTag: string;
   family: ModelFamily;
@@ -136,7 +85,7 @@ interface QuotaRow {
   summaryText: string;
   bars: QuotaBarSlot[];
   isLow: boolean;
-  tooltip: string;
+  resetLines: string[];
 }
 
 function buildWindowMetrics(
@@ -174,35 +123,76 @@ function buildWindowMetrics(
   return { bars, summaryText, isLow };
 }
 
+function buildResetLines(
+  engine: AiEngineId,
+  q: EngineQuotaReading | undefined,
+): string[] {
+  if (!q) return [];
+  const lines: string[] = [];
+
+  if (q.fiveHourAvailable && q.fiveHourResetsAt) {
+    const formatted = formatQuotaResetCountdown(q.fiveHourResetsAt, { includeClock: false });
+    if (formatted) lines.push(`5h：${formatted}`);
+  }
+  if (q.sevenDayAvailable && q.sevenDayResetsAt) {
+    const formatted = formatQuotaResetCountdown(q.sevenDayResetsAt, { includeClock: false });
+    if (formatted) lines.push(`7天：${formatted}`);
+  }
+
+  if (lines.length === 0 && q.modelQuotas && q.modelQuotas.length > 0) {
+    const candidates = isGeminiFamilyEngine(engine)
+      ? (() => {
+          const gem = q.modelQuotas!.filter((m) => m.name.toLowerCase().includes("gemini"));
+          return gem.length > 0 ? gem : q.modelQuotas!;
+        })()
+      : q.modelQuotas;
+
+    for (const mq of candidates.slice(0, 3)) {
+      const formatted = formatQuotaResetCountdown(mq.resetsAt, { includeClock: false });
+      if (formatted) {
+        lines.push(`${mq.name}：${formatted}`);
+      }
+    }
+  }
+
+  if (lines.length === 0 && q.resetLabel) {
+    const formatted = formatQuotaResetCountdown(q.resetLabel, { includeClock: false });
+    if (formatted) lines.push(formatted);
+  }
+
+  return lines;
+}
+
 function buildAccountQuotaRow(
   eng: EngineAccountStatus,
   acc: EngineAccountProfile,
+  allEngines: readonly EngineAccountStatus[],
 ): QuotaRow {
-  const q = acc.quota ?? (acc.isDefault ? eng.quota : undefined);
+  const unified = acc.isDefault ? resolveUnifiedEngineQuota(eng, allEngines).quota : undefined;
+  const q = hasLiveQuotaSignal(acc.quota) ? acc.quota : (unified ?? acc.quota ?? (acc.isDefault ? eng.quota : undefined));
   const available = Boolean(
-    acc.authenticated || acc.apiKeyConfigured || (acc.isDefault && eng.available) || hasLiveQuotaWindow(q),
+    acc.authenticated || acc.apiKeyConfigured || (acc.isDefault && eng.available) || hasLiveQuotaSignal(q),
   );
   const rawAccountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
-  const accountName = normalizeQuotaAccountName(eng.engine, rawAccountName, acc.isDefault);
-  const engineTag = getEngineTag(eng.engine);
-  const family = inferModelFamily(eng.engine, eng.label);
+  const accountName = normalizeAccountDisplayName(eng.engine, rawAccountName, acc.isDefault);
+  const engineTag = getPlatformName(eng.engine);
+  const family = getPlatformFamily(eng.engine);
 
   const fiveHourLeft = q?.fiveHourAvailable
-    ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
+    ? clampQuotaPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
     : null;
   const sevenDayLeft = q?.sevenDayAvailable
-    ? clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct)
+    ? clampQuotaPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct)
     : null;
 
   const modelQuotas = q?.modelQuotas ?? [];
-  const primaryModelQuotas =
-    eng.engine === "antigravity" || eng.engine === "antigravity-acp" || eng.engine === "gemini"
-      ? modelQuotas.filter((item) => item.name.toLowerCase().includes("gemini"))
-      : modelQuotas;
+  const primaryModelQuotas = isGeminiFamilyEngine(eng.engine)
+    ? modelQuotas.filter((item) => item.name.toLowerCase().includes("gemini"))
+    : modelQuotas;
   const fallbackQuotas = primaryModelQuotas.length > 0 ? primaryModelQuotas : modelQuotas;
   const modelAvgLeft =
     fallbackQuotas.length > 0
-      ? clampPct(fallbackQuotas.reduce((sum, item) => sum + item.leftPct, 0) / fallbackQuotas.length)
+      ? clampQuotaPct(fallbackQuotas.reduce((sum, item) => sum + item.leftPct, 0) / fallbackQuotas.length)
       : null;
 
   const metrics = buildWindowMetrics(fiveHourLeft, sevenDayLeft, modelAvgLeft);
@@ -223,11 +213,12 @@ function buildAccountQuotaRow(
   }
 
   const isLow = metrics.isLow || q?.status === "warning" || q?.status === "rerouted";
-
-  const tooltip = formatResetTooltip(`${accountName} (${engineTag})`, available, q);
+  const resetLines = buildResetLines(eng.engine, q);
 
   return {
     id: `${eng.engine}:${acc.id}`,
+    engine: eng,
+    account: acc,
     accountName,
     engineTag,
     family,
@@ -236,47 +227,19 @@ function buildAccountQuotaRow(
     summaryText,
     bars: metrics.bars,
     isLow,
-    tooltip,
+    resetLines,
   };
-}
-
-function formatResetTooltip(
-  label: string,
-  available: boolean,
-  q: EngineQuotaReading | undefined,
-): string {
-  if (!available && !hasLiveQuotaWindow(q)) {
-    return `${label}：本机尚未连接或未登录`;
-  }
-  const parts: string[] = [label];
-  if (q?.planLabel) parts.push(`套餐: ${q.planLabel}`);
-  if (q?.fiveHourAvailable) {
-    const left = clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct);
-    parts.push(`5h 剩余 ${left}%${q.fiveHourResetsAt ? ` (重置 ${q.fiveHourResetsAt})` : ""}`);
-  }
-  if (q?.sevenDayAvailable) {
-    const left = clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct);
-    parts.push(`7天 剩余 ${left}%${q.sevenDayResetsAt ? ` (重置 ${q.sevenDayResetsAt})` : ""}`);
-  }
-  if (q?.modelQuotas && q.modelQuotas.length > 0) {
-    const mqText = q.modelQuotas
-      .slice(0, 3)
-      .map((m) => `${m.name} 余 ${clampPct(m.leftPct)}%${m.resetsAt ? ` (${m.resetsAt})` : ""}`)
-      .join(" / ");
-    parts.push(mqText);
-  }
-  if (q?.resetLabel && !q.fiveHourResetsAt && !q.sevenDayResetsAt) {
-    parts.push(q.resetLabel);
-  }
-  if (parts.length === 1) {
-    parts.push("本机引擎已就绪");
-  }
-  return parts.join(" · ");
 }
 
 interface HoveredRailTooltip {
   label: string;
   shortcut?: string;
+  centerY: number;
+}
+
+interface HoveredQuotaTooltip {
+  lines: string[];
+  left: number;
   centerY: number;
 }
 
@@ -296,6 +259,8 @@ export function LeftNavRail() {
 
   const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null);
   const [hoveredTip, setHoveredTip] = useState<HoveredRailTooltip | null>(null);
+  const [hoveredQuotaTip, setHoveredQuotaTip] = useState<HoveredQuotaTooltip | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{ engineId: AiEngineId; accountId: string } | null>(null);
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [loadingQuota, setLoadingQuota] = useState(false);
   const [copiedNode, setCopiedNode] = useState(false);
@@ -373,7 +338,10 @@ export function LeftNavRail() {
   }, []);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen) {
+      setHoveredQuotaTip(null);
+      return;
+    }
     setHoveredTip(null);
     void refreshQuotas();
     void fetchP2pStatus();
@@ -409,8 +377,8 @@ export function LeftNavRail() {
       antigravityEng &&
         (antigravityEng.available ||
           antigravityEng.apiKeyConfigured ||
-          hasLiveQuotaWindow(antigravityEng.quota) ||
-          antigravityEng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured || hasLiveQuotaWindow(a.quota))),
+          hasLiveQuotaSignal(antigravityEng.quota) ||
+          antigravityEng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured || hasLiveQuotaSignal(a.quota))),
     );
     let hasUnifiedGeminiDefault = false;
 
@@ -436,7 +404,7 @@ export function LeftNavRail() {
       const rawAccounts: EngineAccountProfile[] =
         eng.accounts && eng.accounts.length > 0
           ? eng.accounts
-          : eng.available || eng.apiKeyConfigured || hasLiveQuotaWindow(eng.quota)
+          : eng.available || eng.apiKeyConfigured || hasLiveQuotaSignal(eng.quota)
             ? [
                 {
                   id: `default_${eng.engine}`,
@@ -458,13 +426,12 @@ export function LeftNavRail() {
           acc.authenticated ||
             acc.apiKeyConfigured ||
             (acc.isDefault && eng.available) ||
-            hasLiveQuotaWindow(acc.quota),
+            hasLiveQuotaSignal(acc.quota),
         );
         if (!isConnected) continue;
 
         // Deduplicate antigravity / antigravity-acp / gemini default accounts so Gemini only appears once
-        // when sharing the same default pool (no separate custom Gemini API key / distinct account).
-        if (isGeminiEngine(eng.engine) && acc.isDefault) {
+        if (isGeminiFamilyEngine(eng.engine) && acc.isDefault) {
           const isCustomApiKey = Boolean(acc.apiKeyConfigured || eng.apiKeyConfigured);
           if (!isCustomApiKey && hasUnifiedGeminiDefault) {
             continue;
@@ -474,12 +441,25 @@ export function LeftNavRail() {
           }
         }
 
-        rows.push(buildAccountQuotaRow(eng, acc));
+        rows.push(buildAccountQuotaRow(eng, acc, engines));
       }
     }
 
     return rows;
   }, [engines]);
+
+  const activeDetailSelection = useMemo(() => {
+    if (!detailTarget) return { engine: null, account: null };
+    const matchedRow = connectedQuotaRows.find(
+      (r) => r.engine.engine === detailTarget.engineId && r.account.id === detailTarget.accountId,
+    );
+    if (matchedRow) {
+      return { engine: matchedRow.engine, account: matchedRow.account };
+    }
+    const eng = engines.find((e) => e.engine === detailTarget.engineId) ?? null;
+    const acc = eng?.accounts?.find((a) => a.id === detailTarget.accountId) ?? null;
+    return { engine: eng, account: acc };
+  }, [detailTarget, connectedQuotaRows, engines]);
 
   const showRailTip = (el: HTMLElement, label: string, shortcut?: string) => {
     if (menuOpen) return;
@@ -687,13 +667,31 @@ export function LeftNavRail() {
                     </div>
                   ) : (
                     connectedQuotaRows.map((row) => (
-                      <div
+                      <button
                         key={row.id}
-                        title={row.tooltip}
-                        className="flex flex-col gap-1 rounded-[7px] px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                        type="button"
+                        onMouseEnter={(e) => {
+                          if (row.resetLines.length === 0) {
+                            setHoveredQuotaTip(null);
+                            return;
+                          }
+                          const r = e.currentTarget.getBoundingClientRect();
+                          setHoveredQuotaTip({
+                            lines: row.resetLines,
+                            left: Math.round(r.right + 12),
+                            centerY: Math.round(r.top + r.height / 2),
+                          });
+                        }}
+                        onMouseLeave={() => setHoveredQuotaTip(null)}
+                        onClick={() => {
+                          setHoveredQuotaTip(null);
+                          setPopoverPos(null);
+                          setDetailTarget({ engineId: row.engine.engine, accountId: row.account.id });
+                        }}
+                        className="flex w-full flex-col gap-1 rounded-[7px] border-0 bg-transparent px-1.5 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
                       >
                         {/* Row Line 1: Dot + Family Icon + Account Name + Engine Tag | Compact Tabular Quota */}
-                        <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex w-full items-center justify-between gap-1.5">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
                               className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -747,7 +745,7 @@ export function LeftNavRail() {
 
                         {/* Row Line 2: Ultra-slim 2.5px micro-bar(s) — 2 bars when both 5h & 7d exist, 1 full-width bar otherwise */}
                         {row.bars.length > 0 ? (
-                          <div className={cn("grid gap-1.5", row.bars.length > 1 ? "grid-cols-2" : "grid-cols-1")}>
+                          <div className={cn("grid w-full gap-1.5", row.bars.length > 1 ? "grid-cols-2" : "grid-cols-1")}>
                             {row.bars.map((bar, idx) => (
                               <div
                                 key={idx}
@@ -770,7 +768,7 @@ export function LeftNavRail() {
                             ))}
                           </div>
                         ) : null}
-                      </div>
+                      </button>
                     ))
                   )}
                 </div>
@@ -899,6 +897,43 @@ export function LeftNavRail() {
             document.body,
           )
         : null}
+
+      {/* Minimal Custom Hover Tooltip for Account Quota Reset Times */}
+      {menuOpen && hoveredQuotaTip && hoveredQuotaTip.lines.length > 0 && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="tooltip"
+              className="pointer-events-none fixed z-[9560] flex -translate-y-1/2 flex-col gap-0.5 rounded-[9px] px-2.5 py-1.5 select-none"
+              style={{
+                left: hoveredQuotaTip.left,
+                top: hoveredQuotaTip.centerY,
+                background: "var(--ink-primary)",
+                color: "var(--bg-canvas)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              {hoveredQuotaTip.lines.map((line, i) => (
+                <span
+                  key={i}
+                  className="tp-tabular whitespace-nowrap"
+                  style={{ fontSize: 11.5, fontWeight: 400, lineHeight: 1.45 }}
+                >
+                  {line}
+                </span>
+              ))}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      <AccountDetailModal
+        open={Boolean(detailTarget && activeDetailSelection.engine && activeDetailSelection.account)}
+        engine={activeDetailSelection.engine}
+        account={activeDetailSelection.account}
+        allEngines={engines}
+        onClose={() => setDetailTarget(null)}
+        onUpdated={refreshQuotas}
+      />
     </nav>
   );
 }

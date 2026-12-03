@@ -151,6 +151,7 @@ export interface MobileApiClient {
   ) => Promise<boolean>;
   runRoutine: (routineId: string) => Promise<boolean>;
   toggleRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
+  patchRoutine: (routineId: string, patch: { enabled?: boolean; scheduleLabel?: string; cronExpr?: string; name?: string }) => Promise<boolean>;
   markMiniAppSignedIn: (appId: string, sessionSignedIn: boolean) => Promise<boolean>;
   fetchMountedTree: (folderId: string) => Promise<LocalFileNode[]>;
   fetchLocalFileContent: (filePath: string, folderId?: string) => Promise<string | null>;
@@ -616,6 +617,15 @@ export function createMobileApi(
       const res = await requestJson(`${base}/api/routines/${encodeURIComponent(routineId)}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async patchRoutine(routineId, patch) {
+      const res = await requestJson(`${base}/api/routines/${encodeURIComponent(routineId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
       });
       await refresh();
       return res.ok;

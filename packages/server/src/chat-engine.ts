@@ -29,6 +29,7 @@ import {
   type TurnWorkflowSnapshot,
   clearBotCliSessionsForThread,
   isThreadAiRunActive,
+  isWorkflowOrchestratedTurn,
   resolveTurnWorkflowSnapshot,
   startThreadAiRun,
   stopThreadAiRun,
@@ -599,10 +600,13 @@ export function enqueueBotTurn(
   botId: string,
   threadId: string,
   task: () => Promise<void>,
+  options?: { bypassStoreBusyCheck?: boolean },
 ): { queued: boolean; queueLength: number } {
   const isLocallyActive = activeBotTurns.has(botId);
   const isRunnerActive = isThreadAiRunActive(undefined, botId);
-  const isStoreBusy = Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
+  const isStoreBusy = options?.bypassStoreBusyCheck
+    ? false
+    : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
   const isBusy = isLocallyActive || isRunnerActive || isStoreBusy;
 
   let queue = botTurnQueues.get(botId);
@@ -797,7 +801,17 @@ function runQueuedBotAiTurn(
     });
 
     try {
-      const placeholder = startThreadAiRun(store, params);
+      const origOnTurnComplete = params.onTurnComplete;
+      const placeholder = startThreadAiRun(store, {
+        ...params,
+        onTurnComplete: (info) => {
+          try {
+            origOnTurnComplete?.(info);
+          } finally {
+            finish();
+          }
+        },
+      });
       placeholderId = placeholder.id;
       onStarted?.(placeholder);
       if ((botTurnQueues.get(params.bot.id)?.length ?? 0) > 0) {
@@ -810,27 +824,35 @@ function runQueuedBotAiTurn(
 }
 
 registerAssignmentTurnScheduler((store, params) => {
-  enqueueBotTurn(store, params.bot.id, params.threadId, () =>
-    runQueuedBotAiTurn(store, {
-      threadId: params.threadId,
-      bot: params.bot,
-      userMsg: params.userMsg,
-      promptText: params.promptText,
-      isGroup: params.isGroup,
-      allowConcurrentInThread: true,
-      taskLineId: params.taskLineId,
-      omitReplyTo: params.omitReplyTo,
-      onTurnComplete: params.onTurnComplete
-        ? (info) =>
-            params.onTurnComplete?.({
-              threadId: info.threadId,
-              bot: info.bot,
-              finalText: info.finalText,
-              botMessageId: info.botMessageId,
-              aborted: info.aborted,
-            })
-        : undefined,
-    }),
+  enqueueBotTurn(
+    store,
+    params.bot.id,
+    params.threadId,
+    () =>
+      runQueuedBotAiTurn(store, {
+        threadId: params.threadId,
+        bot: params.bot,
+        userMsg: params.userMsg,
+        promptText: params.promptText,
+        isGroup: params.isGroup,
+        allowConcurrentInThread: true,
+        taskLineId: params.taskLineId,
+        omitReplyTo: params.omitReplyTo,
+        isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
+        blindResult: params.blindResult,
+        customRunner: params.customRunner,
+        onTurnComplete: params.onTurnComplete
+          ? (info) =>
+              params.onTurnComplete?.({
+                threadId: info.threadId,
+                bot: info.bot,
+                finalText: info.finalText,
+                botMessageId: info.botMessageId,
+                aborted: info.aborted,
+              })
+          : undefined,
+      }),
+    params.isWorkflowDeliveryTurn ? { bypassStoreBusyCheck: true } : undefined,
   );
 });
 
@@ -949,6 +971,7 @@ interface HandoffChainContext {
   senderUserId: string;
   contextCapsule?: FileContextCapsule | null;
   isDispatchMode: boolean;
+  isWorkflowOrchestrated?: boolean;
   dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"];
   leadBotId: string;
   parentTaskLineId?: string | null;
@@ -1335,6 +1358,10 @@ function handleBotTurnCompleteHandoff(
 
   if (info.aborted) return;
   if (chain.handoffDepth >= MAX_BOT_HANDOFF_HOPS) return;
+
+  // Server-controlled workflow turns NEVER trigger legacy Bot-to-Bot @Teammate text handoffs!
+  // All workflow tasks run exclusively via ephemeral workers orchestrated by the server.
+  if (chain.isWorkflowOrchestrated) return;
 
   // 1. Parse and execute cross-group [[dispatch: ... | ...]] / [[post_group: ... | ...]] directives (works in DM & group!)
   const crossGroupDirectives = extractCrossGroupDirectives(info.finalText);
@@ -1891,6 +1918,8 @@ export function postThreadMessage(
       domain: detectPromptScoreboardDomain(body.text),
     });
 
+    const isWorkflowOrchestrated =
+      !isReadOnlyDiscussion && isWorkflowOrchestratedTurn(turnWorkflowSnapshot);
     const isDispatchMode =
       !isReadOnlyDiscussion &&
       (activeRhythm?.workMode === "dispatch" ||
@@ -1905,8 +1934,8 @@ export function postThreadMessage(
           : activeRhythm?.workMode === "parallel"
             ? "parallel"
             : (activeRhythm?.dispatchStrategy ?? "auto");
-    const isArenaDispatch = isDispatchMode && dispatchStrategy === "arena";
-    const isLeadDispatchMode = isDispatchMode && !isArenaDispatch;
+    const isArenaDispatch = !isWorkflowOrchestrated && isDispatchMode && dispatchStrategy === "arena";
+    const isLeadDispatchMode = !isWorkflowOrchestrated && isDispatchMode && !isArenaDispatch;
     const isNarrowSoloDocEdit = Boolean(
       body.contextCapsule &&
         body.text.trim().length <= 48 &&
@@ -1939,7 +1968,7 @@ export function postThreadMessage(
       effectivePrompt = `${promptPrefixes.join("\n\n")}\n\n[用户消息]\n${effectivePrompt}`;
     }
 
-    // Parallel read-only discussion OR true dispatch "arena" mode in groups with >=2 member bots
+    // Parallel read-only discussion (non-workflow)
     let respondingBots: Bot[] = [bot];
     if (
       ((isReadOnlyDiscussion && effectiveDiscussion?.style === "parallel") || isArenaDispatch) &&
@@ -2034,6 +2063,7 @@ export function postThreadMessage(
             taskStepId: assignedStepId,
             senderUserId,
             isDispatchMode,
+            isWorkflowOrchestrated,
             dispatchStrategy,
             leadBotId: bot.id,
             initialVisitedIds,
@@ -2128,6 +2158,7 @@ export function postThreadMessage(
         senderUserId: deferred.senderUserId,
         contextCapsule: body.contextCapsule ?? null,
         isDispatchMode: deferred.isDispatchMode,
+        isWorkflowOrchestrated: deferred.isWorkflowOrchestrated,
         dispatchStrategy: deferred.dispatchStrategy,
         leadBotId: deferred.leadBotId,
         parentTaskLineId: deferred.taskLineId,

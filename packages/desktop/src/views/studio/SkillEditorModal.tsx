@@ -497,7 +497,7 @@ export function SkillEditorModal({
                 className="mb-2.5 flex items-center justify-between pb-2"
                 style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
               >
-                <span style={{ fontSize: 11.5, color: "var(--ink-secondary)", fontWeight: 550 }}>
+                <span style={{ fontSize: 11.5, color: "var(--ink-secondary)", fontWeight: 500 }}>
                   {previewMeta.title} · <span className="font-mono-code">{previewMeta.modelLabel}</span>
                 </span>
                 {previewTab !== "raw" ? (
@@ -568,7 +568,7 @@ export function SkillEditorModal({
                           className="font-mono-code rounded-[6px] px-1.5 py-0.5"
                           style={{
                             fontSize: 11,
-                            fontWeight: 600,
+                            fontWeight: 500,
                             background: "var(--bg-subtle)",
                             color: "var(--ink-secondary)",
                           }}

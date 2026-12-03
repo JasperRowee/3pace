@@ -1,15 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import type { AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
+import type { AppBootstrapSnapshot } from "@3pace/shared";
 import { CalendarClock, ListChecks, Plus } from "lucide-react";
 import type { MobileApiClient, MobilePlanItem, MobilePlanStatus } from "../api.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
 import { MobileMonthRoutinesTab } from "./plans/MobileMonthRoutinesTab.tsx";
 import { MobilePlanEditorSheet } from "./plans/MobilePlanEditorSheet.tsx";
-import { MobileQuotaStrip } from "./plans/MobileQuotaStrip.tsx";
 import { MobileWeekPlansTab } from "./plans/MobileWeekPlansTab.tsx";
 import {
-  buildConnectedQuotaCards,
-  extractQuotaMilestones,
   fromDateKey,
   type MobilePlanDraft,
   type PlansSubTab,
@@ -60,9 +57,10 @@ export function PlansTab({
   });
 
   const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null);
-
-  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
-  const [loadingQuotas, setLoadingQuotas] = useState(false);
+  const [routineScheduleOverrides, setRoutineScheduleOverrides] = useState<
+    Record<string, { scheduleLabel: string; cronExpr: string }>
+  >({});
+  const [hiddenRoutineIds, setHiddenRoutineIds] = useState<Record<string, boolean>>({});
 
   const botMap = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
 
@@ -83,20 +81,9 @@ export function PlansTab({
     }
   }, [api]);
 
-  const loadEngines = useCallback(async () => {
-    setLoadingQuotas(true);
-    try {
-      const list = await api.fetchAiEngines();
-      setEngines(list);
-    } finally {
-      setLoadingQuotas(false);
-    }
-  }, [api]);
-
   useEffect(() => {
     void loadPlans();
-    void loadEngines();
-  }, [loadPlans, loadEngines]);
+  }, [loadPlans]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -109,9 +96,17 @@ export function PlansTab({
     }
   }, [subTab, loadPlans]);
 
-  const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
-  const quotaMilestones = useMemo(() => extractQuotaMilestones(quotaCards, nowMs), [quotaCards, nowMs]);
   const todoCount = useMemo(() => plans.filter((p) => p.status !== "done").length, [plans]);
+  const visibleRoutines = useMemo(
+    () =>
+      snapshot.routines
+        .filter((r) => !hiddenRoutineIds[r.id])
+        .map((r) => {
+          const ov = routineScheduleOverrides[r.id];
+          return ov ? { ...r, scheduleLabel: ov.scheduleLabel, cronExpr: ov.cronExpr } : r;
+        }),
+    [snapshot.routines, hiddenRoutineIds, routineScheduleOverrides],
+  );
 
   const openNewSheet = (prefillTitle = "", prefillDateKey?: string | null) => {
     let dueAt: number | null = null;
@@ -282,9 +277,20 @@ export function PlansTab({
     void api.toggleRoutine(routineId, enabled);
   };
 
+  const handleUpdateRoutineSchedule = (routineId: string, scheduleLabel: string, cronExpr: string) => {
+    setRoutineScheduleOverrides((prev) => ({ ...prev, [routineId]: { scheduleLabel, cronExpr } }));
+    void api.patchRoutine(routineId, { scheduleLabel, cronExpr });
+  };
+
+  const handleDeleteRoutine = (routineId: string) => {
+    setHiddenRoutineIds((prev) => ({ ...prev, [routineId]: true }));
+    onToggleRoutineLocal(routineId, false);
+    void api.toggleRoutine(routineId, false);
+  };
+
   const segments: Array<{ id: PlansSubTab; label: string; Icon: typeof ListChecks; count?: number }> = [
     { id: "plans", label: "待办与提醒", Icon: ListChecks, count: todoCount },
-    { id: "routines", label: "定时任务", Icon: CalendarClock, count: snapshot.routines.length },
+    { id: "routines", label: "定时任务", Icon: CalendarClock, count: visibleRoutines.length },
   ];
 
   return (
@@ -379,7 +385,7 @@ export function PlansTab({
         </div>
       </div>
 
-      {/* Scrollable Body: External Quota Reset Strip + Active Tab */}
+      {/* Scrollable Body (Zero Quotas) */}
       <div
         className="tp-scroll-y tp-duo-plans-scroll"
         style={{
@@ -388,16 +394,9 @@ export function PlansTab({
           padding: `0 16px ${TAB_SCROLL_PAD}`,
           display: "flex",
           flexDirection: "column",
-          gap: 11,
+          gap: 12,
         }}
       >
-        <MobileQuotaStrip
-          quotaCards={quotaCards}
-          nowMs={nowMs}
-          loading={loadingQuotas}
-          onRefresh={() => void loadEngines()}
-        />
-
         {subTab === "plans" ? (
           <MobileWeekPlansTab
             plans={plans}
@@ -405,7 +404,6 @@ export function PlansTab({
             nowMs={nowMs}
             bots={snapshot.bots}
             defaultBotId={defaultBotId}
-            quotaMilestones={quotaMilestones}
             dispatchingId={dispatchingId}
             submittingQuick={submittingQuick}
             onQuickAdd={handleQuickAdd}
@@ -417,15 +415,16 @@ export function PlansTab({
           />
         ) : (
           <MobileMonthRoutinesTab
-            routines={snapshot.routines}
+            routines={visibleRoutines}
             bots={snapshot.bots}
             nowMs={nowMs}
-            quotaMilestones={quotaMilestones}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
             runningRoutineId={runningRoutineId}
             onRunRoutine={handleRunRoutine}
             onToggleRoutine={handleToggleRoutine}
+            onUpdateRoutineSchedule={handleUpdateRoutineSchedule}
+            onDeleteRoutine={handleDeleteRoutine}
           />
         )}
       </div>

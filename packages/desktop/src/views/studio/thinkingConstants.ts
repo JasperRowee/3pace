@@ -1,4 +1,11 @@
-import type { SkillItem, ThinkingModulePreset } from "@3pace/shared";
+import {
+  detectModelFamily,
+  type ModelFamily,
+  type SkillItem,
+  type SkillModelRule,
+  type SkillOverrideAction,
+  type ThinkingModulePreset,
+} from "@3pace/shared";
 
 export const BUILT_IN_THINKING_CATEGORIES = [
   "前端",
@@ -61,22 +68,90 @@ export function formatSkillDescription(rawDesc?: string | null): string {
     .trim();
 }
 
-export function formatPresetShortLabel(preset: ThinkingModulePreset): string {
-  const idLower = (preset.id ?? "").toLowerCase();
-  const nameRaw = preset.name ?? "";
-  if (
+export function isAllRoundDefaultPreset(preset: ThinkingModulePreset): boolean {
+  const idLower = (preset.id ?? "").trim().toLowerCase();
+  const nameRaw = (preset.name ?? "").trim();
+  return (
+    idLower === "preset_all_round_default" ||
+    idLower === "preset_all_round" ||
+    idLower === "preset_default" ||
+    idLower === "preset_rigorous_fullstack" ||
     LEGACY_BRAND_TEST_RE.test(idLower) ||
     LEGACY_BRAND_TEST_RE.test(nameRaw) ||
-    idLower.includes("rigorous") ||
-    nameRaw.includes("全栈")
-  ) {
-    return "全栈严谨模式";
+    nameRaw === "全能默认" ||
+    nameRaw === "全栈严谨模式"
+  );
+}
+
+export function formatPresetShortLabel(preset: ThinkingModulePreset): string {
+  if (isAllRoundDefaultPreset(preset)) {
+    return "全能默认";
   }
+  const idLower = (preset.id ?? "").toLowerCase();
+  const nameRaw = preset.name ?? "";
   if (idLower === "preset_lightweight_guard" || nameRaw.includes("轻量")) {
     return "轻量快反";
   }
-  const sanitized = nameRaw.replace(LEGACY_BRAND_REPLACE_RE, "全栈严谨").replace(/\s{2,}/g, " ").trim();
+  const sanitized = nameRaw.replace(LEGACY_BRAND_REPLACE_RE, "全能默认").replace(/\s{2,}/g, " ").trim();
   return sanitized || "自定义方案";
+}
+
+export interface SkillModelRuleBadge {
+  family: ModelFamily;
+  label: "Claude" | "GPT" | "Gemini";
+  actionLabels: string[];
+  rules: SkillModelRule[];
+}
+
+export function formatRuleActionShort(action: SkillOverrideAction): string {
+  switch (action) {
+    case "append":
+      return "追加";
+    case "replace":
+      return "替换";
+    case "omit":
+      return "隐藏";
+    default:
+      return action;
+  }
+}
+
+export function extractSkillModelRuleBadges(
+  rules?: readonly SkillModelRule[] | null,
+): SkillModelRuleBadge[] {
+  if (!Array.isArray(rules) || rules.length === 0) return [];
+  const grouped: Record<ModelFamily, SkillModelRule[]> = {
+    claude: [],
+    gpt: [],
+    gemini: [],
+  };
+  for (const rule of rules) {
+    if (!rule || !rule.targetValue?.trim()) continue;
+    const raw = rule.targetValue.trim().toLowerCase();
+    const fam: ModelFamily =
+      rule.targetType === "family" && (raw === "claude" || raw === "gpt" || raw === "gemini")
+        ? raw
+        : detectModelFamily(rule.targetValue);
+    grouped[fam].push(rule);
+  }
+  const order: ReadonlyArray<{ family: ModelFamily; label: "Claude" | "GPT" | "Gemini" }> = [
+    { family: "claude", label: "Claude" },
+    { family: "gpt", label: "GPT" },
+    { family: "gemini", label: "Gemini" },
+  ];
+  const out: SkillModelRuleBadge[] = [];
+  for (const item of order) {
+    const list = grouped[item.family];
+    if (list.length === 0) continue;
+    const actionLabels = Array.from(new Set(list.map((r) => formatRuleActionShort(r.action))));
+    out.push({
+      family: item.family,
+      label: item.label,
+      actionLabels,
+      rules: list,
+    });
+  }
+  return out;
 }
 
 export function formatPresetDescription(preset: ThinkingModulePreset): string | undefined {

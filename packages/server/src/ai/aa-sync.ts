@@ -1,20 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AiEngineId,
-  AppBootstrapSnapshot,
-  Bot,
-  CapabilityModuleId,
-  EngineAccountStatus,
-  Group,
-  ModelBenchmarkEntry,
-  ModelDomainPreferences,
-  ModelTierId,
-  ModelTierRoutingConfig,
-  ModelTierSlot,
-  ModuleRoutingRule,
-  ScoreboardDomainId,
-  TierRoutingDomainId,
+import {
+  type AiEngineId,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type CapabilityModuleId,
+  type EngineAccountStatus,
+  type Group,
+  type ModelBenchmarkEntry,
+  type ModelDomainPreferences,
+  type ModelTierId,
+  type ModelTierRoutingConfig,
+  type ModelTierSlot,
+  type ModuleRoutingRule,
+  type ScoreboardDomainId,
+  type TierRoutingDomainId,
+  detectModelFamily,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -27,6 +28,12 @@ import {
 } from "./engines.ts";
 
 export const AA_INDEX_VERSION = "v5.0.2";
+
+export const SUPPORTED_VENDORS = new Set<string>(["OpenAI", "Anthropic", "Google"]);
+
+export function isSupportedVendor(vendor?: string | null): boolean {
+  return typeof vendor === "string" && SUPPORTED_VENDORS.has(vendor.trim());
+}
 
 export interface ParsedAaLeaderboardRow {
   model: string;
@@ -286,45 +293,6 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "1M",
   },
   {
-    model: "kimi-k3-1-pro",
-    aaSlug: "kimi-k3-1-pro",
-    displayName: "Kimi K3.1 Pro",
-    effortTier: null,
-    vendor: "Moonshot",
-    engine: "openai",
-    aaIntelligence: 47,
-    aaCostToRunUsd: 3.68,
-    aaTimeMin: 35.3,
-    aaTtftSec: 149.98,
-    contextWindow: "1M",
-  },
-  {
-    model: "qwen4-max",
-    aaSlug: "qwen4-max",
-    displayName: "Qwen4 Max",
-    effortTier: null,
-    vendor: "Alibaba",
-    engine: "openai",
-    aaIntelligence: 43,
-    aaCostToRunUsd: 3.27,
-    aaTimeMin: 20.2,
-    aaTtftSec: 65.08,
-    contextWindow: "984k",
-  },
-  {
-    model: "step-5",
-    aaSlug: "step-5",
-    displayName: "Step 5",
-    effortTier: null,
-    vendor: "StepFun",
-    engine: "openai",
-    aaIntelligence: 40,
-    aaCostToRunUsd: 2.53,
-    aaTimeMin: 8.3,
-    aaTtftSec: 29.98,
-    contextWindow: "1M",
-  },
-  {
     model: "claude-haiku-5-5",
     aaSlug: "claude-haiku-5-5",
     displayName: "Claude Haiku 5.5 (Max)",
@@ -335,58 +303,6 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     aaCostToRunUsd: 0.41,
     aaTimeMin: 15.0,
     aaTtftSec: 190.53,
-    contextWindow: "1M",
-  },
-  {
-    model: "grok-4-7",
-    aaSlug: "grok-4-7",
-    displayName: "Grok 4.7 (Xhigh)",
-    effortTier: "Xhigh",
-    vendor: "xAI",
-    engine: "openai",
-    aaIntelligence: 35,
-    aaCostToRunUsd: 7.77,
-    aaTimeMin: 21.4,
-    aaTtftSec: 44.67,
-    contextWindow: "500k",
-  },
-  {
-    model: "deepseek-v4-1-flash-1017",
-    aaSlug: "deepseek-v4-1-flash-1017",
-    displayName: "DeepSeek V4.1 Flash",
-    effortTier: null,
-    vendor: "DeepSeek",
-    engine: "openai",
-    aaIntelligence: 32,
-    aaCostToRunUsd: 0.6,
-    aaTimeMin: 14.1,
-    aaTtftSec: 42.34,
-    contextWindow: "1M",
-  },
-  {
-    model: "glm-5-3",
-    aaSlug: "glm-5-3",
-    displayName: "GLM-5.3 (Max)",
-    effortTier: "Max",
-    vendor: "Zhipu",
-    engine: "openai",
-    aaIntelligence: 32,
-    aaCostToRunUsd: 5.01,
-    aaTimeMin: 24.4,
-    aaTtftSec: 72.2,
-    contextWindow: "1M",
-  },
-  {
-    model: "minimax-m3-1-flash",
-    aaSlug: "minimax-m3-1-flash",
-    displayName: "MiniMax M3.1 Flash",
-    effortTier: null,
-    vendor: "MiniMax",
-    engine: "openai",
-    aaIntelligence: 29,
-    aaCostToRunUsd: 0.49,
-    aaTimeMin: 19.1,
-    aaTtftSec: 57.17,
     contextWindow: "1M",
   },
   {
@@ -424,7 +340,11 @@ export function normalizeModelStem(raw: string): string {
 
 export function hasLegacyFakeAaScores(models?: readonly ModelBenchmarkEntry[] | null): boolean {
   if (!Array.isArray(models) || models.length === 0) return true;
-  return models.some((m) => typeof m.aaIntelligence === "number" && m.aaIntelligence >= 90);
+  return models.some(
+    (m) =>
+      (typeof m.aaIntelligence === "number" && m.aaIntelligence >= 90) ||
+      !isSupportedVendor(m.vendor ?? inferVendorAndEngine(m.aaSlug ?? m.model, m.displayName).vendor),
+  );
 }
 
 export function inferVendorAndEngine(
@@ -642,6 +562,7 @@ export function parseArtificialAnalysisLeaderboardHtml(html: string): ParsedAaLe
     const aaTtftSec = parseNullableMetric(decodeHtmlText(ttftHtml), { stripUnitSuffix: true });
     const contextWindow = parseContextWindowCell(decodeHtmlText(ctxHtml));
     const { vendor, engine } = inferVendorAndEngine(aaSlug, displayName);
+    if (!SUPPORTED_VENDORS.has(vendor)) continue;
 
     rows.push({
       model,
@@ -725,6 +646,7 @@ function parseAaV2JsonItems(rawItems: unknown[]): ParsedAaLeaderboardRow[] {
           : null;
 
     const { vendor, engine } = inferVendorAndEngine(aaSlug, displayName, creatorName);
+    if (!SUPPORTED_VENDORS.has(vendor)) continue;
     const effortTier =
       typeof item.effortTier === "string" && item.effortTier.trim()
         ? item.effortTier.trim()
@@ -858,10 +780,16 @@ function readCachedAaRows(dataDir: string): AaCachePayload | null {
     if (!Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
     const hasFake = parsed.rows.some((r) => typeof r?.aaIntelligence === "number" && r.aaIntelligence >= 90);
     if (hasFake) return null;
+    const supportedRows = parsed.rows.filter((r) => {
+      if (!r || typeof r !== "object") return false;
+      const inferredVendor = r.vendor || inferVendorAndEngine(r.aaSlug ?? r.model ?? "", r.displayName ?? "").vendor;
+      return SUPPORTED_VENDORS.has(inferredVendor);
+    });
+    if (supportedRows.length === 0) return null;
     return {
       version: typeof parsed.version === "string" ? parsed.version : AA_INDEX_VERSION,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-      rows: parsed.rows,
+      rows: supportedRows,
     };
   } catch {
     return null;
@@ -939,6 +867,9 @@ function assembleBenchmarkEntries(
   const out: ModelBenchmarkEntry[] = [];
 
   for (const row of rows) {
+    const inferred = inferVendorAndEngine(row.aaSlug || row.model, row.displayName, row.vendor);
+    const resolvedVendor = isSupportedVendor(row.vendor) ? row.vendor : inferred.vendor;
+    if (!SUPPORTED_VENDORS.has(resolvedVendor)) continue;
     const stem = normalizeModelStem(row.model) || normalizeModelStem(row.aaSlug);
     const effortTier = row.effortTier ?? extractAaEffortTier(row.displayName, row.aaSlug);
     const dedupKey = stem ? `${stem}::${(effortTier ?? "default").toLowerCase()}` : "";
@@ -950,7 +881,7 @@ function assembleBenchmarkEntries(
     const prev = existingByKey.get(dedupKey) ?? (isFirstForStem ? existingByStem.get(stem) : undefined);
     const localEngine = connectedStemToEngine.get(stem);
     const connected = Boolean(localEngine);
-    const effectiveEngine = localEngine ?? row.engine;
+    const effectiveEngine = localEngine ?? row.engine ?? inferred.engine;
     const localTasksCount = prev?.localTasksCount ?? 0;
     const localApprovalRate = prev?.localApprovalRate ?? 1.0;
     const avgDurationSec =
@@ -991,18 +922,19 @@ function assembleBenchmarkEntries(
     });
   }
 
-  // Append extra locally discovered CLI/API models NOT on the AA leaderboard with aaIntelligence: null (zero fake numbers & zero duplicates across codex/openai or gemini/antigravity)
+  // Append extra locally discovered CLI/API models NOT on the AA leaderboard with aaIntelligence: null (strictly OpenAI/Anthropic/Google only)
   for (const st of engineStatuses) {
     for (const opt of st.models ?? []) {
       const stem = normalizeModelStem(opt.id);
       if (!stem || seenStems.has(stem)) continue;
+      const { vendor } = inferVendorAndEngine(opt.id, opt.label);
+      if (!SUPPORTED_VENDORS.has(vendor)) continue;
       seenStems.add(stem);
 
       const prev = existingByStem.get(stem);
       const localEngine = connectedStemToEngine.get(stem);
       const connected = Boolean(localEngine || st.available);
       const effectiveEngine = localEngine ?? st.engine;
-      const { vendor } = inferVendorAndEngine(opt.id, opt.label);
 
       out.push({
         id: prev?.id || `mdl_${opt.id.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}` || makeId("mdl"),
@@ -1529,6 +1461,48 @@ export function normalizeRhythmModelTierToId(raw?: string | null): ModelTierId |
   return null;
 }
 
+const DOMAIN_TIER_PREFERRED_STEMS: Record<
+  Exclude<TierRoutingDomainId, "overall">,
+  Record<ModelTierId, readonly string[]>
+> = {
+  default: {
+    flagship: ["claude-fable-5-2", "gpt-6.2-astra", "gemini-4-neon", "gemini-4-carbon"],
+    sub_flagship: ["claude-opus-5-5", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    mainstream: ["gemini-4-hydrogen", "gpt-6.2-sol", "gpt-6.1-terra", "gemini-4-argon"],
+    value: ["claude-haiku-5-5", "gpt-6-luna", "gemini-4-argon", "gemini-4-hydrogen"],
+  },
+  frontend: {
+    flagship: ["gemini-4-neon", "claude-fable-5-2", "gpt-6.2-astra", "gemini-4-carbon"],
+    sub_flagship: ["claude-sonnet-5-5", "gemini-4-carbon", "claude-opus-5-5", "gpt-6.2-sol"],
+    mainstream: ["gemini-4-hydrogen", "claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-argon"],
+    value: ["gemini-4-argon", "claude-haiku-5-5", "gpt-6-luna"],
+  },
+  backend: {
+    flagship: ["gpt-6.2-astra", "claude-fable-5-2", "gemini-4-carbon", "gemini-4-neon"],
+    sub_flagship: ["gpt-6.2-sol", "claude-opus-5-5", "gemini-4-carbon", "claude-sonnet-5-5"],
+    mainstream: ["gpt-6.1-terra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-hydrogen"],
+    value: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-argon"],
+  },
+  mobile: {
+    flagship: ["claude-fable-5-2", "gemini-4-neon", "gpt-6.2-astra", "gemini-4-carbon"],
+    sub_flagship: ["claude-opus-5-5", "gemini-4-neon", "gpt-6.2-sol", "claude-sonnet-5-5"],
+    mainstream: ["claude-sonnet-5-5", "gemini-4-hydrogen", "gpt-6.1-terra", "gemini-4-argon"],
+    value: ["claude-haiku-5-5", "gemini-4-argon", "gpt-6-luna"],
+  },
+  debug: {
+    flagship: ["gpt-6.2-astra", "claude-fable-5-2", "claude-opus-5-5", "gemini-4-carbon"],
+    sub_flagship: ["claude-opus-5-5", "gpt-6.2-sol", "gemini-4-carbon", "claude-sonnet-5-5"],
+    mainstream: ["gpt-6.2-sol", "claude-sonnet-5-5", "gpt-6.1-terra", "gemini-4-hydrogen"],
+    value: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-argon"],
+  },
+  docs: {
+    flagship: ["claude-fable-5-2", "gemini-4-carbon", "gemini-4-neon", "gpt-6.2-astra"],
+    sub_flagship: ["claude-sonnet-5-5", "gemini-4-neon", "claude-opus-5-5", "gpt-6.2-sol"],
+    mainstream: ["gemini-4-hydrogen", "claude-sonnet-5-5", "gemini-4-argon", "gpt-6.1-terra"],
+    value: ["claude-haiku-5-5", "gemini-4-argon", "gpt-6-luna"],
+  },
+};
+
 export function buildDefaultTierRoutingFromAa(
   snap?: (Partial<AppBootstrapSnapshot> & { modelBenchmarks?: ModelBenchmarkEntry[] }) | null,
 ): ModelTierRoutingConfig {
@@ -1537,6 +1511,7 @@ export function buildDefaultTierRoutingFromAa(
     engine: AiEngineId;
     model: string;
     displayName: string;
+    vendor?: string | null;
     aaIntelligence: number | null;
     aaCostToRunUsd?: number | null;
   }> =
@@ -1548,22 +1523,46 @@ export function buildDefaultTierRoutingFromAa(
             engine: r.engine,
             model: r.model,
             displayName: r.displayName,
+            vendor: r.vendor,
             aaIntelligence: r.aaIntelligence,
             aaCostToRunUsd: r.aaCostToRunUsd,
           }));
 
-  // Deduplicate by model stem, keeping the highest AA Intelligence entry per model
+  // Deduplicate by model stem, keeping the highest AA Intelligence entry per supported vendor model
   const sorted = [...rawEntries]
-    .filter((e) => typeof e.model === "string" && e.model.trim().length > 0)
+    .filter((e) => {
+      if (typeof e.model !== "string" || !e.model.trim()) return false;
+      const vendor = isSupportedVendor(e.vendor)
+        ? e.vendor!
+        : inferVendorAndEngine(e.model, e.displayName).vendor;
+      return SUPPORTED_VENDORS.has(vendor);
+    })
     .sort((a, b) => (b.aaIntelligence ?? -1) - (a.aaIntelligence ?? -1));
 
   const unique: typeof sorted = [];
   const seenStems = new Set<string>();
+  const byStem = new Map<string, (typeof sorted)[number]>();
   for (const entry of sorted) {
     const stem = normalizeModelStem(entry.model);
     if (!stem || seenStems.has(stem)) continue;
     seenStems.add(stem);
     unique.push(entry);
+    byStem.set(stem, entry);
+  }
+
+  // Also index bundled seed rows so differentiated domain chains always resolve cleanly
+  for (const seedRow of REAL_AA_V5_SEED) {
+    const stem = normalizeModelStem(seedRow.model);
+    if (stem && !byStem.has(stem)) {
+      byStem.set(stem, {
+        engine: seedRow.engine,
+        model: seedRow.model,
+        displayName: seedRow.displayName,
+        vendor: seedRow.vendor,
+        aaIntelligence: seedRow.aaIntelligence,
+        aaCostToRunUsd: seedRow.aaCostToRunUsd,
+      });
+    }
   }
 
   const buckets: Record<ModelTierId, typeof unique> = {
@@ -1587,16 +1586,19 @@ export function buildDefaultTierRoutingFromAa(
     }
   }
 
-  // Ensure every tier has at least fallback candidates even if a custom snapshot had skewed scores
   const fallbacks = unique.length > 0 ? unique : REAL_AA_V5_SEED;
   if (buckets.flagship.length === 0) buckets.flagship.push(...fallbacks.slice(0, 3));
   if (buckets.sub_flagship.length === 0) buckets.sub_flagship.push(...fallbacks.slice(1, 4));
   if (buckets.mainstream.length === 0) buckets.mainstream.push(...fallbacks.slice(2, 6));
   if (buckets.value.length === 0) buckets.value.push(...fallbacks.slice(-4));
 
-  const toSlots = (tier: ModelTierId, list: typeof unique): ModelTierSlot[] =>
+  const toSlots = (
+    domainKey: string,
+    tier: ModelTierId,
+    list: typeof unique,
+  ): ModelTierSlot[] =>
     list.slice(0, 6).map((item, idx) => ({
-      id: `tier_${tier}_${idx + 1}_${item.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
+      id: `tier_${domainKey}_${tier}_${idx + 1}_${item.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
       engine: VALID_AI_ENGINES.has(item.engine) ? item.engine : inferVendorAndEngine(item.model, item.displayName).engine,
       model: item.model,
       label: stripEffortParen(item.displayName) || formatModelDisplayName(item.model),
@@ -1605,19 +1607,47 @@ export function buildDefaultTierRoutingFromAa(
       sevenDayMinPct: null,
     }));
 
+  const buildDomainTierList = (
+    domainKey: Exclude<TierRoutingDomainId, "overall">,
+    tier: ModelTierId,
+  ): typeof unique => {
+    const preferredIds = DOMAIN_TIER_PREFERRED_STEMS[domainKey][tier];
+    const picked: typeof unique = [];
+    const usedStems = new Set<string>();
+    for (const modelId of preferredIds) {
+      const stem = normalizeModelStem(modelId);
+      const found = stem ? byStem.get(stem) : undefined;
+      if (found && !usedStems.has(stem)) {
+        usedStems.add(stem);
+        picked.push(found);
+      }
+    }
+    for (const fallbackItem of buckets[tier]) {
+      const stem = normalizeModelStem(fallbackItem.model);
+      if (stem && !usedStems.has(stem)) {
+        usedStems.add(stem);
+        picked.push(fallbackItem);
+      }
+    }
+    return picked.length > 0 ? picked : buckets[tier];
+  };
+
+  const domains: ModelTierRoutingConfig["domains"] = {};
+  for (const domKey of ["default", "frontend", "backend", "mobile", "debug", "docs"] as const) {
+    domains[domKey] = {
+      flagship: toSlots(domKey, "flagship", buildDomainTierList(domKey, "flagship")),
+      sub_flagship: toSlots(domKey, "sub_flagship", buildDomainTierList(domKey, "sub_flagship")),
+      mainstream: toSlots(domKey, "mainstream", buildDomainTierList(domKey, "mainstream")),
+      value: toSlots(domKey, "value", buildDomainTierList(domKey, "value")),
+    };
+  }
+
   return {
     defaultThresholds: {
       fiveHourMinPct: DEFAULT_TIER_THRESHOLDS.fiveHourMinPct,
       sevenDayMinPct: DEFAULT_TIER_THRESHOLDS.sevenDayMinPct,
     },
-    domains: {
-      default: {
-        flagship: toSlots("flagship", buckets.flagship),
-        sub_flagship: toSlots("sub_flagship", buckets.sub_flagship),
-        mainstream: toSlots("mainstream", buckets.mainstream),
-        value: toSlots("value", buckets.value),
-      },
-    },
+    domains,
     updatedAt: now,
   };
 }
@@ -1658,9 +1688,11 @@ export function sanitizeModelTierRoutingConfig(
           if (!s || typeof s !== "object") continue;
           const model = typeof s.model === "string" ? s.model.trim() : "";
           if (!model) continue;
+          const inferred = inferVendorAndEngine(model, String(s.label ?? model));
+          if (!SUPPORTED_VENDORS.has(inferred.vendor)) continue;
           const engine = VALID_AI_ENGINES.has(s.engine as AiEngineId)
             ? (s.engine as AiEngineId)
-            : inferVendorAndEngine(model, String(s.label ?? model)).engine;
+            : inferred.engine;
           let slotId = typeof s.id === "string" && s.id.trim() ? s.id.trim() : `slot_${tierKey}_${i + 1}_${makeId("m")}`;
           if (seenIds.has(slotId)) slotId = `${slotId}_${i + 1}`;
           seenIds.add(slotId);
@@ -1685,8 +1717,11 @@ export function sanitizeModelTierRoutingConfig(
     }
   }
 
-  if (!domains.default) {
-    domains.default = base.domains.default;
+  for (const [domKey, defaultTierMap] of Object.entries(base.domains)) {
+    const k = domKey as TierRoutingDomainId;
+    if (!domains[k] && defaultTierMap) {
+      domains[k] = defaultTierMap;
+    }
   }
 
   return {
@@ -1793,4 +1828,98 @@ export function resolveModelForTier(
     slot: chain[0]!,
     fallbackReason: `档位 ${tier} 所有候选均低于配额阈值（${skippedReasons.join("；")}），已回退首位 ${chain[0]!.label}`,
   };
+}
+
+export function resolveTopModelsForTier(
+  store: ThreePaceStore,
+  domain: TierRoutingDomainId | undefined,
+  tier: ModelTierId,
+  count = 3,
+  opts?: { engineStatuses?: EngineAccountStatus[] },
+): ModelTierSlot[] {
+  const targetCount = Math.max(1, Math.min(6, Math.floor(count)));
+  const config = loadModelTierRouting(store);
+  const statuses = opts?.engineStatuses ?? getEngineStatuses(store.dataDir, store);
+
+  const tierOrder: ModelTierId[] = [
+    tier,
+    ...(["flagship", "sub_flagship", "mainstream", "value"] as const).filter((t) => t !== tier),
+  ];
+
+  const rawCandidates: ModelTierSlot[] = [];
+  for (const t of tierOrder) {
+    const domSlots = domain && domain !== "default" ? config.domains[domain]?.[t] : undefined;
+    if (domSlots?.length) rawCandidates.push(...domSlots);
+    const defSlots = config.domains.default?.[t];
+    if (defSlots?.length) rawCandidates.push(...defSlots);
+  }
+
+  // Deduplicate by stem preserving priority order
+  const deduped: ModelTierSlot[] = [];
+  const seenStems = new Set<string>();
+  for (const slot of rawCandidates) {
+    const stem = normalizeModelStem(slot.model);
+    if (!stem || seenStems.has(stem)) continue;
+    seenStems.add(stem);
+    deduped.push(slot);
+  }
+
+  if (deduped.length === 0) return [];
+
+  const getStatusForSlot = (slot: ModelTierSlot) =>
+    statuses.find((s) => s.engine === slot.engine) ??
+    statuses.find((s) => enginesCompatible(s.engine, slot.engine));
+
+  const isSlotHealthy = (slot: ModelTierSlot): boolean => {
+    const st = getStatusForSlot(slot);
+    const accountQuota = slot.accountProfileId
+      ? st?.accounts?.find((a) => a.id === slot.accountProfileId)?.quota
+      : undefined;
+    const quota = accountQuota ?? st?.quota;
+    const fiveHourMin = slot.fiveHourMinPct ?? config.defaultThresholds.fiveHourMinPct;
+    const sevenDayMin = slot.sevenDayMinPct ?? config.defaultThresholds.sevenDayMinPct;
+    if (quota?.fiveHourAvailable && typeof quota.fiveHourLeftPct === "number" && quota.fiveHourLeftPct < fiveHourMin) {
+      return false;
+    }
+    if (quota?.sevenDayAvailable && typeof quota.sevenDayLeftPct === "number" && quota.sevenDayLeftPct < sevenDayMin) {
+      return false;
+    }
+    return true;
+  };
+
+  const isSlotConnected = (slot: ModelTierSlot): boolean => Boolean(getStatusForSlot(slot)?.available);
+
+  // Rank candidates into connected+healthy, healthy, connected, rest — preserving priority order inside each bucket
+  const ranked: ModelTierSlot[] = [
+    ...deduped.filter((s) => isSlotConnected(s) && isSlotHealthy(s)),
+    ...deduped.filter((s) => !isSlotConnected(s) && isSlotHealthy(s)),
+    ...deduped.filter((s) => isSlotConnected(s) && !isSlotHealthy(s)),
+    ...deduped.filter((s) => !isSlotConnected(s) && !isSlotHealthy(s)),
+  ];
+
+  const chosen: ModelTierSlot[] = [];
+  const chosenStems = new Set<string>();
+  const chosenFamilies = new Set<string>();
+
+  // Pass 1: maximize cross-vendor / cross-family diversity (Anthropic / OpenAI / Google)
+  for (const slot of ranked) {
+    if (chosen.length >= targetCount) break;
+    const stem = normalizeModelStem(slot.model);
+    const family = detectModelFamily(slot.model, slot.engine);
+    if (chosenStems.has(stem) || chosenFamilies.has(family)) continue;
+    chosen.push(slot);
+    chosenStems.add(stem);
+    chosenFamilies.add(family);
+  }
+
+  // Pass 2: fill remaining slots with distinct model stems
+  for (const slot of ranked) {
+    if (chosen.length >= targetCount) break;
+    const stem = normalizeModelStem(slot.model);
+    if (chosenStems.has(stem)) continue;
+    chosen.push(slot);
+    chosenStems.add(stem);
+  }
+
+  return chosen;
 }

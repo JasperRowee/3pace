@@ -470,9 +470,10 @@ function tokensEqual(provided: string, expected: string): boolean {
 }
 
 function extractRequestToken(req: IncomingMessage, url: URL): string | null {
-  const auth = req.headers.authorization;
+  const rawAuth = req.headers.authorization;
+  const auth = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
   if (typeof auth === "string") {
-    const match = auth.match(/^Bearer\s+(.+)$/i);
+    const match = auth.trim().match(/^Bearer\s+(.+)$/i);
     if (match?.[1]?.trim()) return match[1].trim();
   }
   const queryToken = url.searchParams.get("token");

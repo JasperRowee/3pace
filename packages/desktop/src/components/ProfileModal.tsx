@@ -618,16 +618,23 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
         {/* Bio */}
         <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+          <label className="mb-1.5 block font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             个人简介 / 签名
           </label>
           <textarea
-            rows={2}
+            rows={3}
             value={bio}
             onChange={(e) => setBio(e.target.value)}
             placeholder="一句话介绍你正在做的事，好友查看名片时可见"
-            className="tp-input w-full resize-none"
-            style={{ lineHeight: 1.5 }}
+            className="tp-textarea w-full resize-none rounded-[12px] px-3.5 py-2.5 leading-relaxed"
+            style={{
+              height: "auto",
+              minHeight: 76,
+              borderRadius: 12,
+              padding: "10px 14px",
+              lineHeight: 1.625,
+              resize: "none",
+            }}
           />
         </div>
 

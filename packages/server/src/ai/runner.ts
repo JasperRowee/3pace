@@ -9,6 +9,7 @@ import {
   type CoreWorkflowRhythm,
   type FileContextCapsule,
   type Group,
+  type LiveTaskBlindResult,
   type LiveTaskCardPayload,
   type Message,
   type RhythmApprovalMode,
@@ -26,8 +27,19 @@ import {
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import {
+  type WorkerCustomRunner,
+  abortTaskLineWorkers,
+  spawnWorkers,
+} from "../runtime/assignments.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
+import {
+  detectPromptScoreboardDomain,
+  normalizeRhythmModelTierToId,
+  resolveModelForTier,
+  resolveTopModelsForTier,
+} from "./aa-sync.ts";
 import { isCadencePreviewEnabled, runCadencePreview } from "./cadence-preview.ts";
 import {
   resolveAccountExecutionContext,
@@ -290,12 +302,261 @@ export function resolveTurnWorkflowSnapshot(
   };
 }
 
-function shouldCreateInstantTaskCard(wf?: TurnWorkflowSnapshot): boolean {
+export function isWorkflowOrchestratedTurn(wf?: TurnWorkflowSnapshot): boolean {
   if (!wf) return false;
   if (wf.mode === "parallel" || wf.mode === "self_claim" || wf.mode === "blind") return true;
   if (wf.approvalMode === "on") return true;
   if (wf.specSplit === "on") return true;
   return false;
+}
+
+export interface ParsedWorkflowPlan {
+  title: string;
+  workers: Array<{ role: string; task: string; model?: string; engine?: AiEngineId }>;
+  claimTasks: Array<{ title: string; prompt: string }>;
+  workerCount: number;
+  steps: Array<{ title: string; prompt: string }>;
+}
+
+const VALID_PLAN_ENGINES = new Set<string>(["codex", "claude", "antigravity", "antigravity-acp", "gemini", "openai"]);
+
+function extractJsonObjectFromText(rawText: string): Record<string, unknown> | null {
+  const text = (rawText ?? "").trim();
+  if (!text) return null;
+
+  // 1. Prefer fenced ```json ... ``` or ``` ... ``` blocks
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(text)) !== null) {
+    const candidate = match[1]?.trim();
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // try next block
+    }
+  }
+
+  // 2. Try direct JSON object or outermost { ... }
+  try {
+    const direct = JSON.parse(text) as unknown;
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
+  } catch {
+    // ignore
+  }
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const sliced = JSON.parse(text.slice(firstBrace, lastBrace + 1)) as unknown;
+      if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) {
+        return sliced as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function parseNumberedFallbackItems(rawText: string): Array<{ head: string; body: string }> {
+  const items: Array<{ head: string; body: string }> = [];
+  const lines = (rawText ?? "").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const m = rawLine.match(/^\s*(?:\d+[.)、]|[-*•])\s+(.+)$/);
+    if (!m?.[1]) continue;
+    const cleaned = m[1]
+      .replace(/\*\*/g, "")
+      .replace(/^\[[^\]]*\]\s*/, "")
+      .trim();
+    if (!cleaned || cleaned.length < 3) continue;
+    const sep = cleaned.match(/^([^:：—–-]{2,36})\s*[:：—–-]\s*(.+)$/);
+    if (sep?.[1] && sep[2]?.trim()) {
+      const head = sep[1].replace(/^@+/, "").trim();
+      const body = sep[2].trim();
+      items.push({ head, body });
+    } else {
+      items.push({ head: cleaned.slice(0, 32), body: cleaned });
+    }
+  }
+  return items;
+}
+
+export function parseStructuredWorkflowPlan(
+  rawText: string,
+  mode: WorkflowExecutionMode,
+  fallbackTitle: string,
+  fallbackRequest: string,
+): ParsedWorkflowPlan {
+  const cleanTitle = fallbackTitle.trim() || "执行计划";
+  const cleanReq = fallbackRequest.trim() || cleanTitle;
+  const jsonObj = extractJsonObjectFromText(rawText);
+
+  let title = cleanTitle;
+  const workers: ParsedWorkflowPlan["workers"] = [];
+  const claimTasks: ParsedWorkflowPlan["claimTasks"] = [];
+  const steps: ParsedWorkflowPlan["steps"] = [];
+  let workerCount = 2;
+
+  if (jsonObj) {
+    if (typeof jsonObj.title === "string" && jsonObj.title.trim()) {
+      title = jsonObj.title.trim().slice(0, 80);
+    }
+    if (typeof jsonObj.workerCount === "number" && Number.isFinite(jsonObj.workerCount)) {
+      workerCount = Math.max(1, Math.min(6, Math.round(jsonObj.workerCount)));
+    }
+    if (Array.isArray(jsonObj.workers)) {
+      for (const item of jsonObj.workers) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const role = String(rec.role ?? rec.name ?? rec.title ?? "").trim();
+        const task = String(rec.task ?? rec.prompt ?? rec.instruction ?? "").trim();
+        const model = typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : undefined;
+        const rawEng = typeof rec.engine === "string" ? rec.engine.trim() : "";
+        const engine = VALID_PLAN_ENGINES.has(rawEng) ? (rawEng as AiEngineId) : undefined;
+        if (role && task) {
+          workers.push({ role, task, ...(model ? { model } : {}), ...(engine ? { engine } : {}) });
+        }
+      }
+    }
+    const rawClaimArr = Array.isArray(jsonObj.claimTasks)
+      ? jsonObj.claimTasks
+      : Array.isArray(jsonObj.tasks)
+        ? jsonObj.tasks
+        : Array.isArray(jsonObj.tickets)
+          ? jsonObj.tickets
+          : [];
+    for (const item of rawClaimArr) {
+      if (typeof item === "string" && item.trim()) {
+        claimTasks.push({ title: item.trim().slice(0, 48), prompt: item.trim() });
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const t = String(rec.title ?? rec.name ?? "").trim();
+      const p = String(rec.prompt ?? rec.task ?? rec.description ?? t).trim();
+      if (t || p) {
+        claimTasks.push({ title: (t || p).slice(0, 64), prompt: p || t });
+      }
+    }
+    if (Array.isArray(jsonObj.steps)) {
+      for (const item of jsonObj.steps) {
+        if (typeof item === "string" && item.trim()) {
+          steps.push({ title: item.trim().slice(0, 64), prompt: item.trim() });
+          continue;
+        }
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const t = String(rec.title ?? rec.name ?? "").trim();
+        const p = String(rec.prompt ?? rec.description ?? rec.detail ?? t).trim();
+        if (t || p) {
+          steps.push({ title: (t || p).slice(0, 64), prompt: p || t });
+        }
+      }
+    }
+  }
+
+  // Fallback parser for numbered / bulleted lists when model omits JSON fences
+  const fallbackList = parseNumberedFallbackItems(rawText);
+  if (mode === "parallel" && workers.length === 0) {
+    if (claimTasks.length > 0) {
+      for (const ct of claimTasks) {
+        workers.push({ role: ct.title, task: ct.prompt });
+      }
+    } else if (steps.length > 0) {
+      for (const st of steps) {
+        workers.push({ role: st.title, task: st.prompt });
+      }
+    } else if (fallbackList.length > 0) {
+      for (let i = 0; i < Math.min(6, fallbackList.length); i += 1) {
+        const it = fallbackList[i]!;
+        workers.push({ role: it.head || `子任务 ${i + 1}`, task: it.body });
+      }
+    } else {
+      workers.push(
+        { role: "核心实现", task: cleanReq },
+        { role: "核验与边界复查", task: `围绕「${title}」核查边界条件、潜在风险并补充验证方案。` },
+      );
+    }
+  }
+
+  if (mode === "self_claim" && claimTasks.length === 0) {
+    if (workers.length > 0) {
+      for (const w of workers) {
+        claimTasks.push({ title: w.role, prompt: w.task });
+      }
+    } else if (steps.length > 0) {
+      for (const st of steps) {
+        claimTasks.push({ title: st.title, prompt: st.prompt });
+      }
+    } else if (fallbackList.length > 0) {
+      for (let i = 0; i < Math.min(8, fallbackList.length); i += 1) {
+        const it = fallbackList[i]!;
+        claimTasks.push({ title: it.head || `Ticket ${i + 1}`, prompt: it.body });
+      }
+    } else {
+      claimTasks.push(
+        { title: "需求实现与核心改动", prompt: cleanReq },
+        { title: "边界校验与验证回归", prompt: `核查「${title}」的边界条件、错误处理并完成验证检查。` },
+      );
+    }
+  }
+
+  if (mode === "solo" && steps.length === 0) {
+    if (claimTasks.length > 0) {
+      for (const ct of claimTasks) {
+        steps.push({ title: ct.title, prompt: ct.prompt });
+      }
+    } else if (workers.length > 0) {
+      for (const w of workers) {
+        steps.push({ title: w.role, prompt: w.task });
+      }
+    } else if (fallbackList.length > 0) {
+      for (let i = 0; i < Math.min(8, fallbackList.length); i += 1) {
+        const it = fallbackList[i]!;
+        steps.push({ title: it.head || `步骤 ${i + 1}`, prompt: it.body });
+      }
+    } else {
+      steps.push({ title, prompt: cleanReq });
+    }
+  }
+
+  if (mode === "self_claim") {
+    workerCount = Math.max(1, Math.min(6, workerCount, Math.max(2, claimTasks.length)));
+  }
+
+  return { title, workers, claimTasks, workerCount, steps };
+}
+
+function buildSilentPlanningPrompt(
+  mode: WorkflowExecutionMode,
+  specSplit: boolean,
+  userPrompt: string,
+): string {
+  const schemaExample =
+    mode === "parallel"
+      ? '```json\n{"title": "任务总标题", "workers": [{"role": "专项角色名", "task": "清晰具体的执行任务与验收标准"}]}\n```'
+      : mode === "self_claim"
+        ? '```json\n{"title": "任务总标题", "claimTasks": [{"title": "Ticket 标题", "prompt": "清晰具体的范围、目标与验收标准"}], "workerCount": 2}\n```'
+        : '```json\n{"title": "执行方案标题", "steps": [{"title": "步骤标题", "prompt": "本步骤具体执行内容与验证点"}]}\n```';
+
+  const lines = [
+    "[Server-Enforced Planning Turn — 规划拆解阶段]",
+    "当前处于任务编排规划阶段：**请勿直接编写最终回答，也不要直接修改文件**。",
+    specSplit
+      ? "当前已开启拆单（specSplit: on），请将任务拆解为边界清晰、粒度合理、可独立验证的 Tickets。"
+      : "请梳理出精炼清晰的执行拆解计划。",
+    "请严格输出如下 JSON 代码块（仅输出该 JSON 块即可，无需多余寒暄；若你直接调用了 `spawn_workers` MCP 工具则无需重复输出）：",
+    schemaExample,
+    "",
+    userPrompt,
+  ];
+  return lines.join("\n");
 }
 
 function hasActiveLiveWorkers(tl: TaskLineItem | undefined): boolean {
@@ -1533,9 +1794,20 @@ export function stopThreadAiRun(
       if (tl.threadId !== threadId) continue;
       if (targetBotId && tl.leadBotId !== targetBotId) continue;
       if (tl.status === "running" || tl.status === "waiting_user") {
+        abortTaskLineWorkers(tl.id);
         tl.status = "failed";
         tl.completedAt = now;
         tl.updatedAt = now;
+        if (tl.liveTaskCard) {
+          tl.liveTaskCard.phase = "completed";
+          tl.liveTaskCard.updatedAt = now;
+          const tMsgs = snap.messagesByThread[threadId];
+          if (tMsgs) {
+            snap.messagesByThread[threadId] = tMsgs.filter(
+              (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id),
+            );
+          }
+        }
         for (const st of tl.steps) {
           if (st.status === "running") st.status = "blocked";
         }
@@ -1657,6 +1929,9 @@ export interface StartThreadAiRunParams {
   trackTaskLine?: boolean;
   omitReplyTo?: boolean;
   workflowSnapshot?: TurnWorkflowSnapshot;
+  isWorkflowDeliveryTurn?: boolean;
+  blindResult?: LiveTaskBlindResult;
+  customWorkerRunner?: WorkerCustomRunner;
   customRunner?: (ctx: {
     signal: AbortSignal;
     onDelta: (delta: string) => void;
@@ -1677,6 +1952,13 @@ function deriveCleanTaskTitle(rawText: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+function extractRawUserRequest(userMsgText: string, fallbackPrompt: string): string {
+  const cleanMsg = (userMsgText ?? "").trim();
+  if (cleanMsg) return cleanMsg;
+  const userMarkerMatch = fallbackPrompt.match(/\[(?:用户消息|用户请求|User Request)\]\s*\n([\s\S]*)$/);
+  return (userMarkerMatch?.[1] ?? fallbackPrompt).trim();
+}
+
 export function startThreadAiRun(
   store: ThreePaceStore,
   params: StartThreadAiRunParams,
@@ -1691,6 +1973,7 @@ export function startThreadAiRun(
     : params.threadId;
 
   const cleanUserTitle = deriveCleanTaskTitle(params.userMsg.text, `${params.bot.name} 处理请求`);
+  const rawUserRequest = extractRawUserRequest(params.userMsg.text, effectivePrompt);
 
   const startedAt = Date.now();
   const placeholder: Message = {
@@ -1700,20 +1983,40 @@ export function startThreadAiRun(
     contextCapsule: params.contextCapsule ?? null, createdAt: startedAt,
   };
 
-  let resolvedTaskLineId: string | null = null;
-  let resolvedTaskStepId: string | null = null;
-  let effectiveWorkflowSnapshot: TurnWorkflowSnapshot = params.workflowSnapshot ?? {};
-
-  store.mutate("ai_run_started", (snap, helpers) => {
-    effectiveWorkflowSnapshot =
+  const startState = store.mutate("ai_run_started", (snap, helpers) => {
+    const wfSnap =
       params.workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, params.threadId);
+    const isDeliveryTurn = Boolean(params.isWorkflowDeliveryTurn);
+    const wfMode = wfSnap.mode;
+    const isApprovalOn = wfSnap.approvalMode === "on";
+    const wfTurn = !isDeliveryTurn && isWorkflowOrchestratedTurn(wfSnap);
+    const blindOrch = wfTurn && wfMode === "blind";
+    const planOrch =
+      wfTurn &&
+      (wfMode === "parallel" ||
+        wfMode === "self_claim" ||
+        ((wfMode === "solo" || wfMode === "auto") && isApprovalOn));
+    const resolvedPlanMode: WorkflowExecutionMode =
+      wfMode === "parallel" || wfMode === "self_claim" || wfMode === "blind" || wfMode === "solo"
+        ? wfMode
+        : "solo";
+
+    let taskLineId: string | null = null;
+    let taskStepId: string | null = null;
+    let suppressPlaceholder = false;
+    let cardMessage: Message | null = null;
+
     const bot = snap.bots.find((b) => b.id === params.bot.id);
     if (bot) {
       bot.busy = true;
       bot.turnPhase = "starting";
       bot.currentActivity = steer.steered
         ? `正在调整方向：${cleanUserTitle.slice(0, 24)}`
-        : `正在响应：${cleanUserTitle.slice(0, 28)}`;
+        : blindOrch
+          ? `正在筹备盲评候选：${cleanUserTitle.slice(0, 24)}`
+          : planOrch
+            ? `正在规划拆解任务：${cleanUserTitle.slice(0, 24)}`
+            : `正在响应：${cleanUserTitle.slice(0, 28)}`;
     }
     if (params.trackTaskLine !== false) {
       snap.taskLines ??= [];
@@ -1730,14 +2033,14 @@ export function startThreadAiRun(
           existingTl.steps.find((s) => s.status === "pending");
         if (matchedStep) {
           matchedStep.status = "running";
-          resolvedTaskStepId = matchedStep.id;
+          taskStepId = matchedStep.id;
         } else {
-          resolvedTaskStepId = params.taskStepId ?? null;
+          taskStepId = params.taskStepId ?? null;
         }
         const total = existingTl.steps.length;
         const done = existingTl.steps.filter((s) => s.status === "done").length;
         existingTl.progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
-        resolvedTaskLineId = existingTl.id;
+        taskLineId = existingTl.id;
       } else {
         const taskTitle = cleanUserTitle;
         const newTlId = params.taskLineId || makeId("tl");
@@ -1773,81 +2076,206 @@ export function startThreadAiRun(
             }
           }
         }
-        resolvedTaskLineId = newTlId;
-        resolvedTaskStepId = newStepId;
+        taskLineId = newTlId;
+        taskStepId = newStepId;
       }
 
+      const targetTl = taskLineId
+        ? snap.taskLines.find((t) => t.id === taskLineId)
+        : undefined;
+
       // Instant Live Task Card: upsert single kind:"task_card" message right when bot accepts the turn
-      if (resolvedTaskLineId && shouldCreateInstantTaskCard(effectiveWorkflowSnapshot)) {
-        const targetTl = snap.taskLines.find((t) => t.id === resolvedTaskLineId);
-        if (targetTl) {
-          const cardMode: WorkflowExecutionMode =
-            effectiveWorkflowSnapshot.mode === "parallel" ||
-            effectiveWorkflowSnapshot.mode === "self_claim" ||
-            effectiveWorkflowSnapshot.mode === "blind" ||
-            effectiveWorkflowSnapshot.mode === "solo"
-              ? effectiveWorkflowSnapshot.mode
-              : "solo";
-          const initialPhase: LiveTaskCardPayload["phase"] =
-            cardMode === "parallel" || cardMode === "self_claim" || cardMode === "blind"
-              ? "dispatching"
-              : "running";
-          if (!targetTl.liveTaskCard) {
-            targetTl.liveTaskCard = {
-              taskLineId: targetTl.id,
-              mode: cardMode,
-              specEnabled: effectiveWorkflowSnapshot.specSplit === "on",
-              approvalRequired: effectiveWorkflowSnapshot.approvalMode === "on",
-              phase: initialPhase,
-              leadBotId: params.bot.id,
-              title: targetTl.title,
-              startedAt: targetTl.createdAt ?? startedAt,
-              updatedAt: startedAt,
-              toolCallCount: 0,
-              steps: targetTl.steps.map((s) => ({
-                id: s.id,
-                title: s.title,
-                status: s.status,
-                startedAt,
-                toolCalls: [],
-              })),
-            };
-          }
-          const threadMsgs = (snap.messagesByThread[params.threadId] ??= []);
-          const existingCardMsg = threadMsgs.find(
-            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === targetTl.id,
-          );
-          if (existingCardMsg) {
-            existingCardMsg.text = targetTl.liveTaskCard.title;
-            existingCardMsg.liveTaskCard = structuredClone(targetTl.liveTaskCard);
-          } else {
-            const cardMsg: Message = {
-              id: makeId("msg"),
-              threadId: params.threadId,
-              role: "bot",
-              senderBotId: params.bot.id,
-              senderName: params.bot.name,
-              kind: "task_card",
-              text: targetTl.liveTaskCard.title,
-              liveTaskCard: structuredClone(targetTl.liveTaskCard),
-              createdAt: startedAt,
-            };
-            threadMsgs.push(cardMsg);
-            helpers.emitMessage(cardMsg);
-          }
+      if (targetTl && wfTurn) {
+        const cardMode: WorkflowExecutionMode = resolvedPlanMode;
+        const initialPhase: LiveTaskCardPayload["phase"] =
+          cardMode === "parallel" || cardMode === "self_claim" || cardMode === "blind" || isApprovalOn
+            ? "dispatching"
+            : "running";
+        if (!targetTl.liveTaskCard) {
+          targetTl.liveTaskCard = {
+            taskLineId: targetTl.id,
+            mode: cardMode,
+            specEnabled: wfSnap.specSplit === "on" || cardMode === "self_claim",
+            approvalRequired: isApprovalOn,
+            phase: initialPhase,
+            leadBotId: params.bot.id,
+            title: targetTl.title,
+            startedAt: targetTl.createdAt ?? startedAt,
+            updatedAt: startedAt,
+            toolCallCount: 0,
+            steps: targetTl.steps.map((s) => ({
+              id: s.id,
+              title: s.title,
+              status: s.status,
+              startedAt,
+              toolCalls: [],
+            })),
+          };
+        }
+        const threadMsgs = (snap.messagesByThread[params.threadId] ??= []);
+        const existingCardMsg = threadMsgs.find(
+          (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === targetTl.id,
+        );
+        if (existingCardMsg) {
+          existingCardMsg.text = targetTl.liveTaskCard.title;
+          existingCardMsg.liveTaskCard = structuredClone(targetTl.liveTaskCard);
+          cardMessage = existingCardMsg;
+        } else {
+          const cardMsg: Message = {
+            id: makeId("msg"),
+            threadId: params.threadId,
+            role: "bot",
+            senderBotId: params.bot.id,
+            senderName: params.bot.name,
+            kind: "task_card",
+            text: targetTl.liveTaskCard.title,
+            liveTaskCard: structuredClone(targetTl.liveTaskCard),
+            createdAt: startedAt,
+          };
+          threadMsgs.push(cardMsg);
+          helpers.emitMessage(cardMsg);
+          cardMessage = cardMsg;
         }
       }
+
+      // Suppress bottom placeholder bubble whenever a Live Task Card is active (planning, dispatching, running, or summarizing!)
+      suppressPlaceholder =
+        wfTurn || Boolean(isDeliveryTurn && targetTl?.liveTaskCard);
     }
-    (snap.messagesByThread[params.threadId] ??= []).push(placeholder);
-    helpers.emitMessage(placeholder);
+
+    if (!suppressPlaceholder) {
+      (snap.messagesByThread[params.threadId] ??= []).push(placeholder);
+      helpers.emitMessage(placeholder);
+    }
+
+    return {
+      resolvedTaskLineId: taskLineId,
+      resolvedTaskStepId: taskStepId,
+      effectiveWorkflowSnapshot: wfSnap,
+      needsBlindOrchestration: blindOrch,
+      needsPlanOrchestration: planOrch,
+      planMode: resolvedPlanMode,
+      suppressVisiblePlaceholder: suppressPlaceholder,
+      createdCardMessage: cardMessage as Message | null,
+    };
   });
+
+  const {
+    resolvedTaskLineId,
+    resolvedTaskStepId,
+    effectiveWorkflowSnapshot,
+    needsBlindOrchestration,
+    needsPlanOrchestration,
+    planMode,
+    suppressVisiblePlaceholder,
+    createdCardMessage,
+  } = startState;
+
+  const effectiveDomain =
+    effectiveWorkflowSnapshot.domain ?? detectPromptScoreboardDomain(rawUserRequest);
+  const effectiveEffort: Bot["effortLevel"] | undefined =
+    effectiveWorkflowSnapshot.effortLevel && effectiveWorkflowSnapshot.effortLevel !== "auto"
+      ? effectiveWorkflowSnapshot.effortLevel
+      : undefined;
+  const resolvedCustomWorkerRunner: WorkerCustomRunner | undefined =
+    params.customWorkerRunner ??
+    (params.customRunner
+      ? async (wCtx) =>
+          params.customRunner!({
+            signal: wCtx.signal,
+            onDelta: () => {},
+            userPrompt: `[Worker ${wCtx.role} · ${wCtx.model}]\n${wCtx.task}`,
+            systemContext: `Ephemeral worker ${wCtx.role} (${wCtx.engine}/${wCtx.model})`,
+          })
+      : undefined);
+
+  // Server-Enforced Blind Mode Orchestrator: immediately resolve 2-3 distinct contenders & gate or dispatch!
+  if (needsBlindOrchestration) {
+    const tierId = normalizeRhythmModelTierToId(effectiveWorkflowSnapshot.modelTier) ?? "sub_flagship";
+    const resolvedContenders = resolveTopModelsForTier(store, effectiveDomain, tierId, 3);
+    const contenderSpecs =
+      resolvedContenders.length >= 2
+        ? resolvedContenders.map((slot, idx) => ({
+            role: `候选 ${String.fromCharCode(65 + idx)}`,
+            engine: slot.engine,
+            model: slot.model,
+            ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+            task: rawUserRequest,
+          }))
+        : [
+            {
+              role: "候选 A",
+              engine: resolvedContenders[0]?.engine ?? params.bot.engine,
+              model: resolvedContenders[0]?.model ?? params.bot.model,
+              ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+              task: rawUserRequest,
+            },
+            {
+              role: "候选 B",
+              engine: params.bot.engine === "claude" ? ("codex" as AiEngineId) : ("claude" as AiEngineId),
+              model: params.bot.engine === "claude" ? "gpt-6.2-sol" : "claude-opus-5-5",
+              ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+              task: rawUserRequest,
+            },
+          ];
+
+    const isApprovalOn = effectiveWorkflowSnapshot.approvalMode === "on";
+    const shouldTriggerAsync =
+      Boolean(resolvedCustomWorkerRunner || params.customRunner) ||
+      (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+    spawnWorkers(store, {
+      parentThreadId: params.threadId,
+      fromBotId: params.bot.id,
+      mode: "blind",
+      title: `模型竞争 · ${cleanUserTitle.slice(0, 36)}`,
+      specEnabled: false,
+      approvalRequired: isApprovalOn,
+      approved: !isApprovalOn,
+      taskLineId: resolvedTaskLineId ?? undefined,
+      workers: contenderSpecs,
+      modelTier: effectiveWorkflowSnapshot.modelTier,
+      domain: effectiveDomain,
+      triggerAsync: shouldTriggerAsync,
+      customWorkerRunner: resolvedCustomWorkerRunner,
+      leadCustomRunner: params.customRunner,
+    });
+
+    if (params.onTurnComplete) {
+      const cb = params.onTurnComplete;
+      queueMicrotask(() => {
+        try {
+          cb({
+            threadId: params.threadId,
+            bot: params.bot,
+            finalText: "",
+            botMessageId: createdCardMessage?.id ?? placeholder.id,
+            aborted: false,
+            taskLineId: resolvedTaskLineId ?? null,
+          });
+        } catch {
+          // isolate caller hook
+        }
+      });
+    }
+
+    return createdCardMessage ?? placeholder;
+  }
+
+  const runPromptForModel = needsPlanOrchestration
+    ? buildSilentPlanningPrompt(
+        planMode,
+        effectiveWorkflowSnapshot.specSplit === "on" || planMode === "self_claim",
+        effectivePrompt,
+      )
+    : effectivePrompt;
 
   const run: ActiveRun = {
     controller: new AbortController(),
     botId: params.bot.id,
     bot: params.bot,
     messageId: placeholder.id,
-    userPrompt: effectivePrompt,
+    userPrompt: runPromptForModel,
     streamedText: "",
     toolCalls: [],
     taskLineId: resolvedTaskLineId,
@@ -1941,10 +2369,12 @@ export function startThreadAiRun(
         if (b.turnPhase === "starting") b.turnPhase = "thinking";
       }
       if (run.toolCalls.length > 0) {
-        const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-        attachToolCallsSnapshot(msg, run.toolCalls);
-        if (msg && streamed.length > 0 && !msg.text) {
-          msg.text = streamed;
+        if (!suppressVisiblePlaceholder) {
+          const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+          attachToolCallsSnapshot(msg, run.toolCalls);
+          if (msg && streamed.length > 0 && !msg.text) {
+            msg.text = streamed;
+          }
         }
         syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
       }
@@ -1986,19 +2416,21 @@ export function startThreadAiRun(
     if (!markedThinking || finishedRunningTools) {
       markedThinking = true;
       clearPendingStatus();
-      lastStatusText = "正在生成回复…";
+      lastStatusText = needsPlanOrchestration ? "正在拆解执行计划…" : "正在生成回复…";
       lastStatusAt = Date.now();
       store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
         if (b) {
           b.turnPhase = "thinking";
-          b.currentActivity = "正在生成回复…";
+          b.currentActivity = lastStatusText;
         }
         if (run.toolCalls.length > 0) {
-          const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-          attachToolCallsSnapshot(msg, run.toolCalls);
-          if (msg && streamed.length > 0) {
-            msg.text = streamed;
+          if (!suppressVisiblePlaceholder) {
+            const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+            attachToolCallsSnapshot(msg, run.toolCalls);
+            if (msg && streamed.length > 0) {
+              msg.text = streamed;
+            }
           }
           syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
         }
@@ -2006,7 +2438,9 @@ export function startThreadAiRun(
     }
     streamed += delta;
     run.streamedText = streamed;
-    store.broadcast({ type: "stream_delta", threadId: params.threadId, messageId: placeholder.id, botId: params.bot.id, delta, at: Date.now() });
+    if (!suppressVisiblePlaceholder) {
+      store.broadcast({ type: "stream_delta", threadId: params.threadId, messageId: placeholder.id, botId: params.bot.id, delta, at: Date.now() });
+    }
   };
 
   let streamed = "";
@@ -2016,11 +2450,11 @@ export function startThreadAiRun(
     let runErr: unknown = null;
     try {
       const workPromise = params.customRunner
-        ? params.customRunner({ signal: run.controller.signal, onDelta, userPrompt: effectivePrompt, systemContext })
+        ? params.customRunner({ signal: run.controller.signal, onDelta, userPrompt: runPromptForModel, systemContext })
         : isCadencePreviewEnabled(store.dataDir)
           ? runCadencePreview({
               bot: params.bot,
-              userPrompt: effectivePrompt,
+              userPrompt: runPromptForModel,
               capsule: params.contextCapsule,
               signal: run.controller.signal,
               onStage: (activity) => {
@@ -2031,8 +2465,10 @@ export function startThreadAiRun(
                   const b = snap.bots.find((item) => item.id === params.bot.id);
                   if (b) b.currentActivity = activity;
                   if (run.toolCalls.length > 0) {
-                    const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-                    attachToolCallsSnapshot(msg, run.toolCalls);
+                    if (!suppressVisiblePlaceholder) {
+                      const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+                      attachToolCallsSnapshot(msg, run.toolCalls);
+                    }
                     syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
                   }
                 });
@@ -2040,15 +2476,12 @@ export function startThreadAiRun(
               onDelta,
             })
           : runSinglePrompt(store, {
-              bot:
-                effectiveWorkflowSnapshot.effortLevel && effectiveWorkflowSnapshot.effortLevel !== "auto"
-                  ? { ...params.bot, effortLevel: effectiveWorkflowSnapshot.effortLevel }
-                  : params.bot,
+              bot: effectiveEffort ? { ...params.bot, effortLevel: effectiveEffort } : params.bot,
               systemContext,
-              userPrompt: effectivePrompt,
+              userPrompt: runPromptForModel,
               threadId: params.threadId,
               userMessageId: params.userMsg.id,
-              assistantMessageId: placeholder.id,
+              assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
               imagePaths: (params.userMsg.attachments ?? [])
                 .filter((a) => a.kind === "image" && a.localPath && fs.existsSync(a.localPath))
                 .map((a) => a.localPath!),
@@ -2076,11 +2509,220 @@ export function startThreadAiRun(
             : "（无输出）";
         const output = finalOutput || fallbackText;
         const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
-        let resolvedText = output;
-
         const finishedAt = Date.now();
         const isFailure = Boolean(runErr || timedOut);
-        store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap) => {
+
+        // Server-Enforced Planning Turn post-processing (Parallel / Self-Claim / Solo+Approval)
+        if (needsPlanOrchestration && !isFailure && !run.controller.signal.aborted) {
+          const postPlanSnap = store.getSnapshot();
+          const ownTlNow = run.taskLineId
+            ? (postPlanSnap.taskLines ?? []).find((t) => t.id === run.taskLineId)
+            : undefined;
+          const alreadyDispatchedOrGatedByMcp = Boolean(
+            ownTlNow &&
+              (ownTlNow.status === "waiting_user" ||
+                ownTlNow.liveTaskCard?.phase === "awaiting_approval" ||
+                hasActiveLiveWorkers(ownTlNow) ||
+                (ownTlNow.liveTaskCard?.workers && ownTlNow.liveTaskCard.workers.length > 0) ||
+                (ownTlNow.liveTaskCard?.claimPool?.tasks && ownTlNow.liveTaskCard.claimPool.tasks.length > 0)),
+          );
+
+          if (alreadyDispatchedOrGatedByMcp) {
+            const keepBusy = hasActiveLiveWorkers(ownTlNow);
+            store.mutate("plan_turn_mcp_honored", (draft) => {
+              const b = draft.bots.find((item) => item.id === params.bot.id);
+              if (b && !keepBusy) {
+                b.busy = false;
+                b.turnPhase = "idle";
+                b.activeSurface = null;
+                b.currentActivity = null;
+              } else if (b && keepBusy) {
+                b.busy = true;
+                b.turnPhase = "thinking";
+              }
+            });
+            emitTurnCompleteOnce(run, {
+              threadId: params.threadId,
+              bot: params.bot,
+              finalText: "",
+              botMessageId: createdCardMessage?.id ?? placeholder.id,
+              aborted: false,
+              taskLineId: run.taskLineId ?? null,
+            });
+            return;
+          }
+
+          // MCP did not dispatch — Server deterministically parses plan & enforces gate or dispatch!
+          const parsedPlan = parseStructuredWorkflowPlan(output, planMode, cleanUserTitle, rawUserRequest);
+          const tierId = normalizeRhythmModelTierToId(effectiveWorkflowSnapshot.modelTier) ?? "sub_flagship";
+          const tierResolution = resolveModelForTier(store, effectiveDomain, tierId);
+          const defaultWorkerEngine: AiEngineId = tierResolution.slot?.engine ?? params.bot.engine;
+          const defaultWorkerModel: string = tierResolution.slot?.model ?? params.bot.model;
+          const isApprovalOn = effectiveWorkflowSnapshot.approvalMode === "on";
+          const isSpecSplitOn =
+            effectiveWorkflowSnapshot.specSplit === "on" || planMode === "self_claim";
+          const shouldTriggerAsync =
+            Boolean(resolvedCustomWorkerRunner || params.customRunner) ||
+            (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+          if (planMode === "parallel") {
+            const resolvedWorkers = parsedPlan.workers.map((w) => {
+              const workerDomain = detectPromptScoreboardDomain(w.task) || effectiveDomain;
+              const perWorkerTier = !w.model
+                ? resolveModelForTier(store, workerDomain, tierId).slot
+                : null;
+              return {
+                role: w.role,
+                engine: w.engine ?? perWorkerTier?.engine ?? defaultWorkerEngine,
+                model: w.model ?? perWorkerTier?.model ?? defaultWorkerModel,
+                ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+                task: w.task,
+              };
+            });
+            spawnWorkers(store, {
+              parentThreadId: params.threadId,
+              fromBotId: params.bot.id,
+              mode: "parallel",
+              title: parsedPlan.title,
+              specEnabled: isSpecSplitOn,
+              approvalRequired: isApprovalOn,
+              approved: !isApprovalOn,
+              taskLineId: run.taskLineId ?? undefined,
+              workers: resolvedWorkers,
+              modelTier: effectiveWorkflowSnapshot.modelTier,
+              domain: effectiveDomain,
+              triggerAsync: shouldTriggerAsync,
+              customWorkerRunner: resolvedCustomWorkerRunner,
+              leadCustomRunner: params.customRunner,
+            });
+            emitTurnCompleteOnce(run, {
+              threadId: params.threadId,
+              bot: params.bot,
+              finalText: "",
+              botMessageId: createdCardMessage?.id ?? placeholder.id,
+              aborted: false,
+              taskLineId: run.taskLineId ?? null,
+            });
+            return;
+          }
+
+          if (planMode === "self_claim") {
+            const poolWorkers = Array.from({ length: parsedPlan.workerCount }, (_, idx) => ({
+              role: `Worker-${idx + 1}`,
+              engine: defaultWorkerEngine,
+              model: defaultWorkerModel,
+              ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+              task: "",
+            }));
+            spawnWorkers(store, {
+              parentThreadId: params.threadId,
+              fromBotId: params.bot.id,
+              mode: "self_claim",
+              title: parsedPlan.title,
+              specEnabled: true,
+              approvalRequired: isApprovalOn,
+              approved: !isApprovalOn,
+              taskLineId: run.taskLineId ?? undefined,
+              workers: poolWorkers,
+              claimTasks: parsedPlan.claimTasks,
+              modelTier: effectiveWorkflowSnapshot.modelTier,
+              domain: effectiveDomain,
+              triggerAsync: shouldTriggerAsync,
+              customWorkerRunner: resolvedCustomWorkerRunner,
+              leadCustomRunner: params.customRunner,
+            });
+            emitTurnCompleteOnce(run, {
+              threadId: params.threadId,
+              bot: params.bot,
+              finalText: "",
+              botMessageId: createdCardMessage?.id ?? placeholder.id,
+              aborted: false,
+              taskLineId: run.taskLineId ?? null,
+            });
+            return;
+          }
+
+          // Solo with approvalMode === "on": FORCE awaiting_approval & STOP (zero bypass!)
+          store.mutate("solo_plan_awaiting_approval", (draft, helpers) => {
+            const tl = run.taskLineId
+              ? (draft.taskLines ?? []).find((t) => t.id === run.taskLineId)
+              : undefined;
+            if (tl) {
+              const cardSteps = parsedPlan.steps.map((st) => ({
+                id: makeId("st"),
+                title: st.title,
+                prompt: st.prompt,
+                status: "pending" as const,
+              }));
+              tl.title = parsedPlan.title;
+              tl.status = "waiting_user";
+              tl.steps = cardSteps.map((s) => ({
+                id: s.id,
+                title: s.title,
+                status: "pending" as const,
+                assigneeName: params.bot.name,
+              }));
+              tl.updatedAt = finishedAt;
+              const liveCard: LiveTaskCardPayload = {
+                taskLineId: tl.id,
+                mode: "solo",
+                specEnabled: isSpecSplitOn,
+                approvalRequired: true,
+                phase: "awaiting_approval",
+                leadBotId: params.bot.id,
+                title: parsedPlan.title,
+                startedAt: tl.createdAt ?? startedAt,
+                updatedAt: finishedAt,
+                steps: cardSteps,
+              };
+              tl.liveTaskCard = structuredClone(liveCard);
+              const threadMsgs = (draft.messagesByThread[params.threadId] ??= []);
+              const existingCard = threadMsgs.find(
+                (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+              );
+              if (existingCard) {
+                existingCard.text = liveCard.title;
+                existingCard.liveTaskCard = structuredClone(liveCard);
+              } else {
+                const newCard: Message = {
+                  id: makeId("msg"),
+                  threadId: params.threadId,
+                  role: "bot",
+                  senderBotId: params.bot.id,
+                  senderName: params.bot.name,
+                  kind: "task_card",
+                  text: liveCard.title,
+                  liveTaskCard: structuredClone(liveCard),
+                  createdAt: startedAt,
+                };
+                threadMsgs.push(newCard);
+                helpers.emitMessage(newCard);
+              }
+            }
+            const b = draft.bots.find((item) => item.id === params.bot.id);
+            if (b) {
+              b.busy = false;
+              b.turnPhase = "idle";
+              b.activeSurface = null;
+              b.currentActivity = null;
+            }
+          });
+          emitTurnCompleteOnce(run, {
+            threadId: params.threadId,
+            bot: params.bot,
+            finalText: "",
+            botMessageId: createdCardMessage?.id ?? placeholder.id,
+            aborted: false,
+            taskLineId: run.taskLineId ?? null,
+          });
+          return;
+        }
+
+        // Standard completion OR Final Delivery Turn completion
+        let resolvedText = output;
+        let emittedDeliveryMessage = false;
+
+        store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap, helpers) => {
           const bot = snap.bots.find((b) => b.id === params.bot.id);
           const ownTl = run.taskLineId
             ? (snap.taskLines ?? []).find((t) => t.id === run.taskLineId)
@@ -2088,7 +2730,7 @@ export function startThreadAiRun(
           const ownAwaitingApproval = Boolean(
             ownTl && (ownTl.status === "waiting_user" || ownTl.liveTaskCard?.phase === "awaiting_approval"),
           );
-          const ownHasActiveWorkers = hasActiveLiveWorkers(ownTl);
+          const ownHasActiveWorkers = params.isWorkflowDeliveryTurn ? false : hasActiveLiveWorkers(ownTl);
           const hasOtherActiveDispatchedCard = (snap.taskLines ?? []).some(
             (tl) =>
               tl.id !== run.taskLineId &&
@@ -2107,27 +2749,7 @@ export function startThreadAiRun(
             bot.busy = true;
             bot.turnPhase = "thinking";
           }
-          const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-          if (msg) {
-            markRunningToolCallsDone(run.toolCalls);
-            attachToolCallsSnapshot(msg, run.toolCalls);
-            if (!msg.text.trim() || finalOutput) {
-              msg.text = output;
-            }
-            resolvedText = msg.text || fallbackText;
-            msg.text = resolvedText;
-            const runReviews = (snap.reviewDiffs ?? [])
-              .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
-              .map((r) => r.id);
-            if (runReviews.length > 0) {
-              msg.reviewDiffIds = Array.from(new Set([...(msg.reviewDiffIds ?? []), ...runReviews]));
-            }
-          }
-          const thread = snap.threads.find((t) => t.id === params.threadId);
-          if (thread) {
-            thread.lastMessagePreview = resolvedText.slice(0, 120);
-            thread.lastMessageAt = finishedAt;
-          }
+
           if (ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers) {
             // Remove transient live task_card message once Lead finishes its final delivery message
             const msgs = snap.messagesByThread[params.threadId];
@@ -2139,6 +2761,9 @@ export function startThreadAiRun(
             ownTl.liveTaskCard.phase = "completed";
             ownTl.liveTaskCard.toolCallCount = run.toolCalls.length;
             ownTl.liveTaskCard.updatedAt = finishedAt;
+            if (params.blindResult) {
+              ownTl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+            }
             if (ownTl.liveTaskCard.steps) {
               for (const st of ownTl.liveTaskCard.steps) {
                 if (st.status === "running" || st.status === "pending") {
@@ -2148,7 +2773,55 @@ export function startThreadAiRun(
               }
             }
           }
-          if (!ownAwaitingApproval) {
+
+          const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+          if (existingMsg) {
+            markRunningToolCallsDone(run.toolCalls);
+            attachToolCallsSnapshot(existingMsg, run.toolCalls);
+            if (!existingMsg.text.trim() || finalOutput) {
+              existingMsg.text = output;
+            }
+            resolvedText = existingMsg.text || fallbackText;
+            existingMsg.text = resolvedText;
+            if (params.blindResult) {
+              existingMsg.blindResult = structuredClone(params.blindResult);
+            }
+            const runReviews = (snap.reviewDiffs ?? [])
+              .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
+              .map((r) => r.id);
+            if (runReviews.length > 0) {
+              existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
+            }
+            emittedDeliveryMessage = true;
+          } else if (!ownAwaitingApproval && !ownHasActiveWorkers) {
+            // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
+            markRunningToolCallsDone(run.toolCalls);
+            resolvedText = output || fallbackText;
+            const deliveryMsg: Message = {
+              ...placeholder,
+              text: resolvedText,
+              ...(params.blindResult ? { blindResult: structuredClone(params.blindResult) } : {}),
+              createdAt: finishedAt,
+            };
+            attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
+            const runReviews = (snap.reviewDiffs ?? [])
+              .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
+              .map((r) => r.id);
+            if (runReviews.length > 0) {
+              deliveryMsg.reviewDiffIds = runReviews;
+            }
+            (snap.messagesByThread[params.threadId] ??= []).push(deliveryMsg);
+            helpers.emitMessage(deliveryMsg);
+            emittedDeliveryMessage = true;
+          }
+
+          const thread = snap.threads.find((t) => t.id === params.threadId);
+          if (thread && emittedDeliveryMessage) {
+            thread.lastMessagePreview = resolvedText.slice(0, 120);
+            thread.lastMessageAt = finishedAt;
+          }
+
+          if (!ownAwaitingApproval && !ownHasActiveWorkers) {
             updateTaskLineOnCompletion(
               snap,
               run.taskLineId,
@@ -2169,25 +2842,28 @@ export function startThreadAiRun(
             }
           }
         });
-        store.broadcast({
-          type: "stream_done",
-          threadId: params.threadId,
-          messageId: placeholder.id,
-          botId: params.bot.id,
-          text: resolvedText,
-          at: finishedAt,
-        });
-        if (!isFailure && !run.controller.signal.aborted) {
-          const myName = store.getSnapshot().me.name;
-          void notifyPairedMobiles(
-            { kind: classifyMessagePushKind(resolvedText, myName), threadId: params.threadId },
-            { baseDir: store.dataDir },
-          ).catch(() => {});
+
+        if (emittedDeliveryMessage) {
+          store.broadcast({
+            type: "stream_done",
+            threadId: params.threadId,
+            messageId: placeholder.id,
+            botId: params.bot.id,
+            text: resolvedText,
+            at: finishedAt,
+          });
+          if (!isFailure && !run.controller.signal.aborted) {
+            const myName = store.getSnapshot().me.name;
+            void notifyPairedMobiles(
+              { kind: classifyMessagePushKind(resolvedText, myName), threadId: params.threadId },
+              { baseDir: store.dataDir },
+            ).catch(() => {});
+          }
         }
         emitTurnCompleteOnce(run, {
           threadId: params.threadId,
           bot: params.bot,
-          finalText: resolvedText,
+          finalText: emittedDeliveryMessage ? resolvedText : "",
           botMessageId: placeholder.id,
           aborted: run.controller.signal.aborted || isFailure,
           taskLineId: run.taskLineId ?? null,
@@ -2196,7 +2872,7 @@ export function startThreadAiRun(
     }
   })();
 
-  return placeholder;
+  return suppressVisiblePlaceholder && createdCardMessage ? createdCardMessage : placeholder;
 }
 
 export {

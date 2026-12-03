@@ -1,9 +1,20 @@
 import type { Bot, Group, RoutineItem } from "@3pace/shared";
 import { BotAvatar, Button, Switch, cn } from "@3pace/ui";
-import { ChevronLeft, ChevronRight, Clock, Gauge, Play, Plus, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  PauseCircle,
+  Pencil,
+  Play,
+  PlayCircle,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
-import { ModelFamilyIcon } from "../messages/ComposerControls.tsx";
 import {
   CHANNEL_LABEL,
   ROUTINE_STATUS,
@@ -16,19 +27,96 @@ import {
   timeAgo,
   toDateKey,
   type MonthCalendarWeek,
-  type QuotaMilestone,
 } from "./types.ts";
+
+const ROUTINE_COLOR_PALETTE = [
+  "#10B981", // emerald
+  "#3B82F6", // cobalt
+  "#F59E0B", // amber
+  "#F43F5E", // rose
+  "#8B5CF6", // violet
+  "#14B8A6", // teal
+  "#F97316", // coral
+  "#64748B", // slate
+] as const;
+
+function hashString(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function buildRoutineColorMap(routines: RoutineItem[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const used = new Set<number>();
+  const paletteSize = ROUTINE_COLOR_PALETTE.length;
+
+  for (const rt of routines) {
+    let idx = hashString(rt.id) % paletteSize;
+    if (used.size < paletteSize) {
+      let probes = 0;
+      while (used.has(idx) && probes < paletteSize) {
+        idx = (idx + 1) % paletteSize;
+        probes += 1;
+      }
+      used.add(idx);
+    }
+    map.set(rt.id, ROUTINE_COLOR_PALETTE[idx]!);
+  }
+  return map;
+}
+
+function getEditableTimeHHMM(rt: RoutineItem): string | null {
+  const fields = rt.cronExpr.trim().split(/\s+/);
+  if (fields.length >= 5 && /^\d+$/.test(fields[0]!) && /^\d+$/.test(fields[1]!)) {
+    const mm = Number(fields[0]);
+    const hh = Number(fields[1]);
+    if (mm >= 0 && mm <= 59 && hh >= 0 && hh <= 23) {
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+    }
+  }
+  return null;
+}
+
+function applyTimeToRoutineSchedule(
+  rt: RoutineItem,
+  hhmm: string,
+): { cronExpr: string; scheduleLabel: string } | null {
+  const match = hhmm.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+
+  const fields = rt.cronExpr.trim().split(/\s+/);
+  if (fields.length < 5) return null;
+  fields[0] = String(mm);
+  fields[1] = String(hh);
+  const nextCron = fields.join(" ");
+
+  const formatted = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  const nextLabel = /\d{1,2}:\d{2}/.test(rt.scheduleLabel)
+    ? rt.scheduleLabel.replace(/\d{1,2}:\d{2}/, formatted)
+    : `${rt.scheduleLabel} ${formatted}`.trim();
+
+  return { cronExpr: nextCron, scheduleLabel: nextLabel };
+}
 
 interface MonthRoutinesTabProps {
   routines: RoutineItem[];
   bots: Bot[];
   groups: Group[];
   nowMs: number;
-  quotaMilestones: QuotaMilestone[];
   runningId: string | null;
   deletingRoutineId: string | null;
   onRunNow: (id: string) => Promise<void>;
   onToggleRoutine: (id: string, enabled: boolean) => Promise<void>;
+  onUpdateRoutine: (id: string, patch: Partial<RoutineItem>) => Promise<void>;
+  onBatchToggleRoutines: (ids: string[], enabled: boolean) => Promise<void>;
+  onEditRoutine: (routine: RoutineItem) => void;
   onDeleteRoutine: (id: string) => Promise<void>;
   onOpenCreate: () => void;
   onGoToMessages: () => void;
@@ -39,11 +127,13 @@ export function MonthRoutinesTab({
   bots,
   groups,
   nowMs,
-  quotaMilestones,
   runningId,
   deletingRoutineId,
   onRunNow,
   onToggleRoutine,
+  onUpdateRoutine,
+  onBatchToggleRoutines,
+  onEditRoutine,
   onDeleteRoutine,
   onOpenCreate,
   onGoToMessages,
@@ -55,8 +145,14 @@ export function MonthRoutinesTab({
     year: today.getFullYear(),
     month: today.getMonth(),
   }));
-  const [flippedDateKey, setFlippedDateKey] = useState<string | null>(todayKey);
+  const [flippedDateKey, setFlippedDateKey] = useState<string | null>(null);
   const [expandedWeekKey, setExpandedWeekKey] = useState<string | null>(null);
+  const [batchUpdatingWeek, setBatchUpdatingWeek] = useState(false);
+
+  // Inline quick time edit state for the flipped day panel
+  const [editingTimeRoutineId, setEditingTimeRoutineId] = useState<string | null>(null);
+  const [editingTimeValue, setEditingTimeValue] = useState("09:00");
+  const [savingTime, setSavingTime] = useState(false);
 
   const weeks = useMemo(
     () => getMonthCalendarWeeks(monthCursor.year, monthCursor.month),
@@ -65,16 +161,7 @@ export function MonthRoutinesTab({
 
   const botMap = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const groupMap = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
-
-  const milestonesByDate = useMemo(() => {
-    const map = new Map<string, QuotaMilestone[]>();
-    for (const m of quotaMilestones) {
-      const list = map.get(m.dateKey) ?? [];
-      list.push(m);
-      map.set(m.dateKey, list);
-    }
-    return map;
-  }, [quotaMilestones]);
+  const routineColorMap = useMemo(() => buildRoutineColorMap(routines), [routines]);
 
   // Precompute routines per visible dateKey in the month grid
   const routinesByDate = useMemo(() => {
@@ -96,145 +183,144 @@ export function MonthRoutinesTab({
     const d = fromDateKey(flippedDateKey);
     const wd = WEEKDAY_LABELS[(d.getDay() + 6) % 7];
     const dayRoutines = routines.filter((rt) => doesRoutineRunOnDate(rt, d));
-    const dayMilestones = milestonesByDate.get(flippedDateKey) ?? [];
     const label =
       flippedDateKey === todayKey
         ? `今天 · ${d.getMonth() + 1}月${d.getDate()}日 周${wd}`
         : `${d.getMonth() + 1}月${d.getDate()}日 · 周${wd}`;
-    return { date: d, label, routines: dayRoutines, milestones: dayMilestones };
-  }, [flippedDateKey, routines, milestonesByDate, todayKey]);
+    return { date: d, label, routines: dayRoutines };
+  }, [flippedDateKey, routines, todayKey]);
 
   const getWeekSummary = (week: MonthCalendarWeek) => {
     const uniqueRoutines = new Map<string, { routine: RoutineItem; daysCount: number }>();
-    const weekMilestones: Array<QuotaMilestone & { dayLabel: string }> = [];
 
     for (const d of week.days) {
       const key = toDateKey(d);
       const dayRts = routinesByDate.get(key) ?? [];
       for (const rt of dayRts) {
-        if (!rt.enabled) continue;
         const existing = uniqueRoutines.get(rt.id);
         if (existing) existing.daysCount += 1;
         else uniqueRoutines.set(rt.id, { routine: rt, daysCount: 1 });
-      }
-      const dayMs = milestonesByDate.get(key) ?? [];
-      for (const m of dayMs) {
-        weekMilestones.push({
-          ...m,
-          dayLabel: `${d.getMonth() + 1}/${d.getDate()}`,
-        });
       }
     }
 
     const first = week.days[0]!;
     const last = week.days[6]!;
-    const rangeLabel = `${first.getMonth() + 1}/${first.getDate()} – ${last.getMonth() + 1}/${last.getDate()}`;
+    const rangeLabel = `${first.getMonth() + 1}月${first.getDate()}日 – ${last.getMonth() + 1}月${last.getDate()}日`;
+    const items = Array.from(uniqueRoutines.values());
+    const enabledIds = items.filter((item) => item.routine.enabled).map((item) => item.routine.id);
+    const allIds = items.map((item) => item.routine.id);
+
     return {
       rangeLabel,
-      routines: Array.from(uniqueRoutines.values()),
-      milestones: weekMilestones,
+      routines: items,
+      enabledIds,
+      allIds,
     };
   };
 
   const hasBots = bots.length > 0;
   const activeRoutineCount = useMemo(() => routines.filter((r) => r.enabled).length, [routines]);
 
-  const goPrevMonth = () =>
+  const goPrevMonth = () => {
+    setExpandedWeekKey(null);
     setMonthCursor((prev) =>
       prev.month === 0 ? { year: prev.year - 1, month: 11 } : { year: prev.year, month: prev.month - 1 },
     );
+  };
 
-  const goNextMonth = () =>
+  const goNextMonth = () => {
+    setExpandedWeekKey(null);
     setMonthCursor((prev) =>
       prev.month === 11 ? { year: prev.year + 1, month: 0 } : { year: prev.year, month: prev.month + 1 },
     );
+  };
 
-  const goToday = () => {
+  const goCurrentMonth = () => {
+    setExpandedWeekKey(null);
     setMonthCursor({ year: today.getFullYear(), month: today.getMonth() });
     setFlippedDateKey(todayKey);
   };
 
+  const startInlineTimeEdit = (rt: RoutineItem) => {
+    const hhmm = getEditableTimeHHMM(rt);
+    if (!hhmm) {
+      onEditRoutine(rt);
+      return;
+    }
+    setEditingTimeRoutineId(rt.id);
+    setEditingTimeValue(hhmm);
+  };
+
+  const saveInlineTimeEdit = async (rt: RoutineItem) => {
+    const next = applyTimeToRoutineSchedule(rt, editingTimeValue);
+    if (!next || savingTime) return;
+    setSavingTime(true);
+    try {
+      await onUpdateRoutine(rt.id, next);
+      setEditingTimeRoutineId(null);
+    } finally {
+      setSavingTime(false);
+    }
+  };
+
+  const handleBatchToggleWeek = async (ids: string[], enabled: boolean) => {
+    if (ids.length === 0 || batchUpdatingWeek) return;
+    setBatchUpdatingWeek(true);
+    try {
+      await onBatchToggleRoutines(ids, enabled);
+    } finally {
+      setBatchUpdatingWeek(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-6">
-      {/* Month Calendar Card with Left Week Rail & 3D Flip Date Cells */}
+      {/* Rhythm-Inspired Color Month Calendar */}
       <section
         className="flex flex-col gap-3.5 rounded-[18px] p-4"
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
-        {/* Month Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <div
-              className="inline-flex items-center rounded-full p-0.5"
-              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <button
-                type="button"
-                aria-label="上个月"
-                onClick={goPrevMonth}
-                className="flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <span
-                className="tp-tabular px-2.5"
-                style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}
-              >
-                {monthCursor.year}年{monthCursor.month + 1}月
-              </span>
-              <button
-                type="button"
-                aria-label="下个月"
-                onClick={goNextMonth}
-                className="flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <ChevronRight size={14} />
-              </button>
-            </div>
+        {/* Centered Month Header: < · 2026年12月 · > */}
+        <div className="flex items-center justify-center gap-3">
+          <button
+            type="button"
+            aria-label="上个月"
+            onClick={goPrevMonth}
+            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ChevronLeft size={15} strokeWidth={1.8} />
+          </button>
 
-            <button
-              type="button"
-              onClick={goToday}
-              className="rounded-full border-0 px-2.5 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-              style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-hairline)",
-                fontSize: 11.5,
-                fontWeight: 500,
-                color: "var(--ink-secondary)",
-              }}
-            >
-              今天
-            </button>
-          </div>
+          <button
+            type="button"
+            title="点击回到本月"
+            onClick={goCurrentMonth}
+            className="tp-tabular rounded-full border-0 bg-transparent px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              fontSize: 14.5,
+              fontWeight: 500,
+              color: "var(--ink-primary)",
+              letterSpacing: "-0.01em",
+            }}
+          >
+            {monthCursor.year}年{monthCursor.month + 1}月
+          </button>
 
-          {/* Quiet Swiss Legend */}
-          <div className="flex items-center gap-3" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--ink-primary)" }} />
-              定时任务
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ border: "1.5px solid var(--ink-tertiary)", background: "transparent" }}
-              />
-              额度重置
-            </span>
-            <span style={{ opacity: 0.75 }}>点击日期翻转查看</span>
-          </div>
+          <button
+            type="button"
+            aria-label="下个月"
+            onClick={goNextMonth}
+            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ChevronRight size={15} strokeWidth={1.8} />
+          </button>
         </div>
 
-        {/* Weekday Column Labels */}
-        <div className="grid grid-cols-[36px_repeat(7,minmax(0,1fr))] gap-1.5">
-          <div
-            className="flex items-center justify-center"
-            style={{ fontSize: 10.5, color: "var(--ink-muted)", fontWeight: 500 }}
-          >
-            周
-          </div>
+        {/* Weekday Column Labels (slim spacer on left for Week Rail pill, zero week-number labels) */}
+        <div className="grid grid-cols-[16px_repeat(7,minmax(0,1fr))] gap-1.5">
+          <div aria-hidden="true" />
           {WEEKDAY_LABELS.map((wd) => (
             <div
               key={wd}
@@ -250,44 +336,42 @@ export function MonthRoutinesTab({
         <div className="flex flex-col gap-1.5">
           {weeks.map((week) => {
             const isWeekExpanded = expandedWeekKey === week.weekKey;
-            const weekHasActivity = week.days.some((d) => {
-              const k = toDateKey(d);
-              return (
-                (routinesByDate.get(k)?.some((r) => r.enabled) ?? false) ||
-                (milestonesByDate.get(k)?.length ?? 0) > 0
-              );
-            });
+            const weekHasEnabled = week.days.some(
+              (d) => routinesByDate.get(toDateKey(d))?.some((r) => r.enabled) ?? false,
+            );
+            const weekHasAny = week.days.some((d) => (routinesByDate.get(toDateKey(d))?.length ?? 0) > 0);
             const summary = isWeekExpanded ? getWeekSummary(week) : null;
 
             return (
               <div key={week.weekKey} className="flex flex-col gap-1.5">
-                <div className="grid grid-cols-[36px_repeat(7,minmax(0,1fr))] gap-1.5">
-                  {/* Left Week Rail Pill */}
+                <div className="grid grid-cols-[16px_repeat(7,minmax(0,1fr))] gap-1.5">
+                  {/* Slim Vertical Left Week Rail Pill (textless capsule) */}
                   <button
                     type="button"
-                    title={`第 ${week.weekNumber} 周摘要`}
+                    aria-label="管理本周定时任务"
+                    title="点击管理本周定时任务"
                     onClick={() => setExpandedWeekKey((prev) => (prev === week.weekKey ? null : week.weekKey))}
-                    className="tp-tabular flex flex-col items-center justify-center gap-1 rounded-[12px] border-0 py-2 cursor-pointer transition-all duration-150"
-                    style={{
-                      background: isWeekExpanded ? "var(--accent)" : "var(--bg-subtle)",
-                      color: isWeekExpanded ? "var(--accent-ink)" : "var(--ink-muted)",
-                      fontSize: 10.5,
-                      fontWeight: isWeekExpanded ? 500 : 400,
-                    }}
+                    className="group flex h-[64px] w-full items-center justify-center border-0 bg-transparent p-0 cursor-pointer outline-none"
                   >
-                    <span>W{week.weekNumber}</span>
-                    {weekHasActivity ? (
-                      <span
-                        className="h-1 w-1 rounded-full"
-                        style={{
-                          background: isWeekExpanded ? "var(--accent-ink)" : "var(--ink-tertiary)",
-                          opacity: isWeekExpanded ? 0.85 : 0.7,
-                        }}
-                      />
-                    ) : null}
+                    <span
+                      className={cn(
+                        "block rounded-full transition-all duration-150",
+                        isWeekExpanded ? "h-10 w-[6px]" : "h-8 w-[5px] group-hover:h-10 group-hover:w-[6px]",
+                      )}
+                      style={{
+                        background: isWeekExpanded
+                          ? "var(--accent)"
+                          : weekHasEnabled
+                            ? "var(--ink-muted)"
+                            : weekHasAny
+                              ? "var(--edge-strong)"
+                              : "var(--edge-hairline)",
+                        opacity: isWeekExpanded ? 1 : weekHasEnabled ? 0.55 : 0.7,
+                      }}
+                    />
                   </button>
 
-                  {/* 7 Date Cells with 3D Flip */}
+                  {/* 7 Date Cells with Routine Color Dots & 3D Flip */}
                   {week.days.map((day) => {
                     const key = toDateKey(day);
                     const inMonth = day.getMonth() === monthCursor.month;
@@ -295,24 +379,25 @@ export function MonthRoutinesTab({
                     const isFlipped = flippedDateKey === key;
                     const dayRoutines = routinesByDate.get(key) ?? [];
                     const enabledRoutines = dayRoutines.filter((r) => r.enabled);
-                    const dayMilestones = milestonesByDate.get(key) ?? [];
+                    const disabledRoutines = dayRoutines.filter((r) => !r.enabled);
+                    const orderedForDots = [...enabledRoutines, ...disabledRoutines];
 
-                    const tooltipLines: string[] = [];
-                    if (enabledRoutines.length > 0) {
-                      tooltipLines.push(enabledRoutines.map((r) => `${getRoutineTimeLabel(r)} ${r.name}`).join(" · "));
-                    }
-                    if (dayMilestones.length > 0) {
-                      tooltipLines.push(
-                        dayMilestones.map((m) => `额度重置 ${m.engineTag} ${m.timeLabel}`).join(" · "),
-                      );
-                    }
+                    const tooltipText =
+                      dayRoutines.length > 0
+                        ? dayRoutines
+                            .map((r) => `${getRoutineTimeLabel(r)} ${r.name}${r.enabled ? "" : "（已停用）"}`)
+                            .join("\n")
+                        : undefined;
 
                     return (
                       <button
                         key={key}
                         type="button"
-                        title={tooltipLines.join("\n") || undefined}
-                        onClick={() => setFlippedDateKey((prev) => (prev === key ? null : key))}
+                        title={tooltipText}
+                        onClick={() => {
+                          setEditingTimeRoutineId(null);
+                          setFlippedDateKey((prev) => (prev === key ? null : key));
+                        }}
                         className="relative h-[64px] w-full border-0 bg-transparent p-0 text-left cursor-pointer outline-none"
                         style={{ perspective: "800px" }}
                       >
@@ -334,53 +419,48 @@ export function MonthRoutinesTab({
                               border: isToday
                                 ? "1px solid var(--ink-primary)"
                                 : "0.5px solid var(--edge-hairline)",
-                              opacity: inMonth ? 1 : 0.42,
+                              opacity: inMonth ? 1 : 0.38,
                             }}
                           >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className="tp-tabular"
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: isToday ? 500 : 400,
-                                  color: isToday ? "var(--ink-primary)" : "var(--ink-secondary)",
-                                  lineHeight: 1,
-                                }}
-                              >
-                                {day.getDate()}
-                              </span>
-                              {dayMilestones.length > 0 ? (
-                                <span
-                                  className="h-1.5 w-1.5 rounded-full"
-                                  style={{ border: "1.5px solid var(--ink-tertiary)" }}
-                                />
-                              ) : null}
-                            </div>
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: isToday ? 500 : 400,
+                                color: isToday ? "var(--ink-primary)" : "var(--ink-secondary)",
+                                lineHeight: 1,
+                              }}
+                            >
+                              {day.getDate()}
+                            </span>
 
-                            {/* Routine dots / micro-badges */}
+                            {/* Distinct per-routine color dots */}
                             <div className="flex items-center gap-1 overflow-hidden">
-                              {enabledRoutines.slice(0, 3).map((rt) => (
+                              {orderedForDots.slice(0, 4).map((rt) => {
+                                const dotColor = routineColorMap.get(rt.id) ?? ROUTINE_COLOR_PALETTE[0];
+                                return (
+                                  <span
+                                    key={rt.id}
+                                    className="h-[6px] w-[6px] shrink-0 rounded-full"
+                                    style={{
+                                      background: dotColor,
+                                      opacity: rt.enabled ? 1 : 0.3,
+                                    }}
+                                  />
+                                );
+                              })}
+                              {orderedForDots.length > 4 ? (
                                 <span
-                                  key={rt.id}
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{ background: "var(--ink-primary)" }}
-                                />
-                              ))}
-                              {enabledRoutines.length > 3 ? (
-                                <span className="tp-tabular" style={{ fontSize: 9.5, color: "var(--ink-muted)" }}>
-                                  +{enabledRoutines.length - 3}
+                                  className="tp-tabular"
+                                  style={{ fontSize: 9.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                                >
+                                  +{orderedForDots.length - 4}
                                 </span>
-                              ) : null}
-                              {enabledRoutines.length === 0 && dayRoutines.length > 0 ? (
-                                <span
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{ background: "var(--edge-strong)" }}
-                                />
                               ) : null}
                             </div>
                           </div>
 
-                          {/* Back Face (3D Flipped Active State) */}
+                          {/* Back Face (180° 3D Flipped Active State) */}
                           <div
                             className="absolute inset-0 flex flex-col justify-between rounded-[12px] p-2"
                             style={{
@@ -393,18 +473,33 @@ export function MonthRoutinesTab({
                             }}
                           >
                             <div className="flex items-center justify-between">
-                              <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 500, lineHeight: 1 }}>
+                              <span
+                                className="tp-tabular"
+                                style={{ fontSize: 12.5, fontWeight: 500, lineHeight: 1 }}
+                              >
                                 {day.getDate()}
                               </span>
-                              {dayMilestones.length > 0 ? (
-                                <Gauge size={10.5} strokeWidth={2} style={{ opacity: 0.85 }} />
+                              {orderedForDots.length > 0 ? (
+                                <div className="flex items-center gap-0.5">
+                                  {orderedForDots.slice(0, 3).map((rt) => (
+                                    <span
+                                      key={rt.id}
+                                      className="h-1.5 w-1.5 rounded-full"
+                                      style={{
+                                        background: routineColorMap.get(rt.id) ?? ROUTINE_COLOR_PALETTE[0],
+                                        boxShadow: "0 0 0 1px rgba(255,255,255,0.35)",
+                                        opacity: rt.enabled ? 1 : 0.45,
+                                      }}
+                                    />
+                                  ))}
+                                </div>
                               ) : null}
                             </div>
-                            <div className="truncate" style={{ fontSize: 10, opacity: 0.88, lineHeight: 1.2 }}>
+                            <div className="truncate" style={{ fontSize: 10, fontWeight: 400, opacity: 0.88, lineHeight: 1.2 }}>
                               {enabledRoutines.length > 0
-                                ? `${enabledRoutines.length} 项任务`
-                                : dayMilestones.length > 0
-                                  ? "额度重置"
+                                ? `${enabledRoutines.length} 项运行`
+                                : dayRoutines.length > 0
+                                  ? `${dayRoutines.length} 项停用`
                                   : "暂无排期"}
                             </div>
                           </div>
@@ -414,67 +509,129 @@ export function MonthRoutinesTab({
                   })}
                 </div>
 
-                {/* Expandable Week Rail Summary Drawer */}
+                {/* Expandable Week Management Panel (triggered by left slim Week Rail pill) */}
                 {isWeekExpanded && summary ? (
                   <div
-                    className="tp-rise ml-[42px] flex flex-col gap-2 rounded-[13px] px-3.5 py-2.5"
+                    className="tp-rise ml-[22px] flex flex-col gap-2.5 rounded-[14px] p-3.5"
                     style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}>
-                        第 {week.weekNumber} 周概览 · {summary.rangeLabel}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="关闭周摘要"
-                        onClick={() => setExpandedWeekKey(null)}
-                        className="flex h-5 w-5 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
-                        style={{ color: "var(--ink-muted)" }}
-                      >
-                        <X size={12} />
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="tp-tabular"
+                          style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                        >
+                          {summary.rangeLabel}
+                        </span>
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                          本周 {summary.routines.length} 项定时任务
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {summary.enabledIds.length > 0 ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={batchUpdatingWeek}
+                            onClick={() => void handleBatchToggleWeek(summary.enabledIds, false)}
+                          >
+                            <PauseCircle size={12} />
+                            {batchUpdatingWeek ? "处理中…" : "一键停用本周"}
+                          </Button>
+                        ) : summary.allIds.length > 0 ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={batchUpdatingWeek}
+                            onClick={() => void handleBatchToggleWeek(summary.allIds, true)}
+                          >
+                            <PlayCircle size={12} />
+                            {batchUpdatingWeek ? "处理中…" : "一键启用本周"}
+                          </Button>
+                        ) : null}
+
+                        <button
+                          type="button"
+                          aria-label="关闭本周管理面板"
+                          onClick={() => setExpandedWeekKey(null)}
+                          className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
                     </div>
 
-                    {summary.routines.length === 0 && summary.milestones.length === 0 ? (
-                      <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>本周暂无已启用的定时任务或额度重置</span>
+                    {summary.routines.length === 0 ? (
+                      <div className="py-1.5 text-center" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                        本周没有排期的定时任务
+                      </div>
                     ) : (
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-col gap-1.5">
                         {summary.routines.map(({ routine, daysCount }) => {
                           const bot = botMap.get(routine.botId);
+                          const color = routineColorMap.get(routine.id) ?? ROUTINE_COLOR_PALETTE[0];
                           return (
-                            <span
+                            <div
                               key={routine.id}
-                              className="inline-flex items-center gap-1.5 rounded-full py-0.5 pr-2.5 pl-1"
+                              className="flex items-center justify-between gap-2.5 rounded-[11px] px-3 py-2"
                               style={{
                                 background: "var(--bg-card)",
                                 border: "0.5px solid var(--edge-hairline)",
-                                fontSize: 11.5,
-                                color: "var(--ink-secondary)",
+                                opacity: routine.enabled ? 1 : 0.58,
                               }}
                             >
-                              <BotAvatar bot={bot ?? { id: routine.botId, name: "Bot" }} size={15} />
-                              <span style={{ color: "var(--ink-primary)", fontWeight: 500 }}>{routine.name}</span>
-                              <span className="tp-tabular" style={{ color: "var(--ink-muted)" }}>
-                                {daysCount}天 · {getRoutineTimeLabel(routine)}
-                              </span>
-                            </span>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ background: color }}
+                                />
+                                <BotAvatar bot={bot ?? { id: routine.botId, name: "Bot" }} size={18} />
+                                <span
+                                  className="truncate"
+                                  style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                                >
+                                  {routine.name}
+                                </span>
+                                <span
+                                  className="tp-tabular shrink-0"
+                                  style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                                >
+                                  {daysCount}天 · {getRoutineTimeLabel(routine)}
+                                </span>
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  aria-label={`编辑「${routine.name}」`}
+                                  title="编辑定时任务"
+                                  onClick={() => onEditRoutine(routine)}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{ color: "var(--ink-tertiary)" }}
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <Switch
+                                  checked={routine.enabled}
+                                  onChange={(next) => void onToggleRoutine(routine.id, next)}
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={`删除「${routine.name}」`}
+                                  title="删除定时任务"
+                                  disabled={deletingRoutineId === routine.id}
+                                  onClick={() => void onDeleteRoutine(routine.id)}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{ color: "var(--ink-tertiary)" }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
                           );
                         })}
-
-                        {summary.milestones.map((m) => (
-                          <span
-                            key={`${m.id}-${m.dayLabel}`}
-                            className="tp-tabular inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              fontSize: 11.5,
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            <Gauge size={11} style={{ color: "var(--ink-muted)" }} />
-                            额度重置 · {m.engineTag} {m.dayLabel} {m.timeLabel}
-                          </span>
-                        ))}
                       </div>
                     )}
                   </div>
@@ -484,7 +641,7 @@ export function MonthRoutinesTab({
           })}
         </div>
 
-        {/* Flip-Open Day Detail Card */}
+        {/* Flipped Day Detail Panel (quick 修改时间 / 启停 / 删除 / 立即运行) */}
         {flippedDayInfo ? (
           <div
             className="tp-rise mt-1 flex flex-col gap-2.5 rounded-[14px] p-3.5"
@@ -495,15 +652,17 @@ export function MonthRoutinesTab({
                 <span className="tp-tabular" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
                   {flippedDayInfo.label}
                 </span>
-                <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
                   {flippedDayInfo.routines.length} 项定时任务
-                  {flippedDayInfo.milestones.length > 0 ? ` · ${flippedDayInfo.milestones.length} 次额度重置` : ""}
                 </span>
               </div>
               <button
                 type="button"
                 aria-label="收起当日详情"
-                onClick={() => setFlippedDateKey(null)}
+                onClick={() => {
+                  setEditingTimeRoutineId(null);
+                  setFlippedDateKey(null);
+                }}
                 className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
                 style={{ color: "var(--ink-muted)" }}
               >
@@ -511,102 +670,155 @@ export function MonthRoutinesTab({
               </button>
             </div>
 
-            {flippedDayInfo.routines.length === 0 && flippedDayInfo.milestones.length === 0 ? (
-              <div className="py-2 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                这一天没有排期的定时任务或额度重置
+            {flippedDayInfo.routines.length === 0 ? (
+              <div className="py-2 text-center" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                这一天没有排期的定时任务
               </div>
             ) : (
               <div className="flex flex-col gap-2">
                 {flippedDayInfo.routines.map((rt) => {
                   const bot = botMap.get(rt.botId);
                   const status = rt.lastStatus ? ROUTINE_STATUS[rt.lastStatus] : null;
+                  const color = routineColorMap.get(rt.id) ?? ROUTINE_COLOR_PALETTE[0];
+                  const isEditingTime = editingTimeRoutineId === rt.id;
+
                   return (
                     <div
                       key={rt.id}
-                      className="flex items-center justify-between gap-3 rounded-[12px] px-3 py-2"
+                      className="flex flex-col gap-2 rounded-[12px] px-3 py-2.5"
                       style={{
                         background: "var(--bg-card)",
                         border: "0.5px solid var(--edge-hairline)",
-                        opacity: rt.enabled ? 1 : 0.58,
+                        opacity: rt.enabled ? 1 : 0.6,
                       }}
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <span
-                          className="tp-tabular shrink-0 rounded-[7px] px-2 py-0.5"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: "0.5px solid var(--edge-hairline)",
-                            fontSize: 11.5,
-                            fontWeight: 500,
-                            color: "var(--ink-primary)",
-                          }}
-                        >
-                          {getRoutineTimeLabel(rt)}
-                        </span>
-                        <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={22} />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ background: color }}
+                          />
+                          <button
+                            type="button"
+                            title="点击修改执行时间"
+                            onClick={() => startInlineTimeEdit(rt)}
+                            className="tp-tabular shrink-0 rounded-[7px] px-2 py-0.5 cursor-pointer transition-colors hover:border-[var(--edge-strong)]"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {getRoutineTimeLabel(rt)}
+                          </button>
+                          <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={20} />
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {rt.name}
+                          </span>
+                          {status ? (
                             <span
-                              className="truncate"
-                              style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                            >
-                              {rt.name}
-                            </span>
-                            {status ? (
-                              <span
-                                title={status.label}
-                                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                style={{ background: status.color }}
-                              />
-                            ) : null}
-                          </div>
+                              title={status.label}
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{ background: status.color }}
+                            />
+                          ) : null}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() =>
+                              isEditingTime ? setEditingTimeRoutineId(null) : startInlineTimeEdit(rt)
+                            }
+                          >
+                            <Clock size={11} />
+                            修改时间
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={runningId === rt.id}
+                            onClick={() => void onRunNow(rt.id)}
+                          >
+                            <Play size={11} />
+                            {runningId === rt.id ? "运行中" : "立即运行"}
+                          </Button>
+                          <Switch checked={rt.enabled} onChange={(next) => void onToggleRoutine(rt.id, next)} />
+                          <button
+                            type="button"
+                            aria-label={`删除定时任务「${rt.name}」`}
+                            title="删除"
+                            disabled={deletingRoutineId === rt.id}
+                            onClick={() => void onDeleteRoutine(rt.id)}
+                            className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--ink-tertiary)" }}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={runningId === rt.id}
-                          onClick={() => void onRunNow(rt.id)}
+                      {/* Inline Quick Time Editor */}
+                      {isEditingTime ? (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-2.5 py-2"
+                          style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
                         >
-                          <Play size={11} />
-                          {runningId === rt.id ? "运行中" : "立即运行"}
-                        </Button>
-                        <Switch checked={rt.enabled} onChange={(next) => void onToggleRoutine(rt.id, next)} />
-                      </div>
+                          <div className="flex items-center gap-2">
+                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}>
+                              执行时间
+                            </span>
+                            <input
+                              type="time"
+                              value={editingTimeValue}
+                              onChange={(e) => setEditingTimeValue(e.target.value)}
+                              className="tp-tabular rounded-[7px] px-2 py-1 outline-none"
+                              style={{
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-strong)",
+                                fontSize: 12.5,
+                                fontWeight: 500,
+                                color: "var(--ink-primary)",
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingTimeRoutineId(null);
+                                onEditRoutine(rt);
+                              }}
+                              className="border-0 bg-transparent px-1 py-0.5 cursor-pointer hover:underline"
+                              style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                            >
+                              编辑完整周期
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <Button size="xs" variant="ghost" onClick={() => setEditingTimeRoutineId(null)}>
+                              取消
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={savingTime}
+                              onClick={() => void saveInlineTimeEdit(rt)}
+                            >
+                              <Check size={11} />
+                              {savingTime ? "保存中…" : "保存"}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
-
-                {flippedDayInfo.milestones.map((m) => (
-                  <div
-                    key={m.id}
-                    className="flex items-center justify-between gap-3 rounded-[12px] px-3 py-2"
-                    style={{ background: "var(--bg-subtle)" }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <Gauge size={13} strokeWidth={1.7} style={{ color: "var(--ink-muted)" }} />
-                      <ModelFamilyIcon family={m.family} size={12.5} />
-                      <span className="truncate" style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
-                        <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>额度重置</span>
-                        {" · "}
-                        {m.engineTag} {m.windowLabel}
-                      </span>
-                    </div>
-                    <span
-                      className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        fontSize: 11.5,
-                        fontWeight: 500,
-                        color: "var(--ink-primary)",
-                      }}
-                    >
-                      {m.timeLabel}
-                    </span>
-                  </div>
-                ))}
               </div>
             )}
           </div>
@@ -618,7 +830,7 @@ export function MonthRoutinesTab({
         <div className="flex items-center justify-between px-1">
           <div className="flex items-center gap-2">
             <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>全部定时任务</span>
-            <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
               {activeRoutineCount} 启用 / 共 {routines.length}
             </span>
           </div>
@@ -651,12 +863,13 @@ export function MonthRoutinesTab({
               const bot = botMap.get(rt.botId);
               const group = rt.targetGroupId ? groupMap.get(rt.targetGroupId) : undefined;
               const status = rt.lastStatus ? ROUTINE_STATUS[rt.lastStatus] : null;
+              const color = routineColorMap.get(rt.id) ?? ROUTINE_COLOR_PALETTE[0];
 
               return (
                 <article
                   key={rt.id}
                   className={cn(
-                    "tp-rise flex items-start gap-3.5 rounded-[16px] px-4 py-3.5 transition-all",
+                    "tp-rise group flex items-start gap-3.5 rounded-[16px] px-4 py-3.5 transition-all",
                     "hover:border-[var(--edge-strong)]",
                   )}
                   style={{
@@ -669,6 +882,10 @@ export function MonthRoutinesTab({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ background: color }}
+                      />
                       <h3
                         style={{
                           fontSize: 14,
@@ -685,34 +902,31 @@ export function MonthRoutinesTab({
                           background: "var(--bg-elevated)",
                           border: "0.5px solid var(--edge-hairline)",
                           fontSize: 11.5,
+                          fontWeight: 400,
                           color: "var(--ink-secondary)",
                         }}
                       >
                         {rt.scheduleLabel}
                       </span>
-                      <span
-                        className="font-mono-code rounded-[6px] px-1.5 py-0.5"
-                        style={{ fontSize: 11, background: "var(--bg-subtle)", color: "var(--ink-muted)" }}
+                    </div>
+
+                    <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                      {bot?.name ?? "Bot"} · {group ? `发到「${group.name}」` : CHANNEL_LABEL[rt.channel]}
+                    </div>
+
+                    {rt.prompt ? (
+                      <p
+                        className="mt-1.5 line-clamp-2"
+                        style={{ fontSize: 12.5, fontWeight: 400, lineHeight: 1.55, color: "var(--ink-secondary)" }}
                       >
-                        {rt.cronExpr}
-                      </span>
-                    </div>
-
-                    <div className="mt-1" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                      {bot?.name ?? "Bot"} 执行 · {group ? `发到「${group.name}」` : CHANNEL_LABEL[rt.channel]}
-                    </div>
-
-                    <p
-                      className="mt-2 line-clamp-2"
-                      style={{ fontSize: 13, lineHeight: 1.55, color: "var(--ink-secondary)" }}
-                    >
-                      {rt.prompt}
-                    </p>
+                        {rt.prompt}
+                      </p>
+                    ) : null}
 
                     {status ? (
                       <div
                         className="mt-2 flex items-center gap-1.5"
-                        style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
                       >
                         <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: status.color }} />
                         <span className="shrink-0">
@@ -724,19 +938,33 @@ export function MonthRoutinesTab({
                     ) : null}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                    <Button
-                      size="xs"
-                      variant="ghost"
+                  <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      aria-label={`立即运行「${rt.name}」`}
+                      title="立即运行"
                       disabled={runningId === rt.id}
                       onClick={() => void onRunNow(rt.id)}
+                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-70 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      style={{ color: "var(--ink-secondary)" }}
                     >
-                      <Play size={12} /> {runningId === rt.id ? "运行中" : "立即运行"}
-                    </Button>
+                      <Play size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`编辑定时任务「${rt.name}」`}
+                      title="编辑"
+                      onClick={() => onEditRoutine(rt)}
+                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-70 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      style={{ color: "var(--ink-tertiary)" }}
+                    >
+                      <Pencil size={13} />
+                    </button>
                     <Switch checked={rt.enabled} onChange={(next) => void onToggleRoutine(rt.id, next)} />
                     <button
                       type="button"
                       aria-label={`删除定时任务「${rt.name}」`}
+                      title="删除"
                       disabled={deletingRoutineId === rt.id}
                       onClick={() => void onDeleteRoutine(rt.id)}
                       className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"

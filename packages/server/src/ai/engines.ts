@@ -41,12 +41,12 @@ export interface EngineMeta {
 }
 
 export const ENGINE_META: EngineMeta[] = [
-  { engine: "codex", label: "OpenAI Codex", cliName: "codex", defaultModel: "gpt-6.2-sol", defaultBaseUrl: null },
-  { engine: "claude", label: "Anthropic Claude", cliName: "claude", defaultModel: "claude-sonnet-5", defaultBaseUrl: null },
-  { engine: "gemini", label: "Google Gemini", cliName: "gemini", cliAliases: ["agy", "antigravity"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
+  { engine: "codex", label: "ChatGPT", cliName: "codex", defaultModel: "gpt-6.2-sol", defaultBaseUrl: null },
+  { engine: "claude", label: "Claude", cliName: "claude", defaultModel: "claude-sonnet-5", defaultBaseUrl: null },
+  { engine: "gemini", label: "Gemini", cliName: "gemini", cliAliases: ["agy", "antigravity"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
   { engine: "openai", label: "OpenAI API", cliName: null, defaultModel: "gpt-6.2-sol", defaultBaseUrl: "https://api.openai.com/v1" },
-  { engine: "antigravity", label: "Antigravity (Gemini)", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
-  { engine: "antigravity-acp", label: "Antigravity ACP", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null },
+  { engine: "antigravity", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
+  { engine: "antigravity-acp", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null },
 ];
 
 function formatModelWordTokens(raw: string): string {
@@ -371,7 +371,7 @@ export function getDefaultAccountFallbackLabel(engine: AiEngineId): string {
     case "claude":
       return "Claude 默认账号";
     case "codex":
-      return "Codex 默认账号";
+      return "ChatGPT 默认账号";
     case "antigravity":
     case "antigravity-acp":
     case "gemini":

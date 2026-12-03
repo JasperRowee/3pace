@@ -77,7 +77,7 @@ function unregisterWorkerController(taskLineId: string, controller: AbortControl
   if (set.size === 0) activeWorkerControllers.delete(taskLineId);
 }
 
-function abortTaskLineWorkers(taskLineId: string): void {
+export function abortTaskLineWorkers(taskLineId: string): void {
   const set = activeWorkerControllers.get(taskLineId);
   if (!set) return;
   for (const ctrl of set) {
@@ -89,6 +89,21 @@ function abortTaskLineWorkers(taskLineId: string): void {
   }
   activeWorkerControllers.delete(taskLineId);
 }
+
+export type WorkerCustomRunner = (ctx: {
+  role: string;
+  engine: AiEngineId;
+  model: string;
+  task: string;
+  signal: AbortSignal;
+}) => Promise<string>;
+
+export type LeadDeliveryCustomRunner = (ctx: {
+  signal: AbortSignal;
+  onDelta: (delta: string) => void;
+  userPrompt: string;
+  systemContext: string;
+}) => Promise<string>;
 
 export function stripFileMarkdownLinks(text: string): string {
   return text.replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, "$1");
@@ -104,6 +119,9 @@ export type AssignmentTurnScheduler = (
     isGroup: boolean;
     taskLineId?: string | null;
     omitReplyTo?: boolean;
+    isWorkflowDeliveryTurn?: boolean;
+    blindResult?: LiveTaskBlindResult;
+    customRunner?: LeadDeliveryCustomRunner;
     onTurnComplete?: (info: {
       threadId: string;
       bot: Bot;
@@ -212,6 +230,9 @@ function dispatchTurn(
     allowConcurrentInThread: true,
     taskLineId: params.taskLineId,
     omitReplyTo: params.omitReplyTo,
+    isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
+    blindResult: params.blindResult,
+    customRunner: params.customRunner,
     onTurnComplete: params.onTurnComplete
       ? (info) =>
           params.onTurnComplete?.({
@@ -674,6 +695,8 @@ export interface SpawnWorkersInput {
   domain?: ScoreboardDomainId;
   hopDepth?: number;
   triggerAsync?: boolean;
+  customWorkerRunner?: WorkerCustomRunner;
+  leadCustomRunner?: LeadDeliveryCustomRunner;
 }
 
 export interface SpawnWorkerReceipt {
@@ -994,6 +1017,7 @@ async function runSingleWorkerExecution(
     projectMemory: string;
     executionDigest: string;
     createdAt: number;
+    customWorkerRunner?: WorkerCustomRunner;
   },
 ): Promise<{
   id: string;
@@ -1059,17 +1083,25 @@ async function runSingleWorkerExecution(
     });
     timeoutPromise.catch(() => {});
 
-    const workPromise = runSinglePrompt(store, {
-      bot: tempWorkerBot,
-      systemContext: leanSystemContext,
-      userPrompt: workerTaskPrompt,
-      cwd: params.workspace.cwd,
-      addDirs: params.workspace.addDirs,
-      disableCollabMcp: true,
-      resumeSessionId: params.resumeSessionId,
-      onSessionId: handleSessionId,
-      run: runHandle,
-    });
+    const workPromise = params.customWorkerRunner
+      ? params.customWorkerRunner({
+          role: params.role,
+          engine: params.engine,
+          model: params.model,
+          task: params.task,
+          signal: runHandle.controller.signal,
+        })
+      : runSinglePrompt(store, {
+          bot: tempWorkerBot,
+          systemContext: leanSystemContext,
+          userPrompt: workerTaskPrompt,
+          cwd: params.workspace.cwd,
+          addDirs: params.workspace.addDirs,
+          disableCollabMcp: true,
+          resumeSessionId: params.resumeSessionId,
+          onSessionId: handleSessionId,
+          run: runHandle,
+        });
     workPromise.catch(() => {});
 
     const rawOut = (await Promise.race([workPromise, timeoutPromise])).trim();
@@ -1118,7 +1150,9 @@ function silentlyResumeLeadForTaskCard(
     parentThreadId: string;
     leadBotId: string;
     resumePrompt: string;
+    resumePhase?: "running" | "summarizing";
     blindResult?: LiveTaskBlindResult;
+    customRunner?: LeadDeliveryCustomRunner;
   },
 ): void {
   const latestSnap = store.getSnapshot();
@@ -1136,25 +1170,29 @@ function silentlyResumeLeadForTaskCard(
   const parentThread = latestSnap.threads.find((t) => t.id === params.parentThreadId);
   const isGroup = parentThread?.kind === "group";
   const now = Date.now();
+  const targetPhase = params.resumePhase ?? "summarizing";
 
-  // Transition liveTaskCard phase -> "summarizing" WITHOUT inserting any visible system message
-  store.mutate("live_task_card_summarizing", (draft) => {
-    const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
-    if (tl?.liveTaskCard) {
-      tl.liveTaskCard.phase = "summarizing";
-      tl.liveTaskCard.updatedAt = now;
-      if (params.blindResult) {
-        tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+  // Transition liveTaskCard phase WITHOUT inserting any visible system message
+  store.mutate(
+    targetPhase === "running" ? "live_task_card_running" : "live_task_card_summarizing",
+    (draft) => {
+      const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+      if (tl?.liveTaskCard) {
+        tl.liveTaskCard.phase = targetPhase;
+        tl.liveTaskCard.updatedAt = now;
+        if (params.blindResult) {
+          tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+        }
+        syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
       }
-      syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
-    }
-    const bot = draft.bots.find((b) => b.id === params.leadBotId);
-    if (bot) {
-      bot.busy = true;
-      bot.turnPhase = "thinking";
-      bot.currentActivity = "正在汇总交付结果…";
-    }
-  });
+      const bot = draft.bots.find((b) => b.id === params.leadBotId);
+      if (bot) {
+        bot.busy = true;
+        bot.turnPhase = "thinking";
+        bot.currentActivity = targetPhase === "running" ? "正在执行已批准方案…" : "正在汇总交付结果…";
+      }
+    },
+  );
 
   // Synthetic ephemeral userMsg (NOT persisted in messagesByThread, omitReplyTo: true)
   const syntheticUserMsg: Message = {
@@ -1175,6 +1213,9 @@ function silentlyResumeLeadForTaskCard(
       isGroup,
       taskLineId: params.taskLineId,
       omitReplyTo: true,
+      isWorkflowDeliveryTurn: true,
+      blindResult: params.blindResult,
+      customRunner: params.customRunner,
       onTurnComplete: (info) => {
         finalizeLiveTaskCardOnLeadComplete(store, {
           taskLineId: params.taskLineId,
@@ -1218,6 +1259,8 @@ function launchWorkersExecutionAsync(
       effortLevel?: Bot["effortLevel"];
       workerBotId: string;
     }>;
+    customWorkerRunner?: WorkerCustomRunner;
+    leadCustomRunner?: LeadDeliveryCustomRunner;
   },
 ): void {
   const {
@@ -1232,6 +1275,8 @@ function launchWorkersExecutionAsync(
     projectMemory,
     executionDigest,
     workerDescriptors,
+    customWorkerRunner,
+    leadCustomRunner,
   } = params;
 
   setImmediate(() => {
@@ -1320,6 +1365,7 @@ function launchWorkersExecutionAsync(
                 projectMemory,
                 executionDigest,
                 createdAt: claimedAt,
+                customWorkerRunner,
               });
 
               completedCount += 1;
@@ -1379,6 +1425,13 @@ function launchWorkersExecutionAsync(
               w.status = "done";
             }
           }
+          if (tl.liveTaskCard?.workers) {
+            for (const w of tl.liveTaskCard.workers) {
+              if (w.status === "running" || w.status === "pending") {
+                w.status = "done";
+              }
+            }
+          }
         });
 
         const detailSections = claimOutcomes.map((o, idx) => {
@@ -1396,6 +1449,7 @@ function launchWorkersExecutionAsync(
           parentThreadId,
           leadBotId: effectiveFromBotId,
           resumePrompt,
+          customRunner: leadCustomRunner,
         });
         return;
       }
@@ -1423,6 +1477,7 @@ function launchWorkersExecutionAsync(
             projectMemory,
             executionDigest,
             createdAt: desc.record.createdAt,
+            customWorkerRunner,
           });
 
           completedCount += 1;
@@ -1549,6 +1604,7 @@ function launchWorkersExecutionAsync(
         leadBotId: effectiveFromBotId,
         resumePrompt,
         blindResult,
+        customRunner: leadCustomRunner,
       });
     })();
   });
@@ -1840,6 +1896,7 @@ export function spawnWorkers(
       activeTaskLine.updatedAt = now;
 
       upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, liveCard);
+      releaseLeadInDraft(draft, effectiveFromBotId);
       return { taskLineId: activeTaskLine.id, liveCard };
     });
 
@@ -1913,7 +1970,10 @@ export function spawnWorkers(
     }
 
     const existingCard = activeTaskLine.liveTaskCard;
-    const mergedWorkers = [...(existingCard?.workers ?? []), ...workerSlots];
+    const mergedWorkers =
+      existingCard?.phase === "running"
+        ? [...(existingCard.workers ?? []), ...workerSlots]
+        : workerSlots;
     const card: LiveTaskCardPayload = {
       taskLineId: activeTaskLine.id,
       mode,
@@ -1921,7 +1981,7 @@ export function spawnWorkers(
       approvalRequired: false,
       phase: "running",
       leadBotId: effectiveFromBotId,
-      title: existingCard?.title || titlePreview,
+      title: titlePreview || existingCard?.title || activeTaskLine.title,
       startedAt: existingCard?.startedAt ?? activeTaskLine.createdAt ?? now,
       updatedAt: now,
       ...(input.steps?.length ? { steps: structuredClone(input.steps) } : existingCard?.steps ? { steps: existingCard.steps } : {}),
@@ -1943,6 +2003,7 @@ export function spawnWorkers(
         : {}),
     };
 
+    activeTaskLine.title = card.title;
     activeTaskLine.status = "running";
     activeTaskLine.liveTaskCard = structuredClone(card);
     activeTaskLine.updatedAt = now;
@@ -1971,6 +2032,8 @@ export function spawnWorkers(
       projectMemory,
       executionDigest,
       workerDescriptors,
+      customWorkerRunner: input.customWorkerRunner,
+      leadCustomRunner: input.leadCustomRunner,
     });
   }
 
@@ -2055,7 +2118,11 @@ export function patchLiveTaskCard(
 export function approveLiveTaskCard(
   store: ThreePaceStore,
   taskLineId: string,
-  opts?: { triggerAsync?: boolean },
+  opts?: {
+    triggerAsync?: boolean;
+    customWorkerRunner?: WorkerCustomRunner;
+    leadCustomRunner?: LeadDeliveryCustomRunner;
+  },
 ): {
   ok: boolean;
   error?: string;
@@ -2078,6 +2145,7 @@ export function approveLiveTaskCard(
 
   const shouldTriggerAsync =
     opts?.triggerAsync === true ||
+    Boolean(opts?.customWorkerRunner || opts?.leadCustomRunner) ||
     (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
   if (mode === "solo") {
@@ -2111,6 +2179,8 @@ export function approveLiveTaskCard(
         parentThreadId: tl.threadId,
         leadBotId,
         resumePrompt,
+        resumePhase: "running",
+        customRunner: opts?.leadCustomRunner,
       });
     }
 
@@ -2262,6 +2332,8 @@ export function approveLiveTaskCard(
       projectMemory,
       executionDigest,
       workerDescriptors,
+      customWorkerRunner: opts?.customWorkerRunner,
+      leadCustomRunner: opts?.leadCustomRunner,
     });
   }
 

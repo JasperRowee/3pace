@@ -1,6 +1,6 @@
 import type { SkillItem, ThinkingModulePreset } from "@3pace/shared";
 import { Button, Modal, SelectMenu, Switch } from "@3pace/ui";
-import { Check, Pencil, Plus, Search, Share2, SlidersHorizontal, Sparkles, Trash2, X } from "lucide-react";
+import { Check, Eye, Pencil, Plus, Search, Share2, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -8,10 +8,13 @@ import {
   BUILT_IN_THINKING_CATEGORIES,
   THINKING_CATEGORY_HINTS,
   deriveThinkingCategories,
+  extractSkillModelRuleBadges,
   formatPresetDescription,
   formatPresetShortLabel,
+  formatRuleActionShort,
   formatSkillDescription,
   formatSkillDisplayName,
+  isAllRoundDefaultPreset,
   normalizeThinkingCategory,
   resolvePresetSlotSkillId,
 } from "./thinkingConstants.ts";
@@ -19,6 +22,9 @@ import {
 const NONE_CAT_VALUE = "__none__";
 
 function displayPresetName(preset: ThinkingModulePreset): string {
+  if (isAllRoundDefaultPreset(preset)) {
+    return "全能默认";
+  }
   if (preset.isBuiltIn === false && preset.name?.trim()) {
     return preset.name.trim();
   }
@@ -130,12 +136,23 @@ export function ThinkingModulesPanel({
   const [quickCategory, setQuickCategory] = useState<string>(NONE_CAT_VALUE);
   const [creatingQuick, setCreatingQuick] = useState(false);
 
+  // Inline slot inspection state (shows fused skill summary + Claude / GPT / Gemini rule badges)
+  const [inspectedCategory, setInspectedCategory] = useState<string | null>(null);
+
   // Part 2 Skills list filter ("all" | "manual" | `cat:${string}`) & search
   const [skillFilter, setSkillFilter] = useState<string>("all");
   const [skillQuery, setSkillQuery] = useState("");
 
   const skills = snapshot.skills ?? [];
   const presets = snapshot.thinkingPresets ?? [];
+  const allRoundPreset = useMemo(
+    () => presets.find((p) => isAllRoundDefaultPreset(p)) ?? null,
+    [presets],
+  );
+  const userPresets = useMemo(
+    () => presets.filter((p) => p.id !== allRoundPreset?.id),
+    [presets, allRoundPreset],
+  );
   const customCategories = useMemo(
     () =>
       Array.from(
@@ -154,6 +171,8 @@ export function ThinkingModulesPanel({
     () => (isNoneActive ? null : presets.find((p) => p.id === rawActiveId) ?? null),
     [isNoneActive, presets, rawActiveId],
   );
+  const isAllRoundActive = Boolean(allRoundPreset && activePreset?.id === allRoundPreset.id);
+  const activeUserPreset = activePreset && !isAllRoundDefaultPreset(activePreset) ? activePreset : null;
 
   const categories = useMemo(
     () => deriveThinkingCategories(skills, presets, customCategories),
@@ -221,6 +240,41 @@ export function ThinkingModulesPanel({
       await desktopApi.saveThinkingPresets({
         presets,
         activeThinkingPresetId: presetId,
+        customThinkingCategories: customCategories,
+      });
+      await refreshSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectAllRoundDefault = async () => {
+    if (allRoundPreset) {
+      await handleSelectPreset(allRoundPreset.id);
+      return;
+    }
+    setBusy(true);
+    try {
+      const now = Date.now();
+      const slotSkillMap: Record<string, string | null> = Object.fromEntries(
+        BUILT_IN_THINKING_CATEGORIES.map((cat) => {
+          const matched =
+            skills.find((s) => normalizeThinkingCategory(s.category) === cat && s.installed) ??
+            skills.find((s) => normalizeThinkingCategory(s.category) === cat);
+          return [cat, matched?.id ?? null];
+        }),
+      );
+      const createdDefault: ThinkingModulePreset = {
+        id: "preset_all_round_default",
+        name: "全能默认",
+        description: "覆盖十大场景的融合方法论默认方案，遇对应任务自动装载",
+        slotSkillMap,
+        isBuiltIn: true,
+        updatedAt: now,
+      };
+      await desktopApi.saveThinkingPresets({
+        presets: [createdDefault, ...presets],
+        activeThinkingPresetId: createdDefault.id,
         customThinkingCategories: customCategories,
       });
       await refreshSnapshot();
@@ -397,6 +451,7 @@ export function ThinkingModulesPanel({
   };
 
   const handleDeletePreset = async (targetPresetId: string) => {
+    if (allRoundPreset && targetPresetId === allRoundPreset.id) return;
     setBusy(true);
     try {
       const remaining = presets.filter((p) => p.id !== targetPresetId);
@@ -476,7 +531,7 @@ export function ThinkingModulesPanel({
 
   return (
     <div className="mx-auto flex w-full max-w-[880px] flex-col gap-7 pt-2">
-      {/* Top Bar: Preset Scheme Pills on Left + "+ 一键添加技能" on Right */}
+      {/* Top Bar: 2 Built-in Defaults (无 / 全能默认 without ×) + User Presets (with ×) + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -484,20 +539,36 @@ export function ThinkingModulesPanel({
             disabled={busy}
             onClick={() => void handleSelectPreset(null)}
             className={`tp-chip${isNoneActive ? " tp-is-active" : ""}`}
-            style={{ fontWeight: isNoneActive ? 560 : 430 }}
+            style={{ fontWeight: isNoneActive ? 500 : 400 }}
           >
-            {isNoneActive ? <Check size={12} strokeWidth={2.4} /> : null}
+            {isNoneActive ? <Check size={12} strokeWidth={2.2} /> : null}
             <span>无</span>
           </button>
 
-          {presets.map((preset) => {
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleSelectAllRoundDefault()}
+            className={`tp-chip${isAllRoundActive ? " tp-is-active" : ""}`}
+            style={{ fontWeight: isAllRoundActive ? 500 : 400 }}
+            title={
+              allRoundPreset
+                ? formatPresetDescription(allRoundPreset)
+                : "覆盖十大场景的融合方法论默认方案，遇对应任务自动装载"
+            }
+          >
+            {isAllRoundActive ? <Check size={12} strokeWidth={2.2} /> : null}
+            <span>全能默认</span>
+          </button>
+
+          {userPresets.map((preset) => {
             const active = activePreset?.id === preset.id;
             const label = displayPresetName(preset);
             return (
               <div
                 key={preset.id}
                 className={`tp-chip group inline-flex items-center gap-1.5 pr-1.5${active ? " tp-is-active" : ""}`}
-                style={{ fontWeight: active ? 560 : 430, paddingRight: 7 }}
+                style={{ fontWeight: active ? 500 : 400, paddingRight: 7 }}
                 title={formatPresetDescription(preset)}
               >
                 <button
@@ -506,7 +577,7 @@ export function ThinkingModulesPanel({
                   onClick={() => void handleSelectPreset(preset.id)}
                   className="inline-flex items-center gap-1.5 bg-transparent text-inherit outline-none"
                 >
-                  {active ? <Check size={12} strokeWidth={2.4} /> : null}
+                  {active ? <Check size={12} strokeWidth={2.2} /> : null}
                   <span>{label}</span>
                 </button>
                 <button
@@ -537,67 +608,36 @@ export function ThinkingModulesPanel({
               setSaveModalOpen(true);
             }}
             className="tp-chip"
-            style={{ color: "var(--ink-secondary)" }}
+            style={{ fontWeight: 400, color: "var(--ink-secondary)" }}
           >
             <Plus size={12} />
             <span>保存新方案</span>
           </button>
 
-          {activePreset ? (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setPresetModalMode("rename");
-                  setPresetNameInput(displayPresetName(activePreset));
-                  setPresetDescInput(formatPresetDescription(activePreset) ?? "");
-                  setSaveModalOpen(true);
-                }}
-                title={`重命名方案「${displayPresetName(activePreset)}」`}
-                className="tp-chip"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Pencil size={11.5} />
-                <span>重命名</span>
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleDeletePreset(activePreset.id)}
-                title={`删除方案「${displayPresetName(activePreset)}」`}
-                className="tp-chip"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                <Trash2 size={11.5} />
-                <span>删除此方案</span>
-              </button>
-            </>
+          {activeUserPreset ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setPresetModalMode("rename");
+                setPresetNameInput(displayPresetName(activeUserPreset));
+                setPresetDescInput(formatPresetDescription(activeUserPreset) ?? "");
+                setSaveModalOpen(true);
+              }}
+              title={`重命名方案「${displayPresetName(activeUserPreset)}」`}
+              className="tp-chip"
+              style={{ fontWeight: 400, color: "var(--ink-secondary)" }}
+            >
+              <Pencil size={11.5} />
+              <span>重命名</span>
+            </button>
           ) : null}
         </div>
 
-        <Button size="sm" variant="primary" onClick={() => openQuickAddModal(NONE_CAT_VALUE)}>
-          <Plus size={13.5} /> 一键添加技能
-        </Button>
-      </div>
-
-      {/* Part 1 — 10 大分类思考槽位 + 自定义新建分类 */}
-      <section className="flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-baseline gap-2.5">
-            <h2 style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)", margin: 0 }}>
-              思考模块槽位
-            </h2>
-            <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-              {activePreset
-                ? `当前「${displayPresetName(activePreset)}」· 遇对应场景自动装载所选技能`
-                : "当前为「无」· 所有技能仅手动调用，点选任一技能即自动启用"}
-            </span>
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2">
           {addingCategoryOpen ? (
             <div
-              className="flex h-[28px] items-center gap-1.5 rounded-full pl-3 pr-1"
+              className="flex h-[30px] items-center gap-1.5 rounded-full pl-3 pr-1"
               style={{
                 background: "var(--bg-card)",
                 border: "0.5px solid var(--edge-strong)",
@@ -618,7 +658,7 @@ export function ThinkingModulesPanel({
                 }}
                 placeholder="如：量化策略 / 合规风控"
                 className="w-[148px] bg-transparent outline-none"
-                style={{ fontSize: 12, color: "var(--ink-primary)" }}
+                style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}
               />
               <button
                 type="button"
@@ -629,7 +669,7 @@ export function ThinkingModulesPanel({
                   background: "var(--ink-primary)",
                   color: "var(--bg-canvas)",
                   fontSize: 11,
-                  fontWeight: 560,
+                  fontWeight: 500,
                 }}
               >
                 {savingCategory ? "保存…" : "添加"}
@@ -653,12 +693,35 @@ export function ThinkingModulesPanel({
               disabled={busy}
               onClick={() => setAddingCategoryOpen(true)}
               className="tp-chip"
-              style={{ height: 26, fontSize: 11.5, color: "var(--ink-secondary)" }}
+              style={{ height: 30, fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
             >
               <Plus size={12} />
               <span>新建分类</span>
             </button>
           )}
+
+          <Button size="sm" variant="primary" onClick={() => openQuickAddModal(NONE_CAT_VALUE)}>
+            <Plus size={13.5} /> 一键添加技能
+          </Button>
+        </div>
+      </div>
+
+      {/* Part 1 — 10 大分类思考槽位 + 自定义新建分类 */}
+      <section className="flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2.5">
+          <div className="flex flex-wrap items-baseline gap-2.5">
+            <h2 style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
+              思考模块槽位
+            </h2>
+            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+              {activePreset
+                ? `当前「${displayPresetName(activePreset)}」· 遇对应场景自动装载，点击右侧眼睛查看模型适配规则`
+                : "当前为「无」· 所有技能仅手动调用，点选任一技能即自动启用"}
+            </span>
+          </div>
+          <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+            共 {categories.length} 个场景槽位
+          </span>
         </div>
 
         <div
@@ -674,115 +737,344 @@ export function ThinkingModulesPanel({
             const rawSelectedId = resolvePresetSlotSkillId(activePreset?.slotSkillMap, category);
             const selectedSkillId =
               rawSelectedId && slotSkills.some((s) => s.id === rawSelectedId) ? rawSelectedId : null;
+            const selectedSkill = selectedSkillId
+              ? slotSkills.find((s) => s.id === selectedSkillId) ?? null
+              : null;
+            const inspectedSkill = selectedSkill ?? slotSkills[0] ?? null;
+            const inspectedRuleBadges = inspectedSkill
+              ? extractSkillModelRuleBadges(inspectedSkill.modelRules)
+              : [];
+            const isInspected = inspectedCategory === category && Boolean(inspectedSkill);
             const hint = THINKING_CATEGORY_HINTS[category];
             const isCustomCat = !builtInSet.has(category);
 
             return (
               <div
                 key={category}
-                className="flex flex-col justify-between gap-2.5 px-4 py-3 sm:flex-row sm:items-center"
+                className="flex flex-col"
                 style={{ borderColor: "var(--edge-hairline)" }}
               >
-                {/* Left: Category Title + Subtle Count */}
-                <div className="min-w-0 sm:max-w-[290px]">
-                  <div className="flex items-center gap-2">
-                    <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}>
-                      {category}
-                    </span>
-                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {slotSkills.length} 个技能
-                    </span>
-                    {isCustomCat && slotSkills.length === 0 ? (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleRemoveCustomCategory(category)}
-                        title={`移除自定义分类「${category}」`}
-                        className="inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-elevated)]"
-                        style={{ color: "var(--ink-muted)" }}
+                <div className="flex flex-col justify-between gap-2.5 px-4 py-3 sm:flex-row sm:items-center">
+                  {/* Left: Category Title + Subtle Count + Hint */}
+                  <div className="min-w-0 sm:max-w-[296px]">
+                    <div className="flex items-center gap-2">
+                      <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {category}
+                      </span>
+                      <span
+                        className="tp-tabular"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
                       >
-                        <X size={10.5} />
-                      </button>
+                        {slotSkills.length} 个技能
+                      </span>
+                      {isCustomCat && slotSkills.length === 0 ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleRemoveCustomCategory(category)}
+                          title={`移除自定义分类「${category}」`}
+                          className="inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-elevated)]"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          <X size={10.5} />
+                        </button>
+                      ) : null}
+                    </div>
+                    {hint ? (
+                      <div
+                        className="mt-0.5 truncate"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                      >
+                        {hint}
+                      </div>
+                    ) : isCustomCat ? (
+                      <div
+                        className="mt-0.5 truncate"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                      >
+                        自定义思考分类槽位
+                      </div>
                     ) : null}
                   </div>
-                  {hint ? (
-                    <div className="mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                      {hint}
-                    </div>
-                  ) : isCustomCat ? (
-                    <div className="mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      自定义思考分类槽位
-                    </div>
-                  ) : null}
-                </div>
 
-                {/* Right: Compact Pill Chips (不启用 + all skills in category + quick add when empty) */}
-                <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      if (selectedSkillId !== null) void handleSlotSkillSelect(category, null);
-                    }}
-                    className="tp-press inline-flex h-[27px] items-center rounded-full px-2.5 transition-colors"
-                    style={{
-                      background: selectedSkillId === null ? "var(--bg-elevated)" : "transparent",
-                      color: selectedSkillId === null ? "var(--ink-primary)" : "var(--ink-muted)",
-                      border:
-                        selectedSkillId === null
-                          ? "0.5px solid var(--edge-strong)"
-                          : "0.5px solid transparent",
-                      fontSize: 12,
-                      fontWeight: selectedSkillId === null ? 560 : 430,
-                    }}
-                  >
-                    不启用
-                  </button>
-
-                  {slotSkills.map((sk) => {
-                    const active = selectedSkillId === sk.id;
-                    const displayName = formatSkillDisplayName(sk.name);
-                    return (
-                      <button
-                        key={sk.id}
-                        type="button"
-                        disabled={busy}
-                        onClick={() => {
-                          if (!active) void handleSlotSkillSelect(category, sk.id);
-                        }}
-                        title={formatSkillDescription(sk.description)}
-                        className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 transition-colors"
-                        style={{
-                          background: active ? "var(--ink-primary)" : "var(--bg-elevated)",
-                          color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                          border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
-                          fontSize: 12,
-                          fontWeight: active ? 560 : 450,
-                        }}
-                      >
-                        {active ? <Check size={11.5} strokeWidth={2.4} /> : null}
-                        <span className="max-w-[190px] truncate">{displayName}</span>
-                      </button>
-                    );
-                  })}
-
-                  {slotSkills.length === 0 ? (
+                  {/* Right: Compact Pill Chips (不启用 + all skills in category + inspect button + quick add) */}
+                  <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => openQuickAddModal(category)}
-                      className="tp-press inline-flex h-[27px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-elevated)]"
+                      onClick={() => {
+                        if (selectedSkillId !== null) void handleSlotSkillSelect(category, null);
+                      }}
+                      className="tp-press inline-flex h-[27px] items-center rounded-full px-2.5 transition-colors"
                       style={{
-                        border: "0.5px dashed var(--edge-hairline)",
-                        color: "var(--ink-muted)",
-                        fontSize: 11.5,
+                        background: selectedSkillId === null ? "var(--bg-elevated)" : "transparent",
+                        color: selectedSkillId === null ? "var(--ink-primary)" : "var(--ink-muted)",
+                        border:
+                          selectedSkillId === null
+                            ? "0.5px solid var(--edge-strong)"
+                            : "0.5px solid transparent",
+                        fontSize: 12,
+                        fontWeight: selectedSkillId === null ? 500 : 400,
                       }}
                     >
-                      <Plus size={11} />
-                      <span>添加</span>
+                      不启用
                     </button>
-                  ) : null}
+
+                    {slotSkills.map((sk) => {
+                      const active = selectedSkillId === sk.id;
+                      const displayName = formatSkillDisplayName(sk.name);
+                      const badges = extractSkillModelRuleBadges(sk.modelRules);
+                      const ruleTooltip =
+                        badges.length > 0
+                          ? `（含 ${badges.map((b) => b.label).join(" / ")} 专属规则）`
+                          : "";
+                      return (
+                        <button
+                          key={sk.id}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            if (active) {
+                              setInspectedCategory((prev) => (prev === category ? null : category));
+                            } else {
+                              void handleSlotSkillSelect(category, sk.id);
+                            }
+                          }}
+                          title={`${formatSkillDescription(sk.description)}${ruleTooltip}`}
+                          className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 transition-colors"
+                          style={{
+                            background: active ? "var(--ink-primary)" : "var(--bg-elevated)",
+                            color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                            border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                            fontSize: 12,
+                            fontWeight: active ? 500 : 400,
+                          }}
+                        >
+                          {active ? <Check size={11.5} strokeWidth={2.2} /> : null}
+                          <span className="max-w-[196px] truncate">{displayName}</span>
+                        </button>
+                      );
+                    })}
+
+                    {inspectedSkill ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInspectedCategory((prev) => (prev === category ? null : category))
+                        }
+                        title={
+                          isInspected
+                            ? "收起技能详情与模型规则"
+                            : "查看融合技能说明与 Claude / GPT / Gemini 模型规则"
+                        }
+                        aria-label={`查看「${category}」技能与模型规则`}
+                        className="tp-press inline-flex h-[27px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-elevated)]"
+                        style={{
+                          background: isInspected ? "var(--bg-subtle)" : "transparent",
+                          border: isInspected
+                            ? "0.5px solid var(--edge-strong)"
+                            : "0.5px solid var(--edge-hairline)",
+                          color: isInspected ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                          fontSize: 11,
+                          fontWeight: isInspected ? 500 : 400,
+                        }}
+                      >
+                        <Eye size={11.5} />
+                        {inspectedRuleBadges.length > 0 ? (
+                          <span className="tp-tabular">{inspectedRuleBadges.length}</span>
+                        ) : null}
+                      </button>
+                    ) : null}
+
+                    {slotSkills.length === 0 ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => openQuickAddModal(category)}
+                        className="tp-press inline-flex h-[27px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-elevated)]"
+                        style={{
+                          border: "0.5px dashed var(--edge-hairline)",
+                          color: "var(--ink-muted)",
+                          fontSize: 11.5,
+                          fontWeight: 400,
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>添加</span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
+
+                {/* Inline Inspected Skill + Claude / GPT / Gemini Model-Specific Rule Badges */}
+                {isInspected && inspectedSkill ? (
+                  <div
+                    className="flex flex-col gap-2.5 px-4 py-3"
+                    style={{
+                      background: "var(--bg-panel)",
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            {formatSkillDisplayName(inspectedSkill.name)}
+                          </span>
+                          <span
+                            className="font-mono-code rounded-full px-1.5 py-0.5"
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 400,
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              color: "var(--ink-muted)",
+                            }}
+                          >
+                            v{inspectedSkill.version || "1.0.0"}
+                          </span>
+                          {selectedSkillId === inspectedSkill.id ? (
+                            <span
+                              className="rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                                color: "var(--status-online)",
+                              }}
+                            >
+                              当前已装配
+                            </span>
+                          ) : (
+                            <span
+                              className="rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 400,
+                                background: "var(--bg-elevated)",
+                                color: "var(--ink-muted)",
+                              }}
+                            >
+                              未启用预览
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className="mt-1 mb-0"
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 400,
+                            lineHeight: 1.5,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          {formatSkillDescription(inspectedSkill.description) ||
+                            "点击右侧按钮编辑技能正文与按模型差异化适配规则。"}
+                        </p>
+                      </div>
+
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => onEditSkill(inspectedSkill)}
+                      >
+                        <SlidersHorizontal size={11.5} />
+                        <span>编辑技能与规则</span>
+                      </Button>
+                    </div>
+
+                    {/* Claude / GPT / Gemini Model-Specific Rule Badges & Summaries */}
+                    {inspectedRuleBadges.length > 0 ? (
+                      <div className="flex flex-col gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
+                          >
+                            模型差异化规则：
+                          </span>
+                          {inspectedRuleBadges.map((badge) => (
+                            <span
+                              key={badge.family}
+                              className="inline-flex h-[21px] items-center gap-1 rounded-full px-2"
+                              style={{
+                                background: "var(--bg-card)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                fontSize: 11,
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              <Sparkles size={10} style={{ color: "var(--ink-tertiary)" }} />
+                              <span style={{ fontWeight: 500 }}>{badge.label}</span>
+                              <span style={{ fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                                · {badge.actionLabels.join("/")}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                          {inspectedRuleBadges.map((badge) => {
+                            const primaryRule = badge.rules[0];
+                            const previewText =
+                              primaryRule?.replacementMd?.trim() ||
+                              primaryRule?.anchorText?.trim() ||
+                              `${formatRuleActionShort(primaryRule?.action ?? "append")}规则`;
+                            return (
+                              <div
+                                key={badge.family}
+                                className="flex flex-col gap-1 rounded-[10px] px-2.5 py-2"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span
+                                    style={{
+                                      fontSize: 11.5,
+                                      fontWeight: 500,
+                                      color: "var(--ink-primary)",
+                                    }}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 400,
+                                      color: "var(--ink-muted)",
+                                    }}
+                                  >
+                                    {badge.actionLabels.join(" · ")}
+                                  </span>
+                                </div>
+                                <div
+                                  className="line-clamp-2"
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 400,
+                                    lineHeight: 1.45,
+                                    color: "var(--ink-tertiary)",
+                                  }}
+                                >
+                                  {previewText}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className="flex items-center gap-1.5"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                      >
+                        <Sparkles size={11} />
+                        <span>当前使用通用基线，尚未单独配置 Claude / GPT / Gemini 差异化规则。</span>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </div>
             );
           })}
@@ -793,7 +1085,7 @@ export function ThinkingModulesPanel({
       <section className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h2 style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)", margin: 0, marginRight: 6 }}>
+            <h2 style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)", margin: 0, marginRight: 6 }}>
               全部技能
             </h2>
 
@@ -801,7 +1093,7 @@ export function ThinkingModulesPanel({
               type="button"
               onClick={() => setSkillFilter("all")}
               className={`tp-chip${skillFilter === "all" ? " tp-is-active" : ""}`}
-              style={{ height: 26, fontSize: 11.5, fontWeight: skillFilter === "all" ? 550 : 420 }}
+              style={{ height: 26, fontSize: 11.5, fontWeight: skillFilter === "all" ? 500 : 400 }}
             >
               全部 ({skills.length})
             </button>
@@ -816,7 +1108,7 @@ export function ThinkingModulesPanel({
                   type="button"
                   onClick={() => setSkillFilter(key)}
                   className={`tp-chip${active ? " tp-is-active" : ""}`}
-                  style={{ height: 26, fontSize: 11.5, fontWeight: active ? 550 : 420 }}
+                  style={{ height: 26, fontSize: 11.5, fontWeight: active ? 500 : 400 }}
                 >
                   {cnt > 0 ? `${cat} (${cnt})` : cat}
                 </button>
@@ -827,7 +1119,7 @@ export function ThinkingModulesPanel({
               type="button"
               onClick={() => setSkillFilter("manual")}
               className={`tp-chip${skillFilter === "manual" ? " tp-is-active" : ""}`}
-              style={{ height: 26, fontSize: 11.5, fontWeight: skillFilter === "manual" ? 550 : 420 }}
+              style={{ height: 26, fontSize: 11.5, fontWeight: skillFilter === "manual" ? 500 : 400 }}
             >
               仅手动 ({manualCount})
             </button>
@@ -846,7 +1138,7 @@ export function ThinkingModulesPanel({
               onChange={(e) => setSkillQuery(e.target.value)}
               placeholder="搜索技能…"
               className="min-w-0 flex-1 bg-transparent outline-none"
-              style={{ fontSize: 12, color: "var(--ink-primary)" }}
+              style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}
             />
             {skillQuery ? (
               <button
@@ -867,8 +1159,8 @@ export function ThinkingModulesPanel({
             className="flex flex-col items-center justify-center gap-2 rounded-[15px] py-12 text-center"
             style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
           >
-            <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-secondary)" }}>没有匹配的技能</div>
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-secondary)" }}>没有匹配的技能</div>
+            <div style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
               点击右上角「+ 一键添加技能」即可直接粘贴 SKILL.md 或新建技能
             </div>
             {skillFilter.startsWith("cat:") ? (
@@ -892,7 +1184,7 @@ export function ThinkingModulesPanel({
           >
             {filteredSkills.map((sk) => {
               const cat = normalizeThinkingCategory(sk.category);
-              const ruleCount = sk.modelRules?.length ?? 0;
+              const ruleBadges = extractSkillModelRuleBadges(sk.modelRules);
               const displayName = formatSkillDisplayName(sk.name);
               const displayDesc = formatSkillDescription(sk.description);
 
@@ -912,10 +1204,10 @@ export function ThinkingModulesPanel({
                   style={{ borderColor: "var(--edge-hairline)", cursor: "pointer" }}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span
                         className="truncate"
-                        style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+                        style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
                       >
                         {displayName}
                       </span>
@@ -924,6 +1216,7 @@ export function ThinkingModulesPanel({
                         className="rounded-full px-2 py-0.5"
                         style={{
                           fontSize: 10.5,
+                          fontWeight: 400,
                           background: "var(--bg-elevated)",
                           border: "0.5px solid var(--edge-hairline)",
                           color: cat ? "var(--ink-secondary)" : "var(--ink-muted)",
@@ -932,26 +1225,28 @@ export function ThinkingModulesPanel({
                         {cat || "仅手动"}
                       </span>
 
-                      {ruleCount > 0 ? (
+                      {ruleBadges.map((badge) => (
                         <span
+                          key={badge.family}
                           className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                           style={{
                             fontSize: 10.5,
+                            fontWeight: 500,
                             background: "var(--bg-elevated)",
                             border: "0.5px solid var(--edge-hairline)",
-                            color: "var(--ink-tertiary)",
+                            color: "var(--ink-secondary)",
                           }}
-                          title={`已配置 ${ruleCount} 条 Claude / GPT / Gemini 模型差异化规则`}
+                          title={`${badge.label} 模型规则：${badge.actionLabels.join(" / ")}（点击查看或编辑）`}
                         >
-                          <Sparkles size={10} />
-                          {ruleCount} 条模型规则
+                          <Sparkles size={9.5} style={{ color: "var(--ink-muted)" }} />
+                          <span>{badge.label}</span>
                         </span>
-                      ) : null}
+                      ))}
                     </div>
 
                     <div
                       className="mt-0.5 truncate"
-                      style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                      style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}
                     >
                       {displayDesc || "点击编辑技能 Markdown 正文、归属分类或模型适配规则"}
                     </div>
@@ -969,7 +1264,7 @@ export function ThinkingModulesPanel({
                       onClick={() => onShareSkill(sk)}
                       title="分享技能卡片到聊天"
                       className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-elevated)] disabled:opacity-40"
-                      style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                      style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
                     >
                       <Share2 size={11.5} />
                       <span>分享</span>
@@ -1108,7 +1403,7 @@ export function ThinkingModulesPanel({
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleSaveOrRenamePreset();
               }}
-              placeholder="例如：全栈严谨模式 / 轻量快反"
+              placeholder="例如：前端精修方案 / 后端并发排查"
               className="tp-input"
             />
           </label>

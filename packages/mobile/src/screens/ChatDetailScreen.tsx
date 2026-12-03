@@ -15,8 +15,14 @@ import type {
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import { AlertCircle, ArrowLeft, AtSign, Check, ChevronDown, GitBranch, MessageCircle, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import { appendAuthTokenToUrl, type MobileApiClient } from "../api.ts";
+import { appendAuthTokenToUrl, getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
+import {
+  BrandLogoIcon,
+  buildUnifiedBrandGroups,
+  engineToBrand,
+  type UnifiedBrandId,
+} from "../lib/brandModels.tsx";
 import { speakMessage, stopSpeaking, subscribeTts } from "../lib/tts.ts";
 import {
   ChatComposerBar,
@@ -82,8 +88,11 @@ export function ChatDetailScreen({
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [clearedAfterTs, setClearedAfterTs] = useState<number>(0);
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
-  const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "skill" | "slash" | null>(null);
-  const [modelFamilyTab, setModelFamilyTab] = useState<string>("");
+  const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "preset" | "slash" | null>(null);
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [clearDraftSignal, setClearDraftSignal] = useState(0);
+  const [activePresetOverride, setActivePresetOverride] = useState<string | null>(null);
+  const [modelBrandTab, setModelBrandTab] = useState<UnifiedBrandId | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUpRef = useRef(false);
@@ -93,14 +102,25 @@ export function ChatDetailScreen({
     void api.fetchEngines().then(setEngines).catch(() => {});
   }, [api]);
 
+  const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
+
   const botMap = useMemo(() => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
 
   useEffect(() => {
     if (selectedHeaderBotId) {
       const b = botMap.get(selectedHeaderBotId);
-      if (b?.engine) setModelFamilyTab(b.engine);
+      setModelBrandTab(b?.engine ? engineToBrand(b.engine) : null);
     }
   }, [selectedHeaderBotId, botMap]);
+
+  const handleSlashQueryChange = React.useCallback((query: string | null) => {
+    setSlashQuery(query);
+    if (query !== null) {
+      setModeSheet("slash");
+    } else {
+      setModeSheet((prev) => (prev === "slash" ? null : prev));
+    }
+  }, []);
   const targetBot = thread.kind === "bot_dm" ? botMap.get(thread.targetId) : undefined;
   const targetFriend = useMemo(
     () => (thread.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
@@ -420,7 +440,20 @@ export function ChatDetailScreen({
 
   const screenContent = (
     <>
-      {/* Unified Single Floating Glass Top Navigation Pill: [ ← | Bots (Left Majority) | Name | Details ] */}
+      {/* Tap-outside backdrop for integrated top-bar member drawer */}
+      {selectedHeaderBot && (
+        <div
+          onClick={() => setSelectedHeaderBotId(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 24,
+            background: "rgba(0, 0, 0, 0.08)",
+          }}
+        />
+      )}
+
+      {/* Unified Single Floating Glass Top Navigation Pill (with integrated downward-growing member drawer) */}
       <div
         className="tp-safe-top"
         style={{
@@ -441,19 +474,30 @@ export function ChatDetailScreen({
           <div
             style={{
               width: "100%",
-              height: 54,
-              padding: inline ? "0 8px 0 12px" : "0 8px",
               borderRadius: 20,
               border: "0.5px solid var(--m-floating-tab-border)",
               background: "var(--m-floating-tab-bg)",
               backdropFilter: "blur(26px) saturate(180%)",
               WebkitBackdropFilter: "blur(26px) saturate(180%)",
-              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.09)",
+              boxShadow: selectedHeaderBot
+                ? "0 14px 36px rgba(0, 0, 0, 0.14)"
+                : "0 8px 24px rgba(0, 0, 0, 0.09)",
               display: "flex",
-              alignItems: "center",
-              gap: 8,
+              flexDirection: "column",
+              overflow: "hidden",
             }}
           >
+            <div
+              style={{
+                width: "100%",
+                height: 54,
+                padding: inline ? "0 8px 0 12px" : "0 8px",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexShrink: 0,
+              }}
+            >
             {/* Left: Back (hidden in inline split view) */}
             {!inline && (
               <button
@@ -748,6 +792,205 @@ export function ChatDetailScreen({
                 </span>
               )}
             </button>
+            </div>
+
+            {/* Integrated Downward-Growing Compact Member Drawer (grows seamlessly from the top nav bar) */}
+            {selectedHeaderBot && (() => {
+              const activeBrandId: UnifiedBrandId | null =
+                modelBrandTab && unifiedBrands.some((b) => b.brand === modelBrandTab)
+                  ? modelBrandTab
+                  : (unifiedBrands.find((b) => b.brand === engineToBrand(selectedHeaderBot.engine))?.brand ??
+                    unifiedBrands[0]?.brand ??
+                    null);
+              const activeBrand = unifiedBrands.find((b) => b.brand === activeBrandId);
+              const modelOptions = activeBrand?.models ?? [];
+
+              return (
+                <div
+                  className="tp-hairline-t"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    background: "color-mix(in srgb, var(--m-surface) 92%, transparent)",
+                  }}
+                >
+                  {/* Compact Bot Info + @提及 */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 12px 6px",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <BotAvatar bot={selectedHeaderBot} size={26} showBusyDot />
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: 680,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {selectedHeaderBot.name}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: isSelectedBotBusy ? "#16A34A" : "var(--m-ink-3)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {isSelectedBotBusy
+                            ? (selectedHeaderBot.currentActivity || "正在思考…")
+                            : (selectedHeaderBot.model || selectedHeaderBot.engine)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {!isRemovedByPeer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
+                          setSelectedHeaderBotId(null);
+                        }}
+                        className="tp-tap"
+                        style={{
+                          height: 26,
+                          minHeight: 26,
+                          padding: "0 10px",
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 11.5,
+                          fontWeight: 620,
+                          gap: 3,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <AtSign size={11} />
+                        <span>提及</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Unified Logged-In Brands (Claude / ChatGPT / Gemini) with Real SVG Logos */}
+                  {!selectedHeaderBot.isRemoteFriendBot && unifiedBrands.length > 0 && (
+                    <>
+                      <div
+                        className="tp-no-scrollbar"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          padding: "2px 12px 7px",
+                          overflowX: "auto",
+                        }}
+                      >
+                        {unifiedBrands.map((group) => {
+                          const active = group.brand === activeBrandId;
+                          return (
+                            <button
+                              key={group.brand}
+                              type="button"
+                              onClick={() => setModelBrandTab(group.brand)}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: active ? "none" : "0.5px solid var(--m-border)",
+                                background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                fontSize: 12,
+                                fontWeight: active ? 650 : 540,
+                                gap: 5,
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <BrandLogoIcon brand={group.brand} size={13} />
+                              <span>{group.displayName}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Compact Scrollable Model List (3-4 rows visible) */}
+                      <div
+                        className="tp-hairline-t"
+                        style={{
+                          maxHeight: 164,
+                          overflowY: "auto",
+                          overscrollBehavior: "contain",
+                          WebkitOverflowScrolling: "touch",
+                          padding: "2px 8px 6px",
+                        }}
+                      >
+                        {modelOptions.map((opt, idx) => {
+                          const isCurrent =
+                            engineToBrand(selectedHeaderBot.engine) === activeBrandId &&
+                            selectedHeaderBot.model === opt.id;
+                          return (
+                            <button
+                              key={`${opt.engine}:${opt.id}`}
+                              type="button"
+                              disabled={switchingModel}
+                              onClick={async () => {
+                                setSwitchingModel(true);
+                                try {
+                                  await api.updateBotModel(selectedHeaderBot.id, opt.id, opt.engine);
+                                  setSelectedHeaderBotId(null);
+                                } finally {
+                                  setSwitchingModel(false);
+                                }
+                              }}
+                              className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                              style={{
+                                width: "100%",
+                                minHeight: 38,
+                                padding: "7px 8px",
+                                border: "none",
+                                background: "transparent",
+                                color: "var(--m-ink)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                textAlign: "left",
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: isCurrent ? 660 : 500,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {opt.label || opt.id}
+                              </span>
+                              {isCurrent && <Check size={14} strokeWidth={2.3} style={{ flexShrink: 0 }} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>
@@ -975,400 +1218,53 @@ export function ChatDetailScreen({
               </button>
             ) : null}
 
-            {/* Skills Quick Trigger */}
-            <button
-              type="button"
-              onClick={() => setModeSheet((prev) => (prev === "skill" ? null : "skill"))}
-              className="tp-tap"
-              style={{
-                height: 30,
-                minHeight: 30,
-                padding: "0 11px",
-                borderRadius: 999,
-                border: "none",
-                background: modeSheet === "skill" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                color: modeSheet === "skill" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                fontSize: 12,
-                fontWeight: 600,
-                gap: 4,
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-              }}
-            >
-              <span>技能</span>
-            </button>
-
-            {/* Slash Commands Trigger */}
-            <button
-              type="button"
-              onClick={() => setModeSheet((prev) => (prev === "slash" ? null : "slash"))}
-              className="tp-tap"
-              style={{
-                height: 30,
-                minHeight: 30,
-                padding: "0 11px",
-                borderRadius: 999,
-                border: "none",
-                background: modeSheet === "slash" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                color: modeSheet === "slash" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                fontSize: 12,
-                fontWeight: 650,
-                fontFamily: "var(--font-mono)",
-                gap: 2,
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-              }}
-            >
-              <span>/</span>
-              <span style={{ fontFamily: "inherit" }}>命令</span>
-            </button>
+            {/* Thinking Preset (方案) Quick Trigger */}
+            {(() => {
+              const presets = snapshot.thinkingPresets ?? [];
+              const activePresetId =
+                activePresetOverride ??
+                (snapshot as unknown as { activeThinkingPresetId?: string }).activeThinkingPresetId ??
+                presets[0]?.id ??
+                null;
+              const activePreset = presets.find((p) => p.id === activePresetId);
+              return (
+                <button
+                  type="button"
+                  onClick={() => setModeSheet((prev) => (prev === "preset" ? null : "preset"))}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: modeSheet === "preset" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: modeSheet === "preset" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    gap: 4,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span>{activePreset ? `方案 · ${activePreset.name}` : "方案"}</span>
+                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
+                </button>
+              );
+            })()}
           </div>
-
-          {/* Upward-Growing Composer Popover (replaces bottom drawer for @, routing, workflow, skills, /) */}
-          {modeSheet && (
-            <>
-              <div
-                onClick={() => setModeSheet(null)}
-                style={{ position: "fixed", inset: 0, zIndex: 45, background: "rgba(0, 0, 0, 0.08)" }}
-              />
-              <div
-                style={{
-                  position: "absolute",
-                  left: 12,
-                  right: 12,
-                  bottom: "calc(100% + 4px)",
-                  zIndex: 50,
-                  maxHeight: "44vh",
-                  borderRadius: 18,
-                  border: "0.5px solid var(--m-floating-tab-border)",
-                  background: "var(--m-surface)",
-                  boxShadow: "0 -10px 32px rgba(0, 0, 0, 0.14)",
-                  display: "flex",
-                  flexDirection: "column",
-                  overflow: "hidden",
-                  animation: "tpSheetUp 140ms cubic-bezier(0.22, 1, 0.36, 1)",
-                }}
-              >
-                <div
-                  className="tp-hairline-b"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    padding: "9px 14px",
-                  }}
-                >
-                  <span style={{ fontSize: 13, fontWeight: 700, color: "var(--m-ink)" }}>
-                    {modeSheet === "mention"
-                      ? "@ 提及成员"
-                      : modeSheet === "routing"
-                        ? "回复路由与按成员匹配"
-                        : modeSheet === "workflow"
-                          ? "工作流节奏"
-                          : modeSheet === "skill"
-                            ? "调用技能"
-                            : "斜杠命令"}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setModeSheet(null)}
-                    style={{
-                      width: 24,
-                      height: 24,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-3)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-
-                <div
-                  style={{
-                    overflowY: "auto",
-                    overscrollBehavior: "contain",
-                    WebkitOverflowScrolling: "touch",
-                    padding: "4px 6px 6px",
-                  }}
-                >
-                  {modeSheet === "mention" &&
-                    mentionCandidates.map((c, idx) => {
-                      const matchedBot = c.id.startsWith("bot-") ? botMap.get(c.id.slice(4)) : undefined;
-                      const matchedFriend = c.id.startsWith("friend-")
-                        ? snapshot.friends.find((f) => f.id === c.id.slice(7))
-                        : undefined;
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => {
-                            setExternalMentionInsert({ id: Date.now(), name: c.name });
-                            setModeSheet(null);
-                          }}
-                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                          style={{
-                            width: "100%",
-                            minHeight: 44,
-                            padding: "8px 10px",
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--m-ink)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                            {matchedBot ? (
-                              <BotAvatar bot={matchedBot} size={26} showBusyDot />
-                            ) : (
-                              <PersonAvatar
-                                name={matchedFriend?.name ?? c.name}
-                                avatarUrl={matchedFriend?.avatarUrl}
-                                size={26}
-                                online={matchedFriend?.status === "online"}
-                              />
-                            )}
-                            <span style={{ fontSize: 14, fontWeight: 620, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {c.name}
-                            </span>
-                          </div>
-                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
-                            {c.subtitle}
-                          </span>
-                        </button>
-                      );
-                    })}
-
-                  {modeSheet === "routing" && targetGroup && (() => {
-                    const cur = targetGroup.recipientRouting ?? "auto";
-                    const uniqueModels = Array.from(
-                      new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
-                    );
-                    const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
-                      { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
-                      { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人精准路由" },
-                      ...uniqueModels.map((m) => ({
-                        value: `model:${m}` as GroupRecipientRouting,
-                        title: `指定模型 · ${m}`,
-                        desc: "优先交给运行该模型的群内成员处理",
-                      })),
-                    ];
-                    return options.map((opt, idx) => {
-                      const active = cur === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
-                            setModeSheet(null);
-                          }}
-                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                          style={{
-                            width: "100%",
-                            padding: "10px 10px",
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--m-ink)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            textAlign: "left",
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: 13.5, fontWeight: active ? 680 : 560 }}>{opt.title}</div>
-                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{opt.desc}</div>
-                          </div>
-                          {active && <Check size={15} strokeWidth={2.2} />}
-                        </button>
-                      );
-                    });
-                  })()}
-
-                  {modeSheet === "workflow" && targetGroup && (() => {
-                    const rhythms = snapshot.coreWorkflows ?? [];
-                    const cur = targetGroup.activeRhythmId ?? null;
-                    return [
-                      { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏" },
-                      ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "" })),
-                    ].map((item, idx) => {
-                      const active = cur === item.id;
-                      return (
-                        <button
-                          key={item.id ?? "none"}
-                          type="button"
-                          onClick={() => {
-                            void api.updateGroupMembers(targetGroup.id, { activeRhythmId: item.id });
-                            setModeSheet(null);
-                          }}
-                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                          style={{
-                            width: "100%",
-                            padding: "10px 10px",
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--m-ink)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            textAlign: "left",
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: 13.5, fontWeight: active ? 680 : 560 }}>{item.name}</div>
-                            {item.description && (
-                              <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{item.description}</div>
-                            )}
-                          </div>
-                          {active && <Check size={15} strokeWidth={2.2} />}
-                        </button>
-                      );
-                    });
-                  })()}
-
-                  {modeSheet === "skill" && (() => {
-                    const skills = snapshot.skills ?? [];
-                    if (skills.length === 0) {
-                      return (
-                        <div style={{ padding: "14px 10px", fontSize: 12.5, color: "var(--m-ink-3)", textAlign: "center" }}>
-                          暂无可用技能，可在「工作台 → 插件与技能」中查看
-                        </div>
-                      );
-                    }
-                    return skills.map((sk, idx) => (
-                      <button
-                        key={sk.id}
-                        type="button"
-                        onClick={() => {
-                          setExternalMentionInsert({ id: Date.now(), name: "", rawText: `/${sk.name} ` });
-                          setModeSheet(null);
-                        }}
-                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                        style={{
-                          width: "100%",
-                          padding: "9px 10px",
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--m-ink)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          textAlign: "left",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 13.5, fontWeight: 620 }}>{sk.name}</div>
-                          {sk.description && (
-                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {sk.description}
-                            </div>
-                          )}
-                        </div>
-                        <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>插入</span>
-                      </button>
-                    ));
-                  })()}
-
-                  {modeSheet === "slash" && (
-                    [
-                      {
-                        cmd: "/compact",
-                        title: "压缩上下文",
-                        desc: "整理并压缩当前会话历史，节省 Token",
-                        run: () => {
-                          void api.compactThread(thread.id);
-                          setModeSheet(null);
-                        },
-                      },
-                      {
-                        cmd: "/clear",
-                        title: "清空当前会话",
-                        desc: "清空当前对话流记录，重新开始",
-                        run: () => {
-                          void api.clearThread(thread.id);
-                          setClearedAfterTs(Date.now());
-                          setStreamsByMsgId({});
-                          setModeSheet(null);
-                        },
-                      },
-                      ...(headerBots.length > 0
-                        ? [
-                            {
-                              cmd: "/model",
-                              title: "切换模型",
-                              desc: "打开当前成员的模型与引擎切换面板",
-                              run: () => {
-                                setModeSheet(null);
-                                if (headerBots[0]) setSelectedHeaderBotId(headerBots[0].id);
-                              },
-                            },
-                          ]
-                        : []),
-                      {
-                        cmd: "/skill",
-                        title: "调用技能",
-                        desc: "从已安装技能中选择并插入指令",
-                        run: () => setModeSheet("skill"),
-                      },
-                      ...(targetGroup
-                        ? [
-                            {
-                              cmd: "/workflow",
-                              title: "切换工作流",
-                              desc: "为当前群聊绑定或切换工作流节奏",
-                              run: () => setModeSheet("workflow"),
-                            },
-                          ]
-                        : []),
-                    ].map((item, idx) => (
-                      <button
-                        key={item.cmd}
-                        type="button"
-                        onClick={item.run}
-                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                        style={{
-                          width: "100%",
-                          padding: "10px 10px",
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--m-ink)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          textAlign: "left",
-                        }}
-                      >
-                        <div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={{ fontSize: 13, fontWeight: 700, fontFamily: "var(--font-mono)" }}>{item.cmd}</span>
-                            <span style={{ fontSize: 13, fontWeight: 600 }}>{item.title}</span>
-                          </div>
-                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{item.desc}</div>
-                        </div>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
-            </>
-          )}
         </div>
       )}
 
-      {/* Keyboard-Tight Floating Composer */}
+      {/* Tap-outside backdrop for integrated composer upward-growing drawer */}
+      {modeSheet && (
+        <div
+          onClick={() => setModeSheet(null)}
+          style={{ position: "fixed", inset: 0, zIndex: 45, background: "rgba(0, 0, 0, 0.08)" }}
+        />
+      )}
+
+      {/* Keyboard-Tight Floating Composer with Integrated Upward-Growing Drawer */}
       <ChatComposerBar
         threadTitle={thread.title}
         contextHint={contextHint}
@@ -1394,211 +1290,423 @@ export function ChatDetailScreen({
         onWorkModeChange={setWorkMode}
         onUploadAttachment={(file) => api.uploadAttachment(file)}
         onStop={() => void handleStopGeneration()}
-        onSend={(text, cap, atts, opts) => void handleSend(text, cap, atts, opts)}
-      />
-
-      {/* Top-Anchored Bot Model & Family Dropdown Popover (grows right beneath the top nav; tap outside to close) */}
-      {selectedHeaderBot && (
-        <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 60,
-            background: "rgba(0, 0, 0, 0.14)",
-          }}
-          onClick={() => setSelectedHeaderBotId(null)}
-        >
-          <div
-            style={{
-              position: "absolute",
-              top: "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 0px) + 68px)",
-              left: 12,
-              right: 12,
-              maxWidth: 420,
-              margin: "0 auto",
-              maxHeight: "56vh",
-              borderRadius: 20,
-              border: "0.5px solid var(--m-floating-tab-border)",
-              background: "var(--m-surface)",
-              boxShadow: "0 16px 40px rgba(0, 0, 0, 0.16)",
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-              animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Bot Header + 1-Tap @Mention */}
-            <div
-              className="tp-hairline-b"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                padding: "12px 14px 11px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                <BotAvatar bot={selectedHeaderBot} size={36} showBusyDot />
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 15.5, fontWeight: 700, color: "var(--m-ink)" }}>
-                    {selectedHeaderBot.name}
-                  </div>
-                  <div style={{ fontSize: 12, color: isSelectedBotBusy ? "#16A34A" : "var(--m-ink-3)", marginTop: 1 }}>
-                    {isSelectedBotBusy ? (selectedHeaderBot.currentActivity || "正在思考…") : (selectedHeaderBot.model || selectedHeaderBot.engine)}
-                  </div>
-                </div>
-              </div>
-
-              {!isRemovedByPeer && (
+        onSlashQueryChange={handleSlashQueryChange}
+        clearDraftSignal={clearDraftSignal}
+        topDrawer={
+          modeSheet ? (
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "6px 10px 4px",
+                }}
+              >
+                <span style={{ fontSize: 11.5, fontWeight: 680, color: "var(--m-ink-3)" }}>
+                  {modeSheet === "mention"
+                    ? "@ 提及成员"
+                    : modeSheet === "routing"
+                      ? "回复路由"
+                      : modeSheet === "workflow"
+                        ? "工作流节奏"
+                        : modeSheet === "preset"
+                          ? "切换方案"
+                          : "斜杠命令"}
+                </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
-                    setSelectedHeaderBotId(null);
-                  }}
-                  className="tp-tap"
+                  onClick={() => setModeSheet(null)}
                   style={{
-                    height: 32,
-                    minHeight: 32,
-                    padding: "0 12px",
+                    width: 22,
+                    height: 22,
                     borderRadius: 999,
                     border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 12.5,
-                    fontWeight: 620,
-                    gap: 4,
-                    flexShrink: 0,
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink-3)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
                   }}
                 >
-                  <AtSign size={12.5} />
-                  <span>提及</span>
+                  <X size={12} />
                 </button>
-              )}
-            </div>
+              </div>
 
-            {/* Model Family (Engine) Switcher + Scrollable Model List */}
-            {!selectedHeaderBot.isRemoteFriendBot && (() => {
-              const selectableEngines = engines.filter((e) => (e.models?.length ?? 0) > 0);
-              const activeEngId =
-                selectableEngines.some((e) => e.engine === modelFamilyTab)
-                  ? modelFamilyTab
-                  : (selectableEngines.find((e) => e.engine === selectedHeaderBot.engine)?.engine ??
-                    selectableEngines[0]?.engine ??
-                    "");
-              const activeEng = selectableEngines.find((e) => e.engine === activeEngId);
-              const modelOptions = activeEng?.models ?? [];
+              <div
+                style={{
+                  maxHeight: 184,
+                  overflowY: "auto",
+                  overscrollBehavior: "contain",
+                  WebkitOverflowScrolling: "touch",
+                  padding: "0 4px 4px",
+                }}
+              >
+                {modeSheet === "mention" &&
+                  mentionCandidates.map((c, idx) => {
+                    const matchedBot = c.id.startsWith("bot-") ? botMap.get(c.id.slice(4)) : undefined;
+                    const matchedFriend = c.id.startsWith("friend-")
+                      ? snapshot.friends.find((f) => f.id === c.id.slice(7))
+                      : undefined;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          setExternalMentionInsert({ id: Date.now(), name: c.name });
+                          setModeSheet(null);
+                        }}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          minHeight: 38,
+                          padding: "6px 8px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          {matchedBot ? (
+                            <BotAvatar bot={matchedBot} size={24} showBusyDot />
+                          ) : (
+                            <PersonAvatar
+                              name={matchedFriend?.name ?? c.name}
+                              avatarUrl={matchedFriend?.avatarUrl}
+                              size={24}
+                              online={matchedFriend?.status === "online"}
+                            />
+                          )}
+                          <span
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 620,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {c.name}
+                          </span>
+                        </div>
+                        <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                          {c.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
 
-              return (
-                <div style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>
-                  {selectableEngines.length > 0 && (
-                    <div
-                      className="tp-no-scrollbar"
+                {modeSheet === "routing" && targetGroup && (() => {
+                  const cur = targetGroup.recipientRouting ?? "auto";
+                  const uniqueModels = Array.from(
+                    new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
+                  );
+                  const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
+                    { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
+                    { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人路由" },
+                    ...uniqueModels.map((m) => ({
+                      value: `model:${m}` as GroupRecipientRouting,
+                      title: `指定模型 · ${m}`,
+                      desc: "优先交给运行该模型的群内成员",
+                    })),
+                  ];
+                  return options.map((opt, idx) => {
+                    const active = cur === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
+                          setModeSheet(null);
+                        }}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          padding: "7px 8px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          textAlign: "left",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{opt.title}</div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>{opt.desc}</div>
+                        </div>
+                        {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                      </button>
+                    );
+                  });
+                })()}
+
+                {modeSheet === "workflow" && targetGroup && (() => {
+                  const rhythms = snapshot.coreWorkflows ?? [];
+                  const cur = targetGroup.activeRhythmId ?? null;
+                  return [
+                    { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏" },
+                    ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "" })),
+                  ].map((item, idx) => {
+                    const active = cur === item.id;
+                    return (
+                      <button
+                        key={item.id ?? "none"}
+                        type="button"
+                        onClick={() => {
+                          void api.updateGroupMembers(targetGroup.id, { activeRhythmId: item.id });
+                          setModeSheet(null);
+                        }}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          padding: "7px 8px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          textAlign: "left",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{item.name}</div>
+                          {item.description && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--m-ink-3)",
+                                marginTop: 1,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {item.description}
+                            </div>
+                          )}
+                        </div>
+                        {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                      </button>
+                    );
+                  });
+                })()}
+
+                {modeSheet === "preset" && (() => {
+                  const presets = snapshot.thinkingPresets ?? [];
+                  const activePresetId =
+                    activePresetOverride ??
+                    (snapshot as unknown as { activeThinkingPresetId?: string }).activeThinkingPresetId ??
+                    presets[0]?.id ??
+                    null;
+                  if (presets.length === 0) {
+                    return (
+                      <div style={{ padding: "12px 8px", fontSize: 12, color: "var(--m-ink-3)", textAlign: "center" }}>
+                        暂无可用方案，可在「工作台 → 插件与技能」中查看
+                      </div>
+                    );
+                  }
+                  return presets.map((preset, idx) => {
+                    const isActive = preset.id === activePresetId;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={async () => {
+                          setActivePresetOverride(preset.id);
+                          setModeSheet(null);
+                          try {
+                            await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/thinking-presets`, {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                              body: JSON.stringify({ activeThinkingPresetId: preset.id }),
+                            });
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          padding: "7px 8px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          textAlign: "left",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: isActive ? 680 : 560 }}>{preset.name}</div>
+                          {preset.description && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--m-ink-3)",
+                                marginTop: 1,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {preset.description}
+                            </div>
+                          )}
+                        </div>
+                        {isActive && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                      </button>
+                    );
+                  });
+                })()}
+
+                {modeSheet === "slash" && (() => {
+                  const q = (slashQuery ?? "").toLowerCase();
+                  const baseCommands = [
+                    {
+                      cmd: "/compact",
+                      title: "压缩上下文",
+                      desc: "整理并压缩当前会话历史",
+                      run: () => {
+                        setClearDraftSignal((s) => s + 1);
+                        void api.compactThread(thread.id);
+                        setModeSheet(null);
+                      },
+                    },
+                    {
+                      cmd: "/clear",
+                      title: "清空会话",
+                      desc: "清空当前对话流记录",
+                      run: () => {
+                        setClearDraftSignal((s) => s + 1);
+                        void api.clearThread(thread.id);
+                        setClearedAfterTs(Date.now());
+                        setStreamsByMsgId({});
+                        setModeSheet(null);
+                      },
+                    },
+                    ...(headerBots.length > 0
+                      ? [
+                          {
+                            cmd: "/model",
+                            title: "切换模型",
+                            desc: "打开当前成员的模型切换面板",
+                            run: () => {
+                              setClearDraftSignal((s) => s + 1);
+                              setModeSheet(null);
+                              if (headerBots[0]) setSelectedHeaderBotId(headerBots[0].id);
+                            },
+                          },
+                        ]
+                      : []),
+                    {
+                      cmd: "/preset",
+                      title: "切换方案",
+                      desc: "选择推理与协作方案",
+                      run: () => {
+                        setClearDraftSignal((s) => s + 1);
+                        setModeSheet("preset");
+                      },
+                    },
+                    ...(targetGroup
+                      ? [
+                          {
+                            cmd: "/workflow",
+                            title: "切换工作流",
+                            desc: "绑定或切换群聊工作流节奏",
+                            run: () => {
+                              setClearDraftSignal((s) => s + 1);
+                              setModeSheet("workflow");
+                            },
+                          },
+                        ]
+                      : []),
+                    ...(snapshot.skills ?? []).map((sk) => ({
+                      cmd: `/${sk.name}`,
+                      title: "技能",
+                      desc: sk.description || "调用该技能执行任务",
+                      run: () => {
+                        setClearDraftSignal((s) => s + 1);
+                        setExternalMentionInsert({ id: Date.now(), name: "", rawText: `/${sk.name} ` });
+                        setModeSheet(null);
+                      },
+                    })),
+                  ];
+                  const filtered = baseCommands.filter(
+                    (c) =>
+                      !q ||
+                      c.cmd.toLowerCase().includes(q) ||
+                      c.title.toLowerCase().includes(q),
+                  );
+                  if (filtered.length === 0) {
+                    return (
+                      <div style={{ padding: "10px 8px", fontSize: 12, color: "var(--m-ink-3)", textAlign: "center" }}>
+                        没有匹配的命令
+                      </div>
+                    );
+                  }
+                  return filtered.map((item, idx) => (
+                    <button
+                      key={item.cmd}
+                      type="button"
+                      onClick={item.run}
+                      className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
                       style={{
+                        width: "100%",
+                        padding: "7px 8px",
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--m-ink)",
                         display: "flex",
                         alignItems: "center",
-                        gap: 6,
-                        padding: "12px 16px 8px",
-                        overflowX: "auto",
-                        flexShrink: 0,
+                        justifyContent: "space-between",
+                        gap: 8,
+                        textAlign: "left",
                       }}
                     >
-                      {selectableEngines.map((eng) => {
-                        const active = eng.engine === activeEngId;
-                        return (
-                          <button
-                            key={eng.engine}
-                            type="button"
-                            onClick={() => setModelFamilyTab(eng.engine)}
-                            className="tp-tap"
-                            style={{
-                              height: 30,
-                              minHeight: 30,
-                              padding: "0 12px",
-                              borderRadius: 999,
-                              border: "none",
-                              background: active ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                              color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                              fontSize: 12.5,
-                              fontWeight: active ? 650 : 520,
-                              whiteSpace: "nowrap",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {eng.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <div
-                    style={{
-                      flex: 1,
-                      minHeight: 0,
-                      maxHeight: "42vh",
-                      overflowY: "auto",
-                      overscrollBehavior: "contain",
-                      WebkitOverflowScrolling: "touch",
-                      padding: "4px 16px 16px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        borderRadius: 16,
-                        background: "var(--m-card-soft)",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {modelOptions.map((opt, idx) => {
-                        const isCurrent =
-                          selectedHeaderBot.engine === activeEngId && selectedHeaderBot.model === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={switchingModel}
-                            onClick={async () => {
-                              setSwitchingModel(true);
-                              try {
-                                await api.updateBotModel(selectedHeaderBot.id, opt.id, activeEngId);
-                                setSelectedHeaderBotId(null);
-                              } finally {
-                                setSwitchingModel(false);
-                              }
-                            }}
-                            className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                            style={{
-                              width: "100%",
-                              minHeight: 46,
-                              padding: "10px 14px",
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--m-ink)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                              textAlign: "left",
-                            }}
-                          >
-                            <span style={{ fontSize: 14, fontWeight: isCurrent ? 660 : 500 }}>
-                              {opt.label || opt.id}
-                            </span>
-                            {isCurrent && <Check size={16} strokeWidth={2.2} />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-        </div>
-      )}
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 700, fontFamily: "var(--font-mono)" }}>
+                            {item.cmd}
+                          </span>
+                          <span style={{ fontSize: 12, fontWeight: 560, color: "var(--m-ink-2)" }}>
+                            {item.title}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--m-ink-3)",
+                            marginTop: 1,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {item.desc}
+                        </div>
+                      </div>
+                    </button>
+                  ));
+                })()}
+              </div>
+            </div>
+          ) : null
+        }
+        onSend={(text, cap, atts, opts) => void handleSend(text, cap, atts, opts)}
+      />
 
       {inspectorOpen && (
         <ChatInspectorSheet

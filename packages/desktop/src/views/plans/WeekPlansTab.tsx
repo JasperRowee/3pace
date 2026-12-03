@@ -7,18 +7,15 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Gauge,
   ListChecks,
   Pencil,
   Plus,
   Repeat,
   Send,
-  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
-import { ModelFamilyIcon } from "../messages/ComposerControls.tsx";
 import {
   PRIORITY_META,
   REPEAT_LABEL,
@@ -28,13 +25,11 @@ import {
   formatDueAt,
   formatRemindBefore,
   fromDateKey,
-  getIsoWeekNumber,
   getWeekDays,
   startOfDay,
   timeAgo,
   toDateKey,
   type PlanItem,
-  type QuotaMilestone,
 } from "./types.ts";
 
 interface WeekPlansTabProps {
@@ -44,10 +39,7 @@ interface WeekPlansTabProps {
   bots: Bot[];
   defaultBotId: string;
   defaultBotName: string;
-  quotaMilestones: QuotaMilestone[];
   dispatchingId: string | null;
-  submittingQuick: boolean;
-  onQuickAdd: (title: string, selectedDateKey: string | null) => Promise<void>;
   onOpenNewModal: (prefillTitle?: string, prefillDateKey?: string | null) => void;
   onOpenEditModal: (plan: PlanItem) => void;
   onTogglePlan: (plan: PlanItem) => Promise<void>;
@@ -61,10 +53,7 @@ export function WeekPlansTab({
   nowMs,
   bots,
   defaultBotName,
-  quotaMilestones,
   dispatchingId,
-  submittingQuick,
-  onQuickAdd,
   onOpenNewModal,
   onOpenEditModal,
   onTogglePlan,
@@ -75,16 +64,21 @@ export function WeekPlansTab({
   const todayKey = useMemo(() => toDateKey(today), [today]);
 
   const [weekAnchor, setWeekAnchor] = useState<Date>(() => startOfDay(new Date()));
-  const [selectedDateKey, setSelectedDateKey] = useState<string | null>(null); // null = 全部待办
-  const [quickTitle, setQuickTitle] = useState("");
+  const [selectedDateKey, setSelectedDateKey] = useState<string | null>(null);
   const [doneExpanded, setDoneExpanded] = useState(false);
 
   const weekDays = useMemo(() => getWeekDays(weekAnchor), [weekAnchor]);
-  const weekNumber = useMemo(() => getIsoWeekNumber(weekDays[0]!), [weekDays]);
-  const weekMonthTitle = useMemo(() => {
-    const mid = weekDays[3]!;
-    return `${mid.getFullYear()}年${mid.getMonth() + 1}月 · 第 ${weekNumber} 周`;
-  }, [weekDays, weekNumber]);
+
+  const headerDate = useMemo(() => {
+    if (selectedDateKey) return fromDateKey(selectedDateKey);
+    if (weekDays.some((d) => toDateKey(d) === todayKey)) return today;
+    return weekDays[0]!;
+  }, [selectedDateKey, weekDays, todayKey, today]);
+
+  const headerDateLabel = useMemo(() => {
+    const wd = WEEKDAY_LABELS[(headerDate.getDay() + 6) % 7];
+    return `${headerDate.getMonth() + 1}月${headerDate.getDate()}日 · 周${wd}`;
+  }, [headerDate]);
 
   const priorityRank: Record<PlanItem["priority"], number> = { high: 0, normal: 1, low: 2 };
 
@@ -110,18 +104,6 @@ export function WeekPlansTab({
     [plans],
   );
 
-  // Map dateKey -> quota milestones
-  const milestonesByDate = useMemo(() => {
-    const map = new Map<string, QuotaMilestone[]>();
-    for (const m of quotaMilestones) {
-      const list = map.get(m.dateKey) ?? [];
-      list.push(m);
-      map.set(m.dateKey, list);
-    }
-    return map;
-  }, [quotaMilestones]);
-
-  // Visible todos based on selectedDateKey (null = all)
   const visibleTodos = useMemo(() => {
     if (!selectedDateKey) return allTodoPlans;
     return allTodoPlans.filter((p) => doesPlanMatchDate(p, selectedDateKey));
@@ -132,124 +114,85 @@ export function WeekPlansTab({
     return donePlans.filter((p) => doesPlanMatchDate(p, selectedDateKey));
   }, [donePlans, selectedDateKey]);
 
-  // Quota milestones shown for selected day (or today in all view)
-  const visibleMilestones = useMemo(() => {
-    const targetKey = selectedDateKey ?? todayKey;
-    return milestonesByDate.get(targetKey) ?? [];
-  }, [milestonesByDate, selectedDateKey, todayKey]);
-
-  const selectedDayHeading = useMemo(() => {
-    if (!selectedDateKey) return "全部待办";
+  const selectedDayLabel = useMemo(() => {
+    if (!selectedDateKey) return null;
     if (selectedDateKey === todayKey) return "今天";
     const d = fromDateKey(selectedDateKey);
     const wd = WEEKDAY_LABELS[(d.getDay() + 6) % 7];
-    return `${d.getMonth() + 1}月${d.getDate()}日 周${wd}`;
+    return `${d.getMonth() + 1}月${d.getDate()}日 · 周${wd}`;
   }, [selectedDateKey, todayKey]);
 
-  const submitQuick = async () => {
-    const text = quickTitle.trim();
-    if (!text || submittingQuick) return;
-    await onQuickAdd(text, selectedDateKey);
-    setQuickTitle("");
+  const shiftWeek = (deltaDays: number) => {
+    setWeekAnchor((prev) => addDays(prev, deltaDays));
+    setSelectedDateKey((prev) => (prev ? toDateKey(addDays(fromDateKey(prev), deltaDays)) : null));
+  };
+
+  const jumpToToday = () => {
+    setWeekAnchor(today);
+    setSelectedDateKey(todayKey);
   };
 
   const hasBots = bots.length > 0;
 
   return (
     <div className="flex flex-col gap-5">
-      {/* 7-Day Week Calendar Strip */}
+      {/* Ultra-Clean Centered Header + 7-Day Week Calendar Strip */}
       <section
-        className="flex flex-col gap-3 rounded-[18px] p-4"
+        className="flex flex-col gap-3.5 rounded-[18px] p-4"
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span
-              className="tp-tabular"
-              style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}
-            >
-              {weekMonthTitle}
-            </span>
-          </div>
+        {/* Centered Header: < · Selected Date Label (click jumps to today) · > */}
+        <div className="flex items-center justify-center gap-3">
+          <button
+            type="button"
+            aria-label="上一周"
+            onClick={() => shiftWeek(-7)}
+            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ChevronLeft size={15} strokeWidth={1.8} />
+          </button>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setSelectedDateKey(null)}
-              className="rounded-full border-0 px-2.5 py-1 cursor-pointer transition-colors"
-              style={{
-                background: selectedDateKey === null ? "var(--accent)" : "var(--bg-elevated)",
-                color: selectedDateKey === null ? "var(--accent-ink)" : "var(--ink-secondary)",
-                fontSize: 11.5,
-                fontWeight: selectedDateKey === null ? 500 : 400,
-                border: selectedDateKey === null ? "0.5px solid var(--accent)" : "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              全部待办 · {allTodoPlans.length}
-            </button>
+          <button
+            type="button"
+            title="点击回到今天"
+            onClick={jumpToToday}
+            className="tp-tabular rounded-full border-0 bg-transparent px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              fontSize: 14.5,
+              fontWeight: 500,
+              color: "var(--ink-primary)",
+              letterSpacing: "-0.01em",
+            }}
+          >
+            {headerDateLabel}
+          </button>
 
-            <div
-              className="inline-flex items-center rounded-full p-0.5"
-              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <button
-                type="button"
-                aria-label="上一周"
-                onClick={() => setWeekAnchor((prev) => addDays(prev, -7))}
-                className="flex h-6 items-center gap-0.5 rounded-full border-0 bg-transparent px-2 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
-              >
-                <ChevronLeft size={13} />
-                上周
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWeekAnchor(today);
-                  setSelectedDateKey(todayKey);
-                }}
-                className="flex h-6 items-center rounded-full border-0 bg-transparent px-2 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-primary)" }}
-              >
-                今天
-              </button>
-              <button
-                type="button"
-                aria-label="下一周"
-                onClick={() => setWeekAnchor((prev) => addDays(prev, 7))}
-                className="flex h-6 items-center gap-0.5 rounded-full border-0 bg-transparent px-2 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
-              >
-                下周
-                <ChevronRight size={13} />
-              </button>
-            </div>
-          </div>
+          <button
+            type="button"
+            aria-label="下一周"
+            onClick={() => shiftWeek(7)}
+            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ChevronRight size={15} strokeWidth={1.8} />
+          </button>
         </div>
 
-        {/* 7 Day Cards */}
+        {/* 7-Day Horizontal Strip (Pending Todo Dots Only) */}
         <div className="grid grid-cols-7 gap-1.5">
           {weekDays.map((day, idx) => {
             const key = toDateKey(day);
             const isToday = key === todayKey;
             const isSelected = key === selectedDateKey;
             const dayPlans = allTodoPlans.filter((p) => doesPlanMatchDate(p, key));
-            const dayMilestones = milestonesByDate.get(key) ?? [];
             const hasHighPriority = dayPlans.some((p) => p.priority === "high");
-
-            const tooltipParts: string[] = [];
-            if (dayPlans.length > 0) tooltipParts.push(`${dayPlans.length} 项待办`);
-            if (dayMilestones.length > 0) {
-              tooltipParts.push(
-                dayMilestones.map((m) => `额度重置 ${m.engineTag} ${m.windowLabel} ${m.timeLabel}`).join(" / "),
-              );
-            }
 
             return (
               <button
                 key={key}
                 type="button"
-                title={tooltipParts.join(" · ") || undefined}
+                title={dayPlans.length > 0 ? `${dayPlans.length} 项待办` : undefined}
                 onClick={() => setSelectedDateKey((prev) => (prev === key ? null : key))}
                 className={cn(
                   "flex flex-col items-center justify-between rounded-[13px] py-2.5 px-1 cursor-pointer transition-all duration-150 outline-none",
@@ -291,7 +234,7 @@ export function WeekPlansTab({
                   {day.getDate()}
                 </span>
 
-                {/* Micro indicator dots: todos + quota reset */}
+                {/* Pending todo dots only */}
                 <div className="mt-1.5 flex h-2 items-center justify-center gap-1">
                   {dayPlans.length > 0 ? (
                     <span
@@ -310,16 +253,16 @@ export function WeekPlansTab({
                       className="h-1 w-1 rounded-full"
                       style={{
                         background: isSelected ? "var(--accent-ink)" : "var(--ink-muted)",
-                        opacity: isSelected ? 0.75 : 0.8,
+                        opacity: isSelected ? 0.75 : 0.75,
                       }}
                     />
                   ) : null}
-                  {dayMilestones.length > 0 ? (
+                  {dayPlans.length > 2 ? (
                     <span
-                      className="h-1.5 w-1.5 rounded-full"
+                      className="h-1 w-1 rounded-full"
                       style={{
-                        background: "transparent",
-                        border: `1.5px solid ${isSelected ? "var(--accent-ink)" : "var(--ink-tertiary)"}`,
+                        background: isSelected ? "var(--accent-ink)" : "var(--ink-muted)",
+                        opacity: isSelected ? 0.55 : 0.5,
                       }}
                     />
                   ) : null}
@@ -330,114 +273,69 @@ export function WeekPlansTab({
         </div>
       </section>
 
-      {/* Minimalist Quick-Add Bar */}
-      <div
-        className="flex items-center gap-2 rounded-[16px] px-3.5 py-2 transition-colors focus-within:border-[var(--edge-strong)]"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-      >
-        <Plus size={15} strokeWidth={1.8} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
-        <input
-          type="text"
-          value={quickTitle}
-          onChange={(e) => setQuickTitle(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void submitQuick();
-            }
-          }}
-          placeholder={
-            selectedDateKey
-              ? `为 ${selectedDayHeading} 写下一项待办或提醒，按 Enter 添加…`
-              : "写下一项工作待办或提醒，按 Enter 快速添加…"
-          }
-          className="min-w-0 flex-1 border-0 bg-transparent py-1.5 outline-none"
-          style={{ fontSize: 13.5, color: "var(--ink-primary)" }}
-        />
-        {quickTitle.trim() ? (
-          <Button size="xs" variant="primary" disabled={submittingQuick} onClick={() => void submitQuick()}>
-            添加
-          </Button>
-        ) : null}
-        <button
-          type="button"
-          onClick={() => onOpenNewModal(quickTitle.trim(), selectedDateKey)}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border-0 px-2.5 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-          style={{ background: "var(--bg-subtle)", fontSize: 12, color: "var(--ink-secondary)" }}
-        >
-          <SlidersHorizontal size={11.5} />
-          详情
-        </button>
-      </div>
-
-      {/* Quota Reset Milestones for Selected Day (or Today) */}
-      {visibleMilestones.length > 0 ? (
-        <div className="flex flex-col gap-1.5">
-          {visibleMilestones.map((m) => (
-            <div
-              key={m.id}
-              className="flex items-center justify-between gap-3 rounded-[13px] px-3.5 py-2"
-              style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <Gauge size={13} strokeWidth={1.7} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
-                <ModelFamilyIcon family={m.family} size={12.5} />
-                <span className="truncate" style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
-                  <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>额度重置</span>
-                  {" · "}
-                  {m.engineTag} {m.windowLabel}
-                </span>
-              </div>
-              <div className="tp-tabular flex shrink-0 items-center gap-2" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                {m.leftPct !== null ? <span>当前剩 {m.leftPct}%</span> : null}
-                <span
-                  className="rounded-full px-2 py-0.5"
-                  style={{ background: "var(--bg-elevated)", color: "var(--ink-primary)", fontWeight: 500 }}
-                >
-                  {m.timeLabel}
-                </span>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Todo List */}
+      {/* Recorded Todo & Reminder Items */}
       {plansLoading ? (
-        <div className="py-12 text-center" style={{ fontSize: 13, color: "var(--ink-muted)" }}>
+        <div className="py-12 text-center" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-muted)" }}>
           正在加载待办与提醒…
         </div>
       ) : allTodoPlans.length === 0 && donePlans.length === 0 ? (
         <EmptyState
           icon={<ListChecks size={22} strokeWidth={1.6} />}
           title="还没有待办与提醒"
-          body="在上方快速写下今天要推进的事，或点击右上角「新建待办」设定提醒与重复重置。"
+          body="点击右上角「新建待办」记录重要事项，并可设置提醒时间与重复重置。"
+          action={
+            <Button size="sm" variant="primary" onClick={() => onOpenNewModal("", selectedDateKey)}>
+              <Plus size={14} /> 新建待办
+            </Button>
+          }
         />
       ) : (
         <>
           <section className="flex flex-col gap-2">
-            <div className="flex items-center justify-between px-1">
-              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                {selectedDayHeading} · {visibleTodos.length}
-              </span>
-              {selectedDateKey ? (
+            {selectedDayLabel ? (
+              <div className="flex items-center justify-between px-1">
+                <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  {selectedDayLabel} · {visibleTodos.length}
+                </span>
                 <button
                   type="button"
                   onClick={() => setSelectedDateKey(null)}
                   className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                  style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                  style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}
                 >
                   查看全部待办
                 </button>
-              ) : null}
-            </div>
+              </div>
+            ) : null}
 
             {visibleTodos.length === 0 ? (
               <div
-                className="rounded-[16px] px-5 py-8 text-center"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)", fontSize: 13, color: "var(--ink-muted)" }}
+                className="flex flex-col items-center gap-2.5 rounded-[16px] px-5 py-9 text-center"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  fontSize: 13,
+                  fontWeight: 400,
+                  color: "var(--ink-muted)",
+                }}
               >
-                {selectedDateKey ? `${selectedDayHeading} 暂无待办事项` : "当前没有待办事项"}
+                <span>{selectedDayLabel ? `${selectedDayLabel} 暂无待办事项` : "当前没有待办事项"}</span>
+                {selectedDateKey ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenNewModal("", selectedDateKey)}
+                    className="inline-flex items-center gap-1 rounded-full border-0 px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      fontSize: 12,
+                      fontWeight: 500,
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    <Plus size={12} /> 为这天新建待办
+                  </button>
+                ) : null}
               </div>
             ) : (
               <div className="flex flex-col gap-2">
@@ -482,7 +380,7 @@ export function WeekPlansTab({
                           {plan.priority !== "normal" ? (
                             <span
                               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                              style={{ fontSize: 11, background: "var(--bg-elevated)", color: pri.textColor }}
+                              style={{ fontSize: 11, fontWeight: 400, background: "var(--bg-elevated)", color: pri.textColor }}
                             >
                               <span className="h-1.5 w-1.5 rounded-full" style={{ background: pri.dotColor }} />
                               {pri.label}
@@ -493,7 +391,7 @@ export function WeekPlansTab({
                         {plan.note ? (
                           <p
                             className="mt-1 whitespace-pre-wrap"
-                            style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+                            style={{ fontSize: 12.5, fontWeight: 400, lineHeight: 1.55, color: "var(--ink-secondary)" }}
                           >
                             {plan.note}
                           </p>
@@ -507,6 +405,7 @@ export function WeekPlansTab({
                                 className="tp-tabular inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                                 style={{
                                   fontSize: 11,
+                                  fontWeight: 400,
                                   background: "var(--bg-elevated)",
                                   color: dueInfo.overdue ? "var(--status-danger)" : "var(--ink-secondary)",
                                   border: "0.5px solid var(--edge-hairline)",
@@ -522,6 +421,7 @@ export function WeekPlansTab({
                                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                                 style={{
                                   fontSize: 11,
+                                  fontWeight: 400,
                                   background: "var(--bg-elevated)",
                                   color: "var(--ink-secondary)",
                                   border: "0.5px solid var(--edge-hairline)",
@@ -537,6 +437,7 @@ export function WeekPlansTab({
                                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                                 style={{
                                   fontSize: 11,
+                                  fontWeight: 400,
                                   background: "var(--bg-elevated)",
                                   color: "var(--ink-tertiary)",
                                   border: "0.5px solid var(--edge-hairline)",
@@ -552,6 +453,7 @@ export function WeekPlansTab({
                                 className="inline-flex items-center gap-1 rounded-full py-0.5 pr-2 pl-1"
                                 style={{
                                   fontSize: 11,
+                                  fontWeight: 400,
                                   background: "var(--bg-elevated)",
                                   color: "var(--ink-tertiary)",
                                   border: "0.5px solid var(--edge-hairline)",
@@ -565,7 +467,7 @@ export function WeekPlansTab({
                         ) : null}
                       </div>
 
-                      {/* Hover / Quick Actions */}
+                      {/* Quick Actions */}
                       <div className="flex shrink-0 items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
                         {hasBots ? (
                           <Button
@@ -643,11 +545,14 @@ export function WeekPlansTab({
                       </button>
 
                       <div className="min-w-0 flex-1">
-                        <span className="line-through" style={{ fontSize: 13.5, color: "var(--ink-secondary)" }}>
+                        <span
+                          className="line-through"
+                          style={{ fontSize: 13.5, fontWeight: 400, color: "var(--ink-secondary)" }}
+                        >
                           {plan.title}
                         </span>
                         {plan.completedAt ? (
-                          <span className="ml-2" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          <span className="ml-2" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
                             完成于 {timeAgo(plan.completedAt)}
                           </span>
                         ) : null}

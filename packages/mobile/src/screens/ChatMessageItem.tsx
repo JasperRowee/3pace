@@ -10,6 +10,7 @@ import type {
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Square, Wrench, X } from "lucide-react";
+import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import { MobileActionCard } from "./MobileActionCard.tsx";
@@ -196,15 +197,21 @@ function MobileAttachmentsStrip({
   attachments,
   apiBase = "",
   onPreview,
+  onOpenAttachment,
 }: {
   attachments: ChatAttachment[];
   apiBase?: string;
   onPreview: (url: string) => void;
+  onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
 }) {
-  const resolveUrl = (u: string) =>
-    u.startsWith("http://") || u.startsWith("https://") || u.startsWith("data:")
-      ? u
-      : `${apiBase.replace(/\/+$/, "")}${u.startsWith("/") ? u : `/${u}`}`;
+  const resolveUrl = (u: string) => {
+    if (u.startsWith("data:")) return u;
+    const abs =
+      u.startsWith("http://") || u.startsWith("https://")
+        ? u
+        : `${apiBase.replace(/\/+$/, "")}${u.startsWith("/") ? u : `/${u}`}`;
+    return appendAuthTokenToUrl(abs);
+  };
 
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxWidth: "100%" }}>
@@ -215,7 +222,10 @@ function MobileAttachmentsStrip({
             <button
               key={att.id}
               type="button"
-              onClick={() => onPreview(fullUrl)}
+              onClick={() => {
+                if (onOpenAttachment?.(att, fullUrl)) return;
+                onPreview(fullUrl);
+              }}
               style={{ border: "none", padding: 0, background: "transparent", cursor: "pointer" }}
             >
               <img
@@ -239,6 +249,11 @@ function MobileAttachmentsStrip({
             href={fullUrl}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => {
+              if (onOpenAttachment?.(att, fullUrl)) {
+                e.preventDefault();
+              }
+            }}
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -332,6 +347,7 @@ export interface ChatMessageItemProps {
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
   onInstallSkill: (skillId: string) => void;
   onOpenCapsule: (capsule: FileContextCapsule) => void;
+  onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
 }
 
 function renderInlineMarkdown(line: string): React.ReactNode[] {
@@ -415,6 +431,7 @@ export function ChatMessageItem({
   onResolveCard,
   onInstallSkill,
   onOpenCapsule,
+  onOpenAttachment,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -513,7 +530,12 @@ export function ChatMessageItem({
         )}
         {msg.attachments && msg.attachments.length > 0 && (
           <div style={{ marginBottom: msg.text ? 6 : 0 }}>
-            <MobileAttachmentsStrip attachments={msg.attachments} apiBase={apiBase} onPreview={setLightboxUrl} />
+            <MobileAttachmentsStrip
+              attachments={msg.attachments}
+              apiBase={apiBase}
+              onPreview={setLightboxUrl}
+              onOpenAttachment={onOpenAttachment}
+            />
           </div>
         )}
         {msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>}
@@ -683,7 +705,12 @@ export function ChatMessageItem({
 
         {/* Attachments */}
         {msg.attachments && msg.attachments.length > 0 && (
-          <MobileAttachmentsStrip attachments={msg.attachments} apiBase={apiBase} onPreview={setLightboxUrl} />
+          <MobileAttachmentsStrip
+            attachments={msg.attachments}
+            apiBase={apiBase}
+            onPreview={setLightboxUrl}
+            onOpenAttachment={onOpenAttachment}
+          />
         )}
 
         {/* Bubble-Free Clean Prose */}

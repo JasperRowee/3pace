@@ -20,6 +20,7 @@ import { ChatsTab } from "./tabs/ChatsTab.tsx";
 import { ContactsTab } from "./tabs/ContactsTab.tsx";
 import { HubTab } from "./tabs/HubTab.tsx";
 import { MeTab } from "./tabs/MeTab.tsx";
+import { PlansTab } from "./tabs/PlansTab.tsx";
 import { useStandaloneBridge } from "./useStandaloneBridge.ts";
 
 export interface MobileAppProps {
@@ -45,7 +46,7 @@ export function MobileApp({
   onToggleTheme: propOnToggleTheme,
   embeddedPreview = false,
 }: MobileAppProps) {
-  const { snapshot, theme, isOffline, onToggleTheme, onRefresh } = useStandaloneBridge({
+  const { snapshot, theme, isOffline, effectiveApiBase, onToggleTheme, onRefresh } = useStandaloneBridge({
     snapshot: propSnapshot,
     apiBase,
     onRefresh: propOnRefresh,
@@ -72,7 +73,7 @@ export function MobileApp({
   const [routineLastRunOverrides, setRoutineLastRunOverrides] = useState<Record<string, number>>({});
   const [miniAppSignedInOverrides, setMiniAppSignedInOverrides] = useState<Record<string, boolean>>({});
 
-  const api = useMemo(() => createMobileApi(apiBase, onRefresh), [apiBase, onRefresh]);
+  const api = useMemo(() => createMobileApi(effectiveApiBase, onRefresh), [effectiveApiBase, onRefresh]);
   const topScreen = stack[stack.length - 1] ?? null;
 
   const pushScreen = (next: StackScreenState) => setStack((prev) => [...prev, next]);
@@ -226,6 +227,18 @@ export function MobileApp({
             onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
             onOpenThread={(threadId) => pushScreen({ kind: "thread", threadId })}
             onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+            onOpenMe={openMeTab}
+          />
+        )}
+        {activeTab === "plans" && (
+          <PlansTab
+            snapshot={snapshot}
+            api={api}
+            routineEnabledOverrides={routineEnabledOverrides}
+            routineLastRunOverrides={routineLastRunOverrides}
+            onToggleRoutineLocal={(id, en) => setRoutineEnabledOverrides((p) => ({ ...p, [id]: en }))}
+            onMarkRoutineRanLocal={(id) => setRoutineLastRunOverrides((p) => ({ ...p, [id]: Date.now() }))}
+            onOpenThread={(threadId) => pushScreen({ kind: "thread", threadId })}
             onOpenMe={openMeTab}
           />
         )}

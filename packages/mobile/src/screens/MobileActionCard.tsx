@@ -1,6 +1,6 @@
 import React from "react";
 import type { ActionCardPayload } from "@3pace/shared";
-import { Globe, LayoutGrid, Monitor, Share2, Terminal } from "lucide-react";
+import { ClipboardList, Globe, LayoutGrid, Monitor, Share2, Terminal } from "lucide-react";
 
 export type MobileCardDecision = Exclude<ActionCardPayload["status"], "pending">;
 
@@ -26,9 +26,22 @@ const RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "pending">, st
 };
 
 export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
+  const isExecutionPlan = card.kind === "execution_plan";
   const surface = SURFACE_LABEL[card.surface];
-  const SurfaceIcon = surface.Icon;
+  const SurfaceIcon = isExecutionPlan ? ClipboardList : surface.Icon;
   const isPending = card.status === "pending";
+
+  const statusText = isExecutionPlan
+    ? isPending
+      ? "执行方案待确认"
+      : card.status === "denied"
+        ? "已取消执行方案"
+        : "已确认开工"
+    : isPending
+      ? card.kind === "login_required"
+        ? "待拍板 · 需登录验证"
+        : "待拍板 · 需你确认"
+      : RESOLVED_LABEL[card.status as Exclude<ActionCardPayload["status"], "pending">];
 
   return (
     <div className="tp-action-card">
@@ -51,11 +64,7 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
               color: isPending ? "var(--m-ink)" : "var(--m-ink-3)",
             }}
           >
-            {isPending
-              ? card.kind === "login_required"
-                ? "待拍板 · 需登录验证"
-                : "待拍板 · 需你确认"
-              : RESOLVED_LABEL[card.status as Exclude<ActionCardPayload["status"], "pending">]}
+            {statusText}
           </span>
         </div>
 
@@ -69,7 +78,7 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
           }}
         >
           <SurfaceIcon size={11.5} strokeWidth={1.8} />
-          <span>{surface.label}</span>
+          <span>{isExecutionPlan ? "执行方案" : surface.label}</span>
         </span>
       </div>
 
@@ -77,24 +86,207 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
         <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)", lineHeight: 1.4 }}>
           {card.targetName}
         </div>
+        {card.actionSummary && (
+          <div
+            style={
+              isExecutionPlan
+                ? {
+                    fontSize: 12.5,
+                    color: "var(--m-ink-2)",
+                    lineHeight: 1.5,
+                    wordBreak: "break-word",
+                  }
+                : {
+                    fontSize: 13,
+                    color: "var(--m-ink-2)",
+                    lineHeight: 1.5,
+                    display: "-webkit-box",
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: "vertical",
+                    overflow: "hidden",
+                  }
+            }
+          >
+            {card.actionSummary}
+          </div>
+        )}
+      </div>
+
+      {isExecutionPlan && card.planSteps && card.planSteps.length > 0 && (
         <div
           style={{
-            fontSize: 13,
-            color: "var(--m-ink-2)",
-            lineHeight: 1.5,
-            display: "-webkit-box",
-            WebkitLineClamp: 2,
-            WebkitBoxOrient: "vertical",
-            overflow: "hidden",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+            padding: "8px 10px",
+            borderRadius: 10,
+            background: "var(--m-subtle)",
+            border: "0.5px solid var(--m-hairline)",
           }}
         >
-          {card.actionSummary}
+          {card.planSteps.map((step, idx) => (
+            <div
+              key={`${idx}-${step.slice(0, 24)}`}
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 7,
+                fontSize: 12.5,
+                lineHeight: 1.45,
+                color: "var(--m-ink)",
+              }}
+            >
+              <span
+                className="tp-tabular"
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: "var(--m-ink-3)",
+                  minWidth: 16,
+                  paddingTop: 1,
+                  flexShrink: 0,
+                }}
+              >
+                {idx + 1}.
+              </span>
+              <span style={{ minWidth: 0, flex: 1, wordBreak: "break-word" }}>{step}</span>
+            </div>
+          ))}
         </div>
-      </div>
+      )}
+
+      {isExecutionPlan && card.planDispatches && card.planDispatches.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: "var(--m-ink-3)",
+              letterSpacing: "0.01em",
+            }}
+          >
+            预计派单分工
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {card.planDispatches.map((dispatch, idx) => (
+              <div
+                key={`${idx}-${dispatch.botName}`}
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 6,
+                  padding: "6px 8px",
+                  borderRadius: 9,
+                  background: "var(--m-subtle)",
+                  border: "0.5px solid var(--m-hairline)",
+                }}
+              >
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    flexShrink: 0,
+                    paddingTop: 1,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      height: 18,
+                      padding: "0 6px",
+                      borderRadius: 5,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid var(--m-border)",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: "var(--m-ink)",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {dispatch.botName}
+                  </span>
+                  {dispatch.model && (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        height: 18,
+                        padding: "0 5px",
+                        borderRadius: 5,
+                        background: "var(--m-canvas)",
+                        border: "0.5px solid var(--m-hairline)",
+                        fontFamily: "var(--font-mono)",
+                        fontSize: 10,
+                        color: "var(--m-ink-3)",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {dispatch.model}
+                    </span>
+                  )}
+                </span>
+                <span
+                  style={{
+                    minWidth: 0,
+                    flex: 1,
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                    color: "var(--m-ink-2)",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {dispatch.task}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {isPending && (
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 3 }}>
-          {card.kind === "login_required" ? (
+          {isExecutionPlan ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onResolve("approved_once")}
+                className="tp-tap"
+                style={{
+                  height: 34,
+                  minHeight: 34,
+                  padding: "0 16px",
+                  borderRadius: 10,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                }}
+              >
+                确认开工
+              </button>
+              <button
+                type="button"
+                onClick={() => onResolve("denied")}
+                className="tp-tap"
+                style={{
+                  height: 34,
+                  minHeight: 34,
+                  padding: "0 14px",
+                  borderRadius: 10,
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                }}
+              >
+                取消
+              </button>
+            </>
+          ) : card.kind === "login_required" ? (
             <>
               <button
                 type="button"

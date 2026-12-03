@@ -12,6 +12,31 @@ import type {
   SheetTab,
 } from "@3pace/shared";
 
+export type MobilePlanRepeatRule = "none" | "daily" | "weekdays" | "weekly";
+export type MobilePlanPriority = "low" | "normal" | "high";
+export type MobilePlanStatus = "todo" | "done";
+
+export interface MobilePlanItem {
+  id: string;
+  title: string;
+  note?: string;
+  dueAt?: number | null;
+  repeatRule?: MobilePlanRepeatRule;
+  priority: MobilePlanPriority;
+  status: MobilePlanStatus;
+  linkedBotId?: string | null;
+  linkedThreadId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
+export interface ThreePaceNativeConfig {
+  apiBase?: string;
+  pairToken?: string;
+  isConnected?: boolean;
+}
+
 export interface MobileApiClient {
   baseUrl: string;
   sendMessage: (
@@ -89,6 +114,31 @@ export interface MobileApiClient {
   markInboxRead: (itemId: string) => Promise<boolean>;
   respondInboxItem: (itemId: string, action: "accept" | "ignore") => Promise<boolean>;
   fetchEngines: () => Promise<EngineAccountStatus[]>;
+  fetchAiEngines: () => Promise<EngineAccountStatus[]>;
+  fetchPlans: () => Promise<MobilePlanItem[]>;
+  createPlan: (payload: {
+    title: string;
+    note?: string;
+    dueAt?: number | null;
+    priority?: MobilePlanPriority;
+    repeatRule?: MobilePlanRepeatRule;
+  }) => Promise<MobilePlanItem | null>;
+  patchPlan: (
+    planId: string,
+    patch: {
+      title?: string;
+      note?: string;
+      status?: MobilePlanStatus;
+      priority?: MobilePlanPriority;
+      dueAt?: number | null;
+      repeatRule?: MobilePlanRepeatRule;
+    },
+  ) => Promise<MobilePlanItem | null>;
+  deletePlan: (planId: string) => Promise<boolean>;
+  dispatchPlan: (
+    planId: string,
+    payload?: { botId?: string },
+  ) => Promise<{ ok: boolean; threadId?: string; plan?: MobilePlanItem }>;
   updateDoc: (
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
@@ -102,9 +152,21 @@ export interface MobileApiClient {
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
 
+export function getNativeConfig(): ThreePaceNativeConfig | null {
+  if (typeof window === "undefined") return null;
+  const raw = (window as unknown as { __THREEPACE_NATIVE_CONFIG__?: ThreePaceNativeConfig })
+    .__THREEPACE_NATIVE_CONFIG__;
+  if (!raw || typeof raw !== "object") return null;
+  return raw;
+}
+
 export function getStoredPairToken(): string {
   if (typeof window === "undefined") return "";
   try {
+    const nativeToken = getNativeConfig()?.pairToken?.trim();
+    if (nativeToken) {
+      return nativeToken;
+    }
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get("token")?.trim();
     if (fromQuery) {
@@ -454,6 +516,76 @@ export function createMobileApi(
             : [];
       }
       return [];
+    },
+
+    async fetchAiEngines() {
+      const res = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
+        `${base}/api/ai/engines`,
+      );
+      if (res.ok && res.data) {
+        return Array.isArray(res.data) ? res.data : Array.isArray(res.data.engines) ? res.data.engines : [];
+      }
+      const fallback = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
+        `${base}/api/engines/status`,
+      );
+      if (fallback.ok && fallback.data) {
+        return Array.isArray(fallback.data)
+          ? fallback.data
+          : Array.isArray(fallback.data.engines)
+            ? fallback.data.engines
+            : [];
+      }
+      return [];
+    },
+
+    async fetchPlans() {
+      const res = await requestJson<{ ok?: boolean; plans?: MobilePlanItem[] }>(`${base}/api/plans`);
+      if (res.ok && res.data && Array.isArray(res.data.plans)) {
+        return res.data.plans;
+      }
+      return [];
+    },
+
+    async createPlan(payload) {
+      const res = await requestJson<{ ok?: boolean; plan?: MobilePlanItem }>(`${base}/api/plans`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      return res.ok && res.data?.plan ? res.data.plan : null;
+    },
+
+    async patchPlan(planId, patch) {
+      const res = await requestJson<{ ok?: boolean; plan?: MobilePlanItem }>(
+        `${base}/api/plans/${encodeURIComponent(planId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      return res.ok && res.data?.plan ? res.data.plan : null;
+    },
+
+    async deletePlan(planId) {
+      const res = await requestJson(`${base}/api/plans/${encodeURIComponent(planId)}`, {
+        method: "DELETE",
+      });
+      return res.ok;
+    },
+
+    async dispatchPlan(planId, payload) {
+      const res = await requestJson<{ ok?: boolean; threadId?: string; plan?: MobilePlanItem }>(
+        `${base}/api/plans/${encodeURIComponent(planId)}/dispatch`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload ?? {}),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && (res.data?.ok ?? true)),
+        ...(res.data?.threadId ? { threadId: res.data.threadId } : {}),
+        ...(res.data?.plan ? { plan: res.data.plan } : {}),
+      };
     },
 
     async updateDoc(docId, patch) {

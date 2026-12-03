@@ -1,7 +1,7 @@
 import React from "react";
-import { BookUser, LayoutGrid, MessageSquare, User } from "lucide-react";
+import { BookUser, CalendarClock, LayoutGrid, MessageSquare, User } from "lucide-react";
 
-export type MobileTabId = "chats" | "contacts" | "hub" | "me";
+export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
 
 export interface MobileTabBarProps {
   activeTab: MobileTabId;
@@ -39,8 +39,9 @@ export function MobileTabBar({
 }: MobileTabBarProps) {
   const items = [
     { id: "chats", label: "消息", Icon: MessageSquare, badge: totalUnread },
-    { id: "contacts", label: "通讯录", Icon: BookUser, badge: 0 },
+    { id: "plans", label: "计划", Icon: CalendarClock, badge: 0 },
     { id: "hub", label: "工作台", Icon: LayoutGrid, badge: needsYouCount },
+    { id: "contacts", label: "通讯录", Icon: BookUser, badge: 0 },
     { id: "me", label: "我的", Icon: User, badge: 0 },
   ] as const;
 
@@ -69,18 +70,18 @@ export function MobileTabBar({
       className="tp-floating-tabbar"
       style={{
         position: "absolute",
-        left: 16,
-        right: 16,
-        maxWidth: 396,
+        left: 12,
+        right: 12,
+        maxWidth: 412,
         margin: "0 auto",
         bottom: "calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px) + 6px)",
         zIndex: 25,
         borderRadius: 999,
-        padding: "5px 6px",
+        padding: "5px 5px",
         display: "grid",
-        gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+        gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
         alignItems: "center",
-        gap: 2,
+        gap: 1,
         background: "var(--m-floating-tab-bg)",
         backdropFilter: "blur(26px) saturate(180%)",
         WebkitBackdropFilter: "blur(26px) saturate(180%)",
@@ -117,7 +118,7 @@ export function MobileTabBar({
               gap: 2,
               border: "none",
               borderRadius: 999,
-              padding: "5px 6px",
+              padding: "5px 2px",
               background: active ? "var(--m-capsule-bg)" : "transparent",
               color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
               cursor: "pointer",

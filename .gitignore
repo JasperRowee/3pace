@@ -9,3 +9,4 @@ dist-release/
 .env.*
 coverage/
 packages/tailnet/bin/
+packages/mobile/dist-ios/

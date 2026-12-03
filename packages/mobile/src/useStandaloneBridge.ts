@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { AppBootstrapSnapshot } from "@3pace/shared";
-import { appendAuthTokenToUrl, getAuthHeaders } from "./api.ts";
+import { appendAuthTokenToUrl, getAuthHeaders, getNativeConfig, type ThreePaceNativeConfig } from "./api.ts";
 
 function isDemoModeUrl(): boolean {
   if (typeof window === "undefined") return false;
@@ -289,12 +289,15 @@ export interface StandaloneBridgeInput {
   onToggleTheme?: () => void;
 }
 
-const CACHED_SNAPSHOT_KEY = "3pace_cached_snapshot_v1";
+const CACHED_SNAPSHOT_KEY = "3pace-mobile-cached-snapshot-v1";
+const LEGACY_CACHED_SNAPSHOT_KEY = "3pace_cached_snapshot_v1";
 
 function loadCachedSnapshot(): AppBootstrapSnapshot | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(CACHED_SNAPSHOT_KEY);
+    const raw =
+      window.localStorage.getItem(CACHED_SNAPSHOT_KEY) ??
+      window.localStorage.getItem(LEGACY_CACHED_SNAPSHOT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AppBootstrapSnapshot;
     if (parsed && typeof parsed === "object" && parsed.me && Array.isArray(parsed.threads)) {
@@ -323,10 +326,11 @@ export function useStandaloneBridge({
   onToggleTheme: propOnToggleTheme,
 }: StandaloneBridgeInput) {
   const demoMode = isDemoModeUrl();
+  const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
     demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
   );
-  const [isOffline, setIsOffline] = useState(false);
+  const [isOffline, setIsOffline] = useState<boolean>(() => nativeConfig.isConnected === false);
   const [autoTheme, setAutoTheme] = useState<"light" | "dark">(() => {
     if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") {
       return "dark";
@@ -337,14 +341,47 @@ export function useStandaloneBridge({
     return "light";
   });
 
-  const base = apiBase.replace(/\/+$/, "");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleNativeConfig = (e: Event) => {
+      const detail = (e as CustomEvent<ThreePaceNativeConfig | undefined>).detail;
+      const latestGlobal = getNativeConfig();
+      const merged: ThreePaceNativeConfig = {
+        ...(latestGlobal ?? {}),
+        ...(detail && typeof detail === "object" ? detail : {}),
+      };
+      (
+        window as unknown as { __THREEPACE_NATIVE_CONFIG__?: ThreePaceNativeConfig }
+      ).__THREEPACE_NATIVE_CONFIG__ = merged;
+      setNativeConfig(merged);
+      if (typeof merged.isConnected === "boolean") {
+        setIsOffline(!merged.isConnected);
+      }
+    };
+    window.addEventListener("3pace:native-config", handleNativeConfig);
+    return () => window.removeEventListener("3pace:native-config", handleNativeConfig);
+  }, []);
+
+  const effectiveApiBase = (nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
+  const activePairToken = nativeConfig.pairToken?.trim() || "";
+  const canUseRelativeOrigin =
+    typeof window !== "undefined" &&
+    window.location.protocol !== "file:" &&
+    window.location.protocol !== "capacitor:" &&
+    window.location.protocol !== "ionic:";
 
   const fetchAutoBootstrap = useCallback(async () => {
     if (demoMode) return;
+    if (!effectiveApiBase && !canUseRelativeOrigin) {
+      setIsOffline(true);
+      return;
+    }
     const headers = getAuthHeaders();
     try {
-      let res = await fetch(`${base}/api/bootstrap`, { headers });
-      if (!res.ok && typeof window !== "undefined") {
+      let res = effectiveApiBase
+        ? await fetch(`${effectiveApiBase}/api/bootstrap`, { headers })
+        : await fetch("/api/bootstrap", { headers });
+      if (!res.ok && effectiveApiBase && canUseRelativeOrigin) {
         res = await fetch("/api/bootstrap", { headers });
       }
       if (res.ok) {
@@ -356,27 +393,35 @@ export function useStandaloneBridge({
       }
       setIsOffline(true);
     } catch {
-      try {
-        const fallback = await fetch("/api/bootstrap", { headers });
-        if (fallback.ok) {
-          const data = (await fallback.json()) as AppBootstrapSnapshot;
-          setAutoSnapshot(data);
-          saveCachedSnapshot(data);
-          setIsOffline(false);
-          return;
+      if (effectiveApiBase && canUseRelativeOrigin) {
+        try {
+          const fallback = await fetch("/api/bootstrap", { headers });
+          if (fallback.ok) {
+            const data = (await fallback.json()) as AppBootstrapSnapshot;
+            setAutoSnapshot(data);
+            saveCachedSnapshot(data);
+            setIsOffline(false);
+            return;
+          }
+        } catch {
+          // Keep last cached snapshot when offline
         }
-      } catch {
-        // Keep last cached snapshot when offline
       }
       setIsOffline(true);
     }
-  }, [base, demoMode]);
+  }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken]);
 
   useEffect(() => {
     if (propSnapshot || demoMode) return;
+    if (nativeConfig.isConnected === false && !effectiveApiBase) {
+      setIsOffline(true);
+      return;
+    }
     void fetchAutoBootstrap();
     if (typeof EventSource === "undefined") return;
-    const es = new EventSource(appendAuthTokenToUrl(`${base}/api/events`));
+    if (!effectiveApiBase && !canUseRelativeOrigin) return;
+    const eventsBase = effectiveApiBase ? `${effectiveApiBase}/api/events` : "/api/events";
+    const es = new EventSource(appendAuthTokenToUrl(eventsBase));
     es.onopen = () => {
       setIsOffline(false);
     };
@@ -390,7 +435,7 @@ export function useStandaloneBridge({
     return () => {
       es.close();
     };
-  }, [propSnapshot, demoMode, base, fetchAutoBootstrap]);
+  }, [propSnapshot, demoMode, effectiveApiBase, activePairToken, nativeConfig.isConnected, canUseRelativeOrigin, fetchAutoBootstrap]);
 
   useEffect(() => {
     if (propTheme || typeof document === "undefined") return;
@@ -431,6 +476,7 @@ export function useStandaloneBridge({
     snapshot: propSnapshot ?? autoSnapshot,
     theme: propTheme ?? autoTheme,
     isOffline: propSnapshot ? false : isOffline,
+    effectiveApiBase: effectiveApiBase || apiBase,
     onToggleTheme: effectiveToggleTheme,
     onRefresh: effectiveRefresh,
   };

@@ -378,6 +378,34 @@ export function ChatDetailScreen({
     }
   };
 
+  const handleOpenAttachment = (att: ChatAttachment, resolvedUrl: string): boolean => {
+    try {
+      const handler = (
+        window as unknown as {
+          webkit?: {
+            messageHandlers?: {
+              threePace?: { postMessage?: (message: unknown) => void };
+            };
+          };
+        }
+      ).webkit?.messageHandlers?.threePace;
+      if (handler?.postMessage) {
+        handler.postMessage({
+          action: "previewFile",
+          attachmentId: att.id,
+          localPath: att.localPath,
+          fileName: att.name,
+          url: att.url || resolvedUrl,
+          mimeType: att.mimeType,
+        });
+        return true;
+      }
+    } catch {
+      // Fallback to standard browser preview outside iOS WKWebView
+    }
+    return false;
+  };
+
   const contextHint = isBotBusy
     ? `${busyBots[0]?.name ?? "AI"} · ${busyBots[0]?.currentActivity ?? "实时输出中…"}`
     : thread.projectName
@@ -643,6 +671,7 @@ export function ChatDetailScreen({
             onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
             onInstallSkill={(id) => void handleInstallSkill(id)}
             onOpenCapsule={openCapsule}
+            onOpenAttachment={handleOpenAttachment}
           />
         ))}
       </div>

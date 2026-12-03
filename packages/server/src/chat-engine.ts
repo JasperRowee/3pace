@@ -18,11 +18,18 @@ import {
   type WorkflowExecutionMode,
   compileSkillForModel,
 } from "@3pace/shared";
-import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
+import {
+  detectPromptScoreboardDomain,
+  normalizeModelStem,
+  pickBotByDomainPrefs,
+  pickBotByModuleRouting,
+} from "./ai/aa-sync.ts";
 import {
   type TurnCompleteInfo,
+  type TurnWorkflowSnapshot,
   clearBotCliSessionsForThread,
   isThreadAiRunActive,
+  resolveTurnWorkflowSnapshot,
   startThreadAiRun,
   stopThreadAiRun,
 } from "./ai/runner.ts";
@@ -853,6 +860,19 @@ function buildCoreRhythmDirective(rhythm: CoreWorkflowRhythm): string {
   const directives: string[] = [];
   if (rhythm.workMode === "solo") directives.push("工作模式：独立闭环完成当前任务（自己做）。");
   else if (rhythm.workMode === "dispatch") directives.push("工作模式：主责统筹拆解并组织任务派发协同（派单）。");
+  else if (rhythm.workMode === "parallel") directives.push("工作模式：并行拆单委派，使用 `spawn_workers({ mode: 'parallel', ... })` 同时推进多个子任务。");
+  else if (rhythm.workMode === "self_claim") directives.push("工作模式：自领任务池，先拆分 Tickets 再调用 `spawn_workers({ mode: 'self_claim', ... })`。");
+  else if (rhythm.workMode === "blind") directives.push("工作模式：模型竞争盲评，调用 `spawn_workers({ mode: 'blind', ... })` 让多候选独立解题。");
+
+  const effectiveSpecSplit = rhythm.workMode === "self_claim" ? "on" : rhythm.specSplit;
+  if (effectiveSpecSplit === "on") directives.push("拆单规范：先拆分为结构化 Tickets（明确范围与验收标准）再实施。");
+  else if (effectiveSpecSplit === "off") directives.push("拆单规范：无需前置拆单，直接推进。");
+
+  if (rhythm.approvalMode === "on" || rhythm.requirePlanApproval) {
+    directives.push("确认门禁：动手修改或派发前需暂停在 `awaiting_approval` 等待用户确认。");
+  } else if (rhythm.approvalMode === "off") {
+    directives.push("确认门禁：免人工方案确认，直接执行。");
+  }
 
   if (rhythm.execution === "direct") directives.push("执行策略：直接高效交付结果，避免冗余铺垫（直出）。");
   else if (rhythm.execution === "confirm_first") directives.push("执行策略：动手修改前先列出简明变更方案等待用户确认。");
@@ -860,15 +880,21 @@ function buildCoreRhythmDirective(rhythm: CoreWorkflowRhythm): string {
   else if (rhythm.execution === "tdd") directives.push("执行策略：严格执行测试先行，先写失败断言再最小实现转绿。");
   else if (rhythm.execution === "sdd") directives.push("执行策略：规格先行，先对齐接口契约与规范文档再实施编码。");
 
-  if (rhythm.defaultEffort !== "auto") directives.push(`思考投入度：${rhythm.defaultEffort}。`);
+  const eff = rhythm.effortLevel ?? rhythm.defaultEffort;
+  if (eff && eff !== "auto") directives.push(`思考投入度：${eff}。`);
   if (rhythm.dispatchStrategy === "parallel") directives.push("派单策略：拆分为互不阻塞的独立子任务并行推进。");
   else if (rhythm.dispatchStrategy === "pool") directives.push("派单策略：汇总进入任务池按成员专长自领推进。");
   else if (rhythm.dispatchStrategy === "arena") directives.push("派单策略：多候选独立作答供用户盲选对比。");
 
   if (rhythm.modelTier !== "auto") directives.push(`模型档位偏好：${rhythm.modelTier}。`);
-  if (rhythm.verification === "none") directives.push("验收要求：快速交付，免额外独立审查环节。");
-  else if (rhythm.verification === "auto_check") directives.push("验收要求：交付前必须自动运行类型检查与相关测试自检闭环。");
+  if (rhythm.verification === "none" || rhythm.verification === "off") directives.push("验收要求：快速交付，免额外独立审查环节。");
+  else if (rhythm.verification === "basic_check" || rhythm.verification === "auto_check") directives.push("验收要求：交付前必须自动运行类型检查与相关测试自检闭环。");
+  else if (rhythm.verification === "full_test") directives.push("验收要求：交付前必须运行完整测试套件与回归验收。");
   else if (rhythm.verification === "independent_review") directives.push("验收要求：交付前进行独立规格与代码边界审查。");
+
+  if (rhythm.verifierModel && rhythm.verifierModel !== "auto" && rhythm.verifierModel !== "self" && rhythm.verifierModel !== "same_model") {
+    directives.push(`独立验收模型：${rhythm.verifierModel}。`);
+  }
 
   if (directives.length === 0) {
     directives.push("按任务复杂度全自动匹配最合适的执行与验证策略。");
@@ -1258,6 +1284,7 @@ function scheduleBotTurnWithHandoff(
     taskLineId?: string | null;
     taskStepId?: string | null;
     promptText?: string;
+    workflowSnapshot?: TurnWorkflowSnapshot;
   },
   chain: HandoffChainContext,
 ): Message | null {
@@ -1280,6 +1307,7 @@ function scheduleBotTurnWithHandoff(
         allowConcurrentInThread: runOpts.allowConcurrentInThread,
         taskLineId: runOpts.taskLineId ?? null,
         taskStepId: runOpts.taskStepId ?? null,
+        workflowSnapshot: runOpts.workflowSnapshot,
         customRunner: boundCustomRunner,
         onTurnComplete: (info: TurnCompleteInfo) => {
           handleBotTurnCompleteHandoff(store, info, chain);
@@ -1855,8 +1883,28 @@ export function postThreadMessage(
     const invokedSkillsResult = extractInvokedSkills(snap, body.text);
     const invokedSkills = invokedSkillsResult.skills;
 
-    const isDispatchMode = !isReadOnlyDiscussion && activeRhythm?.workMode === "dispatch";
-    const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] = activeRhythm?.dispatchStrategy ?? "auto";
+    // Capture per-turn workflow snapshot at message dispatch time so later room mode switches never corrupt in-flight turns
+    const turnWorkflowSnapshot: TurnWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
+      workflowMode: body.workflowMode,
+      rhythm: activeRhythm,
+      workflow: activeWorkflow,
+      domain: detectPromptScoreboardDomain(body.text),
+    });
+
+    const isDispatchMode =
+      !isReadOnlyDiscussion &&
+      (activeRhythm?.workMode === "dispatch" ||
+        activeRhythm?.workMode === "parallel" ||
+        activeRhythm?.workMode === "self_claim" ||
+        activeRhythm?.workMode === "blind");
+    const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] =
+      activeRhythm?.workMode === "blind"
+        ? "arena"
+        : activeRhythm?.workMode === "self_claim"
+          ? "pool"
+          : activeRhythm?.workMode === "parallel"
+            ? "parallel"
+            : (activeRhythm?.dispatchStrategy ?? "auto");
     const isArenaDispatch = isDispatchMode && dispatchStrategy === "arena";
     const isLeadDispatchMode = isDispatchMode && !isArenaDispatch;
     const isNarrowSoloDocEdit = Boolean(
@@ -1989,6 +2037,7 @@ export function postThreadMessage(
             dispatchStrategy,
             leadBotId: bot.id,
             initialVisitedIds,
+            workflowSnapshot: turnWorkflowSnapshot,
           };
         }),
       };
@@ -2071,6 +2120,7 @@ export function postThreadMessage(
         taskLineId: deferred.taskLineId,
         taskStepId: deferred.taskStepId,
         promptText: deferred.effectivePrompt,
+        workflowSnapshot: deferred.workflowSnapshot,
       },
       {
         handoffDepth: 0,

@@ -25,14 +25,17 @@ const MASK_SCALE = 4;
 function slotsFor(count: number, size: number): Slot[] {
   if (count <= 0) return [];
   if (count === 1) return [{ left: 0, top: 0, size }];
+  // Keep a small optical safe margin so tall/pointed shapes (star, clover, etc.) never clip at top/bottom
+  const pad = Math.max(1.5, Math.round(size * 0.055));
+  const usable = Math.max(8, size - pad * 2);
   const shown = Math.min(count, GROUP_AVATAR_FACES) as 2 | 3 | 4;
-  const face = Math.round(size * PACK_SCALE[shown]);
-  const far = size - face;
+  const face = Math.round(usable * PACK_SCALE[shown]);
+  const far = usable - face;
   const corners: [number, number][] =
     shown === 2 ? [[0, 0], [far, far]]
       : shown === 3 ? [[0, 0], [far, 0], [Math.round(far / 2), far]]
         : [[0, 0], [far, 0], [0, far], [far, far]];
-  return corners.map(([left, top]) => ({ left, top, size: face }));
+  return corners.map(([left, top]) => ({ left: pad + left, top: pad + top, size: face }));
 }
 
 function boxFor(slot: Slot, fill: number): Slot {
@@ -122,8 +125,10 @@ function buildNativeMaskContent(
       ({ slot }) =>
         `<circle cx="${slot.left + slot.size / 2}" cy="${slot.top + slot.size / 2}" r="${slot.size / 2 + ring}" fill="#000"/>`,
     );
+  const maskPad = Math.round(canvasSize * 0.3);
+  const maskSpan = Math.round(canvasSize * 1.6);
   return (
-    `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="#fff"/>` +
+    `<rect x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}" fill="#fff"/>` +
     (mascots.length ? `<g>${mascots.join("")}</g>` : "") +
     photos.join("")
   );
@@ -182,8 +187,10 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
     const maskId = `gmask-${uid}-${i}`;
     const maskInner = buildNativeMaskContent(faces, i, ring, size);
     if (maskInner) {
+      const maskPad = Math.round(size * 0.3);
+      const maskSpan = Math.round(size * 1.6);
       defsHtml.push(
-        `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${size}" height="${size}">${maskInner}</mask>`,
+        `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}">${maskInner}</mask>`,
       );
     }
     const maskAttr = maskInner ? ` mask="url(#${maskId})"` : "";

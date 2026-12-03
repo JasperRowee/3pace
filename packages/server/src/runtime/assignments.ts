@@ -11,17 +11,29 @@ import type {
   LiveTaskClaimItem,
   LiveTaskWorkerSlot,
   Message,
+  RhythmModelTier,
+  ScoreboardDomainId,
   SubagentRun,
   TaskLineItem,
   WorkflowExecutionMode,
 } from "@3pace/shared";
+import {
+  detectPromptScoreboardDomain,
+  normalizeRhythmModelTierToId,
+  resolveModelForTier,
+} from "../ai/aa-sync.ts";
 import {
   type ModelLabArenaResultItem,
   type ModelLabArenaRunRecord,
   estimateTokenCount,
   saveModelLabRun,
 } from "../ai/model-lab-arena.ts";
-import { resolveThreadExecutionWorkspace, runSinglePrompt, startThreadAiRun } from "../ai/runner.ts";
+import {
+  getActiveTurnWorkflowSnapshot,
+  resolveThreadExecutionWorkspace,
+  runSinglePrompt,
+  startThreadAiRun,
+} from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 
@@ -658,6 +670,8 @@ export interface SpawnWorkersInput {
   taskLineId?: string;
   steps?: LiveTaskCardPayload["steps"];
   claimTasks?: SpawnClaimTaskInput[];
+  modelTier?: RhythmModelTier;
+  domain?: ScoreboardDomainId;
   hopDepth?: number;
   triggerAsync?: boolean;
 }
@@ -1576,22 +1590,42 @@ export function spawnWorkers(
     ? (snap.workflows ?? []).find((w) => w.id === parentGroup.activeWorkflowId)
     : undefined;
 
+  const turnWf = getActiveTurnWorkflowSnapshot(parentThreadId, effectiveFromBotId);
+
   const mode: WorkflowExecutionMode = isWorkflowExecutionMode(input.mode)
     ? input.mode
-    : isWorkflowExecutionMode(parentGroup?.workflowMode)
-      ? parentGroup.workflowMode
-      : "parallel";
-  const specEnabled = input.specEnabled ?? Boolean(parentGroup?.specEnabled);
+    : isWorkflowExecutionMode(turnWf?.mode)
+      ? turnWf.mode
+      : isWorkflowExecutionMode(parentGroup?.workflowMode)
+        ? parentGroup.workflowMode
+        : "parallel";
+  const specEnabled =
+    mode === "self_claim"
+      ? true
+      : (input.specEnabled ??
+          (turnWf?.specSplit === "on"
+            ? true
+            : turnWf?.specSplit === "off"
+              ? false
+              : Boolean(parentGroup?.specEnabled)));
   const approvalRequired =
     input.approved === true
       ? false
-      : Boolean(
-          input.approvalRequired ??
-            parentGroup?.requirePlanApproval ??
-            activeRhythm?.requirePlanApproval ??
-            activeWorkflow?.requirePlanApproval,
-        );
+      : typeof input.approvalRequired === "boolean"
+        ? input.approvalRequired
+        : turnWf?.approvalMode === "on"
+          ? true
+          : turnWf?.approvalMode === "off"
+            ? false
+            : Boolean(
+                parentGroup?.requirePlanApproval ??
+                  activeRhythm?.requirePlanApproval ??
+                  activeWorkflow?.requirePlanApproval,
+              );
 
+  const effectiveTierId = normalizeRhythmModelTierToId(
+    input.modelTier ?? turnWf?.modelTier ?? activeRhythm?.modelTier,
+  );
   const rawWorkers = Array.isArray(input.workers) ? input.workers : [];
   const rawClaimTasks = Array.isArray(input.claimTasks) ? input.claimTasks : [];
 
@@ -1638,9 +1672,25 @@ export function spawnWorkers(
   for (let i = 0; i < validSpecs.length; i += 1) {
     const spec = validSpecs[i]!;
     const fallbackEngine: AiEngineId = fromBot?.engine ?? "claude";
-    const engine: AiEngineId = spec.engine || inferEngineFromModel(spec.model, fallbackEngine);
+    let resolvedTierSlot: { engine: AiEngineId; model: string } | null = null;
+    if (!spec.model && effectiveTierId) {
+      const effectiveDomain =
+        input.domain ??
+        turnWf?.domain ??
+        (spec.task ? detectPromptScoreboardDomain(spec.task) : "default");
+      const tierRes = resolveModelForTier(store, effectiveDomain, effectiveTierId);
+      if (tierRes.slot) {
+        resolvedTierSlot = { engine: tierRes.slot.engine, model: tierRes.slot.model };
+      }
+    }
+    const engine: AiEngineId =
+      spec.engine ||
+      (spec.model ? inferEngineFromModel(spec.model, fallbackEngine) : undefined) ||
+      resolvedTierSlot?.engine ||
+      fallbackEngine;
     const model =
       spec.model ||
+      resolvedTierSlot?.model ||
       (engine === fromBot?.engine ? fromBot.model : "") ||
       fromBot?.model ||
       "claude-sonnet-4-6";

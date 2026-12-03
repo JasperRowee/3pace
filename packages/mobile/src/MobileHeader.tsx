@@ -21,17 +21,13 @@ export interface MobileRootHeaderProps {
 
 export function MobileRootHeader({
   title,
-  userName,
-  p2pOnline = true,
   capsuleLabel,
   capsuleOptions,
   capsuleValue,
   onSelectCapsule,
   rightAction,
-  onPressAvatar,
 }: MobileRootHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const initial = userName.trim().slice(0, 1).toUpperCase() || "S";
 
   return (
     <div className="tp-safe-top" style={{ background: "var(--m-canvas)", position: "relative", zIndex: 20 }}>
@@ -170,26 +166,6 @@ export function MobileRootHeader({
             </div>
           )}
 
-          <button
-            type="button"
-            className="tp-me-badge"
-            onClick={onPressAvatar}
-            aria-label={`个人主页 · ${userName}`}
-          >
-            <span>{initial}</span>
-            <span
-              style={{
-                position: "absolute",
-                right: -1.5,
-                bottom: -1.5,
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                background: p2pOnline ? "var(--m-capsule-bg)" : "var(--m-ink-3)",
-                border: "2px solid var(--m-canvas)",
-              }}
-            />
-          </button>
         </div>
       </div>
     </div>

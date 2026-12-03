@@ -5,27 +5,9 @@ import type {
   ModelBenchmarkEntry,
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import {
-  Bell,
-  Camera,
-  Check,
-  ChevronRight,
-  Copy,
-  Cpu,
-  Laptop,
-  Monitor,
-  Moon,
-  Pencil,
-  RefreshCw,
-  Send,
-  Server,
-  Settings,
-  Smartphone,
-  Sun,
-  Wifi,
-  X,
-} from "lucide-react";
+import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Laptop, Monitor, Moon, Pencil, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
@@ -256,6 +238,14 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
 
   const [remoteControlOpen, setRemoteControlOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelLabTab, setModelLabTab] = useState<"arena" | "rankings">("arena");
+  const [arenaPrompt, setArenaPrompt] = useState("");
+  const [arenaSelectedKeys, setArenaSelectedKeys] = useState<string[]>([]);
+  const [arenaRunning, setArenaRunning] = useState(false);
+  const [arenaResults, setArenaResults] = useState<
+    Array<{ id: string; label: string; model: string; ok?: boolean; text?: string; error?: string; durationMs?: number }>
+  >([]);
+  const [arenaError, setArenaError] = useState<string | null>(null);
   const [mobileConnectInfo, setMobileConnectInfo] = useState<{
     lanUrl?: string;
     tailscaleUrl?: string | null;
@@ -1433,46 +1423,45 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         />
       )}
 
-      {/* Unified Settings Full-Screen Sheet */}
+      {/* Unified Settings Full-Screen Sheet (with left-edge swipe back) */}
       {settingsOpen && (
+        <SwipeBackScreen onBack={() => setSettingsOpen(false)} disabled={pushSheetOpen}>
         <div
           style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 75,
+            flex: 1,
+            minHeight: 0,
             background: "var(--m-card-soft)",
             display: "flex",
             flexDirection: "column",
-            animation: "tpPushIn 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
           }}
         >
           <div
             className="tp-safe-top tp-hairline-b"
             style={{
               background: "var(--m-surface)",
-              paddingLeft: 16,
+              paddingLeft: 12,
               paddingRight: 16,
-              paddingBottom: 10,
+              paddingBottom: 8,
             }}
           >
-            <div style={{ height: 48, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ fontSize: 17, fontWeight: 700, color: "var(--m-ink)" }}>设置</span>
+            <div style={{ height: 48, display: "flex", alignItems: "center", gap: 8 }}>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
-                aria-label="关闭设置"
+                aria-label="返回我的"
                 className="tp-tap"
                 style={{
-                  width: 32,
-                  height: 32,
+                  width: 34,
+                  height: 34,
                   borderRadius: 999,
                   border: "none",
-                  background: "var(--m-subtle)",
+                  background: "transparent",
                   color: "var(--m-ink)",
                 }}
               >
-                <X size={16} />
+                <ArrowLeft size={19} strokeWidth={2.1} />
               </button>
+              <span style={{ fontSize: 17, fontWeight: 700, color: "var(--m-ink)" }}>设置</span>
             </div>
           </div>
 
@@ -1717,6 +1706,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
             </div>
           </div>
         </div>
+        </SwipeBackScreen>
       )}
 
       {/* Push Notification Settings Sheet */}
@@ -1979,10 +1969,72 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         </div>
       )}
 
-      {/* Read-Only Model Lab Rankings Sheet */}
-      {modelLabOpen && (
+      {/* Model Lab Sheet: Live Arena Comparison + Rankings */}
+      {modelLabOpen && (() => {
+        const arenaPool = engines.flatMap((eng) =>
+          (eng.models ?? []).slice(0, 4).map((model) => ({
+            key: `${eng.engine}::${model}`,
+            engine: eng.engine,
+            model,
+            label: `${model}`,
+          })),
+        );
+        const effectiveSelected =
+          arenaSelectedKeys.length > 0
+            ? arenaSelectedKeys
+            : arenaPool.slice(0, 2).map((c) => c.key);
+
+        const toggleCandidate = (key: string) => {
+          const base = arenaSelectedKeys.length > 0 ? arenaSelectedKeys : effectiveSelected;
+          if (base.includes(key)) {
+            if (base.length <= 1) return;
+            setArenaSelectedKeys(base.filter((k) => k !== key));
+          } else if (base.length < 4) {
+            setArenaSelectedKeys([...base, key]);
+          }
+        };
+
+        const runArena = async () => {
+          const prompt = arenaPrompt.trim();
+          if (!prompt || arenaRunning) return;
+          const chosen = arenaPool.filter((c) => effectiveSelected.includes(c.key));
+          if (chosen.length === 0) return;
+          setArenaRunning(true);
+          setArenaError(null);
+          try {
+            const res = await fetch(`${apiBase.replace(/\/+$/, "")}/api/model-lab/arena`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+              body: JSON.stringify({
+                prompt,
+                candidates: chosen.map((c, idx) => ({
+                  id: `cand_${idx + 1}`,
+                  engine: c.engine,
+                  model: c.model,
+                  label: c.label,
+                })),
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              results?: Array<{ id: string; label: string; model: string; ok?: boolean; text?: string; error?: string; durationMs?: number }>;
+              error?: string;
+            };
+            if (!res.ok || !data.results) {
+              setArenaError(data.error || "对比运行失败，请确认宿主机引擎在线");
+            } else {
+              setArenaResults(data.results);
+            }
+          } catch {
+            setArenaError("网络异常，无法连接模型实验室");
+          } finally {
+            setArenaRunning(false);
+          }
+        };
+
+        return (
         <div className="tp-sheet-backdrop" onClick={() => setModelLabOpen(false)}>
-          <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
+          <div className="tp-sheet-panel tp-safe-bottom" style={{ maxHeight: "88vh" }} onClick={(e) => e.stopPropagation()}>
             <div
               className="tp-hairline-b"
               style={{
@@ -1992,11 +2044,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                 padding: "14px 16px 12px",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
-                  模型实验室 · 能力榜单
-                </span>
-              </div>
+              <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
+                模型实验室
+              </span>
               <button
                 type="button"
                 className="tp-tap"
@@ -2014,6 +2064,131 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
               </button>
             </div>
 
+            {/* Top Switcher: 对比竞技场 / 能力榜单 */}
+            <div className="tp-hairline-b" style={{ padding: "10px 16px" }}>
+              <div className="tp-capsule-strip" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+                <button
+                  type="button"
+                  onClick={() => setModelLabTab("arena")}
+                  className={`tp-capsule-pill ${modelLabTab === "arena" ? "is-active" : ""}`}
+                  style={{ justifyContent: "center" }}
+                >
+                  对比竞技场
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModelLabTab("rankings")}
+                  className={`tp-capsule-pill ${modelLabTab === "rankings" ? "is-active" : ""}`}
+                  style={{ justifyContent: "center" }}
+                >
+                  能力榜单
+                </button>
+              </div>
+            </div>
+
+            {modelLabTab === "arena" ? (
+              <div className="tp-scroll-y" style={{ padding: "12px 16px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)" }}>
+                    选择候选模型（已选 {effectiveSelected.length}/4）
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {arenaPool.slice(0, 12).map((c) => {
+                      const active = effectiveSelected.includes(c.key);
+                      return (
+                        <button
+                          key={c.key}
+                          type="button"
+                          onClick={() => toggleCandidate(c.key)}
+                          style={{
+                            height: 28,
+                            padding: "0 10px",
+                            borderRadius: 999,
+                            border: active ? "none" : "0.5px solid var(--m-border)",
+                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                            fontSize: 11.5,
+                            fontWeight: active ? 620 : 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {c.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <textarea
+                  value={arenaPrompt}
+                  onChange={(e) => setArenaPrompt(e.target.value)}
+                  placeholder="输入同一个测试问题，让选中的模型同台对比回答…"
+                  rows={3}
+                  style={{
+                    width: "100%",
+                    borderRadius: 14,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-card-soft)",
+                    color: "var(--m-ink)",
+                    padding: "10px 12px",
+                    fontSize: 13.5,
+                    lineHeight: 1.5,
+                    resize: "none",
+                    outline: "none",
+                  }}
+                />
+
+                <button
+                  type="button"
+                  disabled={arenaRunning || !arenaPrompt.trim()}
+                  onClick={() => void runArena()}
+                  className="tp-tap"
+                  style={{
+                    height: 42,
+                    borderRadius: 999,
+                    border: "none",
+                    background: arenaPrompt.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: arenaPrompt.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                    fontSize: 14,
+                    fontWeight: 620,
+                  }}
+                >
+                  {arenaRunning ? "正在并发运行对比…" : "开始同题对比"}
+                </button>
+
+                {arenaError && (
+                  <div style={{ fontSize: 12, color: "#DC2626" }}>{arenaError}</div>
+                )}
+
+                {arenaResults.map((res) => (
+                  <div
+                    key={res.id}
+                    style={{
+                      borderRadius: 16,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      padding: 12,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--m-ink)" }}>{res.label || res.model}</span>
+                      {typeof res.durationMs === "number" && (
+                        <span className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                          {(res.durationMs / 1000).toFixed(1)}s
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: 1.6, color: res.error ? "#DC2626" : "var(--m-ink-2)", whiteSpace: "pre-wrap" }}>
+                      {res.error || res.text || "（无输出）"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <>
             {/* Segmented Sort Control: 综合智商 / 编程能力 / 本地胜率 / 响应速度 */}
             <div className="tp-hairline-b" style={{ padding: "10px 16px" }}>
               <div
@@ -2145,9 +2320,12 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                 })
               )}
             </div>
+              </>
+            )}
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

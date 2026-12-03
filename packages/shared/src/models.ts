@@ -229,12 +229,23 @@ export interface WorkflowDefinition {
 
 export type WorkflowItem = WorkflowDefinition;
 
-export type RhythmWorkMode = "auto" | "solo" | "dispatch";
+export type RhythmWorkMode = "auto" | "solo" | "dispatch" | "parallel" | "self_claim" | "blind";
+export type RhythmSpecSplit = "auto" | "off" | "on";
+export type RhythmApprovalMode = "auto" | "off" | "on";
 export type RhythmExecution = "auto" | "direct" | "confirm_first" | "verify_on_edit" | "tdd" | "sdd";
-export type RhythmEffort = "auto" | "low" | "medium" | "high";
+export type RhythmEffort = "auto" | "low" | "medium" | "high" | "max";
 export type RhythmDispatchStrategy = "auto" | "parallel" | "pool" | "arena";
-export type RhythmModelTier = "auto" | "light" | "balanced" | "heavy";
-export type RhythmVerification = "auto" | "none" | "auto_check" | "independent_review";
+export type ModelTierId = "flagship" | "sub_flagship" | "mainstream" | "value";
+export type RhythmModelTier = "auto" | ModelTierId | "light" | "balanced" | "heavy";
+export type RhythmVerification =
+  | "auto"
+  | "none"
+  | "off"
+  | "basic_check"
+  | "full_test"
+  | "auto_check"
+  | "independent_review";
+export type RhythmVerifierModel = "auto" | "self" | "same_model" | (string & {});
 
 export interface CoreWorkflowRhythm {
   id: string;
@@ -242,11 +253,15 @@ export interface CoreWorkflowRhythm {
   name: string;
   description?: string;
   workMode: RhythmWorkMode;
+  specSplit?: RhythmSpecSplit;
+  approvalMode?: RhythmApprovalMode;
   execution: RhythmExecution;
+  effortLevel?: RhythmEffort;
   defaultEffort: RhythmEffort;
   dispatchStrategy: RhythmDispatchStrategy;
   modelTier: RhythmModelTier;
   verification: RhythmVerification;
+  verifierModel?: RhythmVerifierModel;
   requirePlanApproval?: boolean;
   updatedAt?: number;
 }
@@ -754,6 +769,27 @@ export interface ModuleRoutingRule {
 }
 
 export type ScoreboardDomainId = "overall" | "frontend" | "backend" | "mobile" | "debug" | "docs";
+
+export type TierRoutingDomainId = "default" | ScoreboardDomainId;
+
+export interface ModelTierSlot {
+  id: string;
+  engine: AiEngineId;
+  model: string;
+  label: string;
+  accountProfileId?: string | null;
+  fiveHourMinPct?: number | null;
+  sevenDayMinPct?: number | null;
+}
+
+export interface ModelTierRoutingConfig {
+  defaultThresholds: {
+    fiveHourMinPct: number;
+    sevenDayMinPct: number;
+  };
+  domains: Partial<Record<TierRoutingDomainId, Partial<Record<ModelTierId, ModelTierSlot[]>>>>;
+  updatedAt: number;
+}
 
 export interface ModelDomainPreferences {
   /** Per-domain ordered list of canonical model slugs/IDs dragged by the user */

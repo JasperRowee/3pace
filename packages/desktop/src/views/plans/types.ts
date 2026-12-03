@@ -342,6 +342,36 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "antigravity-acp",
 ];
 
+function isGeminiEngine(engine: AiEngineId): boolean {
+  return engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini";
+}
+
+function normalizeQuotaAccountName(
+  engine: AiEngineId,
+  rawName: string,
+  isDefault?: boolean,
+): string {
+  const trimmed = rawName.trim();
+  if (isGeminiEngine(engine)) {
+    const lower = trimmed.toLowerCase();
+    if (
+      !trimmed ||
+      lower === "gemini" ||
+      lower === "gemini cli" ||
+      lower === "antigravity" ||
+      lower === "antigravity acp" ||
+      lower === "antigravity-acp" ||
+      lower.includes("gemini 默认") ||
+      lower.includes("antigravity 默认") ||
+      trimmed === "默认本机账号" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "Gemini";
+    }
+  }
+  return trimmed;
+}
+
 function getEngineTag(engine: AiEngineId): string {
   switch (engine) {
     case "claude":
@@ -507,25 +537,18 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
       );
       if (!isConnected) continue;
 
-      if (
-        (eng.engine === "gemini" || eng.engine === "antigravity-acp") &&
-        acc.isDefault &&
-        hasUnifiedGeminiDefault &&
-        !acc.apiKeyConfigured &&
-        !eng.apiKeyConfigured &&
-        (acc.label === "Gemini 默认账号" || acc.label === "Antigravity 默认账号" || acc.label === "默认本机账号")
-      ) {
-        continue;
+      if (isGeminiEngine(eng.engine) && acc.isDefault) {
+        const isCustomApiKey = Boolean(acc.apiKeyConfigured || eng.apiKeyConfigured);
+        if (!isCustomApiKey && hasUnifiedGeminiDefault) {
+          continue;
+        }
+        if (!isCustomApiKey) {
+          hasUnifiedGeminiDefault = true;
+        }
       }
 
-      if (
-        (eng.engine === "antigravity" || eng.engine === "antigravity-acp" || eng.engine === "gemini") &&
-        acc.isDefault
-      ) {
-        hasUnifiedGeminiDefault = true;
-      }
-
-      const accountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
+      const rawName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
+      const accountName = normalizeQuotaAccountName(eng.engine, rawName, acc.isDefault);
       const engineTag = getEngineTag(eng.engine);
       const family = inferModelFamily(eng.engine, eng.label);
 
@@ -568,23 +591,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
 export function extractQuotaMilestones(quotaCards: QuotaResetCardRow[], nowMs: number): QuotaMilestone[] {
   const milestones: QuotaMilestone[] = [];
   for (const row of quotaCards) {
-    const fiveTs = parseResetTimestamp(row.fiveHourResetsAt);
-    if (fiveTs) {
-      const disp = formatResetDisplay(fiveTs, nowMs, true);
-      milestones.push({
-        id: `${row.id}:5h`,
-        dateKey: toDateKey(new Date(fiveTs)),
-        timestamp: fiveTs,
-        timeLabel: formatTimeHHMM(fiveTs),
-        engineTag: row.engineTag,
-        accountName: row.accountName,
-        family: row.family,
-        windowLabel: "5小时窗口",
-        leftPct: row.fiveHourLeft,
-        countdown: disp?.countdown ?? "",
-      });
-    }
-
+    // Only surface 7-day cycle resets (omit noisy 5-hour rolling window resets)
     const sevenTs = parseResetTimestamp(row.sevenDayResetsAt);
     if (sevenTs) {
       const disp = formatResetDisplay(sevenTs, nowMs, true);
@@ -596,31 +603,45 @@ export function extractQuotaMilestones(quotaCards: QuotaResetCardRow[], nowMs: n
         engineTag: row.engineTag,
         accountName: row.accountName,
         family: row.family,
-        windowLabel: "7天窗口",
+        windowLabel: "7天额度恢复",
         leftPct: row.sevenDayLeft,
         countdown: disp?.countdown ?? "",
       });
     }
 
-    // Deduplicate model quota resets that share the exact same timestamp per account
-    const seenModelTs = new Set<number>();
-    for (const mq of row.modelQuotas) {
-      const mqTs = parseResetTimestamp(mq.resetsAt);
-      if (!mqTs || seenModelTs.has(mqTs)) continue;
-      seenModelTs.add(mqTs);
-      const disp = formatResetDisplay(mqTs, nowMs, true);
-      milestones.push({
-        id: `${row.id}:mq:${mq.name}`,
-        dateKey: toDateKey(new Date(mqTs)),
-        timestamp: mqTs,
-        timeLabel: formatTimeHHMM(mqTs),
-        engineTag: row.engineTag,
-        accountName: row.accountName,
-        family: row.family,
-        windowLabel: mq.name,
-        leftPct: clampPct(mq.leftPct),
-        countdown: disp?.countdown ?? "",
-      });
+    // For Gemini / per-model quotas, collapse to at most ONE unified milestone per account
+    if (!sevenTs && row.modelQuotas.length > 0) {
+      const geminiQuotas =
+        row.engineTag === "Gemini"
+          ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
+          : row.modelQuotas;
+      const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
+
+      let earliestTs: number | null = null;
+      let earliestLeft = 100;
+      for (const mq of pool) {
+        const mqTs = parseResetTimestamp(mq.resetsAt);
+        if (!mqTs) continue;
+        if (earliestTs === null || mqTs < earliestTs) {
+          earliestTs = mqTs;
+          earliestLeft = clampPct(mq.leftPct);
+        }
+      }
+      if (earliestTs !== null) {
+        const disp = formatResetDisplay(earliestTs, nowMs, true);
+        milestones.push({
+          id: `${row.id}:unified`,
+          dateKey: toDateKey(new Date(earliestTs)),
+          timestamp: earliestTs,
+          timeLabel: formatTimeHHMM(earliestTs),
+          engineTag: row.engineTag,
+          accountName: row.accountName,
+          family: row.family,
+          windowLabel: "额度恢复",
+          leftPct: earliestLeft,
+          countdown: disp?.countdown ?? "",
+        });
+      }
     }
   }
 

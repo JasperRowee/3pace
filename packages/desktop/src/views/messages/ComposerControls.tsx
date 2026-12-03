@@ -18,9 +18,13 @@ import { BotAvatar, Switch, cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
   Layers,
   MessageSquare,
+  Pencil,
+  Plus,
   Sparkles,
+  Trash2,
   Users,
   X,
   Zap,
@@ -28,6 +32,7 @@ import {
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
+import { desktopApi } from "../../lib/api.ts";
 import {
   formatEffortLabel,
   formatModelLabel,
@@ -37,6 +42,307 @@ import {
 const BORDERLESS_CONTROL_CLS =
   "tp-press h-7 px-2 rounded-md border-0 bg-transparent text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 inline-flex items-center gap-1 cursor-pointer select-none whitespace-nowrap transition-colors";
 
+/* -------------------------------------------------------------------------- */
+/* Slim 7-Dimension Workflow Model & Helpers                                  */
+/* -------------------------------------------------------------------------- */
+
+export type SlimWorkMode = "auto" | "solo" | "parallel" | "self_claim" | "blind";
+export type SlimTriState = "auto" | "off" | "on";
+export type SlimModelTier = "auto" | "flagship" | "sub_flagship" | "mainstream" | "value";
+export type SlimEffortLevel = "auto" | "low" | "medium" | "high" | "max";
+export type SlimExecution = "auto" | "direct" | "tdd" | "verify_on_edit";
+export type SlimVerification = "auto" | "off" | "basic_check" | "full_test";
+export type SlimVerifierModelKind = "auto" | "self" | "same_model" | "specific";
+
+export interface SlimWorkflowFields {
+  workMode: SlimWorkMode;
+  specSplit: SlimTriState;
+  approvalMode: SlimTriState;
+  modelTier: SlimModelTier;
+  effortLevel: SlimEffortLevel;
+  execution: SlimExecution;
+  verification: SlimVerification;
+  verifierModel: SlimVerifierModelKind;
+  verifierModelId: string;
+}
+
+const WORK_MODE_OPTIONS: ReadonlyArray<{ value: SlimWorkMode; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "solo", label: "自己做" },
+  { value: "parallel", label: "并行" },
+  { value: "self_claim", label: "自领" },
+  { value: "blind", label: "盲选" },
+];
+
+const TRI_STATE_OPTIONS: ReadonlyArray<{ value: SlimTriState; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "off", label: "关闭" },
+  { value: "on", label: "开启" },
+];
+
+const MODEL_TIER_OPTIONS: ReadonlyArray<{ value: SlimModelTier; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "flagship", label: "旗舰" },
+  { value: "sub_flagship", label: "次旗舰" },
+  { value: "mainstream", label: "主力" },
+  { value: "value", label: "性价比" },
+];
+
+const EFFORT_LEVEL_OPTIONS: ReadonlyArray<{ value: SlimEffortLevel; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "low", label: "轻度" },
+  { value: "medium", label: "中等" },
+  { value: "high", label: "高级" },
+  { value: "max", label: "最高" },
+];
+
+const EXECUTION_OPTIONS: ReadonlyArray<{ value: SlimExecution; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "direct", label: "直出" },
+  { value: "tdd", label: "测试先行" },
+  { value: "verify_on_edit", label: "边改边验" },
+];
+
+const VERIFICATION_OPTIONS: ReadonlyArray<{ value: SlimVerification; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "off", label: "关闭" },
+  { value: "basic_check", label: "基础校验" },
+  { value: "full_test", label: "全量测试" },
+];
+
+const VERIFIER_MODEL_OPTIONS: ReadonlyArray<{ value: SlimVerifierModelKind; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "self", label: "本人" },
+  { value: "same_model", label: "同模型" },
+  { value: "specific", label: "指定模型" },
+];
+
+function isDispatchWorkMode(mode: SlimWorkMode): boolean {
+  return mode === "parallel" || mode === "self_claim" || mode === "blind";
+}
+
+export function extractSlimFieldsFromRhythm(r: CoreWorkflowRhythm): SlimWorkflowFields {
+  let workMode: SlimWorkMode = "auto";
+  if (
+    r.workMode === "auto" ||
+    r.workMode === "solo" ||
+    r.workMode === "parallel" ||
+    r.workMode === "self_claim" ||
+    r.workMode === "blind"
+  ) {
+    workMode = r.workMode;
+  } else if (r.workMode === "dispatch") {
+    if (r.dispatchStrategy === "pool") workMode = "self_claim";
+    else if (r.dispatchStrategy === "arena") workMode = "blind";
+    else workMode = "parallel";
+  }
+
+  let specSplit: SlimTriState = "auto";
+  if (workMode === "self_claim") {
+    specSplit = "on";
+  } else if (r.specSplit === "auto" || r.specSplit === "off" || r.specSplit === "on") {
+    specSplit = r.specSplit;
+  } else if (r.execution === "sdd") {
+    specSplit = "on";
+  }
+
+  let approvalMode: SlimTriState = "auto";
+  if (r.approvalMode === "auto" || r.approvalMode === "off" || r.approvalMode === "on") {
+    approvalMode = r.approvalMode;
+  } else if (r.requirePlanApproval === true || r.execution === "confirm_first") {
+    approvalMode = "on";
+  } else if (r.requirePlanApproval === false) {
+    approvalMode = "off";
+  }
+
+  let modelTier: SlimModelTier = "auto";
+  if (
+    r.modelTier === "auto" ||
+    r.modelTier === "flagship" ||
+    r.modelTier === "sub_flagship" ||
+    r.modelTier === "mainstream" ||
+    r.modelTier === "value"
+  ) {
+    modelTier = r.modelTier;
+  } else if (r.modelTier === "heavy") {
+    modelTier = "flagship";
+  } else if (r.modelTier === "balanced") {
+    modelTier = "mainstream";
+  } else if (r.modelTier === "light") {
+    modelTier = "value";
+  }
+
+  const rawEffort = r.effortLevel ?? r.defaultEffort;
+  const effortLevel: SlimEffortLevel =
+    rawEffort === "auto" ||
+    rawEffort === "low" ||
+    rawEffort === "medium" ||
+    rawEffort === "high" ||
+    rawEffort === "max"
+      ? rawEffort
+      : "auto";
+
+  const execution: SlimExecution =
+    r.execution === "auto" ||
+    r.execution === "direct" ||
+    r.execution === "tdd" ||
+    r.execution === "verify_on_edit"
+      ? r.execution
+      : "direct";
+
+  let verification: SlimVerification = "auto";
+  if (workMode === "blind") {
+    verification = "off";
+  } else if (
+    r.verification === "auto" ||
+    r.verification === "off" ||
+    r.verification === "basic_check" ||
+    r.verification === "full_test"
+  ) {
+    verification = r.verification;
+  } else if (r.verification === "none") {
+    verification = "off";
+  } else if (r.verification === "auto_check") {
+    verification = "basic_check";
+  } else if (r.verification === "independent_review") {
+    verification = "full_test";
+  }
+
+  let verifierModel: SlimVerifierModelKind = "auto";
+  let verifierModelId = "";
+  const rawVerifier = r.verifierModel?.trim();
+  if (!rawVerifier || rawVerifier === "auto") {
+    verifierModel = "auto";
+  } else if (rawVerifier === "self") {
+    verifierModel = "self";
+  } else if (rawVerifier === "same_model") {
+    verifierModel = "same_model";
+  } else {
+    verifierModel = "specific";
+    verifierModelId = rawVerifier.startsWith("model:") ? rawVerifier.slice(6) : rawVerifier;
+  }
+
+  return {
+    workMode,
+    specSplit,
+    approvalMode,
+    modelTier,
+    effortLevel,
+    execution,
+    verification,
+    verifierModel,
+    verifierModelId,
+  };
+}
+
+export function buildSlimWorkflowSummary(slim: SlimWorkflowFields): string {
+  const parts: string[] = [];
+  const workLabel = WORK_MODE_OPTIONS.find((o) => o.value === slim.workMode)?.label;
+  if (slim.workMode !== "auto" && workLabel) parts.push(workLabel);
+
+  if (slim.workMode === "self_claim") {
+    parts.push("必开规格");
+  } else if (slim.specSplit === "on") {
+    parts.push("开规格");
+  }
+
+  if (isDispatchWorkMode(slim.workMode) && slim.modelTier !== "auto") {
+    const tierLabel = MODEL_TIER_OPTIONS.find((o) => o.value === slim.modelTier)?.label;
+    if (tierLabel) parts.push(`${tierLabel}模型`);
+  }
+
+  if (slim.execution !== "auto") {
+    const execLabel = EXECUTION_OPTIONS.find((o) => o.value === slim.execution)?.label;
+    if (execLabel) parts.push(execLabel);
+  }
+
+  if (slim.effortLevel !== "auto") {
+    const effortLabel = EFFORT_LEVEL_OPTIONS.find((o) => o.value === slim.effortLevel)?.label;
+    if (effortLabel) parts.push(`${effortLabel}思考`);
+  }
+
+  if (slim.workMode !== "blind" && slim.verification !== "auto") {
+    const verifLabel =
+      slim.verification === "off"
+        ? "免验收"
+        : VERIFICATION_OPTIONS.find((o) => o.value === slim.verification)?.label;
+    if (verifLabel) parts.push(verifLabel);
+  }
+
+  if (slim.approvalMode === "on") parts.push("执行审批");
+
+  return parts.length > 0 ? parts.join(" · ") : "全自动，按任务智能选择";
+}
+
+export function slimFieldsToCoreWorkflowRhythm(
+  base: Partial<CoreWorkflowRhythm> & { id: string; name: string },
+  slim: SlimWorkflowFields,
+): CoreWorkflowRhythm {
+  const effectiveSpecSplit: SlimTriState = slim.workMode === "self_claim" ? "on" : slim.specSplit;
+  const effectiveVerification: SlimVerification =
+    slim.workMode === "blind" ? "off" : slim.verification;
+  const effectiveModelTier: SlimModelTier = isDispatchWorkMode(slim.workMode)
+    ? slim.modelTier
+    : "auto";
+  const effectiveVerifierModel: CoreWorkflowRhythm["verifierModel"] =
+    slim.workMode === "blind" || effectiveVerification === "off"
+      ? "auto"
+      : slim.verifierModel === "specific" && slim.verifierModelId.trim()
+        ? slim.verifierModelId.trim()
+        : slim.verifierModel === "specific"
+          ? "auto"
+          : slim.verifierModel;
+
+  const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] =
+    slim.workMode === "parallel"
+      ? "parallel"
+      : slim.workMode === "self_claim"
+        ? "pool"
+        : slim.workMode === "blind"
+          ? "arena"
+          : "auto";
+
+  const normalizedSlim: SlimWorkflowFields = {
+    ...slim,
+    specSplit: effectiveSpecSplit,
+    verification: effectiveVerification,
+    modelTier: effectiveModelTier,
+  };
+
+  return {
+    ...base,
+    id: base.id,
+    name: base.name.trim() || "未命名工作流",
+    description: buildSlimWorkflowSummary(normalizedSlim),
+    workMode: slim.workMode,
+    specSplit: effectiveSpecSplit,
+    approvalMode: slim.approvalMode,
+    dispatchStrategy,
+    execution: slim.execution,
+    effortLevel: slim.effortLevel,
+    defaultEffort: slim.effortLevel,
+    modelTier: effectiveModelTier,
+    verification: effectiveVerification,
+    verifierModel: effectiveVerifierModel,
+    requirePlanApproval: slim.approvalMode === "on",
+    updatedAt: Date.now(),
+  };
+}
+
+export function buildGroupPatchForRhythm(rhythm: CoreWorkflowRhythm): Partial<Group> {
+  const slim = extractSlimFieldsFromRhythm(rhythm);
+  const workflowMode: Group["workflowMode"] =
+    slim.workMode === "auto" ? "chat" : (slim.workMode as WorkflowExecutionMode);
+  const specEnabled = slim.workMode === "self_claim" ? true : slim.specSplit === "on";
+  const requirePlanApproval = slim.approvalMode === "on";
+  return {
+    activeRhythmId: rhythm.id,
+    workflowMode,
+    specEnabled,
+    requirePlanApproval,
+  };
+}
+
 export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
   {
     id: "smart",
@@ -44,71 +350,100 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     name: "智能",
     description: "全自动，按任务智能选择",
     workMode: "auto",
+    specSplit: "auto",
+    approvalMode: "auto",
     execution: "auto",
+    effortLevel: "auto",
     defaultEffort: "auto",
     dispatchStrategy: "auto",
     modelTier: "auto",
     verification: "auto",
+    verifierModel: "auto",
   },
   {
     id: "fast-direct",
     builtIn: true,
-    name: "快速直出",
-    description: "自己做 · 直出 · 低思考",
+    name: "轻量直出",
+    description: "自己做 · 直出 · 轻度思考 · 免验收",
     workMode: "solo",
+    specSplit: "off",
+    approvalMode: "off",
     execution: "direct",
+    effortLevel: "low",
     defaultEffort: "low",
     dispatchStrategy: "auto",
-    modelTier: "light",
-    verification: "none",
+    modelTier: "auto",
+    verification: "off",
+    verifierModel: "auto",
+    requirePlanApproval: false,
   },
   {
     id: "daily",
     builtIn: true,
     name: "日常任务",
-    description: "自己做 · 测试先行 · 中思考",
+    description: "自己做 · 测试先行 · 中等思考 · 基础校验",
     workMode: "solo",
+    specSplit: "auto",
+    approvalMode: "off",
     execution: "tdd",
+    effortLevel: "medium",
     defaultEffort: "medium",
     dispatchStrategy: "auto",
-    modelTier: "balanced",
-    verification: "auto_check",
+    modelTier: "auto",
+    verification: "basic_check",
+    verifierModel: "self",
+    requirePlanApproval: false,
   },
   {
     id: "parallel",
     builtIn: true,
     name: "并行任务",
-    description: "派单 · 并行 · 均衡 · 自动校验",
-    workMode: "dispatch",
-    execution: "direct",
-    defaultEffort: "auto",
+    description: "并行 · 开规格 · 主力模型 · 边改边验",
+    workMode: "parallel",
+    specSplit: "on",
+    approvalMode: "off",
+    execution: "verify_on_edit",
+    effortLevel: "medium",
+    defaultEffort: "medium",
     dispatchStrategy: "parallel",
-    modelTier: "balanced",
-    verification: "auto_check",
+    modelTier: "mainstream",
+    verification: "basic_check",
+    verifierModel: "same_model",
+    requirePlanApproval: false,
   },
   {
     id: "pool",
     builtIn: true,
     name: "自领任务",
-    description: "派单 · 自领 · 轻量 · 自动校验",
-    workMode: "dispatch",
+    description: "自领 · 必开规格 · 性价比模型 · 基础校验",
+    workMode: "self_claim",
+    specSplit: "on",
+    approvalMode: "off",
     execution: "direct",
+    effortLevel: "low",
     defaultEffort: "low",
     dispatchStrategy: "pool",
-    modelTier: "light",
-    verification: "auto_check",
+    modelTier: "value",
+    verification: "basic_check",
+    verifierModel: "same_model",
+    requirePlanApproval: false,
   },
   {
     id: "blind-pk",
     builtIn: true,
-    name: "盲选",
-    description: "派单 · 盲选 · 均衡 · 不需要",
-    workMode: "dispatch",
+    name: "模型竞争",
+    description: "盲选 · 主力模型 · 多模型同题对比择优",
+    workMode: "blind",
+    specSplit: "auto",
+    approvalMode: "off",
     execution: "direct",
+    effortLevel: "medium",
     defaultEffort: "medium",
     dispatchStrategy: "arena",
-    modelTier: "balanced",
-    verification: "none",
+    modelTier: "mainstream",
+    verification: "off",
+    verifierModel: "auto",
+    requirePlanApproval: false,
   },
 ];
 
@@ -874,26 +1209,91 @@ function FloatingPopoverShell({
 }
 
 /* -------------------------------------------------------------------------- */
-/* Execution Mode Metadata                                                    */
+/* Segmented Row Helper for Slim 7-Dimension Workflow Editor                  */
 /* -------------------------------------------------------------------------- */
 
-const WORKFLOW_EXECUTION_MODES: ReadonlyArray<{
-  id: WorkflowExecutionMode;
+function WorkflowSegmentedRow<T extends string>({
+  label,
+  hint,
+  options,
+  value,
+  lockedValue,
+  onChange,
+}: {
   label: string;
-  subtitle: string;
-}> = [
-  { id: "solo", label: "自己做", subtitle: "主理成员独立分步完成，过程可追踪" },
-  { id: "parallel", label: "并行派单", subtitle: "拆分子任务派给多位临时执行代理并行跑" },
-  { id: "self_claim", label: "自领任务", subtitle: "建立任务池，临时工池按空闲自领执行" },
-  { id: "blind", label: "盲选", subtitle: "多模型同题盲跑对比，择优一键采用" },
-];
-
-function resolveGroupExecutionMode(raw?: Group["workflowMode"] | null): WorkflowExecutionMode {
-  if (raw === "solo" || raw === "parallel" || raw === "self_claim" || raw === "blind") {
-    return raw;
-  }
-  return "solo";
+  hint?: string;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  value: T;
+  lockedValue?: T;
+  onChange: (next: T) => void;
+}) {
+  const effectiveValue = lockedValue ?? value;
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2 px-0.5">
+        <span className="text-[11px] font-medium text-[var(--ink-secondary)]">{label}</span>
+        {hint ? (
+          <span className="text-[10px] text-[var(--ink-muted)]">{hint}</span>
+        ) : null}
+      </div>
+      <div
+        role="group"
+        aria-label={label}
+        className="grid gap-0.5 rounded-[8px] p-0.5"
+        style={{
+          gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))`,
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {options.map((opt) => {
+          const active = effectiveValue === opt.value;
+          const disabled = lockedValue !== undefined && opt.value !== lockedValue;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                if (!disabled) onChange(opt.value);
+              }}
+              className={cn(
+                "h-6 truncate rounded-[6px] border-0 px-1 text-[11px] outline-none focus:outline-none transition-colors",
+                disabled
+                  ? "cursor-not-allowed bg-transparent text-[var(--ink-muted)] opacity-45"
+                  : active
+                    ? "cursor-pointer bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                    : "cursor-pointer bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
+
+interface WorkflowEditorDraft {
+  mode: "create" | "edit";
+  id: string;
+  builtIn: boolean;
+  name: string;
+  slim: SlimWorkflowFields;
+}
+
+const DEFAULT_NEW_SLIM_FIELDS: SlimWorkflowFields = {
+  workMode: "auto",
+  specSplit: "auto",
+  approvalMode: "auto",
+  modelTier: "auto",
+  effortLevel: "auto",
+  execution: "auto",
+  verification: "auto",
+  verifierModel: "auto",
+  verifierModelId: "",
+};
 
 /* -------------------------------------------------------------------------- */
 /* ComposerControls                                                           */
@@ -911,7 +1311,7 @@ export interface ComposerControlsProps {
   discussion: DiscussionChannelState;
   thinkingPresets?: ThinkingModulePreset[];
   activeThinkingPreset: ThinkingModulePreset | undefined;
-  onChangeArmedRhythm?: (rhythmId: string | null) => void;
+  onChangeArmedRhythm?: (rhythmId: string | null, rhythm?: CoreWorkflowRhythm) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
   onUpdateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
@@ -935,12 +1335,16 @@ export function ComposerControls({
   modelOptions,
   liveEngines,
   skills = [],
+  coreWorkflows,
+  armedRhythmId,
   discussion,
   activeThinkingPreset,
+  onChangeArmedRhythm,
   onChangeDiscussion,
   onUpdateBot,
   onUpdateGroup,
   onSelectThinkingPreset,
+  onRefreshSnapshot,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
   const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -948,11 +1352,69 @@ export function ComposerControls({
   const [workflowAnchor, setWorkflowAnchor] = useState<{ x: number; y: number } | null>(null);
   const [skillsAnchor, setSkillsAnchor] = useState<{ x: number; y: number } | null>(null);
 
+  // Inline workflow preset editor state & optimistic list cache
+  const [editingDraft, setEditingDraft] = useState<WorkflowEditorDraft | null>(null);
+  const [savingWorkflow, setSavingWorkflow] = useState(false);
+  const [optimisticRhythms, setOptimisticRhythms] = useState<CoreWorkflowRhythm[] | null>(null);
+
   // Local fallback state when in DM (no group object)
-  const [dmWorkflowMode, setDmWorkflowMode] = useState<WorkflowExecutionMode>("solo");
-  const [dmSpecEnabled, setDmSpecEnabled] = useState<boolean>(false);
-  const [dmRequireApproval, setDmRequireApproval] = useState<boolean>(false);
+  const [dmRhythmId, setDmRhythmId] = useState<string | null>(null);
   const [dmActiveSkillIds, setDmActiveSkillIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setOptimisticRhythms(null);
+  }, [coreWorkflows]);
+
+  const effectiveRhythms = useMemo(
+    () => optimisticRhythms ?? resolveEffectiveRhythms(coreWorkflows),
+    [optimisticRhythms, coreWorkflows],
+  );
+
+  const builtInRhythms = useMemo(
+    () => effectiveRhythms.filter((r) => r.builtIn !== false),
+    [effectiveRhythms],
+  );
+  const customRhythms = useMemo(
+    () => effectiveRhythms.filter((r) => r.builtIn === false),
+    [effectiveRhythms],
+  );
+
+  const activeRhythm = useMemo<CoreWorkflowRhythm>(() => {
+    const candidateId = armedRhythmId ?? group?.activeRhythmId ?? dmRhythmId;
+    if (candidateId) {
+      const exact = effectiveRhythms.find((r) => r.id === candidateId);
+      if (exact) return exact;
+    }
+    if (
+      group?.workflowMode === "solo" ||
+      group?.workflowMode === "parallel" ||
+      group?.workflowMode === "self_claim" ||
+      group?.workflowMode === "blind"
+    ) {
+      const byMode = effectiveRhythms.find(
+        (r) => extractSlimFieldsFromRhythm(r).workMode === group.workflowMode,
+      );
+      if (byMode) return byMode;
+    }
+    return (
+      effectiveRhythms.find((r) => r.id === "smart") ??
+      effectiveRhythms[0] ??
+      DEFAULT_CORE_WORKFLOW_RHYTHMS[0]!
+    );
+  }, [armedRhythmId, group?.activeRhythmId, group?.workflowMode, dmRhythmId, effectiveRhythms]);
+
+  const verifierModelOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ model: string; label: string }> = [];
+    for (const opt of modelOptions) {
+      const id = opt.model.trim();
+      const norm = id.toLowerCase();
+      if (!id || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push({ model: id, label: opt.label });
+    }
+    return out;
+  }, [modelOptions]);
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";
@@ -1013,41 +1475,100 @@ export function ComposerControls({
     return found ? found.shortLabel : "自动";
   }, [discussion.style]);
 
-  const effectiveMode: WorkflowExecutionMode = group
-    ? resolveGroupExecutionMode(group.workflowMode)
-    : dmWorkflowMode;
-  const effectiveSpecEnabled: boolean = group ? Boolean(group.specEnabled) : dmSpecEnabled;
-  const effectiveRequireApproval: boolean = group
-    ? Boolean(group.requirePlanApproval)
-    : dmRequireApproval;
   const effectiveActiveSkillIds: string[] = group
     ? (group.activeSkillIds ?? [])
     : dmActiveSkillIds;
 
-  const activeModeMeta =
-    WORKFLOW_EXECUTION_MODES.find((m) => m.id === effectiveMode) ?? WORKFLOW_EXECUTION_MODES[0]!;
+  const closeWorkflowPopover = () => {
+    setWorkflowAnchor(null);
+    setEditingDraft(null);
+  };
 
-  const handleSetWorkflowMode = (mode: WorkflowExecutionMode) => {
-    if (group) {
-      void onUpdateGroup(group.id, { workflowMode: mode });
-    } else {
-      setDmWorkflowMode(mode);
+  const handleSelectRhythm = (rhythm: CoreWorkflowRhythm, closeAfter = true) => {
+    setDmRhythmId(rhythm.id);
+    if (onChangeArmedRhythm) {
+      onChangeArmedRhythm(rhythm.id, rhythm);
+    } else if (group) {
+      void onUpdateGroup(group.id, buildGroupPatchForRhythm(rhythm));
+    }
+    if (closeAfter) {
+      closeWorkflowPopover();
     }
   };
 
-  const handleSetSpecEnabled = (enabled: boolean) => {
-    if (group) {
-      void onUpdateGroup(group.id, { specEnabled: enabled });
-    } else {
-      setDmSpecEnabled(enabled);
+  const handleOpenEditRhythm = (rhythm: CoreWorkflowRhythm) => {
+    setEditingDraft({
+      mode: "edit",
+      id: rhythm.id,
+      builtIn: rhythm.builtIn !== false,
+      name: rhythm.name,
+      slim: extractSlimFieldsFromRhythm(rhythm),
+    });
+  };
+
+  const handleOpenCreateRhythm = () => {
+    setEditingDraft({
+      mode: "create",
+      id: "",
+      builtIn: false,
+      name: "",
+      slim: { ...DEFAULT_NEW_SLIM_FIELDS },
+    });
+  };
+
+  const handleSaveWorkflowDraft = async () => {
+    if (!editingDraft || savingWorkflow) return;
+    setSavingWorkflow(true);
+    try {
+      const targetId =
+        editingDraft.mode === "edit" && editingDraft.id
+          ? editingDraft.id
+          : `wf-custom-${Date.now().toString(36)}`;
+      const existing =
+        editingDraft.mode === "edit"
+          ? effectiveRhythms.find((r) => r.id === targetId)
+          : undefined;
+      const saved = slimFieldsToCoreWorkflowRhythm(
+        {
+          ...(existing ?? {}),
+          id: targetId,
+          builtIn: editingDraft.builtIn,
+          name: editingDraft.name.trim() || "未命名工作流",
+        },
+        editingDraft.slim,
+      );
+      const nextList =
+        editingDraft.mode === "edit"
+          ? effectiveRhythms.map((r) => (r.id === targetId ? saved : r))
+          : [...effectiveRhythms, saved];
+
+      setOptimisticRhythms(nextList);
+      await desktopApi.saveCoreWorkflows(nextList);
+      if (editingDraft.mode === "create" || activeRhythm.id === saved.id) {
+        handleSelectRhythm(saved, false);
+      }
+      setEditingDraft(null);
+      await onRefreshSnapshot?.();
+    } finally {
+      setSavingWorkflow(false);
     }
   };
 
-  const handleSetRequireApproval = (enabled: boolean) => {
-    if (group) {
-      void onUpdateGroup(group.id, { requirePlanApproval: enabled });
-    } else {
-      setDmRequireApproval(enabled);
+  const handleDeleteWorkflowDraft = async () => {
+    if (!editingDraft || editingDraft.builtIn || savingWorkflow) return;
+    setSavingWorkflow(true);
+    try {
+      const nextList = effectiveRhythms.filter((r) => r.id !== editingDraft.id);
+      const fallbackList = nextList.length > 0 ? nextList : DEFAULT_CORE_WORKFLOW_RHYTHMS;
+      setOptimisticRhythms(fallbackList);
+      await desktopApi.saveCoreWorkflows(fallbackList);
+      if (activeRhythm.id === editingDraft.id && fallbackList[0]) {
+        handleSelectRhythm(fallbackList[0], false);
+      }
+      setEditingDraft(null);
+      await onRefreshSnapshot?.();
+    } finally {
+      setSavingWorkflow(false);
     }
   };
 
@@ -1076,14 +1597,57 @@ export function ComposerControls({
 
   if (!group && !dmBot) return null;
 
-  const workflowHasOptionOn = effectiveSpecEnabled || effectiveRequireApproval;
-  const workflowTitleHint = [
-    activeModeMeta.label,
-    effectiveSpecEnabled ? "已开规格" : null,
-    effectiveRequireApproval ? "执行前审批" : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const activeRhythmSubtitle =
+    activeRhythm.description?.trim() ||
+    buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(activeRhythm));
+
+  const renderPresetRow = (rhythm: CoreWorkflowRhythm) => {
+    const selected = activeRhythm.id === rhythm.id;
+    const subtitle =
+      rhythm.description?.trim() || buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(rhythm));
+    return (
+      <div
+        key={rhythm.id}
+        className={cn(
+          "group flex w-full items-center gap-1 rounded-[9px] transition-colors",
+          selected ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => handleSelectRhythm(rhythm, true)}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 border-0 bg-transparent py-1.5 pr-1 pl-2 text-left cursor-pointer outline-none focus:outline-none"
+        >
+          <div className="min-w-0 flex-1">
+            <div
+              className={cn(
+                "truncate text-[12.5px] text-[var(--ink-primary)]",
+                selected && "font-medium",
+              )}
+            >
+              {rhythm.name}
+            </div>
+            <div className="truncate text-[11px] text-[var(--ink-tertiary)]">{subtitle}</div>
+          </div>
+          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+            {selected ? <Check size={13} strokeWidth={2.25} /> : null}
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label={`编辑 ${rhythm.name}`}
+          title={`编辑 ${rhythm.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleOpenEditRhythm(rhythm);
+          }}
+          className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-[var(--ink-tertiary)] opacity-0 transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer outline-none"
+        >
+          <Pencil size={11.5} />
+        </button>
+      </div>
+    );
+  };
 
   const renderSharedControls = () => (
     <>
@@ -1127,25 +1691,19 @@ export function ComposerControls({
         ) : null}
       </div>
 
-      {/* 3. 执行模式 (Frameless plain-text + icon + ChevronDown, NO protruding pill or ×) */}
+      {/* 3. 工作流 (Frameless plain-text + icon + ChevronDown, NO protruding pill or ×) */}
       <button
         type="button"
-        title={`执行模式：${workflowTitleHint}`}
+        title={`工作流：${activeRhythm.name}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`}
         className={BORDERLESS_CONTROL_CLS}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
+          setEditingDraft(null);
           setWorkflowAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
       >
         <Zap size={12.5} className="shrink-0" />
-        <span className="max-w-[110px] truncate">{activeModeMeta.label}</span>
-        {workflowHasOptionOn ? (
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 shrink-0 rounded-full"
-            style={{ background: "var(--ink-tertiary)" }}
-          />
-        ) : null}
+        <span className="max-w-[116px] truncate">{activeRhythm.name}</span>
         <ChevronDown size={11} className="opacity-65" />
       </button>
 
@@ -1257,114 +1815,301 @@ export function ComposerControls({
         </div>
       </FloatingPopoverShell>
 
-      {/* Popover: 执行模式 + 规格 + 审批 (268px) */}
+      {/* Popover: 工作流预设列表 + 内联 7 维度编辑器 */}
       <FloatingPopoverShell
         open={Boolean(workflowAnchor)}
         anchor={workflowAnchor}
-        width={268}
-        ariaLabel="执行模式设置"
-        onClose={() => setWorkflowAnchor(null)}
+        width={editingDraft ? 344 : 292}
+        ariaLabel="工作流预设与配置"
+        onClose={closeWorkflowPopover}
       >
-        <div className="flex flex-col gap-2 p-2.5">
-          <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-            执行模式
-          </div>
-          <div className="flex flex-col gap-0.5">
-            {WORKFLOW_EXECUTION_MODES.map((modeOpt) => {
-              const selected = effectiveMode === modeOpt.id;
-              return (
-                <button
-                  key={modeOpt.id}
-                  type="button"
-                  onClick={() => {
-                    handleSetWorkflowMode(modeOpt.id);
-                    setWorkflowAnchor(null);
-                  }}
-                  className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                    selected ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div
-                      className={cn(
-                        "text-[12.5px] text-[var(--ink-primary)]",
-                        selected && "font-medium",
-                      )}
-                    >
-                      {modeOpt.label}
-                    </div>
-                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                      {modeOpt.subtitle}
-                    </div>
-                  </div>
-                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                    {selected ? <Check size={13} strokeWidth={2.25} /> : null}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
-          {/* 规格: binary segmented toggle 无 / 有 */}
-          <div className="flex items-center justify-between gap-2 px-1.5 py-0.5">
-            <div className="min-w-0 flex-1">
-              <div className="text-[12px] font-medium text-[var(--ink-primary)]">规格</div>
-              <div className="text-[10.5px] text-[var(--ink-tertiary)]">先写清规格与验收再开工</div>
-            </div>
+        {editingDraft ? (
+          <div className="flex max-h-[min(78vh,520px)] flex-col overflow-hidden">
+            {/* Editor Header */}
             <div
-              role="group"
-              aria-label="规格开关"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-[8px] p-0.5"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
+              className="flex items-center justify-between gap-2 px-2.5 py-2"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
             >
-              {(
-                [
-                  { value: false, label: "无" },
-                  { value: true, label: "有" },
-                ] as const
-              ).map((opt) => {
-                const active = effectiveSpecEnabled === opt.value;
-                return (
-                  <button
-                    key={opt.label}
-                    type="button"
-                    onClick={() => handleSetSpecEnabled(opt.value)}
-                    className={cn(
-                      "h-6 rounded-[6px] border-0 px-2.5 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
-                      active
-                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                onClick={() => setEditingDraft(null)}
+                className="inline-flex items-center gap-1 rounded-[7px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none"
+              >
+                <ChevronLeft size={13} />
+                <span>{editingDraft.mode === "create" ? "新建工作流" : "编辑工作流"}</span>
+              </button>
+              {editingDraft.mode === "edit" && !editingDraft.builtIn ? (
+                <button
+                  type="button"
+                  disabled={savingWorkflow}
+                  onClick={() => void handleDeleteWorkflowDraft()}
+                  title="删除自定义工作流"
+                  className="inline-flex items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-red-500 cursor-pointer outline-none"
+                >
+                  <Trash2 size={11.5} />
+                  <span>删除</span>
+                </button>
+              ) : null}
             </div>
-          </div>
 
-          {/* 审批: independent switch 执行前审批 */}
-          <div className="flex items-center justify-between gap-2.5 px-1.5 py-0.5">
-            <div className="min-w-0 flex-1">
-              <div className="text-[12px] font-medium text-[var(--ink-primary)]">执行前审批</div>
-              <div className="text-[10.5px] text-[var(--ink-tertiary)]">
-                先出任务卡调整模型与提示词，确认后开工
+            {/* Editor Body (Slim 7 Conditional Dimensions) */}
+            <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-2.5">
+              {/* Preset Name */}
+              <div className="flex flex-col gap-1">
+                <label className="px-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                  名称
+                </label>
+                <input
+                  type="text"
+                  value={editingDraft.name}
+                  autoFocus={editingDraft.mode === "create"}
+                  placeholder="输入工作流名称，如 深度重构"
+                  onChange={(e) =>
+                    setEditingDraft((prev) => (prev ? { ...prev, name: e.target.value } : null))
+                  }
+                  className="h-7.5 w-full rounded-[8px] px-2.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/25"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                />
               </div>
-            </div>
-            <div className="shrink-0">
-              <Switch
-                checked={effectiveRequireApproval}
-                onChange={(checked) => handleSetRequireApproval(checked)}
+
+              {/* 1. 工作方式 (workMode) */}
+              <WorkflowSegmentedRow
+                label="工作方式"
+                options={WORK_MODE_OPTIONS}
+                value={editingDraft.slim.workMode}
+                onChange={(nextWorkMode) =>
+                  setEditingDraft((prev) => {
+                    if (!prev) return null;
+                    return {
+                      ...prev,
+                      slim: {
+                        ...prev.slim,
+                        workMode: nextWorkMode,
+                        specSplit:
+                          nextWorkMode === "self_claim" ? "on" : prev.slim.specSplit,
+                        verification:
+                          nextWorkMode === "blind"
+                            ? "off"
+                            : prev.slim.workMode === "blind"
+                              ? "auto"
+                              : prev.slim.verification,
+                      },
+                    };
+                  })
+                }
               />
+
+              {/* 2. 规格拆分 (specSplit) — locked to 开启 when self_claim */}
+              <WorkflowSegmentedRow
+                label="规格拆分"
+                hint={editingDraft.slim.workMode === "self_claim" ? "自领必开" : undefined}
+                options={TRI_STATE_OPTIONS}
+                value={editingDraft.slim.specSplit}
+                lockedValue={editingDraft.slim.workMode === "self_claim" ? "on" : undefined}
+                onChange={(specSplit) =>
+                  setEditingDraft((prev) =>
+                    prev ? { ...prev, slim: { ...prev.slim, specSplit } } : null,
+                  )
+                }
+              />
+
+              {/* 3. 执行审批 (approvalMode) */}
+              <WorkflowSegmentedRow
+                label="执行审批"
+                options={TRI_STATE_OPTIONS}
+                value={editingDraft.slim.approvalMode}
+                onChange={(approvalMode) =>
+                  setEditingDraft((prev) =>
+                    prev ? { ...prev, slim: { ...prev.slim, approvalMode } } : null,
+                  )
+                }
+              />
+
+              {/* 4. 模型档次 (modelTier) — ONLY shown for parallel / self_claim / blind */}
+              {isDispatchWorkMode(editingDraft.slim.workMode) ? (
+                <WorkflowSegmentedRow
+                  label="模型档次"
+                  options={MODEL_TIER_OPTIONS}
+                  value={editingDraft.slim.modelTier}
+                  onChange={(modelTier) =>
+                    setEditingDraft((prev) =>
+                      prev ? { ...prev, slim: { ...prev.slim, modelTier } } : null,
+                    )
+                  }
+                />
+              ) : null}
+
+              {/* 5. 思考强度 (effortLevel) */}
+              <WorkflowSegmentedRow
+                label="思考强度"
+                options={EFFORT_LEVEL_OPTIONS}
+                value={editingDraft.slim.effortLevel}
+                onChange={(effortLevel) =>
+                  setEditingDraft((prev) =>
+                    prev ? { ...prev, slim: { ...prev.slim, effortLevel } } : null,
+                  )
+                }
+              />
+
+              {/* 6. 执行方式 (execution) */}
+              <WorkflowSegmentedRow
+                label="执行方式"
+                options={EXECUTION_OPTIONS}
+                value={editingDraft.slim.execution}
+                onChange={(execution) =>
+                  setEditingDraft((prev) =>
+                    prev ? { ...prev, slim: { ...prev.slim, execution } } : null,
+                  )
+                }
+              />
+
+              {/* 7. 验收方式 (verification) — ONLY shown when workMode !== "blind" */}
+              {editingDraft.slim.workMode !== "blind" ? (
+                <WorkflowSegmentedRow
+                  label="验收方式"
+                  options={VERIFICATION_OPTIONS}
+                  value={editingDraft.slim.verification}
+                  onChange={(verification) =>
+                    setEditingDraft((prev) =>
+                      prev ? { ...prev, slim: { ...prev.slim, verification } } : null,
+                    )
+                  }
+                />
+              ) : null}
+
+              {/* 8. 验收模型 (verifierModel) — ONLY shown when workMode !== "blind" && verification !== "off" */}
+              {editingDraft.slim.workMode !== "blind" &&
+              editingDraft.slim.verification !== "off" ? (
+                <div className="flex flex-col gap-1.5">
+                  <WorkflowSegmentedRow
+                    label="验收模型"
+                    options={VERIFIER_MODEL_OPTIONS}
+                    value={editingDraft.slim.verifierModel}
+                    onChange={(verifierModel) =>
+                      setEditingDraft((prev) => {
+                        if (!prev) return null;
+                        const defaultModelId =
+                          verifierModel === "specific" && !prev.slim.verifierModelId
+                            ? (verifierModelOptions[0]?.model ?? "")
+                            : prev.slim.verifierModelId;
+                        return {
+                          ...prev,
+                          slim: {
+                            ...prev.slim,
+                            verifierModel,
+                            verifierModelId: defaultModelId,
+                          },
+                        };
+                      })
+                    }
+                  />
+                  {editingDraft.slim.verifierModel === "specific" ? (
+                    <select
+                      aria-label="选择指定验收模型"
+                      value={editingDraft.slim.verifierModelId}
+                      onChange={(e) =>
+                        setEditingDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                slim: { ...prev.slim, verifierModelId: e.target.value },
+                              }
+                            : null,
+                        )
+                      }
+                      className="h-7 w-full rounded-[8px] px-2 text-[11.5px] text-[var(--ink-primary)] outline-none cursor-pointer"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {verifierModelOptions.length === 0 ? (
+                        <option value="">暂无可选模型</option>
+                      ) : null}
+                      {editingDraft.slim.verifierModelId &&
+                      !verifierModelOptions.some(
+                        (o) =>
+                          o.model.toLowerCase() ===
+                          editingDraft.slim.verifierModelId.toLowerCase(),
+                      ) ? (
+                        <option value={editingDraft.slim.verifierModelId}>
+                          {formatModelLabel(editingDraft.slim.verifierModelId)}
+                        </option>
+                      ) : null}
+                      {verifierModelOptions.map((opt) => (
+                        <option key={opt.model} value={opt.model}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Editor Footer */}
+            <div
+              className="flex items-center justify-end gap-1.5 px-3 py-2"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <button
+                type="button"
+                disabled={savingWorkflow}
+                onClick={() => setEditingDraft(null)}
+                className="h-7 rounded-[7px] border-0 bg-transparent px-2.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={savingWorkflow || !editingDraft.name.trim()}
+                onClick={() => void handleSaveWorkflowDraft()}
+                className={cn(
+                  "h-7 rounded-[7px] border-0 px-3 text-[12px] font-medium outline-none transition-opacity",
+                  savingWorkflow || !editingDraft.name.trim()
+                    ? "cursor-not-allowed bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-45"
+                    : "cursor-pointer bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
+                )}
+              >
+                {savingWorkflow ? "保存中…" : "保存"}
+              </button>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex flex-col gap-1.5 p-2">
+            <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
+              工作流
+            </div>
+
+            <div className="flex max-h-[300px] flex-col gap-0.5 overflow-y-auto">
+              {builtInRhythms.map((r) => renderPresetRow(r))}
+
+              {customRhythms.length > 0 ? (
+                <>
+                  <div
+                    className="my-1"
+                    style={{ height: 0.5, background: "var(--edge-hairline)" }}
+                  />
+                  {customRhythms.map((r) => renderPresetRow(r))}
+                </>
+              ) : null}
+            </div>
+
+            <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
+
+            <button
+              type="button"
+              onClick={handleOpenCreateRhythm}
+              className="flex w-full items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none transition-colors"
+            >
+              <Plus size={13} className="shrink-0" />
+              <span>新建工作流</span>
+            </button>
+          </div>
+        )}
       </FloatingPopoverShell>
 
       {/* Popover: 房间技能多选 (268px) */}

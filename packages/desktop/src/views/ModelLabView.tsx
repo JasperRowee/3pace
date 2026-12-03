@@ -4,7 +4,11 @@ import {
   type ModelBenchmarkEntry,
   type ModelDomainPreferences,
   type ModelFamily,
+  type ModelTierId,
+  type ModelTierRoutingConfig,
+  type ModelTierSlot,
   type ScoreboardDomainId,
+  type TierRoutingDomainId,
   detectModelFamily,
 } from "@3pace/shared";
 import { Badge, Button, Switch } from "@3pace/ui";
@@ -26,6 +30,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -44,7 +49,7 @@ import {
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BrandLogo } from "./studio/BrandLogo.tsx";
 
-type ModelLabTab = "domain_scoreboard" | "blind_arena" | "history";
+type ModelLabTab = "tier_routing" | "blind_arena" | "domain_scoreboard" | "history";
 type AaFilterMode = "all" | "local";
 type ModelFamilyFilter = "all" | "openai" | "anthropic" | "google" | "other";
 type ArenaCategoryId = "frontend" | "backend" | "mobile" | "debug" | "architecture" | "docs";
@@ -137,6 +142,257 @@ const SCOREBOARD_DOMAINS: ReadonlyArray<{
   { id: "debug", label: "排查调试", hint: "调用链追踪、竞态复现、内存泄漏与根因定位" },
   { id: "docs", label: "文档写作", hint: "技术规格、架构决策记录、周报提炼与台账核对" },
 ];
+
+const ROUTING_DOMAINS: ReadonlyArray<{
+  id: TierRoutingDomainId;
+  label: string;
+  hint: string;
+}> = [
+  { id: "default", label: "全局默认", hint: "未单独配置的板块自动继承此套四档顺位链" },
+  { id: "frontend", label: "前端", hint: "组件交互、布局细节、样式体系与流式渲染" },
+  { id: "backend", label: "后端", hint: "并发事务、接口契约、数据库与服务端架构" },
+  { id: "mobile", label: "移动端", hint: "iOS 手势、安全区适配、弱网同步与端侧体验" },
+  { id: "debug", label: "排查调试", hint: "调用链追踪、竞态复现、内存泄漏与根因定位" },
+  { id: "docs", label: "文档写作", hint: "技术规格、架构决策记录、周报提炼与台账核对" },
+];
+
+const ROUTING_TIERS: ReadonlyArray<{
+  id: ModelTierId;
+  label: string;
+  code: string;
+  hint: string;
+}> = [
+  { id: "flagship", label: "旗舰", code: "T1", hint: "高难架构、复杂推理与关键决策，优先调用最强旗舰" },
+  { id: "sub_flagship", label: "次旗舰", code: "T2", hint: "高复杂度开发与深度评审，兼顾质量与吞吐" },
+  { id: "mainstream", label: "主力", code: "T3", hint: "日常编码、常规改动与中长对话，稳定均衡" },
+  { id: "value", label: "性价比", code: "T4", hint: "轻量问答、摘要分类、高频自动化与快速检索" },
+];
+
+function clampThresholdPct(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function makeTierSlotId(engine: string, model: string): string {
+  const clean = `${engine}_${model}`.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40);
+  return `tslot_${clean}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function createEmptyDomainTierChainMap(): Record<ModelTierId, ModelTierSlot[]> {
+  return {
+    flagship: [],
+    sub_flagship: [],
+    mainstream: [],
+    value: [],
+  };
+}
+
+function normalizeTierRoutingConfig(raw?: ModelTierRoutingConfig | null): ModelTierRoutingConfig {
+  const defaultChains = raw?.domains?.default;
+  const domains: ModelTierRoutingConfig["domains"] = {
+    default: {
+      flagship: Array.isArray(defaultChains?.flagship) ? defaultChains.flagship : [],
+      sub_flagship: Array.isArray(defaultChains?.sub_flagship) ? defaultChains.sub_flagship : [],
+      mainstream: Array.isArray(defaultChains?.mainstream) ? defaultChains.mainstream : [],
+      value: Array.isArray(defaultChains?.value) ? defaultChains.value : [],
+    },
+  };
+  if (raw?.domains) {
+    for (const dom of ROUTING_DOMAINS) {
+      if (dom.id === "default") continue;
+      const custom = raw.domains[dom.id];
+      if (custom && Object.keys(custom).length > 0) {
+        domains[dom.id] = { ...custom };
+      }
+    }
+  }
+  return {
+    defaultThresholds: {
+      fiveHourMinPct:
+        typeof raw?.defaultThresholds?.fiveHourMinPct === "number"
+          ? clampThresholdPct(raw.defaultThresholds.fiveHourMinPct)
+          : 15,
+      sevenDayMinPct:
+        typeof raw?.defaultThresholds?.sevenDayMinPct === "number"
+          ? clampThresholdPct(raw.defaultThresholds.sevenDayMinPct)
+          : 10,
+    },
+    domains,
+    updatedAt: raw?.updatedAt ?? Date.now(),
+  };
+}
+
+function hasDomainCustomOverride(
+  config: ModelTierRoutingConfig,
+  domainId: TierRoutingDomainId,
+): boolean {
+  if (domainId === "default") return false;
+  const override = config.domains[domainId];
+  if (!override) return false;
+  return ROUTING_TIERS.some((t) => Array.isArray(override[t.id]));
+}
+
+function getEffectiveTierSlots(
+  config: ModelTierRoutingConfig,
+  domainId: TierRoutingDomainId,
+  tierId: ModelTierId,
+): { slots: ModelTierSlot[]; inherited: boolean } {
+  if (domainId === "default") {
+    return { slots: config.domains.default?.[tierId] ?? [], inherited: false };
+  }
+  const override = config.domains[domainId]?.[tierId];
+  if (Array.isArray(override)) {
+    return { slots: override, inherited: false };
+  }
+  return { slots: config.domains.default?.[tierId] ?? [], inherited: true };
+}
+
+interface SlotLiveQuotaInfo {
+  available: boolean;
+  hasWindowQuota: boolean;
+  fiveHourLeftPct: number | null;
+  sevenDayLeftPct: number | null;
+  willFallback: boolean;
+  fiveHourLow: boolean;
+  sevenDayLow: boolean;
+  effectiveFiveHourMin: number;
+  effectiveSevenDayMin: number;
+}
+
+function resolveSlotLiveQuota(
+  slot: ModelTierSlot,
+  engineStatuses: readonly EngineAccountStatus[],
+  defaultFiveHourMin: number,
+  defaultSevenDayMin: number,
+): SlotLiveQuotaInfo {
+  const effectiveFiveHourMin =
+    typeof slot.fiveHourMinPct === "number" ? slot.fiveHourMinPct : defaultFiveHourMin;
+  const effectiveSevenDayMin =
+    typeof slot.sevenDayMinPct === "number" ? slot.sevenDayMinPct : defaultSevenDayMin;
+
+  const eng = engineStatuses.find((e) => e.engine === slot.engine);
+  const acctQuota =
+    slot.accountProfileId && eng?.accounts
+      ? eng.accounts.find((a) => a.id === slot.accountProfileId)?.quota
+      : undefined;
+  const quota = acctQuota ?? eng?.quota;
+
+  let fiveHourLeftPct: number | null = null;
+  let sevenDayLeftPct: number | null = null;
+
+  if (quota) {
+    if (typeof quota.fiveHourLeftPct === "number" && Number.isFinite(quota.fiveHourLeftPct)) {
+      fiveHourLeftPct = Math.max(0, Math.min(100, Math.round(quota.fiveHourLeftPct)));
+    } else if (quota.fiveHourAvailable && typeof quota.fiveHourUsedPct === "number") {
+      fiveHourLeftPct = Math.max(0, Math.min(100, Math.round(100 - quota.fiveHourUsedPct)));
+    }
+
+    if (typeof quota.sevenDayLeftPct === "number" && Number.isFinite(quota.sevenDayLeftPct)) {
+      sevenDayLeftPct = Math.max(0, Math.min(100, Math.round(quota.sevenDayLeftPct)));
+    } else if (quota.sevenDayAvailable && typeof quota.weeklyUsedPct === "number") {
+      sevenDayLeftPct = Math.max(0, Math.min(100, Math.round(100 - quota.weeklyUsedPct)));
+    }
+
+    if (fiveHourLeftPct === null && Array.isArray(quota.modelQuotas) && quota.modelQuotas.length > 0) {
+      const slotStem = normalizeModelStem(slot.model);
+      const matchedModelQuota = quota.modelQuotas.find((mq) => {
+        const mqStem = normalizeModelStem(mq.name);
+        return (
+          mq.name.toLowerCase() === slot.model.toLowerCase() ||
+          (slotStem && mqStem && (mqStem.includes(slotStem) || slotStem.includes(mqStem)))
+        );
+      });
+      if (matchedModelQuota && typeof matchedModelQuota.leftPct === "number") {
+        fiveHourLeftPct = Math.max(0, Math.min(100, Math.round(matchedModelQuota.leftPct)));
+      }
+    }
+  }
+
+  const hasWindowQuota = fiveHourLeftPct !== null || sevenDayLeftPct !== null;
+  const fiveHourLow = fiveHourLeftPct !== null && fiveHourLeftPct < effectiveFiveHourMin;
+  const sevenDayLow = sevenDayLeftPct !== null && sevenDayLeftPct < effectiveSevenDayMin;
+
+  return {
+    available: eng?.available ?? false,
+    hasWindowQuota,
+    fiveHourLeftPct,
+    sevenDayLeftPct,
+    willFallback: fiveHourLow || sevenDayLow,
+    fiveHourLow,
+    sevenDayLow,
+    effectiveFiveHourMin,
+    effectiveSevenDayMin,
+  };
+}
+
+function buildFallbackTierRoutingFromLocal(
+  models: readonly ModelBenchmarkEntry[],
+  selectable: readonly SelectableModelOption[],
+): ModelTierRoutingConfig {
+  const ranked = [...models]
+    .filter((m) => m.connected || selectable.some((s) => s.model.toLowerCase() === m.model.toLowerCase()))
+    .sort((a, b) => (b.aaIntelligence ?? b.aaCoding ?? 0) - (a.aaIntelligence ?? a.aaCoding ?? 0));
+
+  const seen = new Set<string>();
+  const uniquePool: Array<{ engine: AiEngineId; model: string; label: string; score: number }> = [];
+
+  for (const m of ranked) {
+    const key = m.model.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    uniquePool.push({
+      engine: m.engine,
+      model: m.model,
+      label: formatCleanModelLabel(m.model, m.displayName),
+      score: m.aaIntelligence ?? m.aaCoding ?? 50,
+    });
+  }
+  for (const s of selectable) {
+    const key = s.model.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    uniquePool.push({
+      engine: s.engine,
+      model: s.model,
+      label: s.label,
+      score: 48,
+    });
+  }
+
+  const toSlot = (item: (typeof uniquePool)[number]): ModelTierSlot => ({
+    id: makeTierSlotId(item.engine, item.model),
+    engine: item.engine,
+    model: item.model,
+    label: item.label,
+  });
+
+  const isValue = (m: string) => /(haiku|mini|flash|lite|nano|small|instant)/i.test(m);
+  const isMainstream = (m: string) => /(sonnet|4\.1|5\.4|pro\b|carbon|sol\b)/i.test(m) && !isValue(m);
+
+  const flagshipPool = uniquePool.filter((x) => !isValue(x.model)).slice(0, 3);
+  const subFlagshipPool = uniquePool.filter((x) => !isValue(x.model)).slice(1, 4);
+  const mainstreamPool = uniquePool.filter((x) => isMainstream(x.model)).slice(0, 3);
+  const valuePool = uniquePool.filter((x) => isValue(x.model)).slice(0, 3);
+
+  const defaultMap = createEmptyDomainTierChainMap();
+  defaultMap.flagship = flagshipPool.map(toSlot);
+  defaultMap.sub_flagship = (subFlagshipPool.length > 0 ? subFlagshipPool : flagshipPool).map(toSlot);
+  defaultMap.mainstream = (mainstreamPool.length > 0 ? mainstreamPool : uniquePool.slice(0, 2)).map(toSlot);
+  defaultMap.value = (valuePool.length > 0 ? valuePool : uniquePool.slice(-2)).map(toSlot);
+
+  return {
+    defaultThresholds: {
+      fiveHourMinPct: 15,
+      sevenDayMinPct: 10,
+    },
+    domains: { default: defaultMap },
+    updatedAt: Date.now(),
+  };
+}
+
+function mapScoreboardDomainToRoutingDomain(domain: ScoreboardDomainId): TierRoutingDomainId {
+  return domain === "overall" ? "default" : domain;
+}
 
 const ARENA_CATEGORIES: ReadonlyArray<{
   id: ArenaCategoryId;
@@ -1498,7 +1754,41 @@ export interface ModelLabViewProps {
 
 export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewProps = {}) {
   const { snapshot, refreshSnapshot } = useAppState();
-  const [tab, setTab] = useState<ModelLabTab>("domain_scoreboard");
+  const [tab, setTab] = useState<ModelLabTab>("tier_routing");
+
+  // Tab 1: Tier Priority Routing & Auto-Fallback State
+  const [tierRouting, setTierRouting] = useState<ModelTierRoutingConfig>(() =>
+    normalizeTierRoutingConfig(null),
+  );
+  const [tierRoutingLoaded, setTierRoutingLoaded] = useState(false);
+  const [savingTierRouting, setSavingTierRouting] = useState(false);
+  const [resettingTierRouting, setResettingTierRouting] = useState(false);
+  const [routingDomain, setRoutingDomain] = useState<TierRoutingDomainId>("default");
+  const [fiveHourThresholdDraft, setFiveHourThresholdDraft] = useState("15");
+  const [sevenDayThresholdDraft, setSevenDayThresholdDraft] = useState("10");
+  const [tierPickerTierId, setTierPickerTierId] = useState<ModelTierId | null>(null);
+  const [tierPickerSearch, setTierPickerSearch] = useState("");
+  const [tierPickerFamily, setTierPickerFamily] = useState<ModelFamilyFilter>("all");
+  const tierPickerRef = useRef<HTMLDivElement | null>(null);
+  const [editingSlotThresholdKey, setEditingSlotThresholdKey] = useState<string | null>(null);
+  const [slotFiveHourDraft, setSlotFiveHourDraft] = useState("");
+  const [slotSevenDayDraft, setSlotSevenDayDraft] = useState("");
+  const slotThresholdRef = useRef<HTMLDivElement | null>(null);
+  const [draggedTierSlot, setDraggedTierSlot] = useState<{
+    tierId: ModelTierId;
+    slotId: string;
+  } | null>(null);
+  const [dragOverTierSlot, setDragOverTierSlot] = useState<{
+    tierId: ModelTierId;
+    slotId: string;
+    position: "before" | "after";
+  } | null>(null);
+
+  // Arena -> Promote to Tier Rank 1 Popover State
+  const [promoteSlotId, setPromoteSlotId] = useState<string | null>(null);
+  const [promoteDomain, setPromoteDomain] = useState<TierRoutingDomainId>("default");
+  const [promoteTier, setPromoteTier] = useState<ModelTierId>("flagship");
+  const promotePopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Engines & AA Benchmark Models
   const [engineStatuses, setEngineStatuses] = useState<EngineAccountStatus[]>([]);
@@ -1681,7 +1971,16 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   // Close popovers on outside click / Escape
   useEffect(() => {
-    if (!keyPopoverOpen && !contenderPickerOpen && !judgePickerOpen) return;
+    if (
+      !keyPopoverOpen &&
+      !contenderPickerOpen &&
+      !judgePickerOpen &&
+      !tierPickerTierId &&
+      !editingSlotThresholdKey &&
+      !promoteSlotId
+    ) {
+      return;
+    }
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (keyPopoverOpen && keyPopoverRef.current && !keyPopoverRef.current.contains(target)) {
@@ -1693,12 +1992,28 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       if (judgePickerOpen && judgePickerRef.current && !judgePickerRef.current.contains(target)) {
         setJudgePickerOpen(false);
       }
+      if (tierPickerTierId && tierPickerRef.current && !tierPickerRef.current.contains(target)) {
+        setTierPickerTierId(null);
+      }
+      if (
+        editingSlotThresholdKey &&
+        slotThresholdRef.current &&
+        !slotThresholdRef.current.contains(target)
+      ) {
+        setEditingSlotThresholdKey(null);
+      }
+      if (promoteSlotId && promotePopoverRef.current && !promotePopoverRef.current.contains(target)) {
+        setPromoteSlotId(null);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setKeyPopoverOpen(false);
         setContenderPickerOpen(false);
         setJudgePickerOpen(false);
+        setTierPickerTierId(null);
+        setEditingSlotThresholdKey(null);
+        setPromoteSlotId(null);
       }
     };
     window.addEventListener("mousedown", handleOutside);
@@ -1707,7 +2022,14 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       window.removeEventListener("mousedown", handleOutside);
       window.removeEventListener("keydown", handleEsc);
     };
-  }, [keyPopoverOpen, contenderPickerOpen, judgePickerOpen]);
+  }, [
+    keyPopoverOpen,
+    contenderPickerOpen,
+    judgePickerOpen,
+    tierPickerTierId,
+    editingSlotThresholdKey,
+    promoteSlotId,
+  ]);
 
   // Merge AA benchmark models + any locally configured engine models not yet on AA table
   const unifiedScoreboardEntries = useMemo<ModelBenchmarkEntry[]>(() => {
@@ -2840,6 +3162,354 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     }
   };
 
+  // Tier Priority Routing: Load, Persist, Reorder, Thresholds & Arena Promotion
+  const loadTierRouting = useCallback(async () => {
+    const res = await desktopApi.fetchModelTierRouting();
+    if (res.ok && res.config) {
+      const normalized = normalizeTierRoutingConfig(res.config);
+      setTierRouting(normalized);
+      setFiveHourThresholdDraft(String(normalized.defaultThresholds.fiveHourMinPct));
+      setSevenDayThresholdDraft(String(normalized.defaultThresholds.sevenDayMinPct));
+      setTierRoutingLoaded(true);
+      return;
+    }
+    setTierRoutingLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    void loadTierRouting();
+  }, [loadTierRouting]);
+
+  // Seed local AA-based default chains once if server returned empty chains
+  const seededLocalTierRef = useRef(false);
+  useEffect(() => {
+    if (!tierRoutingLoaded || seededLocalTierRef.current) return;
+    const def = tierRouting.domains.default;
+    const totalSlots =
+      (def?.flagship?.length ?? 0) +
+      (def?.sub_flagship?.length ?? 0) +
+      (def?.mainstream?.length ?? 0) +
+      (def?.value?.length ?? 0);
+    if (totalSlots > 0) {
+      seededLocalTierRef.current = true;
+      return;
+    }
+    if (unifiedScoreboardEntries.length === 0 && selectableModels.length === 0) return;
+    seededLocalTierRef.current = true;
+    const seeded = buildFallbackTierRoutingFromLocal(unifiedScoreboardEntries, selectableModels);
+    setTierRouting(seeded);
+    setFiveHourThresholdDraft(String(seeded.defaultThresholds.fiveHourMinPct));
+    setSevenDayThresholdDraft(String(seeded.defaultThresholds.sevenDayMinPct));
+  }, [tierRoutingLoaded, tierRouting.domains.default, unifiedScoreboardEntries, selectableModels]);
+
+  const persistTierRouting = useCallback(
+    async (nextConfig: ModelTierRoutingConfig, feedback?: string) => {
+      const stamped = normalizeTierRoutingConfig({
+        ...nextConfig,
+        updatedAt: Date.now(),
+      });
+      setTierRouting(stamped);
+      setFiveHourThresholdDraft(String(stamped.defaultThresholds.fiveHourMinPct));
+      setSevenDayThresholdDraft(String(stamped.defaultThresholds.sevenDayMinPct));
+      setSavingTierRouting(true);
+      try {
+        const res = await desktopApi.saveModelTierRouting(stamped);
+        if (res.ok && res.config) {
+          const synced = normalizeTierRoutingConfig(res.config);
+          setTierRouting(synced);
+          setFiveHourThresholdDraft(String(synced.defaultThresholds.fiveHourMinPct));
+          setSevenDayThresholdDraft(String(synced.defaultThresholds.sevenDayMinPct));
+        }
+        if (feedback) showToast(feedback);
+        return res.ok;
+      } finally {
+        setSavingTierRouting(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleCommitGlobalThresholds = useCallback(
+    async (rawFiveHour: string, rawSevenDay: string) => {
+      const parsed5h = Number.parseInt(rawFiveHour.trim(), 10);
+      const parsed7d = Number.parseInt(rawSevenDay.trim(), 10);
+      const next5h = Number.isNaN(parsed5h)
+        ? tierRouting.defaultThresholds.fiveHourMinPct
+        : clampThresholdPct(parsed5h);
+      const next7d = Number.isNaN(parsed7d)
+        ? tierRouting.defaultThresholds.sevenDayMinPct
+        : clampThresholdPct(parsed7d);
+      setFiveHourThresholdDraft(String(next5h));
+      setSevenDayThresholdDraft(String(next7d));
+      if (
+        next5h === tierRouting.defaultThresholds.fiveHourMinPct &&
+        next7d === tierRouting.defaultThresholds.sevenDayMinPct
+      ) {
+        return;
+      }
+      await persistTierRouting(
+        {
+          ...tierRouting,
+          defaultThresholds: {
+            fiveHourMinPct: next5h,
+            sevenDayMinPct: next7d,
+          },
+        },
+        `已保存全局降级阈值（5h < ${next5h}% · 7d < ${next7d}%）`,
+      );
+    },
+    [tierRouting, persistTierRouting],
+  );
+
+  const handleResetTierRoutingByAa = useCallback(async () => {
+    setResettingTierRouting(true);
+    try {
+      const res = await desktopApi.resetModelTierRouting();
+      if (res.ok && res.config) {
+        const normalized = normalizeTierRoutingConfig(res.config);
+        setTierRouting(normalized);
+        setFiveHourThresholdDraft(String(normalized.defaultThresholds.fiveHourMinPct));
+        setSevenDayThresholdDraft(String(normalized.defaultThresholds.sevenDayMinPct));
+        showToast("已按 AA 榜单重置四档默认顺位");
+        return;
+      }
+      const fallback = buildFallbackTierRoutingFromLocal(unifiedScoreboardEntries, selectableModels);
+      await persistTierRouting(fallback, "已按 AA 榜单重置四档默认顺位");
+    } finally {
+      setResettingTierRouting(false);
+    }
+  }, [unifiedScoreboardEntries, selectableModels, persistTierRouting, showToast]);
+
+  const updateTierSlotsForDomain = useCallback(
+    async (
+      domainId: TierRoutingDomainId,
+      tierId: ModelTierId,
+      updater: (currentSlots: ModelTierSlot[]) => ModelTierSlot[],
+      feedback?: string,
+    ) => {
+      const { slots: currentSlots } = getEffectiveTierSlots(tierRouting, domainId, tierId);
+      const nextSlots = updater([...currentSlots]);
+      const nextDomains: ModelTierRoutingConfig["domains"] = {
+        ...tierRouting.domains,
+        default: { ...(tierRouting.domains.default ?? {}) },
+      };
+      if (domainId === "default") {
+        nextDomains.default![tierId] = nextSlots;
+      } else {
+        nextDomains[domainId] = {
+          ...(tierRouting.domains[domainId] ?? {}),
+          [tierId]: nextSlots,
+        };
+      }
+      await persistTierRouting(
+        {
+          ...tierRouting,
+          domains: nextDomains,
+        },
+        feedback,
+      );
+    },
+    [tierRouting, persistTierRouting],
+  );
+
+  const handleRestoreDomainInheritance = useCallback(
+    async (domainId: TierRoutingDomainId) => {
+      if (domainId === "default") return;
+      const nextDomains: ModelTierRoutingConfig["domains"] = {
+        ...tierRouting.domains,
+      };
+      delete nextDomains[domainId];
+      const domLabel = ROUTING_DOMAINS.find((d) => d.id === domainId)?.label ?? domainId;
+      await persistTierRouting(
+        {
+          ...tierRouting,
+          domains: nextDomains,
+        },
+        `「${domLabel}」已恢复继承全局默认`,
+      );
+    },
+    [tierRouting, persistTierRouting],
+  );
+
+  const handleAddTierSlot = useCallback(
+    async (tierId: ModelTierId, opt: SelectableModelOption) => {
+      const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
+      const newSlot: ModelTierSlot = {
+        id: makeTierSlotId(opt.engine, opt.model),
+        engine: opt.engine,
+        model: opt.model,
+        label: opt.label,
+        accountProfileId: opt.accountProfileId ?? null,
+      };
+      await updateTierSlotsForDomain(
+        routingDomain,
+        tierId,
+        (curr) => [...curr, newSlot],
+        `已添加「${opt.label}」至「${tierLabel}」备选链`,
+      );
+      setTierPickerTierId(null);
+      setTierPickerSearch("");
+    },
+    [routingDomain, updateTierSlotsForDomain],
+  );
+
+  const handleRemoveTierSlot = useCallback(
+    async (tierId: ModelTierId, slotId: string) => {
+      await updateTierSlotsForDomain(
+        routingDomain,
+        tierId,
+        (curr) => curr.filter((s) => s.id !== slotId),
+        "已移除备选槽位",
+      );
+      if (editingSlotThresholdKey === `${tierId}:${slotId}`) {
+        setEditingSlotThresholdKey(null);
+      }
+    },
+    [routingDomain, updateTierSlotsForDomain, editingSlotThresholdKey],
+  );
+
+  const handleMoveTierSlot = useCallback(
+    async (tierId: ModelTierId, fromIdx: number, direction: -1 | 1) => {
+      const toIdx = fromIdx + direction;
+      await updateTierSlotsForDomain(routingDomain, tierId, (curr) => {
+        if (toIdx < 0 || toIdx >= curr.length) return curr;
+        const next = [...curr];
+        const [moved] = next.splice(fromIdx, 1);
+        if (!moved) return curr;
+        next.splice(toIdx, 0, moved);
+        return next;
+      });
+    },
+    [routingDomain, updateTierSlotsForDomain],
+  );
+
+  const handleDropTierSlot = useCallback(
+    async (
+      tierId: ModelTierId,
+      sourceSlotId: string,
+      targetSlotId: string,
+      position: "before" | "after",
+    ) => {
+      if (!sourceSlotId || !targetSlotId || sourceSlotId === targetSlotId) return;
+      await updateTierSlotsForDomain(routingDomain, tierId, (curr) => {
+        const fromIdx = curr.findIndex((s) => s.id === sourceSlotId);
+        if (fromIdx < 0) return curr;
+        const next = [...curr];
+        const [moved] = next.splice(fromIdx, 1);
+        if (!moved) return curr;
+        const targetIdx = next.findIndex((s) => s.id === targetSlotId);
+        if (targetIdx < 0) return curr;
+        const insertIdx = position === "before" ? targetIdx : targetIdx + 1;
+        next.splice(insertIdx, 0, moved);
+        return next;
+      });
+    },
+    [routingDomain, updateTierSlotsForDomain],
+  );
+
+  const handleSaveSlotThresholdOverride = useCallback(
+    async (
+      tierId: ModelTierId,
+      slotId: string,
+      fiveHourMinPct: number | null,
+      sevenDayMinPct: number | null,
+    ) => {
+      await updateTierSlotsForDomain(
+        routingDomain,
+        tierId,
+        (curr) =>
+          curr.map((s) =>
+            s.id === slotId
+              ? {
+                  ...s,
+                  fiveHourMinPct,
+                  sevenDayMinPct,
+                }
+              : s,
+          ),
+        fiveHourMinPct === null && sevenDayMinPct === null
+          ? "已恢复使用全局降级阈值"
+          : "已保存单槽位降级阈值",
+      );
+      setEditingSlotThresholdKey(null);
+    },
+    [routingDomain, updateTierSlotsForDomain],
+  );
+
+  const handlePromoteModelToRank1 = useCallback(
+    async (
+      domainId: TierRoutingDomainId,
+      tierId: ModelTierId,
+      candidate: {
+        engine: AiEngineId;
+        model: string;
+        label: string;
+      },
+    ) => {
+      const domLabel = ROUTING_DOMAINS.find((d) => d.id === domainId)?.label ?? domainId;
+      const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
+      const cleanLabel = formatCleanModelLabel(candidate.model, candidate.label);
+
+      await updateTierSlotsForDomain(
+        domainId,
+        tierId,
+        (curr) => {
+          const existingIdx = curr.findIndex(
+            (s) =>
+              s.engine === candidate.engine &&
+              s.model.trim().toLowerCase() === candidate.model.trim().toLowerCase(),
+          );
+          if (existingIdx >= 0) {
+            const next = [...curr];
+            const [existing] = next.splice(existingIdx, 1);
+            if (!existing) return curr;
+            next.unshift({
+              ...existing,
+              label: cleanLabel,
+            });
+            return next;
+          }
+          const promoted: ModelTierSlot = {
+            id: makeTierSlotId(candidate.engine, candidate.model),
+            engine: candidate.engine,
+            model: candidate.model,
+            label: cleanLabel,
+          };
+          return [promoted, ...curr];
+        },
+        `已将「${cleanLabel}」设为「${domLabel} · ${tierLabel}」顺位 1`,
+      );
+      setPromoteSlotId(null);
+    },
+    [updateTierSlotsForDomain],
+  );
+
+  const filteredTierPickerModels = useMemo(() => {
+    const q = tierPickerSearch.trim().toLowerCase();
+    return selectableModels.filter((m) => {
+      if (tierPickerFamily !== "all" && m.familyBucket !== tierPickerFamily) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.label.toLowerCase().includes(q) ||
+        m.model.toLowerCase().includes(q) ||
+        m.engine.toLowerCase().includes(q) ||
+        (m.vendor ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [selectableModels, tierPickerSearch, tierPickerFamily]);
+
+  const activeRoutingDomainMeta = useMemo(
+    () => ROUTING_DOMAINS.find((d) => d.id === routingDomain) ?? ROUTING_DOMAINS[0]!,
+    [routingDomain],
+  );
+
+  const activeRoutingDomainHasOverride = useMemo(
+    () => hasDomainCustomOverride(tierRouting, routingDomain),
+    [tierRouting, routingDomain],
+  );
+
   const assistantBot = useMemo(
     () => snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId) ?? snapshot.bots[0] ?? null,
     [snapshot.bots, snapshot.me.assistantBotId],
@@ -2863,7 +3533,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 模型实验室
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                各领域按「我的顺位」自动优先派单；直接上下拖动行即可调整顺位，AA 指数仅作客观参考基准。
+                按「板块 × 模型档次」配置顺位链与额度自动降级；实验对比优胜模型可一键设为顺位 1，AA 榜单作客观参考基准。
               </p>
             </div>
 
@@ -2908,9 +3578,10 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           >
             {(
               [
-                ["domain_scoreboard", "能力榜与领域顺位"],
-                ["blind_arena", "多模型盲测"],
-                ["history", "实验记录"],
+                ["tier_routing", "档次路由"],
+                ["blind_arena", "实验对比"],
+                ["domain_scoreboard", "AA 榜单"],
+                ["history", "历史记录"],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -2919,8 +3590,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 onClick={() => {
                   setTab(val);
                   if (val === "history") void fetchSavedRuns();
+                  if (val === "tier_routing") {
+                    void loadEngines();
+                    void loadTierRouting();
+                  }
                 }}
                 className={`tp-tab${tab === val ? " tp-is-active" : ""}`}
+                style={{ fontWeight: tab === val ? 500 : 400 }}
               >
                 <span>{label}</span>
                 {val === "history" && savedRuns.length > 0 ? (
@@ -2944,7 +3620,835 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
       <div className="w-full flex-1 overflow-y-auto px-8 pb-12">
         <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-3">
-          {tab === "domain_scoreboard" ? (
+          {tab === "tier_routing" ? (
+            <section className="flex flex-col gap-4">
+              {/* Domain Selector Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="路由板块切换">
+                  {ROUTING_DOMAINS.map((dom) => {
+                    const active = routingDomain === dom.id;
+                    const hasCustom = hasDomainCustomOverride(tierRouting, dom.id);
+                    return (
+                      <button
+                        key={dom.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          setRoutingDomain(dom.id);
+                          setTierPickerTierId(null);
+                          setEditingSlotThresholdKey(null);
+                        }}
+                        className={`tp-chip${active ? " tp-is-active" : ""}`}
+                        style={{
+                          height: 28,
+                          fontSize: 12,
+                          fontWeight: active ? 500 : 400,
+                          padding: "0 11px",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <span>{dom.label}</span>
+                        {hasCustom ? (
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{
+                              background: active ? "currentColor" : "var(--status-online)",
+                              opacity: active ? 0.85 : 1,
+                            }}
+                            title="该板块已独立自定义顺位（不继承全局默认）"
+                          />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {routingDomain !== "default" && activeRoutingDomainHasOverride ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={savingTierRouting}
+                      onClick={() => void handleRestoreDomainInheritance(routingDomain)}
+                      title={`清除「${activeRoutingDomainMeta.label}」独立覆盖，恢复继承全局默认`}
+                    >
+                      <RotateCcw size={12} />
+                      <span>恢复继承全局</span>
+                    </Button>
+                  ) : null}
+
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={resettingTierRouting || savingTierRouting}
+                    onClick={() => void handleResetTierRoutingByAa()}
+                  >
+                    <RotateCcw size={12} className={resettingTierRouting ? "animate-spin" : ""} />
+                    <span>{resettingTierRouting ? "重置中…" : "按 AA 榜单重置默认"}</span>
+                  </Button>
+                </div>
+              </div>
+
+              {/* Global Fallback Threshold Bar */}
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    自动降级阈值
+                  </span>
+
+                  <label
+                    className="inline-flex items-center gap-1.5"
+                    style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                  >
+                    <span>5 小时剩余 &lt;</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={fiveHourThresholdDraft}
+                      onChange={(e) => setFiveHourThresholdDraft(e.target.value)}
+                      onBlur={() =>
+                        void handleCommitGlobalThresholds(fiveHourThresholdDraft, sevenDayThresholdDraft)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCommitGlobalThresholds(fiveHourThresholdDraft, sevenDayThresholdDraft);
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="tp-input tp-tabular text-center"
+                      style={{ width: 52, height: 26, padding: "0 6px", fontSize: 12, fontWeight: 500 }}
+                      aria-label="5 小时剩余额度降级阈值"
+                    />
+                    <span>%</span>
+                  </label>
+
+                  <label
+                    className="inline-flex items-center gap-1.5"
+                    style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                  >
+                    <span>7 天剩余 &lt;</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={sevenDayThresholdDraft}
+                      onChange={(e) => setSevenDayThresholdDraft(e.target.value)}
+                      onBlur={() =>
+                        void handleCommitGlobalThresholds(fiveHourThresholdDraft, sevenDayThresholdDraft)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCommitGlobalThresholds(fiveHourThresholdDraft, sevenDayThresholdDraft);
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="tp-input tp-tabular text-center"
+                      style={{ width: 52, height: 26, padding: "0 6px", fontSize: 12, fontWeight: 500 }}
+                      aria-label="7 天剩余额度降级阈值"
+                    />
+                    <span>%</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {savingTierRouting ? (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                    >
+                      <Loader2 size={11} className="animate-spin" />
+                      <span>保存中…</span>
+                    </span>
+                  ) : null}
+                  <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                    按量/无窗口模型不触发窗口降级
+                  </span>
+                </div>
+              </div>
+
+              {/* Domain Inheritance Context Hint */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <div className="flex items-center gap-2" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  <span style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    {activeRoutingDomainMeta.label}
+                  </span>
+                  <span>·</span>
+                  <span>{activeRoutingDomainMeta.hint}</span>
+                </div>
+                {routingDomain !== "default" ? (
+                  <span
+                    className="inline-flex h-[20px] items-center rounded-full px-2"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      background: activeRoutingDomainHasOverride ? "var(--bg-subtle)" : "var(--bg-card)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: activeRoutingDomainHasOverride ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                    }}
+                  >
+                    {activeRoutingDomainHasOverride ? "已独立配置" : "当前继承全局默认 · 任意修改将自动独立"}
+                  </span>
+                ) : null}
+              </div>
+
+              {/* 4 Tier Cards */}
+              <div className="flex flex-col gap-3.5">
+                {ROUTING_TIERS.map((tier) => {
+                  const { slots, inherited } = getEffectiveTierSlots(tierRouting, routingDomain, tier.id);
+                  const isPickerOpen = tierPickerTierId === tier.id;
+
+                  return (
+                    <div
+                      key={tier.id}
+                      className="flex flex-col rounded-[15px]"
+                      style={{
+                        background: "var(--bg-card)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {/* Tier Card Header */}
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                        style={{
+                          borderBottom: slots.length > 0 ? "0.5px solid var(--edge-hairline)" : "none",
+                        }}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            className="tp-tabular inline-flex h-[22px] min-w-[28px] items-center justify-center rounded-[6px] px-1.5"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            {tier.code}
+                          </span>
+                          <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+                            <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                              {tier.label}
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                              {tier.hint}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {inherited ? (
+                            <span
+                              className="inline-flex h-[20px] items-center rounded-full px-2"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 400,
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-muted)",
+                              }}
+                            >
+                              继承全局
+                            </span>
+                          ) : null}
+                          <span
+                            className="tp-tabular"
+                            style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                          >
+                            {slots.length} 个顺位
+                          </span>
+
+                          {/* + 添加备选 Popover Trigger */}
+                          <div className="relative" ref={isPickerOpen ? tierPickerRef : undefined}>
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() => {
+                                if (isPickerOpen) {
+                                  setTierPickerTierId(null);
+                                } else {
+                                  setTierPickerTierId(tier.id);
+                                  setTierPickerSearch("");
+                                  setTierPickerFamily("all");
+                                }
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>添加备选</span>
+                            </Button>
+
+                            {isPickerOpen ? (
+                              <div
+                                className="absolute right-0 z-30 mt-2 flex w-[348px] flex-col gap-2.5 rounded-[14px] p-3"
+                                style={{
+                                  background: "var(--bg-elevated)",
+                                  border: "0.5px solid var(--edge-strong)",
+                                  boxShadow: "var(--shadow-float)",
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                    添加「{tier.label}」备选模型
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setTierPickerTierId(null)}
+                                    className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                                    style={{ color: "var(--ink-muted)" }}
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </div>
+
+                                <div className="relative">
+                                  <Search
+                                    size={12.5}
+                                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
+                                    style={{ color: "var(--ink-muted)" }}
+                                  />
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={tierPickerSearch}
+                                    onChange={(e) => setTierPickerSearch(e.target.value)}
+                                    placeholder="搜索模型、厂商或引擎…"
+                                    className="tp-input w-full"
+                                    style={{ height: 29, paddingLeft: 28, fontSize: 12 }}
+                                  />
+                                </div>
+
+                                {/* Family Filter Pills */}
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {MODEL_FAMILY_FILTERS.map((fam) => {
+                                    const famActive = tierPickerFamily === fam.id;
+                                    return (
+                                      <button
+                                        key={fam.id}
+                                        type="button"
+                                        onClick={() => setTierPickerFamily(fam.id)}
+                                        className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
+                                        style={{
+                                          background: famActive ? "var(--ink-primary)" : "var(--bg-card)",
+                                          color: famActive ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                          border: famActive
+                                            ? "0.5px solid var(--ink-primary)"
+                                            : "0.5px solid var(--edge-hairline)",
+                                          fontSize: 11,
+                                          fontWeight: famActive ? 500 : 400,
+                                        }}
+                                      >
+                                        {fam.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+
+                                <div className="flex max-h-[250px] flex-col gap-1 overflow-y-auto pr-0.5">
+                                  {filteredTierPickerModels.length === 0 ? (
+                                    <div
+                                      className="py-5 text-center"
+                                      style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                                    >
+                                      未找到匹配的模型
+                                    </div>
+                                  ) : (
+                                    filteredTierPickerModels.map((opt) => {
+                                      const existingRanks = slots
+                                        .map((s, idx) =>
+                                          s.engine === opt.engine &&
+                                          s.model.toLowerCase() === opt.model.toLowerCase()
+                                            ? idx + 1
+                                            : -1,
+                                        )
+                                        .filter((r) => r > 0);
+                                      const optQuota = resolveSlotLiveQuota(
+                                        {
+                                          id: opt.id,
+                                          engine: opt.engine,
+                                          model: opt.model,
+                                          label: opt.label,
+                                          accountProfileId: opt.accountProfileId,
+                                        },
+                                        engineStatuses,
+                                        tierRouting.defaultThresholds.fiveHourMinPct,
+                                        tierRouting.defaultThresholds.sevenDayMinPct,
+                                      );
+
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() => void handleAddTierSlot(tier.id, opt)}
+                                          className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                        >
+                                          <div className="flex min-w-0 items-center gap-2">
+                                            <ModelBrandLogo
+                                              model={opt.model}
+                                              vendor={opt.vendor}
+                                              engine={opt.engine}
+                                              size="sm"
+                                            />
+                                            <div className="min-w-0">
+                                              <div
+                                                className="truncate"
+                                                style={{
+                                                  fontSize: 12,
+                                                  fontWeight: 500,
+                                                  color: "var(--ink-primary)",
+                                                }}
+                                              >
+                                                {opt.label}
+                                              </div>
+                                              <div
+                                                className="flex items-center gap-1.5"
+                                                style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                                              >
+                                                <span>{opt.engine}</span>
+                                                {optQuota.hasWindowQuota ? (
+                                                  <span className="tp-tabular">
+                                                    ·
+                                                    {optQuota.fiveHourLeftPct !== null
+                                                      ? ` 5h ${optQuota.fiveHourLeftPct}%`
+                                                      : ""}
+                                                    {optQuota.sevenDayLeftPct !== null
+                                                      ? ` 7d ${optQuota.sevenDayLeftPct}%`
+                                                      : ""}
+                                                  </span>
+                                                ) : null}
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          <div className="flex shrink-0 items-center gap-1.5">
+                                            {existingRanks.length > 0 ? (
+                                              <span
+                                                className="tp-tabular rounded-full px-1.5 py-0.5"
+                                                style={{
+                                                  fontSize: 10,
+                                                  background: "var(--bg-subtle)",
+                                                  color: "var(--ink-tertiary)",
+                                                }}
+                                              >
+                                                顺位 {existingRanks.join(",")}
+                                              </span>
+                                            ) : null}
+                                            <span
+                                              className="h-1.5 w-1.5 rounded-full"
+                                              style={{
+                                                background: opt.available
+                                                  ? "var(--status-online)"
+                                                  : "var(--ink-muted)",
+                                                opacity: opt.available ? 1 : 0.45,
+                                              }}
+                                              title={opt.available ? "本机已连接" : "未连接本机引擎"}
+                                            />
+                                          </div>
+                                        </button>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Ordered Priority Chain */}
+                      {slots.length === 0 ? (
+                        <div
+                          className="flex items-center justify-between gap-3 px-4 py-4"
+                          style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                        >
+                          <span>该档位暂无顺位模型，点击右上角「+ 添加备选」加入任意数量模型。</span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                          {slots.map((slot, slotIdx) => {
+                            const quotaInfo = resolveSlotLiveQuota(
+                              slot,
+                              engineStatuses,
+                              tierRouting.defaultThresholds.fiveHourMinPct,
+                              tierRouting.defaultThresholds.sevenDayMinPct,
+                            );
+                            const hasCustomThreshold =
+                              typeof slot.fiveHourMinPct === "number" ||
+                              typeof slot.sevenDayMinPct === "number";
+                            const slotThresholdKey = `${tier.id}:${slot.id}`;
+                            const isEditingThreshold = editingSlotThresholdKey === slotThresholdKey;
+                            const isDraggingThis =
+                              draggedTierSlot?.tierId === tier.id && draggedTierSlot.slotId === slot.id;
+                            const isDragOverThis =
+                              dragOverTierSlot?.tierId === tier.id && dragOverTierSlot.slotId === slot.id;
+                            const cleanLabel = formatCleanModelLabel(slot.model, slot.label);
+
+                            return (
+                              <div
+                                key={slot.id}
+                                draggable
+                                onDragStart={(e) => {
+                                  setDraggedTierSlot({ tierId: tier.id, slotId: slot.id });
+                                  e.dataTransfer.effectAllowed = "move";
+                                  e.dataTransfer.setData("text/plain", `${tier.id}:${slot.id}`);
+                                }}
+                                onDragOver={(e) => {
+                                  if (!draggedTierSlot || draggedTierSlot.tierId !== tier.id) return;
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = "move";
+                                  if (draggedTierSlot.slotId === slot.id) {
+                                    if (dragOverTierSlot) setDragOverTierSlot(null);
+                                    return;
+                                  }
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const position: "before" | "after" =
+                                    e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                                  if (
+                                    dragOverTierSlot?.slotId !== slot.id ||
+                                    dragOverTierSlot.position !== position
+                                  ) {
+                                    setDragOverTierSlot({ tierId: tier.id, slotId: slot.id, position });
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  if (!draggedTierSlot || draggedTierSlot.tierId !== tier.id) return;
+                                  const sourceId = draggedTierSlot.slotId;
+                                  const pos =
+                                    dragOverTierSlot?.slotId === slot.id
+                                      ? dragOverTierSlot.position
+                                      : "before";
+                                  setDraggedTierSlot(null);
+                                  setDragOverTierSlot(null);
+                                  if (sourceId && sourceId !== slot.id) {
+                                    void handleDropTierSlot(tier.id, sourceId, slot.id, pos);
+                                  }
+                                }}
+                                onDragEnd={() => {
+                                  setDraggedTierSlot(null);
+                                  setDragOverTierSlot(null);
+                                }}
+                                className="relative flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  borderColor: "var(--edge-hairline)",
+                                  opacity: isDraggingThis ? 0.45 : 1,
+                                  boxShadow:
+                                    isDragOverThis && dragOverTierSlot?.position === "before"
+                                      ? "inset 0 2px 0 0 var(--ink-primary)"
+                                      : isDragOverThis && dragOverTierSlot?.position === "after"
+                                        ? "inset 0 -2px 0 0 var(--ink-primary)"
+                                        : undefined,
+                                }}
+                              >
+                                {/* Left: Drag Handle + Priority Rank + Brand Logo + Model Name + Engine Tag */}
+                                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                  <span
+                                    className="inline-flex cursor-grab items-center active:cursor-grabbing"
+                                    style={{ color: "var(--ink-muted)" }}
+                                    title="上下拖拽调整顺位"
+                                  >
+                                    <GripVertical size={13} />
+                                  </span>
+
+                                  <span
+                                    className="tp-tabular inline-flex h-[21px] shrink-0 items-center rounded-full px-2"
+                                    style={{
+                                      background: slotIdx === 0 ? "var(--ink-primary)" : "var(--bg-subtle)",
+                                      color: slotIdx === 0 ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                      fontSize: 10.5,
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    顺位 {slotIdx + 1}
+                                  </span>
+
+                                  <ModelBrandLogo
+                                    model={slot.model}
+                                    engine={slot.engine}
+                                    size="sm"
+                                  />
+
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <span
+                                      className="truncate"
+                                      style={{
+                                        fontSize: 13,
+                                        fontWeight: 500,
+                                        color: "var(--ink-primary)",
+                                      }}
+                                    >
+                                      {cleanLabel}
+                                    </span>
+
+                                    <span
+                                      className="inline-flex h-[18px] items-center rounded-full px-1.5"
+                                      style={{
+                                        background: "var(--bg-elevated)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        fontSize: 10.5,
+                                        fontWeight: 400,
+                                        color: "var(--ink-tertiary)",
+                                      }}
+                                    >
+                                      {slot.engine}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                {/* Right: Live Quota Badge + Per-Slot Threshold Override + Reorder + Remove */}
+                                <div className="flex shrink-0 items-center gap-2">
+                                  {quotaInfo.hasWindowQuota ? (
+                                    <span
+                                      className="tp-tabular inline-flex h-[22px] items-center gap-1.5 rounded-full px-2.5"
+                                      style={{
+                                        background: quotaInfo.willFallback
+                                          ? "color-mix(in srgb, var(--status-danger) 10%, transparent)"
+                                          : "var(--bg-elevated)",
+                                        border: quotaInfo.willFallback
+                                          ? "0.5px solid color-mix(in srgb, var(--status-danger) 35%, transparent)"
+                                          : "0.5px solid var(--edge-hairline)",
+                                        fontSize: 11,
+                                        fontWeight: quotaInfo.willFallback ? 500 : 400,
+                                        color: quotaInfo.willFallback
+                                          ? "var(--status-danger)"
+                                          : "var(--ink-secondary)",
+                                      }}
+                                      title={
+                                        quotaInfo.willFallback
+                                          ? `低于降级阈值（5h < ${quotaInfo.effectiveFiveHourMin}% 或 7d < ${quotaInfo.effectiveSevenDayMin}%），将自动降级至下一顺位`
+                                          : `当前实时剩余额度（阈值 5h < ${quotaInfo.effectiveFiveHourMin}% · 7d < ${quotaInfo.effectiveSevenDayMin}%）`
+                                      }
+                                    >
+                                      {quotaInfo.fiveHourLeftPct !== null ? (
+                                        <span>5h {quotaInfo.fiveHourLeftPct}%</span>
+                                      ) : null}
+                                      {quotaInfo.fiveHourLeftPct !== null &&
+                                      quotaInfo.sevenDayLeftPct !== null ? (
+                                        <span style={{ opacity: 0.45 }}>·</span>
+                                      ) : null}
+                                      {quotaInfo.sevenDayLeftPct !== null ? (
+                                        <span>7d {quotaInfo.sevenDayLeftPct}%</span>
+                                      ) : null}
+                                      {quotaInfo.willFallback ? <span>· 将降级</span> : null}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="inline-flex h-[22px] items-center rounded-full px-2"
+                                      style={{
+                                        background: "var(--bg-elevated)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        fontSize: 10.5,
+                                        fontWeight: 400,
+                                        color: "var(--ink-muted)",
+                                      }}
+                                      title="按量/无窗口模型不触发窗口降级"
+                                    >
+                                      {quotaInfo.available ? "按量 / 无窗口" : "未连接"}
+                                    </span>
+                                  )}
+
+                                  {/* Per-Slot Threshold Override Popover */}
+                                  <div
+                                    className="relative"
+                                    ref={isEditingThreshold ? slotThresholdRef : undefined}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isEditingThreshold) {
+                                          setEditingSlotThresholdKey(null);
+                                        } else {
+                                          setEditingSlotThresholdKey(slotThresholdKey);
+                                          setSlotFiveHourDraft(
+                                            typeof slot.fiveHourMinPct === "number"
+                                              ? String(slot.fiveHourMinPct)
+                                              : "",
+                                          );
+                                          setSlotSevenDayDraft(
+                                            typeof slot.sevenDayMinPct === "number"
+                                              ? String(slot.sevenDayMinPct)
+                                              : "",
+                                          );
+                                        }
+                                      }}
+                                      className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                                      style={{
+                                        background: hasCustomThreshold ? "var(--bg-subtle)" : "transparent",
+                                        border: hasCustomThreshold
+                                          ? "0.5px solid var(--edge-strong)"
+                                          : "0.5px solid transparent",
+                                        fontSize: 10.5,
+                                        fontWeight: hasCustomThreshold ? 500 : 400,
+                                        color: hasCustomThreshold
+                                          ? "var(--ink-primary)"
+                                          : "var(--ink-muted)",
+                                      }}
+                                      title="覆盖此槽位专属降级阈值"
+                                    >
+                                      <SlidersHorizontal size={11.5} />
+                                      {hasCustomThreshold ? (
+                                        <span className="tp-tabular">
+                                          {slot.fiveHourMinPct ?? tierRouting.defaultThresholds.fiveHourMinPct}%/
+                                          {slot.sevenDayMinPct ?? tierRouting.defaultThresholds.sevenDayMinPct}%
+                                        </span>
+                                      ) : null}
+                                    </button>
+
+                                    {isEditingThreshold ? (
+                                      <div
+                                        className="absolute right-0 z-30 mt-2 flex w-[252px] flex-col gap-2.5 rounded-[12px] p-3"
+                                        style={{
+                                          background: "var(--bg-elevated)",
+                                          border: "0.5px solid var(--edge-strong)",
+                                          boxShadow: "var(--shadow-float)",
+                                        }}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span
+                                            style={{
+                                              fontSize: 12,
+                                              fontWeight: 500,
+                                              color: "var(--ink-primary)",
+                                            }}
+                                          >
+                                            单槽位降级阈值覆盖
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingSlotThresholdKey(null)}
+                                            className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                                            style={{ color: "var(--ink-muted)" }}
+                                          >
+                                            <X size={11} />
+                                          </button>
+                                        </div>
+
+                                        <div className="flex flex-col gap-2">
+                                          <label className="flex items-center justify-between gap-2">
+                                            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                                              5 小时剩余 &lt; (%)
+                                            </span>
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              max={100}
+                                              placeholder={String(tierRouting.defaultThresholds.fiveHourMinPct)}
+                                              value={slotFiveHourDraft}
+                                              onChange={(e) => setSlotFiveHourDraft(e.target.value)}
+                                              className="tp-input tp-tabular text-center"
+                                              style={{ width: 64, height: 25, fontSize: 11.5 }}
+                                            />
+                                          </label>
+                                          <label className="flex items-center justify-between gap-2">
+                                            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                                              7 天剩余 &lt; (%)
+                                            </span>
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              max={100}
+                                              placeholder={String(tierRouting.defaultThresholds.sevenDayMinPct)}
+                                              value={slotSevenDayDraft}
+                                              onChange={(e) => setSlotSevenDayDraft(e.target.value)}
+                                              className="tp-input tp-tabular text-center"
+                                              style={{ width: 64, height: 25, fontSize: 11.5 }}
+                                            />
+                                          </label>
+                                        </div>
+
+                                        <p style={{ margin: 0, fontSize: 10.5, color: "var(--ink-muted)" }}>
+                                          留空即继承全局默认（5h &lt; {tierRouting.defaultThresholds.fiveHourMinPct}% · 7d &lt;{" "}
+                                          {tierRouting.defaultThresholds.sevenDayMinPct}%）
+                                        </p>
+
+                                        <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            onClick={() =>
+                                              void handleSaveSlotThresholdOverride(tier.id, slot.id, null, null)
+                                            }
+                                          >
+                                            恢复全局
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant="primary"
+                                            onClick={() => {
+                                              const p5 = slotFiveHourDraft.trim()
+                                                ? clampThresholdPct(Number.parseInt(slotFiveHourDraft.trim(), 10))
+                                                : null;
+                                              const p7 = slotSevenDayDraft.trim()
+                                                ? clampThresholdPct(Number.parseInt(slotSevenDayDraft.trim(), 10))
+                                                : null;
+                                              void handleSaveSlotThresholdOverride(tier.id, slot.id, p5, p7);
+                                            }}
+                                          >
+                                            保存
+                                          </Button>
+                                        </div>
+                                      </div>
+                                    ) : null}
+                                  </div>
+
+                                  {/* Up / Down Reorder Buttons */}
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={slotIdx === 0}
+                                      onClick={() => void handleMoveTierSlot(tier.id, slotIdx, -1)}
+                                      className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-30"
+                                      style={{ color: "var(--ink-secondary)" }}
+                                      title="上移一位"
+                                      aria-label="上移一位"
+                                    >
+                                      <ArrowUp size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={slotIdx === slots.length - 1}
+                                      onClick={() => void handleMoveTierSlot(tier.id, slotIdx, 1)}
+                                      className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-30"
+                                      style={{ color: "var(--ink-secondary)" }}
+                                      title="下移一位"
+                                      aria-label="下移一位"
+                                    >
+                                      <ArrowDown size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRemoveTierSlot(tier.id, slot.id)}
+                                      className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-subtle)]"
+                                      style={{ color: "var(--ink-muted)" }}
+                                      title="移出顺位链"
+                                      aria-label="移出顺位链"
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : tab === "domain_scoreboard" ? (
             <section className="flex flex-col gap-3.5">
               {/* Top Domain Tabs + Controls */}
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5081,11 +6585,186 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                               </div>
                             </div>
 
-                            {revealed && summaryItem?.combinedAvg != null ? (
-                              <Badge tone="online">均分 {summaryItem.combinedAvg.toFixed(1)}</Badge>
-                            ) : !revealed && summaryItem?.aiAvg != null ? (
-                              <Badge tone="neutral">AI 评委均分 {summaryItem.aiAvg.toFixed(1)}</Badge>
-                            ) : null}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {revealed && summaryItem?.combinedAvg != null ? (
+                                <Badge tone="online">均分 {summaryItem.combinedAvg.toFixed(1)}</Badge>
+                              ) : !revealed && summaryItem?.aiAvg != null ? (
+                                <Badge tone="neutral">AI 评委均分 {summaryItem.aiAvg.toFixed(1)}</Badge>
+                              ) : null}
+
+                              {revealed ? (
+                                <div
+                                  className="relative"
+                                  ref={promoteSlotId === result.id ? promotePopoverRef : undefined}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (promoteSlotId === result.id) {
+                                        setPromoteSlotId(null);
+                                      } else {
+                                        setPromoteSlotId(result.id);
+                                        setPromoteDomain(
+                                          mapScoreboardDomainToRoutingDomain(
+                                            activeArenaCategoryMeta.scoreboardDomain,
+                                          ),
+                                        );
+                                        setPromoteTier("flagship");
+                                      }
+                                    }}
+                                    className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                    style={{
+                                      background: "var(--bg-elevated)",
+                                      border: "0.5px solid var(--edge-hairline)",
+                                      fontSize: 11,
+                                      fontWeight: 500,
+                                      color: "var(--ink-primary)",
+                                    }}
+                                    title="将该模型直接提拔为指定板块与档次的顺位 1"
+                                  >
+                                    <ArrowUpRight size={11.5} />
+                                    <span>设为档次顺位 1</span>
+                                  </button>
+
+                                  {promoteSlotId === result.id ? (
+                                    <div
+                                      className="absolute right-0 z-30 mt-2 flex w-[280px] flex-col gap-2.5 rounded-[13px] p-3"
+                                      style={{
+                                        background: "var(--bg-elevated)",
+                                        border: "0.5px solid var(--edge-strong)",
+                                        boxShadow: "var(--shadow-float)",
+                                      }}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span
+                                          className="truncate"
+                                          style={{
+                                            fontSize: 12,
+                                            fontWeight: 500,
+                                            color: "var(--ink-primary)",
+                                          }}
+                                        >
+                                          设为顺位 1 · {result.label}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setPromoteSlotId(null)}
+                                          className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                                          style={{ color: "var(--ink-muted)" }}
+                                        >
+                                          <X size={11} />
+                                        </button>
+                                      </div>
+
+                                      <div className="flex flex-col gap-1.5">
+                                        <span
+                                          style={{
+                                            fontSize: 11,
+                                            fontWeight: 500,
+                                            color: "var(--ink-tertiary)",
+                                          }}
+                                        >
+                                          选择板块
+                                        </span>
+                                        <div className="flex flex-wrap gap-1">
+                                          {ROUTING_DOMAINS.map((dom) => {
+                                            const domActive = promoteDomain === dom.id;
+                                            return (
+                                              <button
+                                                key={dom.id}
+                                                type="button"
+                                                onClick={() => setPromoteDomain(dom.id)}
+                                                className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
+                                                style={{
+                                                  background: domActive
+                                                    ? "var(--ink-primary)"
+                                                    : "var(--bg-card)",
+                                                  color: domActive
+                                                    ? "var(--bg-canvas)"
+                                                    : "var(--ink-secondary)",
+                                                  border: domActive
+                                                    ? "0.5px solid var(--ink-primary)"
+                                                    : "0.5px solid var(--edge-hairline)",
+                                                  fontSize: 11,
+                                                  fontWeight: domActive ? 500 : 400,
+                                                }}
+                                              >
+                                                {dom.label}
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      <div className="flex flex-col gap-1.5">
+                                        <span
+                                          style={{
+                                            fontSize: 11,
+                                            fontWeight: 500,
+                                            color: "var(--ink-tertiary)",
+                                          }}
+                                        >
+                                          选择档次
+                                        </span>
+                                        <div className="grid grid-cols-2 gap-1.5">
+                                          {ROUTING_TIERS.map((tier) => {
+                                            const tierActive = promoteTier === tier.id;
+                                            return (
+                                              <button
+                                                key={tier.id}
+                                                type="button"
+                                                onClick={() => setPromoteTier(tier.id)}
+                                                className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors"
+                                                style={{
+                                                  background: tierActive
+                                                    ? "var(--ink-primary)"
+                                                    : "var(--bg-card)",
+                                                  color: tierActive
+                                                    ? "var(--bg-canvas)"
+                                                    : "var(--ink-secondary)",
+                                                  border: tierActive
+                                                    ? "0.5px solid var(--ink-primary)"
+                                                    : "0.5px solid var(--edge-hairline)",
+                                                  fontSize: 11.5,
+                                                  fontWeight: tierActive ? 500 : 400,
+                                                }}
+                                              >
+                                                <span>{tier.label}</span>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          onClick={() => setPromoteSlotId(null)}
+                                        >
+                                          取消
+                                        </Button>
+                                        <Button
+                                          size="xs"
+                                          variant="primary"
+                                          disabled={savingTierRouting}
+                                          onClick={() =>
+                                            void handlePromoteModelToRank1(promoteDomain, promoteTier, {
+                                              engine: result.engine,
+                                              model: result.model,
+                                              label: result.label,
+                                            })
+                                          }
+                                        >
+                                          <Check size={11.5} />
+                                          <span>确认设为顺位 1</span>
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </div>
                           </div>
 
                           {/* Crisp Metrics & Controlled Variables Strip */}

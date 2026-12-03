@@ -346,7 +346,7 @@ export function ChatInspectorSheet({
                         ))}
 
                       {snapshot.bots
-                        .filter((b) => !botIds.includes(b.id))
+                        .filter((b) => !botIds.includes(b.id) && (!project || project.botIds.includes(b.id)))
                         .map((b) => (
                           <div
                             key={b.id}
@@ -472,7 +472,7 @@ export function ChatInspectorSheet({
                         ))}
 
                       {activeFriends
-                        .filter((f) => !friendIds.includes(f.id))
+                        .filter((f) => !friendIds.includes(f.id) && (!project || project.memberFriendIds.includes(f.id)))
                         .map((f) => (
                           <div
                             key={f.id}

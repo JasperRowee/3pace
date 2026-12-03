@@ -57,6 +57,36 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "antigravity-acp",
 ];
 
+function isGeminiEngine(engine: AiEngineId): boolean {
+  return engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini";
+}
+
+function normalizeQuotaAccountName(
+  engine: AiEngineId,
+  rawName: string,
+  isDefault?: boolean,
+): string {
+  const trimmed = rawName.trim();
+  if (isGeminiEngine(engine)) {
+    const lower = trimmed.toLowerCase();
+    if (
+      !trimmed ||
+      lower === "gemini" ||
+      lower === "gemini cli" ||
+      lower === "antigravity" ||
+      lower === "antigravity acp" ||
+      lower === "antigravity-acp" ||
+      lower.includes("gemini 默认") ||
+      lower.includes("antigravity 默认") ||
+      trimmed === "默认本机账号" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "Gemini";
+    }
+  }
+  return trimmed;
+}
+
 function getEngineTag(engine: AiEngineId): string {
   switch (engine) {
     case "claude":
@@ -152,7 +182,8 @@ function buildAccountQuotaRow(
   const available = Boolean(
     acc.authenticated || acc.apiKeyConfigured || (acc.isDefault && eng.available) || hasLiveQuotaWindow(q),
   );
-  const accountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
+  const rawAccountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
+  const accountName = normalizeQuotaAccountName(eng.engine, rawAccountName, acc.isDefault);
   const engineTag = getEngineTag(eng.engine);
   const family = inferModelFamily(eng.engine, eng.label);
 
@@ -433,22 +464,14 @@ export function LeftNavRail() {
 
         // Deduplicate antigravity / antigravity-acp / gemini default accounts so Gemini only appears once
         // when sharing the same default pool (no separate custom Gemini API key / distinct account).
-        if (
-          (eng.engine === "gemini" || eng.engine === "antigravity-acp") &&
-          acc.isDefault &&
-          hasUnifiedGeminiDefault &&
-          !acc.apiKeyConfigured &&
-          !eng.apiKeyConfigured &&
-          (acc.label === "Gemini 默认账号" || acc.label === "Antigravity 默认账号" || acc.label === "默认本机账号")
-        ) {
-          continue;
-        }
-
-        if (
-          (eng.engine === "antigravity" || eng.engine === "antigravity-acp" || eng.engine === "gemini") &&
-          acc.isDefault
-        ) {
-          hasUnifiedGeminiDefault = true;
+        if (isGeminiEngine(eng.engine) && acc.isDefault) {
+          const isCustomApiKey = Boolean(acc.apiKeyConfigured || eng.apiKeyConfigured);
+          if (!isCustomApiKey && hasUnifiedGeminiDefault) {
+            continue;
+          }
+          if (!isCustomApiKey) {
+            hasUnifiedGeminiDefault = true;
+          }
         }
 
         rows.push(buildAccountQuotaRow(eng, acc));
@@ -689,17 +712,19 @@ export function LeftNavRail() {
                             >
                               {row.accountName}
                             </span>
-                            <span
-                              className="shrink-0 rounded px-1 py-0.2"
-                              style={{
-                                fontSize: 9.5,
-                                fontWeight: 500,
-                                background: "var(--bg-subtle)",
-                                color: "var(--ink-muted)",
-                              }}
-                            >
-                              {row.engineTag}
-                            </span>
+                            {row.accountName.toLowerCase() !== row.engineTag.toLowerCase() ? (
+                              <span
+                                className="shrink-0 rounded px-1 py-0.2"
+                                style={{
+                                  fontSize: 9.5,
+                                  fontWeight: 500,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-muted)",
+                                }}
+                              >
+                                {row.engineTag}
+                              </span>
+                            ) : null}
                           </div>
 
                           {row.summaryText ? (

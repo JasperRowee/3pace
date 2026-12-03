@@ -82,7 +82,7 @@ export function ChatDetailScreen({
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [clearedAfterTs, setClearedAfterTs] = useState<number>(0);
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
-  const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | null>(null);
+  const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "skill" | "slash" | null>(null);
   const [modelFamilyTab, setModelFamilyTab] = useState<string>("");
   const [switchingModel, setSwitchingModel] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -762,10 +762,10 @@ export function ChatDetailScreen({
           userScrolledUpRef.current = distFromBottom > 90;
         }}
         style={{
-          padding: "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 0px) + 76px) 16px 14px",
+          padding: "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 0px) + 78px) 16px 18px",
           display: "flex",
           flexDirection: "column",
-          gap: 18,
+          gap: 24,
         }}
       >
         {messages.map((msg) => (
@@ -974,7 +974,397 @@ export function ChatDetailScreen({
                 <ChevronDown size={11} style={{ opacity: 0.7 }} />
               </button>
             ) : null}
+
+            {/* Skills Quick Trigger */}
+            <button
+              type="button"
+              onClick={() => setModeSheet((prev) => (prev === "skill" ? null : "skill"))}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "none",
+                background: modeSheet === "skill" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                color: modeSheet === "skill" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              <span>技能</span>
+            </button>
+
+            {/* Slash Commands Trigger */}
+            <button
+              type="button"
+              onClick={() => setModeSheet((prev) => (prev === "slash" ? null : "slash"))}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "none",
+                background: modeSheet === "slash" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                color: modeSheet === "slash" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                fontSize: 12,
+                fontWeight: 650,
+                fontFamily: "var(--font-mono)",
+                gap: 2,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              <span>/</span>
+              <span style={{ fontFamily: "inherit" }}>命令</span>
+            </button>
           </div>
+
+          {/* Upward-Growing Composer Popover (replaces bottom drawer for @, routing, workflow, skills, /) */}
+          {modeSheet && (
+            <>
+              <div
+                onClick={() => setModeSheet(null)}
+                style={{ position: "fixed", inset: 0, zIndex: 45, background: "rgba(0, 0, 0, 0.08)" }}
+              />
+              <div
+                style={{
+                  position: "absolute",
+                  left: 12,
+                  right: 12,
+                  bottom: "calc(100% + 4px)",
+                  zIndex: 50,
+                  maxHeight: "44vh",
+                  borderRadius: 18,
+                  border: "0.5px solid var(--m-floating-tab-border)",
+                  background: "var(--m-surface)",
+                  boxShadow: "0 -10px 32px rgba(0, 0, 0, 0.14)",
+                  display: "flex",
+                  flexDirection: "column",
+                  overflow: "hidden",
+                  animation: "tpSheetUp 140ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
+              >
+                <div
+                  className="tp-hairline-b"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "9px 14px",
+                  }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 700, color: "var(--m-ink)" }}>
+                    {modeSheet === "mention"
+                      ? "@ 提及成员"
+                      : modeSheet === "routing"
+                        ? "回复路由与按成员匹配"
+                        : modeSheet === "workflow"
+                          ? "工作流节奏"
+                          : modeSheet === "skill"
+                            ? "调用技能"
+                            : "斜杠命令"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setModeSheet(null)}
+                    style={{
+                      width: 24,
+                      height: 24,
+                      borderRadius: 999,
+                      border: "none",
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-3)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    overflowY: "auto",
+                    overscrollBehavior: "contain",
+                    WebkitOverflowScrolling: "touch",
+                    padding: "4px 6px 6px",
+                  }}
+                >
+                  {modeSheet === "mention" &&
+                    mentionCandidates.map((c, idx) => {
+                      const matchedBot = c.id.startsWith("bot-") ? botMap.get(c.id.slice(4)) : undefined;
+                      const matchedFriend = c.id.startsWith("friend-")
+                        ? snapshot.friends.find((f) => f.id === c.id.slice(7))
+                        : undefined;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            setExternalMentionInsert({ id: Date.now(), name: c.name });
+                            setModeSheet(null);
+                          }}
+                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                          style={{
+                            width: "100%",
+                            minHeight: 44,
+                            padding: "8px 10px",
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                            {matchedBot ? (
+                              <BotAvatar bot={matchedBot} size={26} showBusyDot />
+                            ) : (
+                              <PersonAvatar
+                                name={matchedFriend?.name ?? c.name}
+                                avatarUrl={matchedFriend?.avatarUrl}
+                                size={26}
+                                online={matchedFriend?.status === "online"}
+                              />
+                            )}
+                            <span style={{ fontSize: 14, fontWeight: 620, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {c.name}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                            {c.subtitle}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {modeSheet === "routing" && targetGroup && (() => {
+                    const cur = targetGroup.recipientRouting ?? "auto";
+                    const uniqueModels = Array.from(
+                      new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
+                    );
+                    const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
+                      { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
+                      { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人精准路由" },
+                      ...uniqueModels.map((m) => ({
+                        value: `model:${m}` as GroupRecipientRouting,
+                        title: `指定模型 · ${m}`,
+                        desc: "优先交给运行该模型的群内成员处理",
+                      })),
+                    ];
+                    return options.map((opt, idx) => {
+                      const active = cur === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
+                            setModeSheet(null);
+                          }}
+                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                          style={{
+                            width: "100%",
+                            padding: "10px 10px",
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            textAlign: "left",
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontSize: 13.5, fontWeight: active ? 680 : 560 }}>{opt.title}</div>
+                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{opt.desc}</div>
+                          </div>
+                          {active && <Check size={15} strokeWidth={2.2} />}
+                        </button>
+                      );
+                    });
+                  })()}
+
+                  {modeSheet === "workflow" && targetGroup && (() => {
+                    const rhythms = snapshot.coreWorkflows ?? [];
+                    const cur = targetGroup.activeRhythmId ?? null;
+                    return [
+                      { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏" },
+                      ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "" })),
+                    ].map((item, idx) => {
+                      const active = cur === item.id;
+                      return (
+                        <button
+                          key={item.id ?? "none"}
+                          type="button"
+                          onClick={() => {
+                            void api.updateGroupMembers(targetGroup.id, { activeRhythmId: item.id });
+                            setModeSheet(null);
+                          }}
+                          className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                          style={{
+                            width: "100%",
+                            padding: "10px 10px",
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            textAlign: "left",
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontSize: 13.5, fontWeight: active ? 680 : 560 }}>{item.name}</div>
+                            {item.description && (
+                              <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{item.description}</div>
+                            )}
+                          </div>
+                          {active && <Check size={15} strokeWidth={2.2} />}
+                        </button>
+                      );
+                    });
+                  })()}
+
+                  {modeSheet === "skill" && (() => {
+                    const skills = snapshot.skills ?? [];
+                    if (skills.length === 0) {
+                      return (
+                        <div style={{ padding: "14px 10px", fontSize: 12.5, color: "var(--m-ink-3)", textAlign: "center" }}>
+                          暂无可用技能，可在「工作台 → 插件与技能」中查看
+                        </div>
+                      );
+                    }
+                    return skills.map((sk, idx) => (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        onClick={() => {
+                          setExternalMentionInsert({ id: Date.now(), name: "", rawText: `/${sk.name} ` });
+                          setModeSheet(null);
+                        }}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          padding: "9px 10px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          textAlign: "left",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13.5, fontWeight: 620 }}>{sk.name}</div>
+                          {sk.description && (
+                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {sk.description}
+                            </div>
+                          )}
+                        </div>
+                        <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>插入</span>
+                      </button>
+                    ));
+                  })()}
+
+                  {modeSheet === "slash" && (
+                    [
+                      {
+                        cmd: "/compact",
+                        title: "压缩上下文",
+                        desc: "整理并压缩当前会话历史，节省 Token",
+                        run: () => {
+                          void api.compactThread(thread.id);
+                          setModeSheet(null);
+                        },
+                      },
+                      {
+                        cmd: "/clear",
+                        title: "清空当前会话",
+                        desc: "清空当前对话流记录，重新开始",
+                        run: () => {
+                          void api.clearThread(thread.id);
+                          setClearedAfterTs(Date.now());
+                          setStreamsByMsgId({});
+                          setModeSheet(null);
+                        },
+                      },
+                      ...(headerBots.length > 0
+                        ? [
+                            {
+                              cmd: "/model",
+                              title: "切换模型",
+                              desc: "打开当前成员的模型与引擎切换面板",
+                              run: () => {
+                                setModeSheet(null);
+                                if (headerBots[0]) setSelectedHeaderBotId(headerBots[0].id);
+                              },
+                            },
+                          ]
+                        : []),
+                      {
+                        cmd: "/skill",
+                        title: "调用技能",
+                        desc: "从已安装技能中选择并插入指令",
+                        run: () => setModeSheet("skill"),
+                      },
+                      ...(targetGroup
+                        ? [
+                            {
+                              cmd: "/workflow",
+                              title: "切换工作流",
+                              desc: "为当前群聊绑定或切换工作流节奏",
+                              run: () => setModeSheet("workflow"),
+                            },
+                          ]
+                        : []),
+                    ].map((item, idx) => (
+                      <button
+                        key={item.cmd}
+                        type="button"
+                        onClick={item.run}
+                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                        style={{
+                          width: "100%",
+                          padding: "10px 10px",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          textAlign: "left",
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 13, fontWeight: 700, fontFamily: "var(--font-mono)" }}>{item.cmd}</span>
+                            <span style={{ fontSize: 13, fontWeight: 600 }}>{item.title}</span>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>{item.desc}</div>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1007,23 +1397,37 @@ export function ChatDetailScreen({
         onSend={(text, cap, atts, opts) => void handleSend(text, cap, atts, opts)}
       />
 
-      {/* Bot Model & Family Switcher Bottom Sheet (click outside to dismiss, isolated scroll) */}
+      {/* Top-Anchored Bot Model & Family Dropdown Popover (grows right beneath the top nav; tap outside to close) */}
       {selectedHeaderBot && (
         <div
-          className="tp-sheet-backdrop"
-          style={{ zIndex: 60 }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            background: "rgba(0, 0, 0, 0.14)",
+          }}
           onClick={() => setSelectedHeaderBotId(null)}
         >
           <div
-            className="tp-sheet-panel tp-safe-bottom"
-            style={{ maxHeight: "74vh" }}
+            style={{
+              position: "absolute",
+              top: "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 0px) + 68px)",
+              left: 12,
+              right: 12,
+              maxWidth: 420,
+              margin: "0 auto",
+              maxHeight: "56vh",
+              borderRadius: 20,
+              border: "0.5px solid var(--m-floating-tab-border)",
+              background: "var(--m-surface)",
+              boxShadow: "0 16px 40px rgba(0, 0, 0, 0.16)",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* iOS Drag Handle */}
-            <div style={{ display: "flex", justifyContent: "center", paddingTop: 8, paddingBottom: 4 }}>
-              <span style={{ width: 36, height: 4, borderRadius: 999, background: "var(--m-border-strong)" }} />
-            </div>
-
             {/* Bot Header + 1-Tap @Mention */}
             <div
               className="tp-hairline-b"
@@ -1032,7 +1436,7 @@ export function ChatDetailScreen({
                 alignItems: "center",
                 justifyContent: "space-between",
                 gap: 10,
-                padding: "8px 16px 12px",
+                padding: "12px 14px 11px",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -1192,187 +1596,6 @@ export function ChatDetailScreen({
                 </div>
               );
             })()}
-          </div>
-        </div>
-      )}
-
-      {/* Mode & Mention Picker Bottom Sheets */}
-      {modeSheet && (
-        <div className="tp-sheet-backdrop" style={{ zIndex: 60 }} onClick={() => setModeSheet(null)}>
-          <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
-            {/* iOS Drag Handle */}
-            <div style={{ display: "flex", justifyContent: "center", paddingTop: 8, paddingBottom: 2 }}>
-              <span style={{ width: 36, height: 4, borderRadius: 999, background: "var(--m-border-strong)" }} />
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "8px 18px 10px",
-              }}
-            >
-              <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.02em" }}>
-                {modeSheet === "mention"
-                  ? "选择要 @ 的成员"
-                  : modeSheet === "routing"
-                    ? "回复路由与成员匹配"
-                    : "工作流节奏"}
-              </span>
-              <button
-                type="button"
-                onClick={() => setModeSheet(null)}
-                className="tp-tap"
-                style={{
-                  width: 30,
-                  minWidth: 30,
-                  height: 30,
-                  minHeight: 30,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-
-            <div
-              style={{
-                padding: "2px 16px 18px",
-                maxHeight: "56vh",
-                overflowY: "auto",
-                overscrollBehavior: "contain",
-                WebkitOverflowScrolling: "touch",
-              }}
-            >
-              <div
-                style={{
-                  borderRadius: 16,
-                  background: "var(--m-card-soft)",
-                  overflow: "hidden",
-                }}
-              >
-                {modeSheet === "mention" &&
-                  mentionCandidates.map((c, idx) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => {
-                        setExternalMentionInsert({ id: Date.now(), name: c.name });
-                        setModeSheet(null);
-                      }}
-                      className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                      style={{
-                        width: "100%",
-                        minHeight: 48,
-                        padding: "10px 14px",
-                        border: "none",
-                        background: "transparent",
-                        color: "var(--m-ink)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                      }}
-                    >
-                      <span style={{ fontSize: 14.5, fontWeight: 600 }}>@{c.name}</span>
-                      <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>{c.subtitle}</span>
-                    </button>
-                  ))}
-
-                {modeSheet === "routing" && targetGroup && (() => {
-                  const cur = targetGroup.recipientRouting ?? "auto";
-                  const uniqueModels = Array.from(
-                    new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
-                  );
-                  const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
-                    { value: "auto", title: "自动匹配", desc: "根据问题类型自动挑选最合适的空闲 Bot" },
-                    { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人精准路由" },
-                    ...uniqueModels.map((m) => ({
-                      value: `model:${m}` as GroupRecipientRouting,
-                      title: `指定模型 · ${m}`,
-                      desc: "优先交给运行该模型的群内成员处理",
-                    })),
-                  ];
-                  return options.map((opt, idx) => {
-                    const active = cur === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
-                          setModeSheet(null);
-                        }}
-                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                        style={{
-                          width: "100%",
-                          padding: "12px 14px",
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--m-ink)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          textAlign: "left",
-                        }}
-                      >
-                        <div>
-                          <div style={{ fontSize: 14.5, fontWeight: active ? 680 : 560 }}>{opt.title}</div>
-                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>{opt.desc}</div>
-                        </div>
-                        {active && <Check size={16} strokeWidth={2.2} />}
-                      </button>
-                    );
-                  });
-                })()}
-
-                {modeSheet === "workflow" && targetGroup && (() => {
-                  const rhythms = snapshot.coreWorkflows ?? [];
-                  const cur = targetGroup.activeRhythmId ?? null;
-                  return [
-                    { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏" },
-                    ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "" })),
-                  ].map((item, idx) => {
-                    const active = cur === item.id;
-                    return (
-                      <button
-                        key={item.id ?? "none"}
-                        type="button"
-                        onClick={() => {
-                          void api.updateGroupMembers(targetGroup.id, { activeRhythmId: item.id });
-                          setModeSheet(null);
-                        }}
-                        className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                        style={{
-                          width: "100%",
-                          padding: "12px 14px",
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--m-ink)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          textAlign: "left",
-                        }}
-                      >
-                        <div>
-                          <div style={{ fontSize: 14.5, fontWeight: active ? 680 : 560 }}>{item.name}</div>
-                          {item.description && (
-                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>{item.description}</div>
-                          )}
-                        </div>
-                        {active && <Check size={16} strokeWidth={2.2} />}
-                      </button>
-                    );
-                  });
-                })()}
-              </div>
-            </div>
           </div>
         </div>
       )}

@@ -6,11 +6,22 @@ import {
   type AiEngineId,
   type AppBootstrapSnapshot,
   type Bot,
+  type CoreWorkflowRhythm,
   type FileContextCapsule,
   type Group,
+  type LiveTaskCardPayload,
   type Message,
+  type RhythmApprovalMode,
+  type RhythmEffort,
+  type RhythmExecution,
+  type RhythmModelTier,
+  type RhythmSpecSplit,
+  type RhythmVerification,
   SERVER_PORT,
+  type ScoreboardDomainId,
   type TaskLineItem,
+  type WorkflowDefinition,
+  type WorkflowExecutionMode,
   compileSkillForModel,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
@@ -48,6 +59,18 @@ export interface TurnCompleteInfo {
   taskLineId?: string | null;
 }
 
+export interface TurnWorkflowSnapshot {
+  mode?: WorkflowExecutionMode | "auto";
+  specSplit?: RhythmSpecSplit;
+  approvalMode?: RhythmApprovalMode;
+  modelTier?: RhythmModelTier;
+  effortLevel?: RhythmEffort;
+  execution?: RhythmExecution;
+  verification?: RhythmVerification;
+  verifierModel?: string;
+  domain?: ScoreboardDomainId;
+}
+
 interface ActiveRun extends StreamRunHandle {
   botId: string;
   bot: Bot;
@@ -57,6 +80,7 @@ interface ActiveRun extends StreamRunHandle {
   toolCalls: RecordedToolCall[];
   taskLineId?: string | null;
   taskStepId?: string | null;
+  workflowSnapshot?: TurnWorkflowSnapshot;
   onTurnComplete?: (info: TurnCompleteInfo) => void;
   turnCompleteEmitted?: boolean;
   steered?: boolean;
@@ -167,29 +191,11 @@ export function resolveThreadExecutionWorkspace(
 
 export function resolveBotAutoApprove(
   bot: Bot,
-  snap?: AppBootstrapSnapshot,
-  threadId?: string,
+  _snap?: AppBootstrapSnapshot,
+  _threadId?: string,
 ): boolean {
-  if (snap && threadId) {
-    const thread = snap.threads.find((t) => t.id === threadId);
-    const group = snap.groups.find(
-      (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
-    );
-    const activeRhythm = group?.activeRhythmId
-      ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId)
-      : undefined;
-    const activeWorkflow = group?.activeWorkflowId
-      ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId)
-      : undefined;
-    if (
-      group?.requirePlanApproval ||
-      activeRhythm?.requirePlanApproval ||
-      activeWorkflow?.requirePlanApproval ||
-      activeRhythm?.execution === "confirm_first"
-    ) {
-      return false;
-    }
-  }
+  // CRITICAL: NEVER return false just because requirePlanApproval / approvalMode === "on" is active!
+  // Keeping CLI tools callable is mandatory so bots can call spawn_workers / propose_execution_plan cleanly.
   const policy = bot.callPolicy;
   if (bot.isRemoteFriendBot) {
     return Boolean(policy?.allowShellExecution);
@@ -198,6 +204,143 @@ export function resolveBotAutoApprove(
     return false;
   }
   return true;
+}
+
+export function resolveTurnWorkflowSnapshot(
+  snap: AppBootstrapSnapshot,
+  threadId?: string,
+  overrides?: {
+    workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    rhythm?: CoreWorkflowRhythm;
+    workflow?: WorkflowDefinition;
+    domain?: ScoreboardDomainId;
+  },
+): TurnWorkflowSnapshot {
+  const thread = threadId ? snap.threads.find((t) => t.id === threadId) : undefined;
+  const group = threadId
+    ? snap.groups.find((g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId))
+    : undefined;
+  const activeRhythm =
+    overrides?.rhythm ??
+    (group?.activeRhythmId ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId) : undefined);
+  const activeWorkflow =
+    overrides?.workflow ??
+    (group?.activeWorkflowId ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId) : undefined);
+
+  const isExecMode = (v: unknown): v is WorkflowExecutionMode =>
+    v === "solo" || v === "parallel" || v === "self_claim" || v === "blind";
+
+  let mode: WorkflowExecutionMode | "auto" = "auto";
+  if (isExecMode(overrides?.workflowMode)) {
+    mode = overrides.workflowMode;
+  } else if (activeRhythm) {
+    if (isExecMode(activeRhythm.workMode)) {
+      mode = activeRhythm.workMode;
+    } else if (activeRhythm.workMode === "dispatch") {
+      mode =
+        activeRhythm.dispatchStrategy === "pool"
+          ? "self_claim"
+          : activeRhythm.dispatchStrategy === "arena"
+            ? "blind"
+            : "parallel";
+    }
+  }
+  if (mode === "auto" && isExecMode(group?.workflowMode)) {
+    mode = group.workflowMode;
+  }
+
+  let specSplit: RhythmSpecSplit =
+    activeRhythm?.specSplit ?? (group?.specEnabled ? "on" : "auto");
+  if (mode === "self_claim") {
+    specSplit = "on";
+  }
+
+  let approvalMode: RhythmApprovalMode = activeRhythm?.approvalMode ?? "auto";
+  if (
+    approvalMode === "auto" &&
+    (group?.requirePlanApproval ||
+      activeRhythm?.requirePlanApproval ||
+      activeWorkflow?.requirePlanApproval ||
+      activeRhythm?.execution === "confirm_first")
+  ) {
+    approvalMode = "on";
+  } else if (
+    group?.requirePlanApproval === true &&
+    activeRhythm?.approvalMode !== "off"
+  ) {
+    approvalMode = "on";
+  }
+
+  const effortLevel: RhythmEffort = activeRhythm?.effortLevel ?? activeRhythm?.defaultEffort ?? "auto";
+  const modelTier: RhythmModelTier = activeRhythm?.modelTier ?? "auto";
+  const execution: RhythmExecution = activeRhythm?.execution ?? "auto";
+  const verification: RhythmVerification = activeRhythm?.verification ?? "auto";
+  const verifierModel: string = activeRhythm?.verifierModel ?? "auto";
+
+  return {
+    mode,
+    specSplit,
+    approvalMode,
+    modelTier,
+    effortLevel,
+    execution,
+    verification,
+    verifierModel,
+    ...(overrides?.domain ? { domain: overrides.domain } : {}),
+  };
+}
+
+function shouldCreateInstantTaskCard(wf?: TurnWorkflowSnapshot): boolean {
+  if (!wf) return false;
+  if (wf.mode === "parallel" || wf.mode === "self_claim" || wf.mode === "blind") return true;
+  if (wf.approvalMode === "on") return true;
+  if (wf.specSplit === "on") return true;
+  return false;
+}
+
+function hasActiveLiveWorkers(tl: TaskLineItem | undefined): boolean {
+  if (!tl) return false;
+  if ((tl.subagents ?? []).some((s) => (s as { isWorker?: boolean }).isWorker === true && s.status === "running")) {
+    return true;
+  }
+  if ((tl.liveTaskCard?.workers ?? []).some((w) => w.status === "running")) return true;
+  if ((tl.liveTaskCard?.claimPool?.tasks ?? []).some((t) => t.status === "pending" || t.status === "claimed")) {
+    return true;
+  }
+  return false;
+}
+
+function syncLiveTaskCardToolCallsInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string | null | undefined,
+  toolCalls: RecordedToolCall[],
+): void {
+  if (!taskLineId) return;
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl?.liveTaskCard) return;
+  const now = Date.now();
+  tl.liveTaskCard.toolCallCount = toolCalls.length;
+  tl.liveTaskCard.updatedAt = now;
+  if (tl.liveTaskCard.steps && tl.liveTaskCard.steps.length > 0) {
+    const runningStep =
+      tl.liveTaskCard.steps.find((s) => s.status === "running") ??
+      tl.liveTaskCard.steps[tl.liveTaskCard.steps.length - 1];
+    if (runningStep) {
+      runningStep.toolCalls = toolCalls.map((t) => ({
+        id: t.id,
+        name: t.name,
+        summary: t.summary,
+        status: t.status,
+      }));
+    }
+  }
+  const cardMsg = (snap.messagesByThread[threadId] ?? []).find(
+    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === taskLineId,
+  );
+  if (cardMsg) {
+    cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+  }
 }
 
 function emitTurnCompleteOnce(run: ActiveRun, info: TurnCompleteInfo): void {
@@ -615,6 +758,28 @@ export function isThreadAiRunActive(threadId?: string | null, botId?: string | n
   return false;
 }
 
+export function getActiveTurnWorkflowSnapshot(
+  threadId?: string | null,
+  botId?: string | null,
+): TurnWorkflowSnapshot | undefined {
+  if (threadId && botId) {
+    const exact = activeRuns.get(`${threadId}::${botId}`);
+    if (exact?.workflowSnapshot) return exact.workflowSnapshot;
+  }
+  if (threadId) {
+    const single = activeRuns.get(threadId);
+    if (single?.workflowSnapshot && (!botId || single.botId === botId)) {
+      return single.workflowSnapshot;
+    }
+    for (const [key, run] of activeRuns.entries()) {
+      if (key.startsWith(`${threadId}::`) && (!botId || run.botId === botId) && run.workflowSnapshot) {
+        return run.workflowSnapshot;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function buildSystemContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -622,6 +787,7 @@ export function buildSystemContext(
   isGroup: boolean,
   contextCapsule?: FileContextCapsule | null,
   store?: ThreePaceStore,
+  workflowSnapshot?: TurnWorkflowSnapshot,
 ): string {
   const settings = store ? loadUserSettings(store) : null;
   const parts: string[] = [
@@ -686,30 +852,25 @@ export function buildSystemContext(
     );
   }
 
-  const activeRhythm = group?.activeRhythmId
-    ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId)
-    : undefined;
-  const activeWorkflow = group?.activeWorkflowId
-    ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId)
-    : undefined;
-  const requirePlanApproval = Boolean(
-    group?.requirePlanApproval ||
-      activeRhythm?.requirePlanApproval ||
-      activeWorkflow?.requirePlanApproval ||
-      activeRhythm?.execution === "confirm_first",
-  );
-
-  // Inject Room Workflow Execution Mode, Spec Mode, Approval Gate, and Active Skills
+  const effectiveWf = workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, threadId);
+  const requirePlanApproval = effectiveWf.approvalMode === "on";
   const roomWorkflowMode =
-    group?.workflowMode === "solo" ||
-    group?.workflowMode === "parallel" ||
-    group?.workflowMode === "self_claim" ||
-    group?.workflowMode === "blind"
-      ? group.workflowMode
+    effectiveWf.mode === "solo" ||
+    effectiveWf.mode === "parallel" ||
+    effectiveWf.mode === "self_claim" ||
+    effectiveWf.mode === "blind"
+      ? effectiveWf.mode
       : null;
-  const roomSpecEnabled = Boolean(group?.specEnabled);
+  const roomSpecEnabled = effectiveWf.specSplit === "on";
   const roomActiveSkillIds = Array.isArray(group?.activeSkillIds) ? group.activeSkillIds.filter(Boolean) : [];
-  if (roomWorkflowMode || roomSpecEnabled || roomActiveSkillIds.length > 0) {
+  if (
+    roomWorkflowMode ||
+    roomSpecEnabled ||
+    requirePlanApproval ||
+    effectiveWf.approvalMode === "off" ||
+    (effectiveWf.verification && effectiveWf.verification !== "auto" && effectiveWf.verification !== "off" && effectiveWf.verification !== "none") ||
+    roomActiveSkillIds.length > 0
+  ) {
     const modeDesc: Record<string, string> = {
       solo: "solo（独立单兵执行，由你亲自闭环完成）",
       parallel: "parallel（并行委派模式：调用 `spawn_workers({ mode: 'parallel', workers: [...] })` 同时派发多个临时执行代理）",
@@ -720,8 +881,25 @@ export function buildSystemContext(
     if (roomWorkflowMode) {
       wfLines.push(`- workflowMode: ${modeDesc[roomWorkflowMode]}`);
     }
-    wfLines.push(`- specEnabled: ${roomSpecEnabled ? "true（先明确规范/验收标准再动手实施）" : "false"}`);
+    wfLines.push(`- specSplit: ${effectiveWf.specSplit ?? "auto"}`);
+    wfLines.push(`- specEnabled: ${roomSpecEnabled ? "true（必须将工作拆分为结构化 Tickets，明确标题、范围与验收标准后再执行或派单）" : "false"}`);
+    wfLines.push(`- approvalMode: ${effectiveWf.approvalMode ?? "auto"}`);
     wfLines.push(`- requirePlanApproval: ${requirePlanApproval ? "true" : "false"}`);
+    if (effectiveWf.modelTier && effectiveWf.modelTier !== "auto") {
+      wfLines.push(`- modelTier: ${effectiveWf.modelTier}`);
+    }
+    if (effectiveWf.effortLevel && effectiveWf.effortLevel !== "auto") {
+      wfLines.push(`- effortLevel: ${effectiveWf.effortLevel}`);
+    }
+    if (effectiveWf.execution && effectiveWf.execution !== "auto") {
+      wfLines.push(`- execution: ${effectiveWf.execution}`);
+    }
+    if (effectiveWf.verification && effectiveWf.verification !== "auto") {
+      wfLines.push(`- verification: ${effectiveWf.verification}`);
+    }
+    if (effectiveWf.verifierModel && effectiveWf.verifierModel !== "auto") {
+      wfLines.push(`- verifierModel: ${effectiveWf.verifierModel}`);
+    }
     if (roomActiveSkillIds.length > 0) {
       const resolvedSkills = roomActiveSkillIds
         .map((sid) => (snap.skills ?? []).find((s) => s.id === sid || s.slug === sid))
@@ -741,15 +919,62 @@ export function buildSystemContext(
     parts.push(wfLines.join("\n"));
   }
 
+  if (roomSpecEnabled) {
+    parts.push(
+      [
+        "[Ticket Split — Structured Spec Breakdown]",
+        "This turn has `specSplit: on`.",
+        "Break the work into structured Tickets (each with a clear title, scope, concrete file/module targets, and verifiable acceptance criteria) before executing edits or dispatching workers.",
+      ].join("\n"),
+    );
+  }
+
   if (requirePlanApproval) {
     parts.push(
       [
         "[Plan Approval Gate — Mandatory Before Execution]",
-        "This room/workflow has `requirePlanApproval: true`.",
+        "This turn has `approvalMode: on` (`requirePlanApproval: true`).",
         "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` (or `spawn_workers` which will automatically pause in `awaiting_approval` until approved) and end your turn to wait for the user to click 「确认开工」.",
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
+  } else if (effectiveWf.approvalMode === "off") {
+    parts.push(
+      [
+        "[Direct Execution — No Approval Pause]",
+        "This turn has `approvalMode: off`. Execute directly without pausing for user plan confirmation.",
+      ].join("\n"),
+    );
+  }
+
+  if (
+    effectiveWf.verification === "basic_check" ||
+    effectiveWf.verification === "full_test" ||
+    effectiveWf.verification === "auto_check" ||
+    effectiveWf.verification === "independent_review"
+  ) {
+    const verifyLines: string[] = ["[Verification Requirement Before Final Delivery]"];
+    if (effectiveWf.verification === "full_test") {
+      verifyLines.push(
+        "You MUST run full verification (typecheck, full test suite, and regression checks) and report real command outputs before delivering your final answer.",
+      );
+    } else if (effectiveWf.verification === "independent_review") {
+      verifyLines.push(
+        "You MUST perform an independent spec & boundary audit (edge cases, security, regressions) and run checks before final delivery.",
+      );
+    } else {
+      verifyLines.push(
+        "You MUST run basic verification (typecheck and targeted tests/checks for modified code) before delivering your final answer.",
+      );
+    }
+    const vm = (effectiveWf.verifierModel ?? "auto").trim();
+    if (vm && vm !== "auto" && vm !== "self" && vm !== "same_model") {
+      const cleanModel = vm.startsWith("model:") ? vm.slice("model:".length).trim() : vm;
+      verifyLines.push(
+        `Independent Verifier Model: Spawn a dedicated verifier worker via \`spawn_workers({ workers: [{ role: "Verifier", model: "${cleanModel}", task: "..." }] })\` to independently verify the changes and results.`,
+      );
+    }
+    parts.push(verifyLines.join("\n"));
   }
 
   if (isPrimaryAssistant) {
@@ -1431,6 +1656,7 @@ export interface StartThreadAiRunParams {
   taskStepId?: string | null;
   trackTaskLine?: boolean;
   omitReplyTo?: boolean;
+  workflowSnapshot?: TurnWorkflowSnapshot;
   customRunner?: (ctx: {
     signal: AbortSignal;
     onDelta: (delta: string) => void;
@@ -1476,8 +1702,11 @@ export function startThreadAiRun(
 
   let resolvedTaskLineId: string | null = null;
   let resolvedTaskStepId: string | null = null;
+  let effectiveWorkflowSnapshot: TurnWorkflowSnapshot = params.workflowSnapshot ?? {};
 
   store.mutate("ai_run_started", (snap, helpers) => {
+    effectiveWorkflowSnapshot =
+      params.workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, params.threadId);
     const bot = snap.bots.find((b) => b.id === params.bot.id);
     if (bot) {
       bot.busy = true;
@@ -1547,6 +1776,67 @@ export function startThreadAiRun(
         resolvedTaskLineId = newTlId;
         resolvedTaskStepId = newStepId;
       }
+
+      // Instant Live Task Card: upsert single kind:"task_card" message right when bot accepts the turn
+      if (resolvedTaskLineId && shouldCreateInstantTaskCard(effectiveWorkflowSnapshot)) {
+        const targetTl = snap.taskLines.find((t) => t.id === resolvedTaskLineId);
+        if (targetTl) {
+          const cardMode: WorkflowExecutionMode =
+            effectiveWorkflowSnapshot.mode === "parallel" ||
+            effectiveWorkflowSnapshot.mode === "self_claim" ||
+            effectiveWorkflowSnapshot.mode === "blind" ||
+            effectiveWorkflowSnapshot.mode === "solo"
+              ? effectiveWorkflowSnapshot.mode
+              : "solo";
+          const initialPhase: LiveTaskCardPayload["phase"] =
+            cardMode === "parallel" || cardMode === "self_claim" || cardMode === "blind"
+              ? "dispatching"
+              : "running";
+          if (!targetTl.liveTaskCard) {
+            targetTl.liveTaskCard = {
+              taskLineId: targetTl.id,
+              mode: cardMode,
+              specEnabled: effectiveWorkflowSnapshot.specSplit === "on",
+              approvalRequired: effectiveWorkflowSnapshot.approvalMode === "on",
+              phase: initialPhase,
+              leadBotId: params.bot.id,
+              title: targetTl.title,
+              startedAt: targetTl.createdAt ?? startedAt,
+              updatedAt: startedAt,
+              toolCallCount: 0,
+              steps: targetTl.steps.map((s) => ({
+                id: s.id,
+                title: s.title,
+                status: s.status,
+                startedAt,
+                toolCalls: [],
+              })),
+            };
+          }
+          const threadMsgs = (snap.messagesByThread[params.threadId] ??= []);
+          const existingCardMsg = threadMsgs.find(
+            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === targetTl.id,
+          );
+          if (existingCardMsg) {
+            existingCardMsg.text = targetTl.liveTaskCard.title;
+            existingCardMsg.liveTaskCard = structuredClone(targetTl.liveTaskCard);
+          } else {
+            const cardMsg: Message = {
+              id: makeId("msg"),
+              threadId: params.threadId,
+              role: "bot",
+              senderBotId: params.bot.id,
+              senderName: params.bot.name,
+              kind: "task_card",
+              text: targetTl.liveTaskCard.title,
+              liveTaskCard: structuredClone(targetTl.liveTaskCard),
+              createdAt: startedAt,
+            };
+            threadMsgs.push(cardMsg);
+            helpers.emitMessage(cardMsg);
+          }
+        }
+      }
     }
     (snap.messagesByThread[params.threadId] ??= []).push(placeholder);
     helpers.emitMessage(placeholder);
@@ -1562,11 +1852,20 @@ export function startThreadAiRun(
     toolCalls: [],
     taskLineId: resolvedTaskLineId,
     taskStepId: resolvedTaskStepId,
+    workflowSnapshot: effectiveWorkflowSnapshot,
     onTurnComplete: params.onTurnComplete,
   };
   activeRuns.set(runKey, run);
   const snapForCtx = store.getSnapshot();
-  const systemContext = buildSystemContext(snapForCtx, params.threadId, params.bot, params.isGroup, params.contextCapsule, store);
+  const systemContext = buildSystemContext(
+    snapForCtx,
+    params.threadId,
+    params.bot,
+    params.isGroup,
+    params.contextCapsule,
+    store,
+    effectiveWorkflowSnapshot,
+  );
 
   const idleTimeoutMs = params.timeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const maxDurationMs = Math.max(MAX_RUN_DURATION_MS, idleTimeoutMs);
@@ -1647,6 +1946,7 @@ export function startThreadAiRun(
         if (msg && streamed.length > 0 && !msg.text) {
           msg.text = streamed;
         }
+        syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
       }
     });
   };
@@ -1700,6 +2000,7 @@ export function startThreadAiRun(
           if (msg && streamed.length > 0) {
             msg.text = streamed;
           }
+          syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
         }
       });
     }
@@ -1732,13 +2033,17 @@ export function startThreadAiRun(
                   if (run.toolCalls.length > 0) {
                     const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
                     attachToolCallsSnapshot(msg, run.toolCalls);
+                    syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
                   }
                 });
               },
               onDelta,
             })
           : runSinglePrompt(store, {
-              bot: params.bot,
+              bot:
+                effectiveWorkflowSnapshot.effortLevel && effectiveWorkflowSnapshot.effortLevel !== "auto"
+                  ? { ...params.bot, effortLevel: effectiveWorkflowSnapshot.effortLevel }
+                  : params.bot,
               systemContext,
               userPrompt: effectivePrompt,
               threadId: params.threadId,
@@ -1777,19 +2082,28 @@ export function startThreadAiRun(
         const isFailure = Boolean(runErr || timedOut);
         store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap) => {
           const bot = snap.bots.find((b) => b.id === params.bot.id);
-          const hasActiveDispatchedCard = (snap.taskLines ?? []).some(
+          const ownTl = run.taskLineId
+            ? (snap.taskLines ?? []).find((t) => t.id === run.taskLineId)
+            : undefined;
+          const ownAwaitingApproval = Boolean(
+            ownTl && (ownTl.status === "waiting_user" || ownTl.liveTaskCard?.phase === "awaiting_approval"),
+          );
+          const ownHasActiveWorkers = hasActiveLiveWorkers(ownTl);
+          const hasOtherActiveDispatchedCard = (snap.taskLines ?? []).some(
             (tl) =>
+              tl.id !== run.taskLineId &&
               tl.threadId === params.threadId &&
               tl.leadBotId === params.bot.id &&
               tl.status === "running" &&
-              (tl.liveTaskCard?.phase === "dispatching" || tl.liveTaskCard?.phase === "running"),
+              hasActiveLiveWorkers(tl),
           );
-          if (bot && !hasActiveDispatchedCard) {
+          const keepLeadBusyForWorkers = ownHasActiveWorkers || hasOtherActiveDispatchedCard;
+          if (bot && !keepLeadBusyForWorkers) {
             bot.busy = false;
             bot.turnPhase = "idle";
             bot.activeSurface = null;
             bot.currentActivity = null;
-          } else if (bot && hasActiveDispatchedCard) {
+          } else if (bot && keepLeadBusyForWorkers) {
             bot.busy = true;
             bot.turnPhase = "thinking";
           }
@@ -1814,14 +2128,36 @@ export function startThreadAiRun(
             thread.lastMessagePreview = resolvedText.slice(0, 120);
             thread.lastMessageAt = finishedAt;
           }
-          updateTaskLineOnCompletion(
-            snap,
-            run.taskLineId,
-            run.taskStepId,
-            params.bot.id,
-            isFailure ? "failed" : "done",
-            finishedAt,
-          );
+          if (ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers) {
+            // Remove transient live task_card message once Lead finishes its final delivery message
+            const msgs = snap.messagesByThread[params.threadId];
+            if (msgs) {
+              snap.messagesByThread[params.threadId] = msgs.filter(
+                (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === ownTl.id),
+              );
+            }
+            ownTl.liveTaskCard.phase = "completed";
+            ownTl.liveTaskCard.toolCallCount = run.toolCalls.length;
+            ownTl.liveTaskCard.updatedAt = finishedAt;
+            if (ownTl.liveTaskCard.steps) {
+              for (const st of ownTl.liveTaskCard.steps) {
+                if (st.status === "running" || st.status === "pending") {
+                  st.status = isFailure ? "blocked" : "done";
+                  st.completedAt = finishedAt;
+                }
+              }
+            }
+          }
+          if (!ownAwaitingApproval) {
+            updateTaskLineOnCompletion(
+              snap,
+              run.taskLineId,
+              run.taskStepId,
+              params.bot.id,
+              isFailure ? "failed" : "done",
+              finishedAt,
+            );
+          }
           if (!isFailure) {
             const modelEntry =
               snap.models.find((m) => m.engine === params.bot.engine && m.model === params.bot.model) ??

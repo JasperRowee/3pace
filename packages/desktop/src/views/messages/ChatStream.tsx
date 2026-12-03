@@ -2,6 +2,7 @@ import type {
   Bot,
   BotSlashCommand,
   ChatAttachment,
+  CoreWorkflowRhythm,
   DiscussionChannelState,
   EngineAccountStatus,
   FileContextCapsule,
@@ -54,7 +55,11 @@ import {
   ComposerDropOverlay,
   uploadFilesToAttachments,
 } from "./ComposerAttachmentBar.tsx";
-import { ComposerControls, resolveEffectiveRhythms } from "./ComposerControls.tsx";
+import {
+  ComposerControls,
+  buildGroupPatchForRhythm,
+  resolveEffectiveRhythms,
+} from "./ComposerControls.tsx";
 import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
 import { buildLiveModelOptions, formatModelLabel, resolveAutoMatchedBot } from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
@@ -530,15 +535,21 @@ export function ChatStream({
   }, [group, currentThreadId, dmDiscussionByThread]);
 
   const handleChangeArmedRhythm = useCallback(
-    (nextRhythmId: string | null) => {
+    (nextRhythmId: string | null, explicitRhythm?: CoreWorkflowRhythm) => {
       if (currentThreadId) {
         setArmedRhythmByThread((prev) => ({ ...prev, [currentThreadId]: nextRhythmId }));
       }
       if (group) {
-        void updateGroup(group.id, { activeRhythmId: nextRhythmId });
+        const rhythm =
+          explicitRhythm ??
+          (nextRhythmId ? effectiveRhythms.find((r) => r.id === nextRhythmId) : undefined);
+        const patch: Partial<Group> = rhythm
+          ? buildGroupPatchForRhythm(rhythm)
+          : { activeRhythmId: nextRhythmId };
+        void updateGroup(group.id, patch);
       }
     },
-    [currentThreadId, group, updateGroup],
+    [currentThreadId, group, effectiveRhythms, updateGroup],
   );
 
   const handleChangeDiscussion = useCallback(

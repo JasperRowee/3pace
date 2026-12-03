@@ -2,7 +2,30 @@ import { cn } from "@3pace/ui";
 import { ChevronDown, ChevronUp, Gauge, RefreshCw, Settings2 } from "lucide-react";
 import { useState } from "react";
 import { ModelFamilyIcon } from "../messages/ComposerControls.tsx";
-import { clampPct, formatResetDisplay, type QuotaResetCardRow } from "./types.ts";
+import { clampPct, formatResetDisplay, parseResetTimestamp, type QuotaResetCardRow } from "./types.ts";
+
+function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number; resetsAt: string | null } | null {
+  if (row.modelQuotas.length === 0) return null;
+  const geminiQuotas =
+    row.engineTag === "Gemini"
+      ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
+      : row.modelQuotas;
+  const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
+
+  let earliestTs: number | null = null;
+  let earliestResetsAt: string | null = null;
+  let minLeftPct = 100;
+  for (const mq of pool) {
+    const pct = clampPct(mq.leftPct);
+    if (pct < minLeftPct) minLeftPct = pct;
+    const ts = parseResetTimestamp(mq.resetsAt);
+    if (ts && (earliestTs === null || ts < earliestTs)) {
+      earliestTs = ts;
+      earliestResetsAt = mq.resetsAt ?? null;
+    }
+  }
+  return { leftPct: minLeftPct, resetsAt: earliestResetsAt };
+}
 
 interface QuotaResetStripProps {
   quotaCards: QuotaResetCardRow[];
@@ -26,7 +49,7 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
       >
         <div className="flex min-w-0 items-center gap-2" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
           <Gauge size={13.5} strokeWidth={1.7} style={{ color: "var(--ink-muted)" }} />
-          <span className="truncate">连接模型账号后，可在此与日历中实时追踪 5h / 7d 额度重置倒计时</span>
+          <span className="truncate">连接模型账号后，可在此与日历中实时追踪 7 天额度重置倒计时</span>
         </div>
         <button
           type="button"
@@ -64,20 +87,18 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
 
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto no-scrollbar">
             {quotaCards.map((row) => {
-              const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, true);
               const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
+              const unifiedModel = getUnifiedModelQuota(row);
               const primaryPct =
-                row.fiveHourLeft !== null
-                  ? { label: "5h", pct: row.fiveHourLeft, reset: fiveReset }
-                  : row.sevenDayLeft !== null
-                    ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
-                    : row.modelQuotas.length > 0
-                      ? {
-                          label: "池",
-                          pct: Math.min(...row.modelQuotas.map((m) => clampPct(m.leftPct))),
-                          reset: formatResetDisplay(row.modelQuotas[0]?.resetsAt, nowMs, true),
-                        }
-                      : null;
+                row.sevenDayLeft !== null
+                  ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
+                  : unifiedModel
+                    ? {
+                        label: "池",
+                        pct: unifiedModel.leftPct,
+                        reset: formatResetDisplay(unifiedModel.resetsAt, nowMs, true),
+                      }
+                    : null;
 
               const isLow = primaryPct !== null && primaryPct.pct < 20;
 
@@ -149,9 +170,9 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           {quotaCards.map((row) => {
-            const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, false);
             const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
-            const hasWindows = row.fiveHourLeft !== null || row.sevenDayLeft !== null;
+            const hasWindows = row.sevenDayLeft !== null;
+            const unifiedModel = getUnifiedModelQuota(row);
 
             return (
               <div
@@ -178,12 +199,14 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
                     >
                       {row.accountName}
                     </span>
-                    <span
-                      className="shrink-0 rounded-[5px] px-1.5 py-0.5"
-                      style={{ fontSize: 10.5, background: "var(--bg-subtle)", color: "var(--ink-tertiary)" }}
-                    >
-                      {row.engineTag}
-                    </span>
+                    {row.accountName.toLowerCase() !== row.engineTag.toLowerCase() ? (
+                      <span
+                        className="shrink-0 rounded-[5px] px-1.5 py-0.5"
+                        style={{ fontSize: 10.5, background: "var(--bg-subtle)", color: "var(--ink-tertiary)" }}
+                      >
+                        {row.engineTag}
+                      </span>
+                    ) : null}
                   </div>
                   {row.tokensToday > 0 ? (
                     <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
@@ -195,84 +218,50 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
                   ) : null}
                 </div>
 
-                {hasWindows ? (
+                {hasWindows && row.sevenDayLeft !== null ? (
                   <div className="flex flex-col gap-2">
-                    {row.fiveHourLeft !== null ? (
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-baseline justify-between gap-2" style={{ fontSize: 11.5 }}>
-                          <span style={{ color: "var(--ink-secondary)" }}>5 小时窗口</span>
-                          <span
-                            className="tp-tabular"
-                            style={{
-                              fontWeight: 500,
-                              color: row.fiveHourLeft < 20 ? "var(--status-warning)" : "var(--ink-primary)",
-                            }}
-                          >
-                            剩 {row.fiveHourLeft}%
-                            {fiveReset ? (
-                              <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                                {" "}
-                                · {fiveReset.exact || fiveReset.countdown}
-                              </span>
-                            ) : null}
-                          </span>
-                        </div>
-                        <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
-                          <div
-                            className="h-full rounded-full transition-all duration-300"
-                            style={{
-                              width: `${row.fiveHourLeft}%`,
-                              background: row.fiveHourLeft < 20 ? "var(--status-warning)" : "var(--ink-primary)",
-                            }}
-                          />
-                        </div>
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-baseline justify-between gap-2" style={{ fontSize: 11.5 }}>
+                        <span style={{ color: "var(--ink-secondary)" }}>7 天窗口</span>
+                        <span
+                          className="tp-tabular"
+                          style={{
+                            fontWeight: 500,
+                            color: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-primary)",
+                          }}
+                        >
+                          剩 {row.sevenDayLeft}%
+                          {sevenReset ? (
+                            <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
+                              {" "}
+                              · {sevenReset.exact || sevenReset.countdown}
+                            </span>
+                          ) : null}
+                        </span>
                       </div>
-                    ) : null}
-
-                    {row.sevenDayLeft !== null ? (
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-baseline justify-between gap-2" style={{ fontSize: 11.5 }}>
-                          <span style={{ color: "var(--ink-secondary)" }}>7 天窗口</span>
-                          <span
-                            className="tp-tabular"
-                            style={{
-                              fontWeight: 500,
-                              color: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-primary)",
-                            }}
-                          >
-                            剩 {row.sevenDayLeft}%
-                            {sevenReset ? (
-                              <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                                {" "}
-                                · {sevenReset.exact || sevenReset.countdown}
-                              </span>
-                            ) : null}
-                          </span>
-                        </div>
-                        <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
-                          <div
-                            className="h-full rounded-full transition-all duration-300"
-                            style={{
-                              width: `${row.sevenDayLeft}%`,
-                              background: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-secondary)",
-                            }}
-                          />
-                        </div>
+                      <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${row.sevenDayLeft}%`,
+                            background: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-secondary)",
+                          }}
+                        />
                       </div>
-                    ) : null}
+                    </div>
                   </div>
                 ) : null}
 
-                {row.modelQuotas.length > 0 ? (
-                  <div className={cn("flex flex-col gap-1.5", hasWindows && "pt-0.5")}>
-                    {row.modelQuotas.map((mq) => {
-                      const pct = clampPct(mq.leftPct);
-                      const mqReset = formatResetDisplay(mq.resetsAt, nowMs, true);
+                {!hasWindows && unifiedModel ? (
+                  <div className={cn("flex flex-col gap-1.5")}>
+                    {(() => {
+                      const pct = unifiedModel.leftPct;
+                      const mqReset = formatResetDisplay(unifiedModel.resetsAt, nowMs, false);
                       return (
-                        <div key={mq.name} className="flex flex-col gap-1">
+                        <div className="flex flex-col gap-1">
                           <div className="flex items-center justify-between gap-2" style={{ fontSize: 11.5 }}>
                             <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
-                              {mq.name}
+                              额度池
                             </span>
                             <span className="tp-tabular shrink-0" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
                               余 {pct}%
@@ -295,11 +284,11 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
                           </div>
                         </div>
                       );
-                    })}
+                    })()}
                   </div>
                 ) : null}
 
-                {!hasWindows && row.modelQuotas.length === 0 ? (
+                {!hasWindows && !unifiedModel ? (
                   <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                     {row.resetLabel || "已连接就绪 · 按量计费或无固定重置窗口"}
                   </div>

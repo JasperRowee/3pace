@@ -21,6 +21,9 @@ import type {
   MiniAppItem,
   ModelBenchmarkEntry,
   ModelDomainPreferences,
+  ModelTierId,
+  ModelTierRoutingConfig,
+  ModelTierSlot,
   ModuleRoutingRule,
   Project,
   RoutineItem,
@@ -30,6 +33,7 @@ import type {
   SkillItem,
   SkillSharePayload,
   ThinkingModulePreset,
+  TierRoutingDomainId,
   WorkflowDefinition,
   WorkflowExecutionMode,
 } from "@3pace/shared";
@@ -52,6 +56,14 @@ export interface ModelLabJudgeResult {
 
 export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
 export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
+
+export type { ModelTierId, ModelTierRoutingConfig, ModelTierSlot, TierRoutingDomainId };
+
+export interface ModelTierRoutingResponse {
+  ok: boolean;
+  config: ModelTierRoutingConfig | null;
+  error?: string;
+}
 
 export interface ModelLabCandidateInput {
   id: string;
@@ -748,6 +760,93 @@ export const desktopApi = {
       method: "POST",
       body: JSON.stringify({ modelDomainPrefs: prefs }),
     }).then((r) => r.ok),
+
+  async fetchModelTierRouting(): Promise<ModelTierRoutingResponse> {
+    const res = await reqJson<
+      | (ModelTierRoutingConfig & { ok?: boolean; error?: string })
+      | {
+          ok?: boolean;
+          config?: ModelTierRoutingConfig | null;
+          routing?: ModelTierRoutingConfig | null;
+          tierRouting?: ModelTierRoutingConfig | null;
+          error?: string;
+        }
+    >("/api/model-lab/tier-routing");
+    if (!res.ok || !res.data) {
+      return { ok: false, config: null, error: res.data?.error ?? `请求失败 (HTTP ${res.status})` };
+    }
+    const raw = res.data as Record<string, unknown>;
+    const extracted =
+      (raw.config as ModelTierRoutingConfig | undefined) ??
+      (raw.routing as ModelTierRoutingConfig | undefined) ??
+      (raw.tierRouting as ModelTierRoutingConfig | undefined) ??
+      (raw.domains ? (raw as unknown as ModelTierRoutingConfig) : null);
+    return {
+      ok: Boolean(raw.ok ?? true) && Boolean(extracted),
+      config: extracted ?? null,
+      error: typeof raw.error === "string" ? raw.error : undefined,
+    };
+  },
+
+  async saveModelTierRouting(config: ModelTierRoutingConfig): Promise<ModelTierRoutingResponse> {
+    const res = await reqJson<
+      | (ModelTierRoutingConfig & { ok?: boolean; error?: string })
+      | {
+          ok?: boolean;
+          config?: ModelTierRoutingConfig | null;
+          routing?: ModelTierRoutingConfig | null;
+          tierRouting?: ModelTierRoutingConfig | null;
+          error?: string;
+        }
+    >("/api/model-lab/tier-routing", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      return { ok: false, config: null, error: res.data?.error ?? `保存失败 (HTTP ${res.status})` };
+    }
+    const raw = (res.data ?? {}) as Record<string, unknown>;
+    const extracted =
+      (raw.config as ModelTierRoutingConfig | undefined) ??
+      (raw.routing as ModelTierRoutingConfig | undefined) ??
+      (raw.tierRouting as ModelTierRoutingConfig | undefined) ??
+      (raw.domains ? (raw as unknown as ModelTierRoutingConfig) : config);
+    return {
+      ok: Boolean(raw.ok ?? true),
+      config: extracted ?? config,
+      error: typeof raw.error === "string" ? raw.error : undefined,
+    };
+  },
+
+  async resetModelTierRouting(): Promise<ModelTierRoutingResponse> {
+    const res = await reqJson<
+      | (ModelTierRoutingConfig & { ok?: boolean; error?: string })
+      | {
+          ok?: boolean;
+          config?: ModelTierRoutingConfig | null;
+          routing?: ModelTierRoutingConfig | null;
+          tierRouting?: ModelTierRoutingConfig | null;
+          error?: string;
+        }
+    >("/api/model-lab/tier-routing/reset", {
+      method: "POST",
+      body: "{}",
+    });
+    if (!res.ok || !res.data) {
+      return { ok: false, config: null, error: res.data?.error ?? `重置失败 (HTTP ${res.status})` };
+    }
+    const raw = res.data as Record<string, unknown>;
+    const extracted =
+      (raw.config as ModelTierRoutingConfig | undefined) ??
+      (raw.routing as ModelTierRoutingConfig | undefined) ??
+      (raw.tierRouting as ModelTierRoutingConfig | undefined) ??
+      (raw.domains ? (raw as unknown as ModelTierRoutingConfig) : null);
+    return {
+      ok: Boolean(raw.ok ?? true) && Boolean(extracted),
+      config: extracted ?? null,
+      error: typeof raw.error === "string" ? raw.error : undefined,
+    };
+  },
 
   async fetchSystemPermissions(): Promise<{
     permissions: MacPermissionItem[];

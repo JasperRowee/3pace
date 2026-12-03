@@ -3,13 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ActionCardPayload, AssignmentItem, Message } from "@3pace/shared";
+import type { ActionCardPayload, AssignmentItem, CoreWorkflowRhythm, EngineAccountStatus, Message, ModelTierRoutingConfig } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildSystemContext, prepareCollabMcpBridge } from "./ai/runner.ts";
+import { resolveModelForTier } from "./ai/aa-sync.ts";
+import { buildSystemContext, prepareCollabMcpBridge, resolveBotAutoApprove } from "./ai/runner.ts";
 import { buildCliEngineArgs } from "./ai/stream-exec.ts";
-import { resolveActionCard } from "./chat-engine.ts";
+import { postThreadMessage, resolveActionCard } from "./chat-engine.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
-import { listAssignments, notifyAssignmentOutcome } from "./runtime/assignments.ts";
+import { listAssignments, notifyAssignmentOutcome, spawnWorkers } from "./runtime/assignments.ts";
+import { probeMacPermissions } from "./system-permissions.ts";
 
 describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
   let tmpDir: string;
@@ -704,5 +706,185 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     expect(adoptRes.body.ok).toBe(true);
     expect(adoptRes.body.winnerWorkerId).toBe("wrk_win_1");
     expect(adoptRes.body.message.text).toContain("Contender A");
+  });
+
+  it("9. Screen recording returns prompt without OS popup, 7-dim workflows, tier routing + quota fallback, decoupled autoApprove & instant live task card", async () => {
+    // 1) macOS screen_recording always returns "prompt" safely without probing CGWindowListCopyWindowInfo
+    const macPerms = probeMacPermissions();
+    const screenPerm = macPerms.find((p) => p.id === "screen_recording");
+    expect(screenPerm?.status).toBe("prompt");
+
+    // 2) 6 built-in 7-dimension workflow presets
+    const cwRes = await api<{ ok: boolean; coreWorkflows: CoreWorkflowRhythm[] }>("/api/core-workflows");
+    expect(cwRes.status).toBe(200);
+    const byId = new Map(cwRes.body.coreWorkflows.map((w) => [w.id, w]));
+    expect(byId.get("smart")).toMatchObject({ workMode: "auto", specSplit: "auto", approvalMode: "auto", modelTier: "auto", effortLevel: "auto", execution: "auto", verification: "auto", verifierModel: "auto" });
+    expect(byId.get("fast-direct")).toMatchObject({ name: "轻量直出", workMode: "solo", specSplit: "off", approvalMode: "off", effortLevel: "low", execution: "direct", verification: "off", verifierModel: "auto", requirePlanApproval: false });
+    expect(byId.get("daily")).toMatchObject({ workMode: "solo", specSplit: "on", approvalMode: "on", effortLevel: "medium", execution: "tdd", verification: "basic_check", verifierModel: "self", requirePlanApproval: true });
+    expect(byId.get("parallel")).toMatchObject({ workMode: "parallel", specSplit: "on", approvalMode: "on", modelTier: "sub_flagship", effortLevel: "medium", execution: "direct", verification: "basic_check", verifierModel: "self", requirePlanApproval: true });
+    expect(byId.get("pool")).toMatchObject({ workMode: "self_claim", specSplit: "on", approvalMode: "on", modelTier: "mainstream", effortLevel: "medium", execution: "direct", verification: "basic_check", verifierModel: "self", requirePlanApproval: true });
+    expect(byId.get("blind-pk")).toMatchObject({ name: "模型竞争", workMode: "blind", specSplit: "off", approvalMode: "auto", modelTier: "sub_flagship", effortLevel: "auto", execution: "direct", verification: "off", verifierModel: "auto", requirePlanApproval: false });
+
+    // 3) Model Tier Routing CRUD + Quota Auto-Fallback
+    const getTier = await api<{ ok: boolean; config: ModelTierRoutingConfig }>("/api/model-lab/tier-routing");
+    expect(getTier.status).toBe(200);
+    expect(getTier.body.config.defaultThresholds).toEqual({ fiveHourMinPct: 15, sevenDayMinPct: 10 });
+    expect(getTier.body.config.domains.default?.flagship?.length).toBeGreaterThan(0);
+    expect(getTier.body.config.domains.default?.sub_flagship?.length).toBeGreaterThan(0);
+
+    const customCfg: ModelTierRoutingConfig = {
+      defaultThresholds: { fiveHourMinPct: 20, sevenDayMinPct: 10 },
+      domains: {
+        default: {
+          sub_flagship: [
+            { id: "slot_1", engine: "claude", model: "claude-opus-5-5", label: "Claude Opus 5.5" },
+            { id: "slot_2", engine: "openai", model: "deepseek-v4-1-flash-1017", label: "DeepSeek V4.1 Flash" },
+          ],
+        },
+      },
+      updatedAt: Date.now(),
+    };
+    const putTier = await api<{ ok: boolean; config: ModelTierRoutingConfig }>("/api/model-lab/tier-routing", {
+      method: "PUT",
+      body: JSON.stringify(customCfg),
+    });
+    expect(putTier.status).toBe(200);
+    expect(fs.existsSync(path.join(tmpDir, "model-tier-routing.json"))).toBe(true);
+
+    // Quota auto-fallback: claude 5h is 8% (< 20%) -> skips to openai API-key slot (no window checks)
+    const mockStatuses: EngineAccountStatus[] = [
+      {
+        engine: "claude",
+        label: "Claude",
+        cliInstalled: true,
+        apiKeyConfigured: false,
+        defaultModel: "claude-opus-5-5",
+        available: true,
+        quota: {
+          fiveHourUsedPct: 92,
+          weeklyUsedPct: 30,
+          fiveHourAvailable: true,
+          fiveHourLeftPct: 8,
+          sevenDayAvailable: true,
+          sevenDayLeftPct: 70,
+          tokensToday: 1000,
+          turnsToday: 5,
+          estimatedCostUsd: 0,
+          status: "warning",
+        },
+      },
+      {
+        engine: "openai",
+        label: "OpenAI",
+        cliInstalled: false,
+        apiKeyConfigured: true,
+        defaultModel: "deepseek-v4-1-flash-1017",
+        available: true,
+        quota: {
+          fiveHourUsedPct: 0,
+          weeklyUsedPct: 0,
+          fiveHourAvailable: false,
+          sevenDayAvailable: false,
+          tokensToday: 0,
+          turnsToday: 0,
+          estimatedCostUsd: 0,
+          status: "healthy",
+        },
+      },
+    ];
+    const resolved = resolveModelForTier(srv.store, "default", "sub_flagship", { engineStatuses: mockStatuses });
+    expect(resolved.slot?.model).toBe("deepseek-v4-1-flash-1017");
+    expect(resolved.fallbackReason).toContain("5h配额不足");
+
+    // spawnWorkers resolves modelTier automatically when worker omits explicit model
+    const snap = srv.store.getSnapshot();
+    const group = snap.groups[0]!;
+    const leadBot = snap.bots[0]!;
+    const tierSpawn = spawnWorkers(srv.store, {
+      parentThreadId: group.threadId,
+      fromBotId: leadBot.id,
+      modelTier: "sub_flagship",
+      approvalRequired: false,
+      workers: [{ role: "Tier Worker", task: "Implement backend queue" }],
+    });
+    expect(tierSpawn.ok).toBe(true);
+    expect(tierSpawn.workers[0]?.model).toBe("claude-opus-5-5");
+    if (tierSpawn.taskLineId) {
+      await api(`/api/task-cards/${tierSpawn.taskLineId}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    }
+
+    // Reset restores AA defaults
+    const resetTier = await api<{ ok: boolean; config: ModelTierRoutingConfig }>("/api/model-lab/tier-routing/reset", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(resetTier.status).toBe(200);
+    expect(resetTier.body.config.defaultThresholds).toEqual({ fiveHourMinPct: 15, sevenDayMinPct: 10 });
+
+    // 4) Decoupled resolveBotAutoApprove + buildSystemContext directives + Instant Live Task Card lifecycle
+    await api(`/api/groups/${group.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ requirePlanApproval: true }),
+    });
+    expect(resolveBotAutoApprove(leadBot, srv.store.getSnapshot(), group.threadId)).toBe(true);
+
+    const sysCtxVerify = buildSystemContext(
+      srv.store.getSnapshot(),
+      group.threadId,
+      leadBot,
+      true,
+      null,
+      srv.store,
+      {
+        mode: "parallel",
+        specSplit: "on",
+        approvalMode: "off",
+        verification: "full_test",
+        verifierModel: "model:gpt-6.2-astra",
+      },
+    );
+    expect(sysCtxVerify).toContain("Ticket Split");
+    expect(sysCtxVerify).toContain("Execute directly without pausing");
+    expect(sysCtxVerify).toContain("gpt-6.2-astra");
+
+    // Instant Live Task Card: created immediately on turn start, removed on Lead completion while TaskLine archives as "done"
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    let sawInstantCardDuringTurn = false;
+    postThreadMessage(
+      srv.store,
+      group.threadId,
+      { text: "请拆单并行执行架构升级", targetBotId: leadBot.id, rhythmId: "parallel" },
+      {
+        customRunner: async () => {
+          const midMsgs = srv.store.getSnapshot().messagesByThread[group.threadId] ?? [];
+          sawInstantCardDuringTurn = midMsgs.some(
+            (m) => m.kind === "task_card" && m.liveTaskCard?.leadBotId === leadBot.id && m.liveTaskCard.phase === "dispatching",
+          );
+          await turnGate;
+          return "最终交付结果已完成。";
+        },
+      },
+    );
+    // Wait briefly for runner to enter customRunner
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sawInstantCardDuringTurn).toBe(true);
+    releaseTurn();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const finalSnap = srv.store.getSnapshot();
+    const remainingLeadCards = (finalSnap.messagesByThread[group.threadId] ?? []).filter(
+      (m) => m.kind === "task_card" && m.liveTaskCard?.leadBotId === leadBot.id && m.liveTaskCard.title.includes("拆单并行执行架构升级"),
+    );
+    expect(remainingLeadCards).toHaveLength(0);
+    const archivedTl = finalSnap.taskLines.find(
+      (t) => t.threadId === group.threadId && t.title.includes("拆单并行执行架构升级"),
+    );
+    expect(archivedTl?.status).toBe("done");
   });
 });

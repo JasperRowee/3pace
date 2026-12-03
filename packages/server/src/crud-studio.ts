@@ -517,19 +517,33 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         const rawList = Array.isArray(body.coreWorkflows) ? body.coreWorkflows : [];
         const sanitized: CoreWorkflowRhythm[] = rawList
           .filter((r): r is CoreWorkflowRhythm => Boolean(r && typeof r === "object"))
-          .map((r) => ({
-            id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : makeId("rhythm"),
-            ...(typeof r.builtIn === "boolean" ? { builtIn: r.builtIn } : {}),
-            name: String(r.name ?? "未命名节奏").trim() || "未命名节奏",
-            ...(typeof r.description === "string" ? { description: r.description } : {}),
-            workMode: r.workMode ?? "auto",
-            execution: r.execution ?? "auto",
-            defaultEffort: r.defaultEffort ?? "auto",
-            dispatchStrategy: r.dispatchStrategy ?? "auto",
-            modelTier: r.modelTier ?? "auto",
-            verification: r.verification ?? "auto",
-            updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : now,
-          }));
+          .map((r) => {
+            const workMode = r.workMode ?? "auto";
+            const specSplit = workMode === "self_claim" ? "on" : (r.specSplit ?? "auto");
+            const effortLevel = r.effortLevel ?? r.defaultEffort ?? "auto";
+            return {
+              id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : makeId("rhythm"),
+              ...(typeof r.builtIn === "boolean" ? { builtIn: r.builtIn } : {}),
+              name: String(r.name ?? "未命名节奏").trim() || "未命名节奏",
+              ...(typeof r.description === "string" ? { description: r.description } : {}),
+              workMode,
+              specSplit,
+              ...(r.approvalMode ? { approvalMode: r.approvalMode } : {}),
+              execution: r.execution ?? "auto",
+              effortLevel,
+              defaultEffort: r.defaultEffort ?? effortLevel,
+              dispatchStrategy: r.dispatchStrategy ?? "auto",
+              modelTier: r.modelTier ?? "auto",
+              verification: r.verification ?? "auto",
+              ...(typeof r.verifierModel === "string" && r.verifierModel.trim()
+                ? { verifierModel: r.verifierModel.trim() }
+                : {}),
+              ...(typeof r.requirePlanApproval === "boolean"
+                ? { requirePlanApproval: r.requirePlanApproval }
+                : {}),
+              updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : now,
+            };
+          });
         snap.coreWorkflows = sanitized.length > 0 ? sanitized : createDefaultCoreWorkflows(now);
         return { ok: true, coreWorkflows: snap.coreWorkflows };
       });

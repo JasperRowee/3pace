@@ -49,7 +49,6 @@ type PermissionStatus = MacPermissionItem["status"];
 
 interface AsyncMacProbeCache {
   accessibility: PermissionStatus;
-  screen_recording: PermissionStatus;
   automation: PermissionStatus;
   checkedAt: number;
 }
@@ -65,25 +64,6 @@ async function probeAccessibilityAsync(): Promise<PermissionStatus> {
       ["-l", "JavaScript", "-e", 'ObjC.import("ApplicationServices"); $.AXIsProcessTrusted() ? "granted" : "not_granted"'],
       { timeout: 1_200 },
     );
-    return stdout.trim() === "granted" ? "granted" : "not_granted";
-  } catch {
-    return "not_granted";
-  }
-}
-
-async function probeScreenRecordingAsync(): Promise<PermissionStatus> {
-  try {
-    const script = [
-      'ObjC.import("CoreGraphics");',
-      'ObjC.import("Foundation");',
-      "var ref = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, $.kCGNullWindowID);",
-      "var arr = ObjC.deepUnwrap(ObjC.castRefToObject(ref));",
-      'var ok = Array.isArray(arr) && arr.some(function(w){ return w.kCGWindowName && w.kCGWindowOwnerName !== "Window Server" && w.kCGWindowOwnerName !== "Control Center" && w.kCGWindowOwnerName !== "Dock"; });',
-      'ok ? "granted" : "not_granted"',
-    ].join(" ");
-    const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
-      timeout: 1_200,
-    });
     return stdout.trim() === "granted" ? "granted" : "not_granted";
   } catch {
     return "not_granted";
@@ -111,7 +91,6 @@ async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache>
   if (process.platform !== "darwin" || process.env.THREE_PACE_TEST_MODE === "1") {
     macProbeCache = {
       accessibility: "prompt",
-      screen_recording: "prompt",
       automation: "prompt",
       checkedAt: now,
     };
@@ -122,12 +101,10 @@ async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache>
   }
   const job = Promise.all([
     probeAccessibilityAsync(),
-    probeScreenRecordingAsync(),
     probeAutomationAsync(),
-  ]).then(([accessibility, screen_recording, automation]) => {
+  ]).then(([accessibility, automation]) => {
     const next: AsyncMacProbeCache = {
       accessibility,
-      screen_recording,
       automation,
       checkedAt: Date.now(),
     };
@@ -171,7 +148,7 @@ export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPerm
       id: "screen_recording",
       label: "屏幕录制与截图",
       description: "支持采集屏幕或应用窗口快照，供多模态视觉排查与界面核对",
-      status: effectiveCache?.screen_recording ?? "not_granted",
+      status: "prompt",
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
       canPrompt: true,
     },

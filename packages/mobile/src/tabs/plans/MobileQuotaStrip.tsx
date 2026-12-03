@@ -1,6 +1,29 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronUp, Gauge, RefreshCw } from "lucide-react";
-import { clampPct, formatResetDisplay, type QuotaResetCardRow } from "./types.ts";
+import { clampPct, formatResetDisplay, parseResetTimestamp, type QuotaResetCardRow } from "./types.ts";
+
+function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number; resetsAt: string | null } | null {
+  if (row.modelQuotas.length === 0) return null;
+  const geminiQuotas =
+    row.engineTag === "Gemini"
+      ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
+      : row.modelQuotas;
+  const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
+
+  let earliestTs: number | null = null;
+  let earliestResetsAt: string | null = null;
+  let minLeftPct = 100;
+  for (const mq of pool) {
+    const pct = clampPct(mq.leftPct);
+    if (pct < minLeftPct) minLeftPct = pct;
+    const ts = parseResetTimestamp(mq.resetsAt);
+    if (ts && (earliestTs === null || ts < earliestTs)) {
+      earliestTs = ts;
+      earliestResetsAt = mq.resetsAt ?? null;
+    }
+  }
+  return { leftPct: minLeftPct, resetsAt: earliestResetsAt };
+}
 
 interface MobileQuotaStripProps {
   quotaCards: QuotaResetCardRow[];
@@ -84,7 +107,7 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
         >
           <Gauge size={13} strokeWidth={1.7} style={{ flexShrink: 0 }} />
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {loading ? "正在获取模型额度状态…" : "连接模型账号后可在此追踪 5h / 7d 额度重置"}
+            {loading ? "正在获取模型额度状态…" : "连接模型账号后可在此追踪 7 天额度重置"}
           </span>
         </div>
         <button
@@ -174,20 +197,18 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
             }}
           >
             {quotaCards.map((row) => {
-              const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, true);
               const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
+              const unifiedModel = getUnifiedModelQuota(row);
               const primary =
-                row.fiveHourLeft !== null
-                  ? { label: "5h", pct: row.fiveHourLeft, reset: fiveReset }
-                  : row.sevenDayLeft !== null
-                    ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
-                    : row.modelQuotas.length > 0
-                      ? {
-                          label: "池",
-                          pct: Math.min(...row.modelQuotas.map((m) => clampPct(m.leftPct))),
-                          reset: formatResetDisplay(row.modelQuotas[0]?.resetsAt, nowMs, true),
-                        }
-                      : null;
+                row.sevenDayLeft !== null
+                  ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
+                  : unifiedModel
+                    ? {
+                        label: "池",
+                        pct: unifiedModel.leftPct,
+                        reset: formatResetDisplay(unifiedModel.resetsAt, nowMs, true),
+                      }
+                    : null;
 
               const isLow = primary !== null && primary.pct < 20;
 
@@ -284,9 +305,9 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
           }}
         >
           {quotaCards.map((row) => {
-            const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, false);
             const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
-            const hasWindows = row.fiveHourLeft !== null || row.sevenDayLeft !== null;
+            const hasWindows = row.sevenDayLeft !== null;
+            const unifiedModel = getUnifiedModelQuota(row);
 
             return (
               <div
@@ -324,50 +345,44 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                     >
                       {row.accountName}
                     </span>
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 550,
-                        padding: "1.5px 6px",
-                        borderRadius: 5,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink-3)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {row.engineTag}
-                    </span>
+                    {row.accountName.toLowerCase() !== row.engineTag.toLowerCase() ? (
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 550,
+                          padding: "1.5px 6px",
+                          borderRadius: 5,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-3)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {row.engineTag}
+                      </span>
+                    ) : null}
                   </div>
                   {row.planLabel && (
                     <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>{row.planLabel}</span>
                   )}
                 </div>
 
-                {hasWindows && (
+                {hasWindows && row.sevenDayLeft !== null && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                    {row.fiveHourLeft !== null && (
-                      <QuotaProgressBar label="5 小时窗口" leftPct={row.fiveHourLeft} resetInfo={fiveReset} />
-                    )}
-                    {row.sevenDayLeft !== null && (
-                      <QuotaProgressBar label="7 天窗口" leftPct={row.sevenDayLeft} resetInfo={sevenReset} />
-                    )}
+                    <QuotaProgressBar label="7 天窗口" leftPct={row.sevenDayLeft} resetInfo={sevenReset} />
                   </div>
                 )}
 
-                {row.modelQuotas.length > 0 && (
+                {!hasWindows && unifiedModel && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {row.modelQuotas.slice(0, 4).map((mq) => (
-                      <QuotaProgressBar
-                        key={mq.name}
-                        label={mq.name}
-                        leftPct={clampPct(mq.leftPct)}
-                        resetInfo={formatResetDisplay(mq.resetsAt, nowMs, true)}
-                      />
-                    ))}
+                    <QuotaProgressBar
+                      label="额度池"
+                      leftPct={unifiedModel.leftPct}
+                      resetInfo={formatResetDisplay(unifiedModel.resetsAt, nowMs, false)}
+                    />
                   </div>
                 )}
 
-                {!hasWindows && row.modelQuotas.length === 0 && (
+                {!hasWindows && !unifiedModel && (
                   <div style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
                     {row.resetLabel || "已连接就绪 · 按量计费或无固定重置窗口"}
                   </div>

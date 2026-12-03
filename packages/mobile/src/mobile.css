@@ -500,29 +500,79 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   width: 100%;
   color: var(--m-ink);
   font-size: 15px;
-  line-height: 1.65;
+  line-height: 1.72;
+  letter-spacing: 0.005em;
   word-break: break-word;
   user-select: text;
+}
+
+.tp-msg-prose-bot p {
+  margin: 0;
+}
+
+.tp-msg-prose-bot p + p,
+.tp-msg-prose-bot div + div {
+  margin-top: 10px;
+}
+
+.tp-msg-prose-bot h1,
+.tp-msg-prose-bot h2,
+.tp-msg-prose-bot h3,
+.tp-msg-prose-bot h4 {
+  margin: 14px 0 6px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--m-ink);
+}
+
+.tp-msg-prose-bot h1:first-child,
+.tp-msg-prose-bot h2:first-child,
+.tp-msg-prose-bot h3:first-child {
+  margin-top: 2px;
+}
+
+.tp-msg-prose-bot ul,
+.tp-msg-prose-bot ol {
+  margin: 8px 0;
+  padding-left: 19px;
+}
+
+.tp-msg-prose-bot li + li {
+  margin-top: 5px;
+}
+
+.tp-msg-prose-bot blockquote {
+  margin: 10px 0;
+  padding: 4px 0 4px 12px;
+  border-left: 2.5px solid var(--m-border-strong);
+  color: var(--m-ink-2);
+}
+
+.tp-msg-prose-bot hr {
+  border: none;
+  border-top: 0.5px solid var(--m-hairline);
+  margin: 14px 0;
 }
 
 .tp-msg-prose-bot code {
   font-family: var(--font-mono);
   font-size: 13px;
-  padding: 1.5px 5px;
-  border-radius: 5px;
+  padding: 2px 5.5px;
+  border-radius: 6px;
   background: var(--m-subtle);
   color: var(--m-ink);
 }
 
 .tp-msg-prose-bot pre {
-  margin: 8px 0;
-  padding: 10px 12px;
-  border-radius: 12px;
+  margin: 10px 0;
+  padding: 12px 13px;
+  border-radius: 13px;
   background: var(--m-card-soft);
-  border: 1px solid var(--m-border);
+  border: 0.5px solid var(--m-border);
   font-family: var(--font-mono);
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
   overflow-x: auto;
 }
 

@@ -5,11 +5,16 @@ import type {
   AppBootstrapSnapshot,
   Bot,
   CapabilityModuleId,
+  EngineAccountStatus,
   Group,
   ModelBenchmarkEntry,
   ModelDomainPreferences,
+  ModelTierId,
+  ModelTierRoutingConfig,
+  ModelTierSlot,
   ModuleRoutingRule,
   ScoreboardDomainId,
+  TierRoutingDomainId,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -1462,4 +1467,330 @@ export function pickBotByDomainPrefs(
   }
 
   return null;
+}
+
+// ── Model Tier Priority Chain + Quota Auto-Fallback Engine ──
+
+export const MODEL_TIER_ROUTING_FILENAME = "model-tier-routing.json";
+export const DEFAULT_TIER_THRESHOLDS = {
+  fiveHourMinPct: 15,
+  sevenDayMinPct: 10,
+} as const;
+
+const VALID_TIER_IDS = new Set<ModelTierId>(["flagship", "sub_flagship", "mainstream", "value"]);
+const VALID_TIER_DOMAIN_IDS = new Set<TierRoutingDomainId>([
+  "default",
+  "overall",
+  "frontend",
+  "backend",
+  "mobile",
+  "debug",
+  "docs",
+]);
+const VALID_AI_ENGINES = new Set<AiEngineId>([
+  "codex",
+  "claude",
+  "antigravity",
+  "antigravity-acp",
+  "gemini",
+  "openai",
+]);
+
+function getTierRoutingFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), MODEL_TIER_ROUTING_FILENAME);
+}
+
+function clampPct(val: unknown, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function clampNullablePct(val: unknown): number | null {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function stripEffortParen(label: string): string {
+  return label
+    .replace(/\s*\((?:Max|Xhigh|High|Medium|Low|Minimal)\)\s*$/i, "")
+    .trim();
+}
+
+export function normalizeRhythmModelTierToId(raw?: string | null): ModelTierId | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (s === "flagship" || s === "heavy") return "flagship";
+  if (s === "sub_flagship" || s === "balanced") return "sub_flagship";
+  if (s === "mainstream") return "mainstream";
+  if (s === "value" || s === "light") return "value";
+  return null;
+}
+
+export function buildDefaultTierRoutingFromAa(
+  snap?: (Partial<AppBootstrapSnapshot> & { modelBenchmarks?: ModelBenchmarkEntry[] }) | null,
+): ModelTierRoutingConfig {
+  const now = Date.now();
+  const rawEntries: Array<{
+    engine: AiEngineId;
+    model: string;
+    displayName: string;
+    aaIntelligence: number | null;
+    aaCostToRunUsd?: number | null;
+  }> =
+    Array.isArray(snap?.modelBenchmarks) && snap.modelBenchmarks.length > 0
+      ? snap.modelBenchmarks
+      : Array.isArray(snap?.models) && snap.models.length > 0
+        ? snap.models
+        : REAL_AA_V5_SEED.map((r) => ({
+            engine: r.engine,
+            model: r.model,
+            displayName: r.displayName,
+            aaIntelligence: r.aaIntelligence,
+            aaCostToRunUsd: r.aaCostToRunUsd,
+          }));
+
+  // Deduplicate by model stem, keeping the highest AA Intelligence entry per model
+  const sorted = [...rawEntries]
+    .filter((e) => typeof e.model === "string" && e.model.trim().length > 0)
+    .sort((a, b) => (b.aaIntelligence ?? -1) - (a.aaIntelligence ?? -1));
+
+  const unique: typeof sorted = [];
+  const seenStems = new Set<string>();
+  for (const entry of sorted) {
+    const stem = normalizeModelStem(entry.model);
+    if (!stem || seenStems.has(stem)) continue;
+    seenStems.add(stem);
+    unique.push(entry);
+  }
+
+  const buckets: Record<ModelTierId, typeof unique> = {
+    flagship: [],
+    sub_flagship: [],
+    mainstream: [],
+    value: [],
+  };
+
+  for (const item of unique) {
+    const score = item.aaIntelligence;
+    if (typeof score !== "number") continue;
+    if (score >= 60) {
+      buckets.flagship.push(item);
+    } else if (score >= 55) {
+      buckets.sub_flagship.push(item);
+    } else if (score >= 43) {
+      buckets.mainstream.push(item);
+    } else {
+      buckets.value.push(item);
+    }
+  }
+
+  // Ensure every tier has at least fallback candidates even if a custom snapshot had skewed scores
+  const fallbacks = unique.length > 0 ? unique : REAL_AA_V5_SEED;
+  if (buckets.flagship.length === 0) buckets.flagship.push(...fallbacks.slice(0, 3));
+  if (buckets.sub_flagship.length === 0) buckets.sub_flagship.push(...fallbacks.slice(1, 4));
+  if (buckets.mainstream.length === 0) buckets.mainstream.push(...fallbacks.slice(2, 6));
+  if (buckets.value.length === 0) buckets.value.push(...fallbacks.slice(-4));
+
+  const toSlots = (tier: ModelTierId, list: typeof unique): ModelTierSlot[] =>
+    list.slice(0, 6).map((item, idx) => ({
+      id: `tier_${tier}_${idx + 1}_${item.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
+      engine: VALID_AI_ENGINES.has(item.engine) ? item.engine : inferVendorAndEngine(item.model, item.displayName).engine,
+      model: item.model,
+      label: stripEffortParen(item.displayName) || formatModelDisplayName(item.model),
+      accountProfileId: null,
+      fiveHourMinPct: null,
+      sevenDayMinPct: null,
+    }));
+
+  return {
+    defaultThresholds: {
+      fiveHourMinPct: DEFAULT_TIER_THRESHOLDS.fiveHourMinPct,
+      sevenDayMinPct: DEFAULT_TIER_THRESHOLDS.sevenDayMinPct,
+    },
+    domains: {
+      default: {
+        flagship: toSlots("flagship", buckets.flagship),
+        sub_flagship: toSlots("sub_flagship", buckets.sub_flagship),
+        mainstream: toSlots("mainstream", buckets.mainstream),
+        value: toSlots("value", buckets.value),
+      },
+    },
+    updatedAt: now,
+  };
+}
+
+export function sanitizeModelTierRoutingConfig(
+  raw: unknown,
+  fallbackSnap?: Partial<AppBootstrapSnapshot> | null,
+): ModelTierRoutingConfig {
+  const now = Date.now();
+  const base = buildDefaultTierRoutingFromAa(fallbackSnap);
+  if (!raw || typeof raw !== "object") return base;
+  const obj = raw as Partial<ModelTierRoutingConfig>;
+
+  const defaultThresholds = {
+    fiveHourMinPct: clampPct(
+      obj.defaultThresholds?.fiveHourMinPct,
+      DEFAULT_TIER_THRESHOLDS.fiveHourMinPct,
+    ),
+    sevenDayMinPct: clampPct(
+      obj.defaultThresholds?.sevenDayMinPct,
+      DEFAULT_TIER_THRESHOLDS.sevenDayMinPct,
+    ),
+  };
+
+  const domains: ModelTierRoutingConfig["domains"] = {};
+  if (obj.domains && typeof obj.domains === "object") {
+    for (const [domKey, tierMap] of Object.entries(obj.domains)) {
+      if (!VALID_TIER_DOMAIN_IDS.has(domKey as TierRoutingDomainId)) continue;
+      if (!tierMap || typeof tierMap !== "object") continue;
+      const sanitizedTierMap: Partial<Record<ModelTierId, ModelTierSlot[]>> = {};
+      for (const [tierKey, rawSlots] of Object.entries(tierMap)) {
+        if (!VALID_TIER_IDS.has(tierKey as ModelTierId)) continue;
+        if (!Array.isArray(rawSlots)) continue;
+        const slots: ModelTierSlot[] = [];
+        const seenIds = new Set<string>();
+        for (let i = 0; i < rawSlots.length; i += 1) {
+          const s = rawSlots[i] as Partial<ModelTierSlot> | null | undefined;
+          if (!s || typeof s !== "object") continue;
+          const model = typeof s.model === "string" ? s.model.trim() : "";
+          if (!model) continue;
+          const engine = VALID_AI_ENGINES.has(s.engine as AiEngineId)
+            ? (s.engine as AiEngineId)
+            : inferVendorAndEngine(model, String(s.label ?? model)).engine;
+          let slotId = typeof s.id === "string" && s.id.trim() ? s.id.trim() : `slot_${tierKey}_${i + 1}_${makeId("m")}`;
+          if (seenIds.has(slotId)) slotId = `${slotId}_${i + 1}`;
+          seenIds.add(slotId);
+          slots.push({
+            id: slotId,
+            engine,
+            model,
+            label: typeof s.label === "string" && s.label.trim() ? s.label.trim() : formatModelDisplayName(model),
+            accountProfileId:
+              typeof s.accountProfileId === "string" && s.accountProfileId.trim()
+                ? s.accountProfileId.trim()
+                : null,
+            fiveHourMinPct: clampNullablePct(s.fiveHourMinPct),
+            sevenDayMinPct: clampNullablePct(s.sevenDayMinPct),
+          });
+        }
+        sanitizedTierMap[tierKey as ModelTierId] = slots;
+      }
+      if (Object.keys(sanitizedTierMap).length > 0) {
+        domains[domKey as TierRoutingDomainId] = sanitizedTierMap;
+      }
+    }
+  }
+
+  if (!domains.default) {
+    domains.default = base.domains.default;
+  }
+
+  return {
+    defaultThresholds,
+    domains,
+    updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : now,
+  };
+}
+
+function writeModelTierRoutingFile(dataDir: string, config: ModelTierRoutingConfig): void {
+  const dirKey = path.resolve(dataDir);
+  const filePath = getTierRoutingFilePath(dirKey);
+  const tmpPath = path.join(dirKey, `.${MODEL_TIER_ROUTING_FILENAME}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.mkdirSync(dirKey, { recursive: true });
+    fs.writeFileSync(tmpPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+export function loadModelTierRouting(store: ThreePaceStore): ModelTierRoutingConfig {
+  const filePath = getTierRoutingFilePath(store.dataDir);
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      return sanitizeModelTierRoutingConfig(parsed, store.getSnapshot());
+    }
+  } catch {
+    // fall through to default
+  }
+  return buildDefaultTierRoutingFromAa(store.getSnapshot());
+}
+
+export function saveModelTierRouting(store: ThreePaceStore, raw: unknown): ModelTierRoutingConfig {
+  const source =
+    raw && typeof raw === "object" && "config" in (raw as Record<string, unknown>) && (raw as Record<string, unknown>).config
+      ? (raw as Record<string, unknown>).config
+      : raw;
+  const sanitized = sanitizeModelTierRoutingConfig(source, store.getSnapshot());
+  sanitized.updatedAt = Date.now();
+  writeModelTierRoutingFile(store.dataDir, sanitized);
+  return sanitized;
+}
+
+export function resetModelTierRouting(store: ThreePaceStore): ModelTierRoutingConfig {
+  const fresh = buildDefaultTierRoutingFromAa(store.getSnapshot());
+  writeModelTierRoutingFile(store.dataDir, fresh);
+  return fresh;
+}
+
+export function resolveModelForTier(
+  store: ThreePaceStore,
+  domain: TierRoutingDomainId | undefined,
+  tier: ModelTierId,
+  opts?: { engineStatuses?: EngineAccountStatus[] },
+): { slot: ModelTierSlot | null; fallbackReason?: string } {
+  const config = loadModelTierRouting(store);
+  const domainSlots = domain && domain !== "default" ? config.domains[domain]?.[tier] : undefined;
+  const defaultSlots = config.domains.default?.[tier] ?? [];
+  const chain = domainSlots && domainSlots.length > 0 ? domainSlots : defaultSlots;
+  if (chain.length === 0) {
+    return { slot: null, fallbackReason: `未配置档位 ${tier} 的模型优先级链` };
+  }
+
+  const statuses = opts?.engineStatuses ?? getEngineStatuses(store.dataDir, store);
+  const skippedReasons: string[] = [];
+
+  for (const slot of chain) {
+    const engineStatus =
+      statuses.find((s) => s.engine === slot.engine) ??
+      statuses.find((s) => enginesCompatible(s.engine, slot.engine));
+    const accountQuota = slot.accountProfileId
+      ? engineStatus?.accounts?.find((a) => a.id === slot.accountProfileId)?.quota
+      : undefined;
+    const quota = accountQuota ?? engineStatus?.quota;
+
+    const fiveHourMin = slot.fiveHourMinPct ?? config.defaultThresholds.fiveHourMinPct;
+    const sevenDayMin = slot.sevenDayMinPct ?? config.defaultThresholds.sevenDayMinPct;
+
+    // Skip window checks for pay-as-you-go / API-key engines without fiveHourAvailable / sevenDayAvailable
+    if (quota?.fiveHourAvailable && typeof quota.fiveHourLeftPct === "number" && quota.fiveHourLeftPct < fiveHourMin) {
+      skippedReasons.push(`${slot.label} 5h配额不足 (${quota.fiveHourLeftPct}% < ${fiveHourMin}%)`);
+      continue;
+    }
+    if (quota?.sevenDayAvailable && typeof quota.sevenDayLeftPct === "number" && quota.sevenDayLeftPct < sevenDayMin) {
+      skippedReasons.push(`${slot.label} 7d配额不足 (${quota.sevenDayLeftPct}% < ${sevenDayMin}%)`);
+      continue;
+    }
+
+    return {
+      slot,
+      ...(skippedReasons.length > 0 ? { fallbackReason: skippedReasons.join("；") } : {}),
+    };
+  }
+
+  // All slots fell below threshold — gracefully return the first slot with a clear fallbackReason
+  return {
+    slot: chain[0]!,
+    fallbackReason: `档位 ${tier} 所有候选均低于配额阈值（${skippedReasons.join("；")}），已回退首位 ${chain[0]!.label}`,
+  };
 }

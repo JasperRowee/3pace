@@ -13,6 +13,7 @@ export type MobileComposerWorkMode = "chat" | "dispatch";
 export interface ExternalMentionInsert {
   id: number;
   name: string;
+  rawText?: string;
 }
 
 export interface ChatComposerBarProps {
@@ -92,23 +93,34 @@ export function ChatComposerBar({
     onWorkModeChange?.(next);
   };
 
-  // Controlled external @mention insertion (prevents duplicate @@)
+  // Controlled external @mention or /skill insertion (prevents duplicate @@)
   useEffect(() => {
     if (!externalMentionInsert || disabled) return;
     if (lastConsumedMentionIdRef.current === externalMentionInsert.id) return;
     lastConsumedMentionIdRef.current = externalMentionInsert.id;
-    const cleanName = externalMentionInsert.name.replace(/^@+/, "").trim();
-    if (cleanName) {
+    if (externalMentionInsert.rawText !== undefined) {
+      const snippet = externalMentionInsert.rawText;
       setDraft((prev) => {
-        if (/(^|\s)@+$/.test(prev)) {
-          return prev.replace(/(^|\s)@+$/, `$1@${cleanName} `);
-        }
         const trimmedEnd = prev.trimEnd();
-        if (!trimmedEnd) return `@${cleanName} `;
+        if (!trimmedEnd) return snippet;
         const sep = /\s$/.test(prev) ? "" : " ";
-        return `${prev}${sep}@${cleanName} `;
+        return `${prev}${sep}${snippet}`;
       });
       window.setTimeout(() => textareaRef.current?.focus(), 20);
+    } else {
+      const cleanName = externalMentionInsert.name.replace(/^@+/, "").trim();
+      if (cleanName) {
+        setDraft((prev) => {
+          if (/(^|\s)@+$/.test(prev)) {
+            return prev.replace(/(^|\s)@+$/, `$1@${cleanName} `);
+          }
+          const trimmedEnd = prev.trimEnd();
+          if (!trimmedEnd) return `@${cleanName} `;
+          const sep = /\s$/.test(prev) ? "" : " ";
+          return `${prev}${sep}@${cleanName} `;
+        });
+        window.setTimeout(() => textareaRef.current?.focus(), 20);
+      }
     }
     onConsumeExternalMention?.();
   }, [externalMentionInsert, disabled, onConsumeExternalMention]);

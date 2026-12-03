@@ -110,10 +110,11 @@ export function MobileTabBar({
                 justifyContent: "center",
                 gap: 3,
                 border: "none",
-                borderRadius: 16,
+                borderRadius: 15,
                 padding: "5px 3px",
-                background: active ? "var(--m-capsule-bg)" : "transparent",
-                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                background: active ? "var(--m-subtle-hover)" : "transparent",
+                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                boxShadow: active ? "inset 0 0.5px 0 rgba(255,255,255,0.45)" : "none",
                 cursor: "pointer",
                 position: "relative",
                 WebkitTapHighlightColor: "transparent",
@@ -129,7 +130,7 @@ export function MobileTabBar({
                   justifyContent: "center",
                 }}
               >
-                <Icon size={19} strokeWidth={active ? 2.15 : 1.75} />
+                <Icon size={19} strokeWidth={active ? 2.2 : 1.7} />
                 {badge > 0 && (
                   <span
                     className="tp-tabular"
@@ -141,8 +142,8 @@ export function MobileTabBar({
                       height: 16,
                       padding: "0 4px",
                       borderRadius: 999,
-                      background: active ? "var(--m-capsule-ink)" : "var(--m-capsule-bg)",
-                      color: active ? "var(--m-capsule-bg)" : "var(--m-capsule-ink)",
+                      background: "#EF4444",
+                      color: "#FFFFFF",
                       fontSize: 9.5,
                       fontWeight: 700,
                       display: "inline-flex",
@@ -204,17 +205,18 @@ export function MobileTabBar({
         margin: "0 auto",
         bottom: "calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px) + 6px)",
         zIndex: 25,
-        borderRadius: 999,
-        padding: "5px 5px",
+        borderRadius: 28,
+        padding: "4px 5px",
         display: "grid",
         gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
         alignItems: "center",
-        gap: 1,
+        gap: 2,
         background: "var(--m-floating-tab-bg)",
-        backdropFilter: "blur(26px) saturate(180%)",
-        WebkitBackdropFilter: "blur(26px) saturate(180%)",
-        border: "1px solid var(--m-floating-tab-border)",
-        boxShadow: "var(--m-floating-tab-shadow)",
+        backdropFilter: "blur(32px) saturate(190%)",
+        WebkitBackdropFilter: "blur(32px) saturate(190%)",
+        border: "0.5px solid var(--m-floating-tab-border)",
+        boxShadow:
+          "0 10px 30px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.04), inset 0 0.5px 0 rgba(255, 255, 255, 0.65)",
         opacity: hidden ? 0 : 1,
         transform: hidden ? "translate3d(0, 22px, 0) scale(0.96)" : "translate3d(0, 0, 0) scale(1)",
         pointerEvents: hidden ? "none" : "auto",
@@ -236,19 +238,20 @@ export function MobileTabBar({
             className="tp-tap"
             style={{
               width: "100%",
-              height: 48,
-              minHeight: 48,
+              height: 46,
+              minHeight: 46,
               minWidth: 0,
               display: "inline-flex",
               flexDirection: "column",
               alignItems: "center",
               justifyContent: "center",
-              gap: 2,
+              gap: 2.5,
               border: "none",
-              borderRadius: 999,
-              padding: "5px 2px",
-              background: active ? "var(--m-capsule-bg)" : "transparent",
-              color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+              borderRadius: 22,
+              padding: "4px 2px",
+              background: active ? "var(--m-subtle-hover)" : "transparent",
+              color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+              boxShadow: active ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.5)" : "none",
               cursor: "pointer",
               position: "relative",
               WebkitTapHighlightColor: "transparent",
@@ -257,7 +260,7 @@ export function MobileTabBar({
             }}
           >
             <span style={{ position: "relative", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-              <Icon size={18} strokeWidth={active ? 2.1 : 1.75} />
+              <Icon size={18.5} strokeWidth={active ? 2.2 : 1.7} />
               {badge > 0 && (
                 <span
                   className="tp-tabular"
@@ -269,8 +272,8 @@ export function MobileTabBar({
                     height: 15,
                     padding: "0 4px",
                     borderRadius: 999,
-                    background: active ? "var(--m-capsule-ink)" : "var(--m-capsule-bg)",
-                    color: active ? "var(--m-capsule-bg)" : "var(--m-capsule-ink)",
+                    background: "#EF4444",
+                    color: "#FFFFFF",
                     fontSize: 9.5,
                     fontWeight: 700,
                     display: "inline-flex",
@@ -285,8 +288,8 @@ export function MobileTabBar({
             </span>
             <span
               style={{
-                fontSize: active ? 11 : 10.5,
-                fontWeight: active ? 620 : 500,
+                fontSize: 10.5,
+                fontWeight: active ? 650 : 500,
                 lineHeight: 1.15,
                 letterSpacing: "-0.01em",
               }}

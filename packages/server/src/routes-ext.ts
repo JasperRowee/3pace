@@ -17,6 +17,11 @@ import {
   saveEngineConfig,
   setActiveEngineAccount,
 } from "./ai/engines.ts";
+import {
+  loadModelTierRouting,
+  resetModelTierRouting,
+  saveModelTierRouting,
+} from "./ai/aa-sync.ts";
 import { deleteModelLabRun, listModelLabRuns } from "./ai/model-lab-arena.ts";
 import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
 import { dispatchBotToThread } from "./chat-engine.ts";
@@ -27,6 +32,7 @@ import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
+  type SpawnWorkersInput,
   adoptBlindContender,
   approveLiveTaskCard,
   cancelLiveTaskCard,
@@ -114,6 +120,11 @@ export async function handleExtendedGetRoute(
   if (cleanPath === "/api/model-lab/runs") {
     const runs = listModelLabRuns(store.dataDir);
     return { handled: true, status: 200, payload: { ok: true, runs } };
+  }
+
+  if (cleanPath === "/api/model-lab/tier-routing") {
+    const config = loadModelTierRouting(store);
+    return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
   return { handled: false };
@@ -248,6 +259,8 @@ export async function handleExtendedMutationRoute(
     const taskLineId = typeof body.taskLineId === "string" && body.taskLineId.trim() ? body.taskLineId.trim() : undefined;
     const steps = Array.isArray(body.steps) ? (body.steps as LiveTaskCardPayload["steps"]) : undefined;
     const claimTasks = Array.isArray(body.claimTasks) ? (body.claimTasks as SpawnClaimTaskInput[]) : undefined;
+    const modelTier = typeof body.modelTier === "string" && body.modelTier.trim() ? (body.modelTier.trim() as SpawnWorkersInput["modelTier"]) : undefined;
+    const domain = typeof body.domain === "string" && body.domain.trim() ? (body.domain.trim() as SpawnWorkersInput["domain"]) : undefined;
     const hopDepth = typeof body.hopDepth === "number" && Number.isFinite(body.hopDepth) ? body.hopDepth : undefined;
     const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
 
@@ -263,6 +276,8 @@ export async function handleExtendedMutationRoute(
       taskLineId,
       steps,
       claimTasks,
+      modelTier,
+      domain,
       hopDepth,
       triggerAsync,
     });
@@ -365,6 +380,16 @@ export async function handleExtendedMutationRoute(
       return { handled: true, status: 404, payload: { ok: false, error: `Model Lab run not found: ${delModelLabRunParams.id}` } };
     }
     return { handled: true, status: 200, payload: { ok: true, id: delModelLabRunParams.id } };
+  }
+
+  if (method === "PUT" && pathname === "/api/model-lab/tier-routing") {
+    const config = saveModelTierRouting(store, body);
+    return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (method === "POST" && pathname === "/api/model-lab/tier-routing/reset") {
+    const config = resetModelTierRouting(store);
+    return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
   if (method === "POST" && pathname === "/api/internal/collab/post-to-room") {
@@ -541,6 +566,39 @@ export async function handleExtendedMutationRoute(
       if (!rhythm) return null;
       if (typeof body.name === "string" && body.name.trim()) rhythm.name = body.name.trim();
       if (typeof body.description === "string") rhythm.description = body.description;
+      if (typeof body.workMode === "string" && body.workMode.trim()) {
+        rhythm.workMode = body.workMode.trim() as typeof rhythm.workMode;
+      }
+      if (body.specSplit === "auto" || body.specSplit === "off" || body.specSplit === "on") {
+        rhythm.specSplit = body.specSplit;
+      }
+      if (rhythm.workMode === "self_claim") {
+        rhythm.specSplit = "on";
+      }
+      if (body.approvalMode === "auto" || body.approvalMode === "off" || body.approvalMode === "on") {
+        rhythm.approvalMode = body.approvalMode;
+      }
+      if (typeof body.modelTier === "string" && body.modelTier.trim()) {
+        rhythm.modelTier = body.modelTier.trim() as typeof rhythm.modelTier;
+      }
+      if (typeof body.effortLevel === "string" && body.effortLevel.trim()) {
+        rhythm.effortLevel = body.effortLevel.trim() as typeof rhythm.effortLevel;
+        rhythm.defaultEffort = rhythm.effortLevel!;
+      } else if (typeof body.defaultEffort === "string" && body.defaultEffort.trim()) {
+        rhythm.defaultEffort = body.defaultEffort.trim() as typeof rhythm.defaultEffort;
+      }
+      if (typeof body.dispatchStrategy === "string" && body.dispatchStrategy.trim()) {
+        rhythm.dispatchStrategy = body.dispatchStrategy.trim() as typeof rhythm.dispatchStrategy;
+      }
+      if (typeof body.execution === "string" && body.execution.trim()) {
+        rhythm.execution = body.execution.trim() as typeof rhythm.execution;
+      }
+      if (typeof body.verification === "string" && body.verification.trim()) {
+        rhythm.verification = body.verification.trim() as typeof rhythm.verification;
+      }
+      if (typeof body.verifierModel === "string") {
+        rhythm.verifierModel = body.verifierModel.trim() || "auto";
+      }
       if (typeof body.requirePlanApproval === "boolean") {
         rhythm.requirePlanApproval = body.requirePlanApproval;
       }

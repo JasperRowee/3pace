@@ -30,7 +30,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { MobileRootHeader, type CapsuleOption } from "../MobileHeader.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
@@ -143,7 +143,11 @@ export function HubTab({
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
   const [routinesSheetOpen, setRoutinesSheetOpen] = useState(false);
   const [pluginsSheetOpen, setPluginsSheetOpen] = useState(false);
-  const [pluginsTab, setPluginsTab] = useState<"skills" | "mcp">("skills");
+  const [pluginsTab, setPluginsTab] = useState<"skills" | "presets" | "mcp">("skills");
+  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+  const [sharingSkillId, setSharingSkillId] = useState<string | null>(null);
+  const [deletedSkillIds, setDeletedSkillIds] = useState<Record<string, boolean>>({});
+  const [activePresetOverride, setActivePresetOverride] = useState<string | null>(null);
   const [installedSkillOverrides, setInstalledSkillOverrides] = useState<Record<string, boolean>>({});
   const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
   const [mcpEnabledOverrides, setMcpEnabledOverrides] = useState<Record<string, boolean>>({});
@@ -206,12 +210,34 @@ export function HubTab({
     [scopedRoutines, routineEnabledOverrides],
   );
 
-  const installedSkillsCount = useMemo(
-    () => snapshot.skills.filter((s) => installedSkillOverrides[s.id] ?? s.installed).length,
-    [snapshot.skills, installedSkillOverrides],
+  const visibleSkills = useMemo(
+    () => snapshot.skills.filter((s) => !deletedSkillIds[s.id]),
+    [snapshot.skills, deletedSkillIds],
   );
 
-  const docsList = scopedDocs.filter((d) => d.kind !== "sheet" && d.kind !== "code");
+  const installedSkillsCount = useMemo(
+    () => visibleSkills.filter((s) => installedSkillOverrides[s.id] ?? s.installed).length,
+    [visibleSkills, installedSkillOverrides],
+  );
+
+  const skillNameSet = useMemo(
+    () => new Set(snapshot.skills.map((s) => s.name.trim().toLowerCase())),
+    [snapshot.skills],
+  );
+
+  const docsList = scopedDocs.filter((d) => {
+    if (d.kind === "sheet" || d.kind === "code") return false;
+    const titleLower = (d.title || "").trim().toLowerCase();
+    if (
+      titleLower === "skill.md" ||
+      titleLower.endsWith("/skill.md") ||
+      titleLower.startsWith("skill:") ||
+      skillNameSet.has(titleLower)
+    ) {
+      return false;
+    }
+    return true;
+  });
   const sheetsList = scopedDocs.filter((d) => d.kind === "sheet");
   const codeDocsList = scopedDocs.filter((d) => d.kind === "code");
 
@@ -1327,7 +1353,7 @@ export function HubTab({
             <div className="tp-hairline-b" style={{ padding: "10px 16px" }}>
               <div
                 className="tp-capsule-strip"
-                style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}
+                style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr 1fr" }}
               >
                 <button
                   type="button"
@@ -1337,7 +1363,18 @@ export function HubTab({
                 >
                   <span>技能</span>
                   <span className="tp-tabular" style={{ fontSize: 11, opacity: 0.7 }}>
-                    {snapshot.skills.length}
+                    {visibleSkills.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPluginsTab("presets")}
+                  className={`tp-capsule-pill ${pluginsTab === "presets" ? "is-active" : ""}`}
+                  style={{ justifyContent: "center" }}
+                >
+                  <span>方案</span>
+                  <span className="tp-tabular" style={{ fontSize: 11, opacity: 0.7 }}>
+                    {(snapshot.thinkingPresets ?? []).length}
                   </span>
                 </button>
                 <button
@@ -1346,7 +1383,7 @@ export function HubTab({
                   className={`tp-capsule-pill ${pluginsTab === "mcp" ? "is-active" : ""}`}
                   style={{ justifyContent: "center" }}
                 >
-                  <span>MCP 与插件</span>
+                  <span>MCP</span>
                   <span className="tp-tabular" style={{ fontSize: 11, opacity: 0.7 }}>
                     {snapshot.mcpServers.length}
                   </span>
@@ -1357,7 +1394,7 @@ export function HubTab({
             <div className="tp-scroll-y">
               {pluginsTab === "skills" && (
                 <div>
-                  {snapshot.skills.length === 0 ? (
+                  {visibleSkills.length === 0 ? (
                     <div
                       style={{
                         padding: "40px 20px",
@@ -1369,12 +1406,13 @@ export function HubTab({
                       暂无可用技能
                     </div>
                   ) : (
-                    snapshot.skills.map((skill) => {
+                    visibleSkills.map((skill) => {
                       const installed = installedSkillOverrides[skill.id] ?? skill.installed;
                       const installing = installingSkillId === skill.id;
                       return (
                         <div
                           key={skill.id}
+                          onClick={() => setSelectedSkillId(skill.id)}
                           className="tp-hairline-b"
                           style={{
                             padding: "12px 16px",
@@ -1383,6 +1421,7 @@ export function HubTab({
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: 12,
+                            cursor: "pointer",
                           }}
                         >
                           <div style={{ flex: 1, minWidth: 0 }}>
@@ -1427,7 +1466,10 @@ export function HubTab({
                           <button
                             type="button"
                             disabled={installed || installing}
-                            onClick={() => void handleInstallSkill(skill.id)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleInstallSkill(skill.id);
+                            }}
                             className="tp-tap"
                             style={{
                               height: 30,
@@ -1446,7 +1488,7 @@ export function HubTab({
                             }}
                           >
                             {installed && <Check size={12} />}
-                            <span>{installing ? "安装中" : installed ? "已安装" : "安装"}</span>
+                            <span>{installing ? "安装中" : installed ? "查看" : "安装"}</span>
                           </button>
                         </div>
                       );
@@ -1454,6 +1496,80 @@ export function HubTab({
                   )}
                 </div>
               )}
+
+              {pluginsTab === "presets" && (() => {
+                const presets = snapshot.thinkingPresets ?? [];
+                const activePresetId = activePresetOverride ?? snapshot.activeThinkingPresetId ?? null;
+                if (presets.length === 0) {
+                  return (
+                    <div style={{ padding: "40px 20px", textAlign: "center", fontSize: 13.5, color: "var(--m-ink-3)" }}>
+                      暂无思维方案
+                    </div>
+                  );
+                }
+                return (
+                  <div>
+                    {presets.map((preset) => {
+                      const isActive = preset.id === activePresetId;
+                      return (
+                        <div
+                          key={preset.id}
+                          className="tp-hairline-b"
+                          style={{
+                            padding: "13px 16px",
+                            background: "var(--m-canvas)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 12,
+                          }}
+                        >
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 620, color: "var(--m-ink)" }}>
+                              {preset.name}
+                            </div>
+                            {preset.description && (
+                              <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 2, lineHeight: 1.45 }}>
+                                {preset.description}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setActivePresetOverride(preset.id);
+                              try {
+                                await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/thinking-presets`, {
+                                  method: "POST",
+                                  headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                                  body: JSON.stringify({ activeThinkingPresetId: preset.id }),
+                                });
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            className="tp-tap"
+                            style={{
+                              height: 30,
+                              minHeight: 30,
+                              padding: "0 12px",
+                              borderRadius: 999,
+                              border: isActive ? "1px solid var(--m-border)" : "none",
+                              background: isActive ? "var(--m-surface)" : "var(--m-capsule-bg)",
+                              color: isActive ? "var(--status-online)" : "var(--m-capsule-ink)",
+                              fontSize: 12,
+                              fontWeight: 600,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {isActive ? "使用中" : "启用"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               {pluginsTab === "mcp" && (
                 <div>
@@ -1580,6 +1696,155 @@ export function HubTab({
           </div>
         </div>
       )}
+
+      {/* Skill Detail Sheet: View contentMd, Share to Thread, Delete */}
+      {selectedSkillId && (() => {
+        const skill = visibleSkills.find((s) => s.id === selectedSkillId);
+        if (!skill) return null;
+        const shareThreads = snapshot.threads.filter((t) => !t.hidden).slice(0, 8);
+        return (
+          <div className="tp-sheet-backdrop" style={{ zIndex: 70 }} onClick={() => { setSelectedSkillId(null); setSharingSkillId(null); }}>
+            <div className="tp-sheet-panel tp-safe-bottom" style={{ maxHeight: "82vh" }} onClick={(e) => e.stopPropagation()}>
+              <div
+                className="tp-hairline-b"
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 16px 12px" }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 16, fontWeight: 700, color: "var(--m-ink)" }}>{skill.name}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                    v{skill.version} · {skill.author || "本地技能"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="tp-tap"
+                  onClick={() => { setSelectedSkillId(null); setSharingSkillId(null); }}
+                  style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="tp-scroll-y" style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
+                {skill.description && (
+                  <div style={{ fontSize: 13.5, color: "var(--m-ink-2)", lineHeight: 1.55 }}>
+                    {skill.description}
+                  </div>
+                )}
+
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: 12,
+                    borderRadius: 14,
+                    background: "var(--m-card-soft)",
+                    border: "0.5px solid var(--m-border)",
+                    fontSize: 12,
+                    lineHeight: 1.55,
+                    color: "var(--m-ink)",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    maxHeight: "38vh",
+                    overflowY: "auto",
+                    fontFamily: "var(--font-mono)",
+                  }}
+                >
+                  {skill.contentMd || "（该技能暂无详细内容）"}
+                </pre>
+
+                {sharingSkillId === skill.id ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink-2)" }}>选择要分享到的会话：</div>
+                    {shareThreads.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/skills/${encodeURIComponent(skill.id)}/share`, {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                              body: JSON.stringify({ threadId: t.id }),
+                            });
+                          } catch {
+                            // ignore
+                          }
+                          setSharingSkillId(null);
+                          setSelectedSkillId(null);
+                          setPluginsSheetOpen(false);
+                          onOpenThread?.(t.id);
+                        }}
+                        className="tp-tap"
+                        style={{
+                          width: "100%",
+                          padding: "9px 12px",
+                          borderRadius: 12,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          color: "var(--m-ink)",
+                          fontSize: 13.5,
+                          fontWeight: 550,
+                          justifyContent: "flex-start",
+                        }}
+                      >
+                        {t.title}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", gap: 8, paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      onClick={() => setSharingSkillId(skill.id)}
+                      className="tp-tap"
+                      style={{
+                        flex: 1,
+                        height: 40,
+                        borderRadius: 12,
+                        border: "1px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "var(--m-ink)",
+                        fontSize: 13.5,
+                        fontWeight: 600,
+                      }}
+                    >
+                      分享到会话
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setDeletedSkillIds((p) => ({ ...p, [skill.id]: true }));
+                        setSelectedSkillId(null);
+                        try {
+                          await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/skills/${encodeURIComponent(skill.id)}`, {
+                            method: "DELETE",
+                            headers: { ...getAuthHeaders() },
+                          });
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 40,
+                        padding: "0 18px",
+                        borderRadius: 12,
+                        border: "none",
+                        background: "rgba(220, 38, 38, 0.1)",
+                        color: "#DC2626",
+                        fontSize: 13.5,
+                        fontWeight: 620,
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

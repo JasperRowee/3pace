@@ -20,6 +20,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { stripMarkdownFileLinks } from "./messages/LiveTaskCard.tsx";
 import type { StageTabKind } from "./messages/StageSidebar.tsx";
 
 export type UpperDockTab = "file" | "terminal" | "web";
@@ -267,6 +268,7 @@ type SubagentRunWithMeta = SubagentRun & {
   engine?: string;
   workerSessionId?: string;
   isWorker?: boolean;
+  output?: string;
 };
 
 function SubagentStatusIcon({ status }: { status: SubagentRun["status"] }) {
@@ -343,6 +345,7 @@ function RightMenuBody({
 
   const [activeTab, setActiveTab] = useState<TaskPanelTab>("active");
   const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [expandedSubagentIds, setExpandedSubagentIds] = useState<Record<string, boolean>>({});
   const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
   const [togglingRoutineIds, setTogglingRoutineIds] = useState<Record<string, boolean>>({});
   const [runningRoutineIds, setRunningRoutineIds] = useState<Record<string, boolean>>({});
@@ -598,7 +601,11 @@ function RightMenuBody({
   const renderTaskCard = (task: TaskLineItem, variant: "active" | "done") => {
     const bot = botById.get(task.leadBotId);
     const subagents = (task.subagents ?? []) as SubagentRunWithMeta[];
-    const hasSteps = task.steps.length > 0;
+    const isRedundantSingleStep =
+      task.steps.length === 1 &&
+      (task.steps[0]?.title ?? "").trim().toLowerCase() === task.title.trim().toLowerCase();
+    const visibleSteps = isRedundantSingleStep ? [] : task.steps;
+    const hasSteps = visibleSteps.length > 0;
     const hasSubagents = subagents.length > 0;
     const hasDetails = hasSteps || hasSubagents;
     const defaultOpen = variant === "active" && (task.status === "running" || task.status === "waiting_user");
@@ -607,6 +614,10 @@ function RightMenuBody({
     const doneSteps = task.steps.filter((s) => s.status === "done").length;
     const runningSubagents = subagents.filter((s) => s.status === "running").length;
     const doneSubagents = subagents.filter((s) => s.status === "done").length;
+    const subagentProgressText =
+      runningSubagents > 0
+        ? `已完成 ${doneSubagents}/${subagents.length} · ${runningSubagents} 个运行中`
+        : `已完成 ${doneSubagents}/${subagents.length}`;
     const pct =
       task.status === "done"
         ? 100
@@ -681,7 +692,7 @@ function RightMenuBody({
               <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
                 {bot?.name ? <span className="truncate">{bot.name}</span> : null}
                 {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
-                {hasSubagents ? <span className="shrink-0">{subagents.length} 代理</span> : null}
+                {hasSubagents ? <span className="tp-tabular shrink-0">{subagentProgressText}</span> : null}
                 {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
                 {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
               </div>
@@ -691,11 +702,7 @@ function RightMenuBody({
                   {bot?.name ? <span className="truncate">{bot.name}</span> : null}
                   {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
                   {hasSubagents ? (
-                    <span className="tp-tabular shrink-0">
-                      {runningSubagents > 0
-                        ? `${runningSubagents}/${subagents.length} 代理执行中`
-                        : `${subagents.length} 代理`}
-                    </span>
+                    <span className="tp-tabular shrink-0">{subagentProgressText}</span>
                   ) : null}
                 </div>
                 <div
@@ -730,14 +737,14 @@ function RightMenuBody({
           >
             {hasSteps ? (
               <div className="relative flex flex-col gap-2">
-                {task.steps.length > 1 ? (
+                {visibleSteps.length > 1 ? (
                   <span
                     aria-hidden="true"
                     className="pointer-events-none absolute top-[9px] bottom-[9px] left-[5.5px] w-px"
                     style={{ background: "var(--edge-hairline)" }}
                   />
                 ) : null}
-                {task.steps.map((st) => (
+                {visibleSteps.map((st) => (
                   <div
                     key={st.id}
                     className="relative flex items-start justify-between gap-2 pl-4"
@@ -801,6 +808,13 @@ function RightMenuBody({
                         : sub.status === "done"
                           ? "已完成"
                           : "失败";
+                    const cleanSummary = stripMarkdownFileLinks(sub.summary);
+                    const cleanOutput = stripMarkdownFileLinks(sub.output);
+                    const fullText = cleanOutput || cleanSummary;
+                    const subKey = `${task.id}:${sub.id}`;
+                    const isSubExpanded = Boolean(expandedSubagentIds[subKey]);
+                    const canExpand = Boolean(fullText);
+
                     return (
                       <div
                         key={sub.id}
@@ -810,7 +824,20 @@ function RightMenuBody({
                           border: "0.5px solid var(--edge-hairline)",
                         }}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!canExpand) return;
+                            setExpandedSubagentIds((prev) => ({
+                              ...prev,
+                              [subKey]: !prev[subKey],
+                            }));
+                          }}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-1.5 border-0 bg-transparent p-0 text-left outline-none",
+                            canExpand ? "cursor-pointer" : "cursor-default",
+                          )}
+                        >
                           <div className="flex min-w-0 items-center gap-1.5">
                             <SubagentStatusIcon status={sub.status} />
                             <span
@@ -852,15 +879,33 @@ function RightMenuBody({
                             >
                               {statusText}
                             </span>
+                            {canExpand ? (
+                              isSubExpanded ? (
+                                <ChevronDown size={10.5} className="text-[var(--ink-muted)]" />
+                              ) : (
+                                <ChevronRight size={10.5} className="text-[var(--ink-muted)]" />
+                              )
+                            ) : null}
                           </div>
-                        </div>
-                        {sub.summary ? (
+                        </button>
+                        {cleanSummary && !isSubExpanded ? (
                           <p
                             className="m-0 truncate pl-[17px] text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]"
-                            title={sub.summary}
+                            title={cleanSummary}
                           >
-                            {sub.summary}
+                            {cleanSummary}
                           </p>
+                        ) : null}
+                        {isSubExpanded && fullText ? (
+                          <div
+                            className="mt-1 max-h-[180px] overflow-y-auto rounded-[7px] px-2 py-1.5 text-[10.5px] leading-[1.5] whitespace-pre-wrap text-[var(--ink-secondary)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {fullText}
+                          </div>
                         ) : null}
                       </div>
                     );

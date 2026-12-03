@@ -10,24 +10,17 @@ import {
   type Group,
   type GroupRecipientRouting,
   type ModelFamily,
-  type RhythmDispatchStrategy,
-  type RhythmEffort,
-  type RhythmExecution,
-  type RhythmModelTier,
-  type RhythmVerification,
-  type RhythmWorkMode,
+  type SkillItem,
   type ThinkingModulePreset,
+  type WorkflowExecutionMode,
 } from "@3pace/shared";
 import { BotAvatar, Switch, cn } from "@3pace/ui";
 import {
-  ArrowLeft,
   Check,
   ChevronDown,
+  Layers,
   MessageSquare,
-  Plus,
-  SlidersHorizontal,
   Sparkles,
-  Trash2,
   Users,
   X,
   Zap,
@@ -35,7 +28,6 @@ import {
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
-import { desktopApi } from "../../lib/api.ts";
 import {
   formatEffortLabel,
   formatModelLabel,
@@ -123,86 +115,6 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
 export function resolveEffectiveRhythms(coreWorkflows?: CoreWorkflowRhythm[]): CoreWorkflowRhythm[] {
   if (coreWorkflows && coreWorkflows.length > 0) return coreWorkflows;
   return DEFAULT_CORE_WORKFLOW_RHYTHMS;
-}
-
-const WORK_MODE_LABELS: Record<RhythmWorkMode, string> = {
-  auto: "自动",
-  solo: "自己做",
-  dispatch: "派单",
-};
-
-const EXECUTION_LABELS: Record<RhythmExecution, string> = {
-  auto: "自动",
-  direct: "直出",
-  confirm_first: "先确认再做",
-  verify_on_edit: "边做边验",
-  tdd: "测试先行",
-  sdd: "规格先行",
-};
-
-const EFFORT_LABELS: Record<RhythmEffort, string> = {
-  auto: "自动",
-  low: "低",
-  medium: "中",
-  high: "高",
-};
-
-const DISPATCH_LABELS: Record<RhythmDispatchStrategy, string> = {
-  auto: "自动",
-  parallel: "并行",
-  pool: "自领",
-  arena: "盲选",
-};
-
-const MODEL_TIER_LABELS: Record<RhythmModelTier, string> = {
-  auto: "自动",
-  light: "轻量",
-  balanced: "均衡",
-  heavy: "旗舰",
-};
-
-const VERIFICATION_LABELS: Record<RhythmVerification, string> = {
-  auto: "自动",
-  none: "不需要",
-  auto_check: "自动校验",
-  independent_review: "独立验收",
-};
-
-function localizeExecutionAcronyms(text: string): string {
-  return text.replace(/\bTDD\b/gi, "测试先行").replace(/\bSDD\b/gi, "规格先行");
-}
-
-function describeRhythmSubtitle(r: CoreWorkflowRhythm): string {
-  const allAuto =
-    r.workMode === "auto" &&
-    r.execution === "auto" &&
-    r.defaultEffort === "auto" &&
-    r.dispatchStrategy === "auto" &&
-    r.modelTier === "auto" &&
-    r.verification === "auto";
-
-  if (allAuto) {
-    return localizeExecutionAcronyms(r.description || "全自动，按任务智能选择");
-  }
-
-  const parts: string[] = [];
-  if (r.workMode === "solo") {
-    parts.push("自己做");
-    if (r.execution !== "auto") parts.push(EXECUTION_LABELS[r.execution]);
-    if (r.defaultEffort !== "auto") parts.push(`${EFFORT_LABELS[r.defaultEffort]}思考`);
-  } else {
-    parts.push(r.workMode === "dispatch" ? "派单" : WORK_MODE_LABELS[r.workMode]);
-    if (r.dispatchStrategy !== "auto") parts.push(DISPATCH_LABELS[r.dispatchStrategy]);
-    if (r.execution !== "auto" && r.execution !== "direct") {
-      parts.push(EXECUTION_LABELS[r.execution]);
-    }
-    if (r.modelTier !== "auto") parts.push(MODEL_TIER_LABELS[r.modelTier]);
-    if (r.verification !== "auto") parts.push(VERIFICATION_LABELS[r.verification]);
-  }
-
-  return parts.length > 0
-    ? parts.join(" · ")
-    : localizeExecutionAcronyms(r.description || "默认工作流节奏");
 }
 
 const DISCUSSION_STYLE_OPTIONS: Array<{
@@ -962,45 +874,25 @@ function FloatingPopoverShell({
 }
 
 /* -------------------------------------------------------------------------- */
-/* Inline Rhythm Dimension Row                                                */
+/* Execution Mode Metadata                                                    */
 /* -------------------------------------------------------------------------- */
 
-function DimensionOptionRow<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
+const WORKFLOW_EXECUTION_MODES: ReadonlyArray<{
+  id: WorkflowExecutionMode;
   label: string;
-  value: T;
-  options: Array<{ value: T; label: string }>;
-  onChange: (next: T) => void;
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      <span className="text-[11px] text-[var(--ink-tertiary)]">{label}</span>
-      <div className="flex flex-wrap gap-1">
-        {options.map((opt) => {
-          const active = value === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => onChange(opt.value)}
-              className={cn(
-                "tp-press h-6 rounded-[7px] border-0 px-2 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
-                active
-                  ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
+  subtitle: string;
+}> = [
+  { id: "solo", label: "自己做", subtitle: "主理成员独立分步完成，过程可追踪" },
+  { id: "parallel", label: "并行派单", subtitle: "拆分子任务派给多位临时执行代理并行跑" },
+  { id: "self_claim", label: "自领任务", subtitle: "建立任务池，临时工池按空闲自领执行" },
+  { id: "blind", label: "盲选", subtitle: "多模型同题盲跑对比，择优一键采用" },
+];
+
+function resolveGroupExecutionMode(raw?: Group["workflowMode"] | null): WorkflowExecutionMode {
+  if (raw === "solo" || raw === "parallel" || raw === "self_claim" || raw === "blind") {
+    return raw;
+  }
+  return "solo";
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1013,17 +905,18 @@ export interface ComposerControlsProps {
   memberBots: Bot[];
   modelOptions: QuickModelOption[];
   liveEngines: EngineAccountStatus[];
-  coreWorkflows: CoreWorkflowRhythm[];
-  armedRhythmId: string | null;
+  skills?: SkillItem[];
+  coreWorkflows?: CoreWorkflowRhythm[];
+  armedRhythmId?: string | null;
   discussion: DiscussionChannelState;
   thinkingPresets?: ThinkingModulePreset[];
   activeThinkingPreset: ThinkingModulePreset | undefined;
-  onChangeArmedRhythm: (rhythmId: string | null) => void;
+  onChangeArmedRhythm?: (rhythmId: string | null) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
   onUpdateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
   onSelectThinkingPreset: (presetId: string | null) => Promise<void>;
-  onRefreshSnapshot: () => Promise<void>;
+  onRefreshSnapshot?: () => Promise<void>;
 }
 
 interface GroupedRoomModel {
@@ -1041,38 +934,25 @@ export function ComposerControls({
   memberBots,
   modelOptions,
   liveEngines,
-  coreWorkflows,
-  armedRhythmId,
+  skills = [],
   discussion,
   activeThinkingPreset,
-  onChangeArmedRhythm,
   onChangeDiscussion,
   onUpdateBot,
   onUpdateGroup,
   onSelectThinkingPreset,
-  onRefreshSnapshot,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
   const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
   const [discussionAnchor, setDiscussionAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [rhythmAnchor, setRhythmAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [workflowAnchor, setWorkflowAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [skillsAnchor, setSkillsAnchor] = useState<{ x: number; y: number } | null>(null);
 
-  // Optimistic local rhythms + inline editor target
-  const [localRhythms, setLocalRhythms] = useState<CoreWorkflowRhythm[]>(() =>
-    resolveEffectiveRhythms(coreWorkflows),
-  );
-  const [editingRhythmId, setEditingRhythmId] = useState<string | null>(null);
-  const [editingNameDraft, setEditingNameDraft] = useState<string>("");
-
-  useEffect(() => {
-    setLocalRhythms(resolveEffectiveRhythms(coreWorkflows));
-  }, [coreWorkflows]);
-
-  useEffect(() => {
-    if (!rhythmAnchor) {
-      setEditingRhythmId(null);
-    }
-  }, [rhythmAnchor]);
+  // Local fallback state when in DM (no group object)
+  const [dmWorkflowMode, setDmWorkflowMode] = useState<WorkflowExecutionMode>("solo");
+  const [dmSpecEnabled, setDmSpecEnabled] = useState<boolean>(false);
+  const [dmRequireApproval, setDmRequireApproval] = useState<boolean>(false);
+  const [dmActiveSkillIds, setDmActiveSkillIds] = useState<string[]>([]);
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";
@@ -1128,91 +1008,82 @@ export function ComposerControls({
     };
   }, [currentRouting, groupedRoomModels, modelOptions]);
 
-  const selectedRhythm = useMemo(
-    () => (armedRhythmId ? localRhythms.find((r) => r.id === armedRhythmId) : undefined),
-    [armedRhythmId, localRhythms],
-  );
-
-  const editingRhythm = useMemo(
-    () => (editingRhythmId ? localRhythms.find((r) => r.id === editingRhythmId) : undefined),
-    [editingRhythmId, localRhythms],
-  );
-
-  useEffect(() => {
-    if (editingRhythm) {
-      setEditingNameDraft(editingRhythm.name);
-    }
-  }, [editingRhythm?.id]);
-
   const discussionStyleShortLabel = useMemo(() => {
     const found = DISCUSSION_STYLE_OPTIONS.find((s) => s.id === discussion.style);
     return found ? found.shortLabel : "自动";
   }, [discussion.style]);
 
-  const saveRhythmList = async (nextList: CoreWorkflowRhythm[]) => {
-    setLocalRhythms(nextList);
-    await desktopApi.saveCoreWorkflows(nextList);
-    await onRefreshSnapshot();
+  const effectiveMode: WorkflowExecutionMode = group
+    ? resolveGroupExecutionMode(group.workflowMode)
+    : dmWorkflowMode;
+  const effectiveSpecEnabled: boolean = group ? Boolean(group.specEnabled) : dmSpecEnabled;
+  const effectiveRequireApproval: boolean = group
+    ? Boolean(group.requirePlanApproval)
+    : dmRequireApproval;
+  const effectiveActiveSkillIds: string[] = group
+    ? (group.activeSkillIds ?? [])
+    : dmActiveSkillIds;
+
+  const activeModeMeta =
+    WORKFLOW_EXECUTION_MODES.find((m) => m.id === effectiveMode) ?? WORKFLOW_EXECUTION_MODES[0]!;
+
+  const handleSetWorkflowMode = (mode: WorkflowExecutionMode) => {
+    if (group) {
+      void onUpdateGroup(group.id, { workflowMode: mode });
+    } else {
+      setDmWorkflowMode(mode);
+    }
   };
 
-  const patchEditingRhythm = async (patch: Partial<CoreWorkflowRhythm>) => {
-    if (!editingRhythm) return;
-    const nextList = localRhythms.map((r) => {
-      if (r.id !== editingRhythm.id) return r;
-      const merged: CoreWorkflowRhythm = {
-        ...r,
-        ...patch,
-        name: editingNameDraft.trim() || r.name,
-        updatedAt: Date.now(),
-      };
-      return { ...merged, description: describeRhythmSubtitle(merged) };
+  const handleSetSpecEnabled = (enabled: boolean) => {
+    if (group) {
+      void onUpdateGroup(group.id, { specEnabled: enabled });
+    } else {
+      setDmSpecEnabled(enabled);
+    }
+  };
+
+  const handleSetRequireApproval = (enabled: boolean) => {
+    if (group) {
+      void onUpdateGroup(group.id, { requirePlanApproval: enabled });
+    } else {
+      setDmRequireApproval(enabled);
+    }
+  };
+
+  const handleToggleSkillId = (skillId: string) => {
+    const exists = effectiveActiveSkillIds.includes(skillId);
+    const next = exists
+      ? effectiveActiveSkillIds.filter((id) => id !== skillId)
+      : [...effectiveActiveSkillIds, skillId];
+    if (group) {
+      void onUpdateGroup(group.id, { activeSkillIds: next });
+    } else {
+      setDmActiveSkillIds(next);
+    }
+  };
+
+  const sortedSkills = useMemo(() => {
+    const activeSet = new Set(effectiveActiveSkillIds);
+    return [...skills].sort((a, b) => {
+      const aAct = activeSet.has(a.id) ? 1 : 0;
+      const bAct = activeSet.has(b.id) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      if (a.installed !== b.installed) return Number(b.installed) - Number(a.installed);
+      return a.name.localeCompare(b.name, "zh-CN");
     });
-    await saveRhythmList(nextList);
-  };
-
-  const commitEditingRhythmName = async () => {
-    if (!editingRhythm) return;
-    const trimmed = editingNameDraft.trim();
-    if (!trimmed || trimmed === editingRhythm.name) {
-      setEditingNameDraft(editingRhythm.name);
-      return;
-    }
-    const nextList = localRhythms.map((r) =>
-      r.id === editingRhythm.id ? { ...r, name: trimmed, updatedAt: Date.now() } : r,
-    );
-    await saveRhythmList(nextList);
-  };
-
-  const handleCreateCustomRhythm = async () => {
-    const newItem: CoreWorkflowRhythm = {
-      id: `rhythm_${Date.now()}`,
-      builtIn: false,
-      name: "自定义节奏",
-      workMode: "dispatch",
-      execution: "verify_on_edit",
-      defaultEffort: "medium",
-      dispatchStrategy: "parallel",
-      modelTier: "balanced",
-      verification: "auto_check",
-      updatedAt: Date.now(),
-    };
-    const nextList = [...localRhythms, newItem];
-    setEditingRhythmId(newItem.id);
-    setEditingNameDraft(newItem.name);
-    await saveRhythmList(nextList);
-  };
-
-  const handleDeleteCustomRhythm = async (target: CoreWorkflowRhythm) => {
-    if (target.builtIn) return;
-    const nextList = localRhythms.filter((r) => r.id !== target.id);
-    if (armedRhythmId === target.id) {
-      onChangeArmedRhythm(null);
-    }
-    setEditingRhythmId(null);
-    await saveRhythmList(nextList);
-  };
+  }, [skills, effectiveActiveSkillIds]);
 
   if (!group && !dmBot) return null;
+
+  const workflowHasOptionOn = effectiveSpecEnabled || effectiveRequireApproval;
+  const workflowTitleHint = [
+    activeModeMeta.label,
+    effectiveSpecEnabled ? "已开规格" : null,
+    effectiveRequireApproval ? "执行前审批" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const renderSharedControls = () => (
     <>
@@ -1256,59 +1127,50 @@ export function ComposerControls({
         ) : null}
       </div>
 
-      {/* 3. 派单 / 工作流节奏 (6 Rhythms + Inline Editor) */}
-      <div
-        className={cn(
-          "inline-flex items-center rounded-md transition-colors",
-          (selectedRhythm || Boolean(group?.requirePlanApproval)) && "bg-[var(--bg-subtle)]",
-        )}
+      {/* 3. 执行模式 (Frameless plain-text + icon + ChevronDown, NO protruding pill or ×) */}
+      <button
+        type="button"
+        title={`执行模式：${workflowTitleHint}`}
+        className={BORDERLESS_CONTROL_CLS}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setWorkflowAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
       >
-        <button
-          type="button"
-          title={
-            group?.requirePlanApproval
-              ? "选择派单与工作流执行节奏（已开启执行前确认方案）"
-              : "选择派单与工作流执行节奏"
-          }
-          className={cn(
-            BORDERLESS_CONTROL_CLS,
-            selectedRhythm && "pr-1 font-medium text-[var(--ink-primary)]",
-            !selectedRhythm && group?.requirePlanApproval && "font-medium text-[var(--ink-primary)]",
-          )}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setRhythmAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-          }}
-        >
-          <Zap size={12.5} className="shrink-0" />
-          <span className="max-w-[110px] truncate">{selectedRhythm ? selectedRhythm.name : "派单"}</span>
-          {group?.requirePlanApproval ? (
-            <span className="inline-flex items-center gap-1 text-[11px] font-normal text-[var(--ink-tertiary)]">
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{ background: "var(--status-online)" }}
-              />
-              <span>审批</span>
-            </span>
-          ) : null}
-          {!selectedRhythm ? <ChevronDown size={11} className="opacity-65" /> : null}
-        </button>
-
-        {selectedRhythm ? (
-          <button
-            type="button"
-            aria-label="取消当前节奏"
-            title="取消工作流节奏"
-            onClick={(e) => {
-              e.stopPropagation();
-              onChangeArmedRhythm(null);
-            }}
-            className="tp-press mr-0.5 flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
-          >
-            <X size={11} />
-          </button>
+        <Zap size={12.5} className="shrink-0" />
+        <span className="max-w-[110px] truncate">{activeModeMeta.label}</span>
+        {workflowHasOptionOn ? (
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full"
+            style={{ background: "var(--ink-tertiary)" }}
+          />
         ) : null}
-      </div>
+        <ChevronDown size={11} className="opacity-65" />
+      </button>
+
+      {/* 4. 技能 (Frameless room activeSkillIds selector immediately right of workflow) */}
+      <button
+        type="button"
+        title={
+          effectiveActiveSkillIds.length > 0
+            ? `已启用 ${effectiveActiveSkillIds.length} 项房间技能`
+            : "选择房间常驻技能（如讨论、TDD、代码审查、写作风格）"
+        }
+        className={BORDERLESS_CONTROL_CLS}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setSkillsAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
+      >
+        <Layers size={12.5} className="shrink-0" />
+        <span>
+          {effectiveActiveSkillIds.length > 0
+            ? `技能 · ${effectiveActiveSkillIds.length}`
+            : "技能"}
+        </span>
+        <ChevronDown size={11} className="opacity-65" />
+      </button>
 
       {/* Subtle Removable Active Skill Scheme Tag (hidden when 无; selected via + menu) */}
       {activeThinkingPreset ? (
@@ -1395,240 +1257,198 @@ export function ComposerControls({
         </div>
       </FloatingPopoverShell>
 
-      {/* Popover: 工作流节奏 (256px List / 316px Inline 6-Dim Editor) */}
+      {/* Popover: 执行模式 + 规格 + 审批 (268px) */}
       <FloatingPopoverShell
-        open={Boolean(rhythmAnchor)}
-        anchor={rhythmAnchor}
-        width={editingRhythm ? 316 : 256}
-        ariaLabel="工作流节奏"
-        onClose={() => {
-          void commitEditingRhythmName();
-          setRhythmAnchor(null);
-        }}
+        open={Boolean(workflowAnchor)}
+        anchor={workflowAnchor}
+        width={268}
+        ariaLabel="执行模式设置"
+        onClose={() => setWorkflowAnchor(null)}
       >
-        {editingRhythm ? (
-          <div className="flex flex-col gap-2.5 p-2.5">
-            {/* Inline Editor Header */}
-            <div className="flex items-center justify-between gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  void commitEditingRhythmName();
-                  setEditingRhythmId(null);
-                }}
-                className="tp-press inline-flex h-6 shrink-0 items-center gap-1 rounded-[7px] border-0 bg-transparent px-1.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
-              >
-                <ArrowLeft size={12} />
-                <span>返回</span>
-              </button>
-
-              <input
-                value={editingNameDraft}
-                onChange={(e) => setEditingNameDraft(e.target.value)}
-                onBlur={() => void commitEditingRhythmName()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void commitEditingRhythmName();
-                  }
-                }}
-                aria-label="节奏名称"
-                className="min-w-0 flex-1 rounded-[7px] px-2 py-0.5 text-center text-[12.5px] font-semibold text-[var(--ink-primary)] outline-none focus:bg-[var(--bg-subtle)]"
-                style={{ background: "transparent", border: "0.5px solid transparent" }}
-              />
-
-              {!editingRhythm.builtIn ? (
-                <button
-                  type="button"
-                  title="删除自定义节奏"
-                  onClick={() => void handleDeleteCustomRhythm(editingRhythm)}
-                  className="tp-press inline-flex h-6 shrink-0 items-center gap-0.5 rounded-[7px] border-0 bg-transparent px-1.5 text-[11.5px] text-[var(--status-danger)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
-                >
-                  <Trash2 size={11.5} />
-                  <span>删除</span>
-                </button>
-              ) : (
-                <span className="w-[42px] shrink-0" aria-hidden="true" />
-              )}
-            </div>
-
-            <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
-            {/* 6-Dimension Inline Button Grid */}
-            <div className="flex max-h-[340px] flex-col gap-2.5 overflow-y-auto px-0.5 pb-0.5">
-              <DimensionOptionRow<RhythmWorkMode>
-                label="方式"
-                value={editingRhythm.workMode}
-                options={[
-                  { value: "auto", label: "自动" },
-                  { value: "solo", label: "自己做" },
-                  { value: "dispatch", label: "派单" },
-                ]}
-                onChange={(workMode) => void patchEditingRhythm({ workMode })}
-              />
-
-              <DimensionOptionRow<RhythmExecution>
-                label="怎么执行"
-                value={editingRhythm.execution}
-                options={[
-                  { value: "auto", label: "自动" },
-                  { value: "direct", label: "直出" },
-                  { value: "confirm_first", label: "先确认再做" },
-                  { value: "verify_on_edit", label: "边做边验" },
-                  { value: "tdd", label: "测试先行" },
-                  { value: "sdd", label: "规格先行" },
-                ]}
-                onChange={(execution) => void patchEditingRhythm({ execution })}
-              />
-
-              <DimensionOptionRow<RhythmEffort>
-                label="思考强度"
-                value={editingRhythm.defaultEffort}
-                options={[
-                  { value: "auto", label: "自动" },
-                  { value: "low", label: "低" },
-                  { value: "medium", label: "中" },
-                  { value: "high", label: "高" },
-                ]}
-                onChange={(defaultEffort) => void patchEditingRhythm({ defaultEffort })}
-              />
-
-              {editingRhythm.workMode !== "solo" ? (
-                <>
-                  <DimensionOptionRow<RhythmDispatchStrategy>
-                    label="怎么派单"
-                    value={editingRhythm.dispatchStrategy}
-                    options={[
-                      { value: "auto", label: "自动" },
-                      { value: "parallel", label: "并行" },
-                      { value: "pool", label: "自领" },
-                      { value: "arena", label: "盲选" },
-                    ]}
-                    onChange={(dispatchStrategy) => void patchEditingRhythm({ dispatchStrategy })}
-                  />
-
-                  <DimensionOptionRow<RhythmModelTier>
-                    label="模型档位"
-                    value={editingRhythm.modelTier}
-                    options={[
-                      { value: "auto", label: "自动" },
-                      { value: "light", label: "轻量" },
-                      { value: "balanced", label: "均衡" },
-                      { value: "heavy", label: "旗舰" },
-                    ]}
-                    onChange={(modelTier) => void patchEditingRhythm({ modelTier })}
-                  />
-
-                  <DimensionOptionRow<RhythmVerification>
-                    label="结束验收"
-                    value={editingRhythm.verification}
-                    options={[
-                      { value: "auto", label: "自动" },
-                      { value: "none", label: "不需要" },
-                      { value: "auto_check", label: "自动校验" },
-                      { value: "independent_review", label: "独立验收" },
-                    ]}
-                    onChange={(verification) => void patchEditingRhythm({ verification })}
-                  />
-                </>
-              ) : null}
-            </div>
+        <div className="flex flex-col gap-2 p-2.5">
+          <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
+            执行模式
           </div>
-        ) : (
-          <div className="flex flex-col gap-1.5 p-2">
-            <div className="flex items-center justify-between px-1.5 pt-0.5">
-              <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">工作流节奏</span>
-              <button
-                type="button"
-                onClick={() => void handleCreateCustomRhythm()}
-                className="tp-press inline-flex items-center gap-0.5 rounded-md border-0 bg-transparent px-1.5 py-0.5 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none transition-colors"
-              >
-                <Plus size={11.5} />
-                <span>新建</span>
-              </button>
-            </div>
-
-            <div className="flex max-h-[304px] flex-col gap-0.5 overflow-y-auto">
-              {localRhythms.map((rhythm) => {
-                const isSelected = armedRhythmId === rhythm.id;
-                const subtitle = describeRhythmSubtitle(rhythm);
-                return (
-                  <div
-                    key={rhythm.id}
-                    className={cn(
-                      "group/rhythm flex items-center justify-between gap-1 rounded-[9px] pr-1 transition-colors",
-                      isSelected ? "bg-[var(--bg-raised)]" : "hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onChangeArmedRhythm(isSelected ? null : rhythm.id);
-                        setRhythmAnchor(null);
-                      }}
-                      className="flex min-w-0 flex-1 flex-col border-0 bg-transparent px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none"
+          <div className="flex flex-col gap-0.5">
+            {WORKFLOW_EXECUTION_MODES.map((modeOpt) => {
+              const selected = effectiveMode === modeOpt.id;
+              return (
+                <button
+                  key={modeOpt.id}
+                  type="button"
+                  onClick={() => {
+                    handleSetWorkflowMode(modeOpt.id);
+                    setWorkflowAnchor(null);
+                  }}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                    selected ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={cn(
+                        "text-[12.5px] text-[var(--ink-primary)]",
+                        selected && "font-medium",
+                      )}
                     >
-                      <span
-                        className={cn(
-                          "truncate text-[12.5px] text-[var(--ink-primary)]",
-                          isSelected && "font-medium",
-                        )}
-                      >
-                        {rhythm.name}
-                      </span>
-                      <span className="truncate text-[11px] text-[var(--ink-tertiary)]">{subtitle}</span>
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        title={`调整「${rhythm.name}」参数`}
-                        aria-label={`编辑 ${rhythm.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEditingRhythmId(rhythm.id);
-                          setEditingNameDraft(rhythm.name);
-                        }}
-                        className="tp-press flex h-6 w-6 items-center justify-center rounded-md border-0 bg-transparent p-0 text-[var(--ink-tertiary)] opacity-0 group-hover/rhythm:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none transition-opacity"
-                      >
-                        <SlidersHorizontal size={12} />
-                      </button>
-                      {isSelected ? (
-                        <span className="inline-flex w-4 items-center justify-center text-[var(--ink-primary)]">
-                          <Check size={13} strokeWidth={2.25} />
-                        </span>
-                      ) : null}
+                      {modeOpt.label}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                      {modeOpt.subtitle}
                     </div>
                   </div>
+                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                    {selected ? <Check size={13} strokeWidth={2.25} /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
+
+          {/* 规格: binary segmented toggle 无 / 有 */}
+          <div className="flex items-center justify-between gap-2 px-1.5 py-0.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-[12px] font-medium text-[var(--ink-primary)]">规格</div>
+              <div className="text-[10.5px] text-[var(--ink-tertiary)]">先写清规格与验收再开工</div>
+            </div>
+            <div
+              role="group"
+              aria-label="规格开关"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-[8px] p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(
+                [
+                  { value: false, label: "无" },
+                  { value: true, label: "有" },
+                ] as const
+              ).map((opt) => {
+                const active = effectiveSpecEnabled === opt.value;
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => handleSetSpecEnabled(opt.value)}
+                    className={cn(
+                      "h-6 rounded-[6px] border-0 px-2.5 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
+                      active
+                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
                 );
               })}
             </div>
+          </div>
 
-            {group ? (
-              <>
-                <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-                <div className="flex items-start justify-between gap-2.5 px-2 py-1.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[12px] font-medium text-[var(--ink-primary)]">
-                      执行前确认方案
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] leading-[1.4] text-[var(--ink-tertiary)]">
-                      开启后先出方案/派单卡，确认后再开工
-                    </div>
-                  </div>
-                  <div className="shrink-0 pt-0.5">
-                    <Switch
-                      checked={Boolean(group.requirePlanApproval)}
-                      onChange={(checked) =>
-                        void onUpdateGroup(group.id, { requirePlanApproval: checked })
-                      }
-                    />
-                  </div>
-                </div>
-              </>
+          {/* 审批: independent switch 执行前审批 */}
+          <div className="flex items-center justify-between gap-2.5 px-1.5 py-0.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-[12px] font-medium text-[var(--ink-primary)]">执行前审批</div>
+              <div className="text-[10.5px] text-[var(--ink-tertiary)]">
+                先出任务卡调整模型与提示词，确认后开工
+              </div>
+            </div>
+            <div className="shrink-0">
+              <Switch
+                checked={effectiveRequireApproval}
+                onChange={(checked) => handleSetRequireApproval(checked)}
+              />
+            </div>
+          </div>
+        </div>
+      </FloatingPopoverShell>
+
+      {/* Popover: 房间技能多选 (268px) */}
+      <FloatingPopoverShell
+        open={Boolean(skillsAnchor)}
+        anchor={skillsAnchor}
+        width={268}
+        ariaLabel="选择房间技能"
+        onClose={() => setSkillsAnchor(null)}
+      >
+        <div className="flex flex-col gap-1.5 p-2">
+          <div className="flex items-center justify-between px-1.5 pt-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              房间技能 {effectiveActiveSkillIds.length > 0 ? `(${effectiveActiveSkillIds.length})` : ""}
+            </span>
+            {effectiveActiveSkillIds.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (group) {
+                    void onUpdateGroup(group.id, { activeSkillIds: [] });
+                  } else {
+                    setDmActiveSkillIds([]);
+                  }
+                }}
+                className="border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
+              >
+                清空
+              </button>
             ) : null}
           </div>
-        )}
+
+          {sortedSkills.length === 0 ? (
+            <div className="px-2 py-4 text-center text-[11.5px] text-[var(--ink-muted)]">
+              暂无可用技能，可前往左侧「技能」页创建或安装
+            </div>
+          ) : (
+            <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
+              {sortedSkills.map((sk) => {
+                const checked = effectiveActiveSkillIds.includes(sk.id);
+                return (
+                  <button
+                    key={sk.id}
+                    type="button"
+                    onClick={() => handleToggleSkillId(sk.id)}
+                    className={cn(
+                      "flex w-full items-start gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                      checked ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] transition-colors",
+                        checked
+                          ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
+                          : "bg-transparent",
+                      )}
+                      style={{
+                        border: checked ? "1px solid var(--ink-primary)" : "1px solid var(--edge-strong)",
+                      }}
+                    >
+                      {checked ? <Check size={10} strokeWidth={2.6} /> : null}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span
+                        className={cn(
+                          "block truncate text-[12.5px] text-[var(--ink-primary)]",
+                          checked && "font-medium",
+                        )}
+                      >
+                        {sk.name}
+                      </span>
+                      {sk.description ? (
+                        <span className="block truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {sk.description}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </FloatingPopoverShell>
     </>
   );

@@ -1491,7 +1491,12 @@ function parseFallbackJudgeJson(
   });
 }
 
-export function ModelLabView() {
+export interface ModelLabViewProps {
+  pendingRun?: { runId: string | null; nonce: number } | null;
+  onConsumePendingRun?: () => void;
+}
+
+export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewProps = {}) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [tab, setTab] = useState<ModelLabTab>("domain_scoreboard");
 
@@ -1550,6 +1555,7 @@ export function ModelLabView() {
   const [savedRuns, setSavedRuns] = useState<ModelLabArenaRunRecord[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [activeHistoryRunId, setActiveHistoryRunId] = useState<string | null>(null);
+  const [expandedHistoryRunId, setExpandedHistoryRunId] = useState<string | null>(null);
 
   const [userScoresEnabled, setUserScoresEnabled] = useState(true);
   const [judgeIds, setJudgeIds] = useState<string[]>([]);
@@ -1886,6 +1892,17 @@ export function ModelLabView() {
   useEffect(() => {
     void fetchSavedRuns();
   }, [fetchSavedRuns]);
+
+  useEffect(() => {
+    if (!pendingRun) return;
+    setTab("history");
+    if (pendingRun.runId) {
+      setActiveHistoryRunId(pendingRun.runId);
+      setExpandedHistoryRunId(pendingRun.runId);
+    }
+    void fetchSavedRuns();
+    onConsumePendingRun?.();
+  }, [pendingRun, fetchSavedRuns, onConsumePendingRun]);
 
   const handleDeleteSavedRun = useCallback(
     async (runId: string) => {
@@ -5379,25 +5396,32 @@ export function ModelLabView() {
                     );
                     const previewItems = (run.results ?? []).slice(0, 4);
 
+                    const isHighlighted = activeHistoryRunId === run.id;
+                    const isInlineExpanded = expandedHistoryRunId === run.id;
+
                     return (
                       <div
                         key={run.id}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => handleLoadSavedRun(run)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            handleLoadSavedRun(run);
-                          }
-                        }}
-                        className="group flex cursor-pointer items-start justify-between gap-4 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                        className="flex flex-col overflow-hidden rounded-[14px] transition-colors"
                         style={{
-                          background:
-                            activeHistoryRunId === run.id ? "var(--bg-subtle)" : "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
+                          background: isHighlighted ? "var(--bg-subtle)" : "var(--bg-card)",
+                          border: isHighlighted
+                            ? "1px solid var(--ink-primary)"
+                            : "0.5px solid var(--edge-hairline)",
                         }}
                       >
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => handleLoadSavedRun(run)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleLoadSavedRun(run);
+                            }
+                          }}
+                          className="group flex cursor-pointer items-start justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                        >
                         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
@@ -5492,6 +5516,22 @@ export function ModelLabView() {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedHistoryRunId((prev) => (prev === run.id ? null : run.id));
+                            }}
+                            className="inline-flex h-[26px] items-center rounded-full px-2.5 cursor-pointer"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 11.5,
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            {isInlineExpanded ? "收起对比" : "并排预览"}
+                          </button>
                           <span
                             className="inline-flex h-[26px] items-center rounded-full px-2.5"
                             style={{
@@ -5517,6 +5557,54 @@ export function ModelLabView() {
                             <Trash2 size={13} />
                           </button>
                         </div>
+                        </div>
+
+                        {isInlineExpanded && (run.results?.length ?? 0) > 0 ? (
+                          <div
+                            className="grid gap-2.5 px-4 py-3"
+                            style={{
+                              borderTop: "0.5px solid var(--edge-hairline)",
+                              background: "var(--bg-elevated)",
+                              gridTemplateColumns: `repeat(${Math.min(3, Math.max(1, run.results.length))}, minmax(0, 1fr))`,
+                            }}
+                          >
+                            {run.results.map((resItem, rIdx) => (
+                              <div
+                                key={`${run.id}:preview:${resItem.id}:${rIdx}`}
+                                className="flex flex-col gap-1.5 rounded-[10px] p-2.5"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span
+                                    className="truncate"
+                                    style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
+                                  >
+                                    {formatCleanModelLabel(resItem.model, resItem.label)}
+                                  </span>
+                                  <span
+                                    className="tp-tabular shrink-0"
+                                    style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                                  >
+                                    {(resItem.durationMs / 1000).toFixed(1)}s
+                                  </span>
+                                </div>
+                                <div
+                                  className="max-h-[220px] overflow-y-auto whitespace-pre-wrap"
+                                  style={{
+                                    fontSize: 11.5,
+                                    lineHeight: 1.55,
+                                    color: resItem.ok ? "var(--ink-secondary)" : "var(--status-danger)",
+                                  }}
+                                >
+                                  {resItem.ok ? resItem.output : resItem.error || "调用失败"}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     );
                   })}

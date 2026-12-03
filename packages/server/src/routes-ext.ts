@@ -1,4 +1,10 @@
-import type { AiEngineId, Message } from "@3pace/shared";
+import type {
+  AiEngineId,
+  LiveTaskCardPayload,
+  LiveTaskWorkerSlot,
+  Message,
+  WorkflowExecutionMode,
+} from "@3pace/shared";
 import {
   type AddEngineAccountInput,
   type SaveEngineConfigInput,
@@ -12,17 +18,22 @@ import {
   setActiveEngineAccount,
 } from "./ai/engines.ts";
 import { deleteModelLabRun, listModelLabRuns } from "./ai/model-lab-arena.ts";
-import { stopThreadAiRun } from "./ai/runner.ts";
+import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
 import { dispatchBotToThread } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import type { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
 import {
+  type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
+  adoptBlindContender,
+  approveLiveTaskCard,
+  cancelLiveTaskCard,
   createAssignments,
   listAssignments,
   notifyAssignmentOutcome,
+  patchLiveTaskCard,
   spawnWorkers,
 } from "./runtime/assignments.ts";
 
@@ -108,14 +119,14 @@ export async function handleExtendedGetRoute(
   return { handled: false };
 }
 
-export function handleExtendedMutationRoute(
+export async function handleExtendedMutationRoute(
   store: ThreePaceStore,
   p2p: IrohP2pEngine | undefined,
   method: string,
   pathname: string,
   body: Record<string, unknown>,
   matchPath: (p: string, pat: string) => Record<string, string> | null,
-): ExtRouteResult {
+): Promise<ExtRouteResult> {
   if (method === "POST" && pathname === "/api/engines/config") {
     const engines = saveEngineConfig(store.dataDir, body as SaveEngineConfigInput);
     return { handled: true, status: 200, payload: { ok: true, engines } };
@@ -226,6 +237,17 @@ export function handleExtendedMutationRoute(
     const parentThreadId = typeof body.parentThreadId === "string" ? body.parentThreadId.trim() : "";
     const fromBotId = typeof body.fromBotId === "string" ? body.fromBotId.trim() : "";
     const workers = Array.isArray(body.workers) ? (body.workers as SpawnWorkerSpec[]) : [];
+    const mode =
+      body.mode === "solo" || body.mode === "parallel" || body.mode === "self_claim" || body.mode === "blind"
+        ? (body.mode as WorkflowExecutionMode)
+        : undefined;
+    const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined;
+    const specEnabled = typeof body.specEnabled === "boolean" ? body.specEnabled : undefined;
+    const approvalRequired = typeof body.approvalRequired === "boolean" ? body.approvalRequired : undefined;
+    const approved = typeof body.approved === "boolean" ? body.approved : undefined;
+    const taskLineId = typeof body.taskLineId === "string" && body.taskLineId.trim() ? body.taskLineId.trim() : undefined;
+    const steps = Array.isArray(body.steps) ? (body.steps as LiveTaskCardPayload["steps"]) : undefined;
+    const claimTasks = Array.isArray(body.claimTasks) ? (body.claimTasks as SpawnClaimTaskInput[]) : undefined;
     const hopDepth = typeof body.hopDepth === "number" && Number.isFinite(body.hopDepth) ? body.hopDepth : undefined;
     const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
 
@@ -233,10 +255,107 @@ export function handleExtendedMutationRoute(
       parentThreadId,
       fromBotId,
       workers,
+      mode,
+      title,
+      specEnabled,
+      approvalRequired,
+      approved,
+      taskLineId,
+      steps,
+      claimTasks,
       hopDepth,
       triggerAsync,
     });
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  }
+
+  const patchTaskCardParams = method === "PATCH" ? matchPath(pathname, "/api/task-cards/:taskLineId") : null;
+  if (patchTaskCardParams?.taskLineId) {
+    const res = patchLiveTaskCard(store, patchTaskCardParams.taskLineId, {
+      ...(typeof body.title === "string" ? { title: body.title } : {}),
+      ...(body.mode === "solo" || body.mode === "parallel" || body.mode === "self_claim" || body.mode === "blind"
+        ? { mode: body.mode as WorkflowExecutionMode }
+        : {}),
+      ...(typeof body.specEnabled === "boolean" ? { specEnabled: body.specEnabled } : {}),
+      ...(Array.isArray(body.steps) ? { steps: body.steps as LiveTaskCardPayload["steps"] } : {}),
+      ...(Array.isArray(body.workers) ? { workers: body.workers as LiveTaskWorkerSlot[] } : {}),
+      ...(body.claimPool && typeof body.claimPool === "object"
+        ? { claimPool: body.claimPool as LiveTaskCardPayload["claimPool"] }
+        : {}),
+    });
+    return { handled: true, status: res.ok ? 200 : 404, payload: res };
+  }
+
+  const approveTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/approve") : null;
+  if (approveTaskCardParams?.taskLineId) {
+    const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
+    const res = approveLiveTaskCard(store, approveTaskCardParams.taskLineId, { triggerAsync });
+    return { handled: true, status: res.ok ? 200 : 404, payload: res };
+  }
+
+  const cancelTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/cancel") : null;
+  if (cancelTaskCardParams?.taskLineId) {
+    const res = cancelLiveTaskCard(store, cancelTaskCardParams.taskLineId);
+    return { handled: true, status: res.ok ? 200 : 404, payload: res };
+  }
+
+  const rewritePromptParams =
+    method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/rewrite-prompt") : null;
+  if (rewritePromptParams?.taskLineId) {
+    const draftText = typeof body.draft === "string" ? body.draft.trim() : "";
+    if (!draftText) {
+      return { handled: true, status: 400, payload: { ok: false, error: "draft 不能为空" } };
+    }
+    const extraCtx = typeof body.context === "string" ? body.context.trim() : "";
+    const requestedBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+    const snap = store.getSnapshot();
+    const tl = (snap.taskLines ?? []).find((t) => t.id === rewritePromptParams.taskLineId);
+    const bot =
+      (requestedBotId ? snap.bots.find((b) => b.id === requestedBotId) : undefined) ??
+      (tl?.leadBotId ? snap.bots.find((b) => b.id === tl.leadBotId) : undefined) ??
+      snap.bots[0];
+
+    const fallbackRewrite = () => {
+      const cleaned = draftText.replace(/\s+/g, " ").trim();
+      const ctxLine = extraCtx ? `\n背景约束：${extraCtx.slice(0, 300)}` : "";
+      return `目标：${cleaned}${ctxLine}\n执行要求：\n1. 明确范围与边界条件，先核实相关文件与现状。\n2. 直接产出可落地的修改或结构化结论，并附验证结果。`;
+    };
+
+    const isTestMode = process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST);
+    if (isTestMode || !bot) {
+      return { handled: true, status: 200, payload: { ok: true, rewritten: fallbackRewrite() } };
+    }
+
+    const rewriteInstruction = [
+      "请将以下用户的粗略草稿改写为清晰、具体、可直接交给 AI 执行代理的中文执行指令（只输出改写后的指令正文，不要寒暄或解释）：",
+      extraCtx ? `\n[上下文]\n${extraCtx.slice(0, 1200)}` : "",
+      `\n[用户草稿]\n${draftText}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    try {
+      const out = (
+        await runSinglePrompt(store, {
+          bot,
+          systemContext: "",
+          userPrompt: rewriteInstruction,
+          rawPromptMode: true,
+          disableCollabMcp: true,
+        })
+      ).trim();
+      return { handled: true, status: 200, payload: { ok: true, rewritten: out || fallbackRewrite() } };
+    } catch {
+      return { handled: true, status: 200, payload: { ok: true, rewritten: fallbackRewrite() } };
+    }
+  }
+
+  const adoptBlindParams =
+    method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/adopt-blind") : null;
+  if (adoptBlindParams?.taskLineId) {
+    const workerId = typeof body.workerId === "string" ? body.workerId.trim() : "";
+    const res = adoptBlindContender(store, adoptBlindParams.taskLineId, workerId);
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
   const delModelLabRunParams = method === "DELETE" ? matchPath(pathname, "/api/model-lab/runs/:id") : null;

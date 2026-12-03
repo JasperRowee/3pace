@@ -13,6 +13,7 @@ import type {
   Project,
   RoutineItem,
   SkillItem,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
 
 export type NavSection = "messages" | "inbox" | "contacts" | "docs" | "apps" | "routines" | "modellab" | "studio";
@@ -69,7 +70,7 @@ export interface AppStateValue {
       attachments?: ChatAttachment[];
       contextCapsule?: FileContextCapsule | null;
       skillShare?: SkillItem | null;
-      workflowMode?: "chat" | "orchestrated";
+      workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
       targetBotId?: string;
       recipientRouting?: GroupRecipientRouting;
       discussion?: DiscussionChannelState | null;

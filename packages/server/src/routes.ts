@@ -348,7 +348,7 @@ export function createRequestHandler(
         return;
       }
 
-      const extMut = handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath);
+      const extMut = await handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath);
       if (extMut.handled) return sendJson(res, extMut.status ?? 200, extMut.payload);
       const voiceUpdMut = await handleVoiceAndUpdaterMutationRoute(method, pathname, body, { store, updaterBaseDir: store.dataDir });
       if (voiceUpdMut.handled) return sendJson(res, voiceUpdMut.status ?? 200, voiceUpdMut.payload);

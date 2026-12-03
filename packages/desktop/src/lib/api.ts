@@ -13,6 +13,7 @@ import type {
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
+  LiveTaskCardPayload,
   LocalFileNode,
   McpServerItem,
   MacPermissionId,
@@ -30,6 +31,7 @@ import type {
   SkillSharePayload,
   ThinkingModulePreset,
   WorkflowDefinition,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
 
 export interface ModelLabJudgeScoreItem {
@@ -266,7 +268,7 @@ export const desktopApi = {
     contextCapsule?: FileContextCapsule | null;
     kind?: "text" | "skill_share";
     skillShare?: SkillSharePayload | null;
-    workflowMode?: "chat" | "orchestrated";
+    workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
     targetBotId?: string;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
@@ -362,6 +364,90 @@ export const desktopApi = {
       method: "POST",
       body: JSON.stringify({ decision, status: decision }),
     }).then((r) => r.ok),
+
+  async patchTaskCard(
+    taskLineId: string,
+    patch: Partial<LiveTaskCardPayload>,
+  ): Promise<{ ok: boolean; card?: LiveTaskCardPayload; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; card?: LiveTaskCardPayload; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      card: res.data?.card,
+      error: res.data?.error,
+    };
+  },
+
+  async approveTaskCard(
+    taskLineId: string,
+  ): Promise<{ ok: boolean; card?: LiveTaskCardPayload; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; card?: LiveTaskCardPayload; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/approve`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      card: res.data?.card,
+      error: res.data?.error,
+    };
+  },
+
+  async cancelTaskCard(taskLineId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/cancel`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      error: res.data?.error,
+    };
+  },
+
+  async rewriteTaskCardPrompt(
+    taskLineId: string,
+    body: { draft: string; context?: string; botId?: string },
+  ): Promise<{ ok: boolean; rewritten?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; rewritten?: string; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/rewrite-prompt`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      rewritten: res.data?.rewritten,
+      error: res.data?.error,
+    };
+  },
+
+  async adoptBlindResult(
+    taskLineId: string,
+    workerId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/adopt-blind`,
+      {
+        method: "POST",
+        body: JSON.stringify({ workerId }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      error: res.data?.error,
+    };
+  },
 
   async resolveReview(reviewId: string, decision: "accepted" | "reverted"): Promise<boolean> {
     let res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve`, {

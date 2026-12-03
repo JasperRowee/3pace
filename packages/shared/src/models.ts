@@ -273,6 +273,90 @@ export interface DiscussionChannelState {
  */
 export type GroupRecipientRouting = "auto" | "by_member" | `model:${string}`;
 
+export type WorkflowExecutionMode = "solo" | "parallel" | "self_claim" | "blind";
+
+export type LiveTaskCardPhase = "awaiting_approval" | "dispatching" | "running" | "summarizing" | "completed";
+
+export interface LiveTaskWorkerSlot {
+  id: string;
+  role: string;
+  engine: AiEngineId;
+  model: string;
+  effortLevel?: Bot["effortLevel"];
+  task: string;
+  status: "pending" | "running" | "done" | "failed";
+  startedAt?: number;
+  completedAt?: number;
+  summary?: string;
+  output?: string;
+  workerSessionId?: string;
+  toolCalls?: Array<{ id: string; name: string; summary?: string; status: "running" | "done" }>;
+}
+
+export interface LiveTaskClaimItem {
+  id: string;
+  title: string;
+  prompt: string;
+  status: "pending" | "claimed" | "done" | "failed";
+  claimedByWorkerId?: string | null;
+  claimedByLabel?: string | null;
+  startedAt?: number;
+  completedAt?: number;
+  summary?: string;
+  output?: string;
+}
+
+export interface LiveTaskBlindResult {
+  summary?: string;
+  labRunId?: string | null;
+  winnerWorkerId?: string | null;
+  rankings?: Array<{
+    workerId: string;
+    role: string;
+    model: string;
+    effortLevel?: Bot["effortLevel"];
+    score?: number;
+    comment?: string;
+    output?: string;
+    durationMs?: number;
+  }>;
+}
+
+export interface LiveTaskCardPayload {
+  taskLineId: string;
+  mode: WorkflowExecutionMode;
+  specEnabled: boolean;
+  approvalRequired: boolean;
+  phase: LiveTaskCardPhase;
+  leadBotId: string;
+  title: string;
+  startedAt: number;
+  updatedAt: number;
+  toolCallCount?: number;
+  steps?: Array<{
+    id: string;
+    title: string;
+    prompt?: string;
+    status: "pending" | "running" | "done" | "blocked";
+    startedAt?: number;
+    completedAt?: number;
+    toolCalls?: Array<{ id: string; name: string; summary?: string; status: "running" | "done" }>;
+  }>;
+  workers?: LiveTaskWorkerSlot[];
+  claimPool?: {
+    tasks: LiveTaskClaimItem[];
+    workers: Array<{
+      id: string;
+      role: string;
+      engine: AiEngineId;
+      model: string;
+      effortLevel?: Bot["effortLevel"];
+      status: "idle" | "running" | "done";
+    }>;
+  };
+  blindResult?: LiveTaskBlindResult;
+}
+
 export interface Group {
   id: string;
   name: string;
@@ -282,7 +366,9 @@ export interface Group {
   defaultResponder: DefaultResponderMode;
   /** Composer routing selection ("auto" | "by_member" | "model:<slug>") */
   recipientRouting?: GroupRecipientRouting;
-  workflowMode: "chat" | "orchestrated";
+  workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+  specEnabled?: boolean;
+  activeSkillIds?: string[];
   activeWorkflowId?: string | null;
   /** Optional sticky or last-used CoreWorkflowRhythm ID */
   activeRhythmId?: string | null;
@@ -382,7 +468,7 @@ export interface Message {
   senderUserId?: string;
   senderName?: string;
   senderBotId?: string;
-  kind: "text" | "action_card" | "skill_share" | "workflow_plan";
+  kind: "text" | "action_card" | "skill_share" | "workflow_plan" | "task_card";
   text: string;
   replyToId?: string | null;
   pinned?: boolean;
@@ -392,6 +478,8 @@ export interface Message {
   contextCapsule?: FileContextCapsule | null;
   actionCard?: ActionCardPayload | null;
   skillShare?: SkillSharePayload | null;
+  liveTaskCard?: LiveTaskCardPayload | null;
+  blindResult?: LiveTaskBlindResult | null;
   workflowSteps?: Array<{ id: string; title: string; botId: string; botName: string; status: "pending" | "running" | "done" }>;
   createdAt: number;
 }
@@ -427,6 +515,7 @@ export interface TaskLineItem {
   leadBotId: string;
   steps: Array<{ id: string; title: string; status: "pending" | "running" | "done" | "blocked"; assigneeName?: string }>;
   subagents: SubagentRun[];
+  liveTaskCard?: LiveTaskCardPayload | null;
   progressPct?: number;
   createdAt?: number;
   completedAt?: number | null;

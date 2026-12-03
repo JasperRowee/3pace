@@ -43,6 +43,11 @@ export function App() {
     friendId: string | null;
   }>({ open: false, mode: "me", friendId: null });
 
+  const [pendingModelLabRun, setPendingModelLabRun] = useState<{
+    runId: string | null;
+    nonce: number;
+  } | null>(null);
+
   const isStandaloneMobile = useMemo(() => {
     if (typeof window === "undefined") return false;
     return new URLSearchParams(window.location.search).get("view") === "mobile";
@@ -170,6 +175,19 @@ export function App() {
     return () => window.removeEventListener("3pace:open-profile", onOpenProfile);
   }, []);
 
+  useEffect(() => {
+    const onOpenModelLabRun = (e: Event) => {
+      const detail = (e as CustomEvent<{ runId?: string | null } | undefined>).detail;
+      setActiveSection("modellab");
+      setPendingModelLabRun({
+        runId: detail?.runId ?? null,
+        nonce: Date.now(),
+      });
+    };
+    window.addEventListener("3pace:open-model-lab-run", onOpenModelLabRun);
+    return () => window.removeEventListener("3pace:open-model-lab-run", onOpenModelLabRun);
+  }, [setActiveSection]);
+
   if (isStandaloneMobile) {
     return (
       <div className="h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
@@ -195,7 +213,12 @@ export function App() {
           {activeSection === "docs" ? <DocsWorkspaceView /> : null}
           {activeSection === "apps" ? <MiniAppsView /> : null}
           {activeSection === "routines" ? <RoutinesView /> : null}
-          {activeSection === "modellab" ? <ModelLabView /> : null}
+          {activeSection === "modellab" ? (
+            <ModelLabView
+              pendingRun={pendingModelLabRun}
+              onConsumePendingRun={() => setPendingModelLabRun(null)}
+            />
+          ) : null}
           {activeSection === "studio" ? <StudioView /> : null}
         </Suspense>
       </main>

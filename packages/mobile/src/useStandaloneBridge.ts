@@ -366,9 +366,7 @@ export function useStandaloneBridge({
   const activePairToken = nativeConfig.pairToken?.trim() || "";
   const canUseRelativeOrigin =
     typeof window !== "undefined" &&
-    window.location.protocol !== "file:" &&
-    window.location.protocol !== "capacitor:" &&
-    window.location.protocol !== "ionic:";
+    (window.location.protocol === "http:" || window.location.protocol === "https:");
 
   const fetchAutoBootstrap = useCallback(async () => {
     if (demoMode) return;
@@ -420,27 +418,60 @@ export function useStandaloneBridge({
     void fetchAutoBootstrap();
     if (typeof EventSource === "undefined") return;
     if (!effectiveApiBase && !canUseRelativeOrigin) return;
-    const eventsBase = effectiveApiBase ? `${effectiveApiBase}/api/events` : "/api/events";
-    const es = new EventSource(appendAuthTokenToUrl(eventsBase));
-    es.onopen = () => {
-      setIsOffline(false);
+
+    const eventsUrl = appendAuthTokenToUrl(
+      effectiveApiBase ? `${effectiveApiBase}/api/events` : "/api/events",
+    );
+    let disposed = false;
+    let es: EventSource | null = null;
+
+    const connectSSE = () => {
+      if (disposed) return;
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // ignore
+        }
+        es = null;
+      }
+      const nextEs = new EventSource(eventsUrl);
+      nextEs.onopen = () => {
+        setIsOffline(false);
+      };
+      nextEs.onmessage = () => {
+        setIsOffline(false);
+        void fetchAutoBootstrap();
+      };
+      nextEs.onerror = () => {
+        if (nextEs.readyState === EventSource.CLOSED) {
+          setIsOffline(true);
+        }
+      };
+      es = nextEs;
     };
-    es.onmessage = () => {
-      setIsOffline(false);
-      void fetchAutoBootstrap();
-    };
-    es.onerror = () => {
-      setIsOffline(true);
-    };
+
+    connectSSE();
+
     const onResume = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void fetchAutoBootstrap();
+      if (!es || es.readyState === EventSource.CLOSED) {
+        connectSSE();
+      }
     };
     window.addEventListener("visibilitychange", onResume);
     window.addEventListener("online", onResume);
     window.addEventListener("focus", onResume);
     return () => {
-      es.close();
+      disposed = true;
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // ignore
+        }
+      }
       window.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("online", onResume);
       window.removeEventListener("focus", onResume);

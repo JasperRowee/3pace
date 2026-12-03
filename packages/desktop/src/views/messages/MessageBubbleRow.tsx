@@ -40,6 +40,8 @@ import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
+import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
+import type { QuickModelOption } from "./modelHelpers.ts";
 import { StreamingMarkdown } from "./StreamingMarkdown.tsx";
 
 export interface MessageBubbleRowProps {
@@ -50,6 +52,8 @@ export interface MessageBubbleRowProps {
   groupBots?: Bot[];
   skills: SkillItem[];
   reviewDiffs?: ReviewDiffItem[];
+  modelOptions?: QuickModelOption[];
+  blindTaskLineId?: string | null;
   isSearchMatch?: boolean;
   isActiveSearchMatch?: boolean;
   isFlashHighlighted?: boolean;
@@ -745,6 +749,8 @@ export function MessageBubbleRow({
   groupBots,
   skills,
   reviewDiffs,
+  modelOptions,
+  blindTaskLineId,
   isSearchMatch = false,
   isActiveSearchMatch = false,
   isFlashHighlighted = false,
@@ -1297,6 +1303,22 @@ export function MessageBubbleRow({
               }}
             />
           ))}
+
+          {msg.liveTaskCard ? (
+            <LiveTaskCard
+              card={msg.liveTaskCard}
+              modelOptions={modelOptions ?? []}
+              onRefresh={onRefresh}
+            />
+          ) : null}
+
+          {msg.blindResult && !(msg.liveTaskCard && msg.liveTaskCard.phase === "completed" && msg.liveTaskCard.blindResult) ? (
+            <BlindResultFooter
+              blindResult={msg.blindResult}
+              taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
+              onRefresh={onRefresh}
+            />
+          ) : null}
 
           {msg.actionCard ? (
             <ActionCardView

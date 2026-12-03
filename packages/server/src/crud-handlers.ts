@@ -382,6 +382,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
           defaultResponder,
           recipientRouting,
           workflowMode: body.workflowMode ?? "chat",
+          ...(typeof body.specEnabled === "boolean" ? { specEnabled: body.specEnabled } : {}),
+          ...(Array.isArray(body.activeSkillIds)
+            ? { activeSkillIds: body.activeSkillIds.map((s) => String(s).trim()).filter(Boolean) }
+            : {}),
+          ...(typeof body.requirePlanApproval === "boolean" ? { requirePlanApproval: body.requirePlanApproval } : {}),
           ...(body.activeWorkflowId !== undefined ? { activeWorkflowId: body.activeWorkflowId } : {}),
           ...(body.activeRhythmId !== undefined ? { activeRhythmId: body.activeRhythmId } : {}),
           ...(body.discussionState !== undefined ? { discussionState: body.discussionState } : {}),
@@ -430,6 +435,17 @@ export function handleEntityMutations(store: ThreePaceStore) {
         }
         if ("thinkingPresetId" in body) {
           group.thinkingPresetId = body.thinkingPresetId ?? null;
+        }
+        if ("specEnabled" in body && typeof body.specEnabled === "boolean") {
+          group.specEnabled = body.specEnabled;
+        }
+        if ("activeSkillIds" in body) {
+          group.activeSkillIds = Array.isArray(body.activeSkillIds)
+            ? body.activeSkillIds.map((s) => String(s).trim()).filter(Boolean)
+            : [];
+        }
+        if ("workflowMode" in body && typeof body.workflowMode === "string" && body.workflowMode.trim()) {
+          group.workflowMode = body.workflowMode.trim() as Group["workflowMode"];
         }
         const thread = snap.threads.find((t) => t.id === group.threadId);
         if (thread) {

@@ -11,6 +11,7 @@ import type {
   Message,
   ReviewDiffItem,
   SkillItem,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
 import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, cn } from "@3pace/ui";
 import {
@@ -113,7 +114,7 @@ interface QueuedChatItem {
   replyTo: Message | null;
   attachments: ChatAttachment[];
   contextCapsule: FileContextCapsule | null;
-  workflowMode: "chat" | "orchestrated";
+  workflowMode: "chat" | "orchestrated" | WorkflowExecutionMode;
   targetBotIds: string[];
   recipientRouting?: GroupRecipientRouting;
   discussion?: DiscussionChannelState | null;
@@ -1907,41 +1908,59 @@ export function ChatStream({
             </div>
           ) : null}
 
-          {messages.map((msg) => (
-            <MessageBubbleRow
-              key={msg.id}
-              msg={msg}
-              quoted={msg.replyToId ? messages.find((m) => m.id === msg.replyToId) : undefined}
-              bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
-              friends={snapshot.friends}
-              groupBots={group && !isRemovedByPeer ? memberBots : undefined}
-              skills={snapshot.skills}
-              reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
-              isSearchMatch={searchMatchSet.has(msg.id)}
-              isActiveSearchMatch={activeSearchMatchId === msg.id}
-              isFlashHighlighted={flashMessageId === msg.id}
-              isStreaming={streamingMessageIds.has(msg.id)}
-              showWakeMember={wakeMemberMessageIds.has(msg.id)}
-              onReply={(m) => {
-                setReplyTo(m);
-                inputRef.current?.focus();
-              }}
-              onTogglePin={(m) => void togglePinMessage(thread.id, m.id, !m.pinned)}
-              onPickBot={group && !isRemovedByPeer ? handlePickBot : undefined}
-              onResolveCard={(cardId, decision) => void resolveActionCard(cardId, decision)}
-              onResolveReview={(reviewId, decision) => void resolveReview(reviewId, decision)}
-              onPreviewDiff={(rev) =>
-                focusLiveSurface("file", {
-                  docId: rev.docId ?? null,
-                  reviewId: rev.id,
-                  botId: rev.botId,
-                })
-              }
-              onFocusLiveSurface={focusLiveSurface}
-              onOpenDoc={(docId) => openDocInWorkspace(docId, { summonThreadId: thread.id })}
-              onRefresh={refreshSnapshot}
-            />
-          ))}
+          {messages.map((msg) => {
+            const matchedBlindTaskLineId = msg.blindResult
+              ? (msg.liveTaskCard?.taskLineId ??
+                snapshot.taskLines.find(
+                  (tl) =>
+                    tl.threadId === thread.id &&
+                    tl.liveTaskCard?.mode === "blind" &&
+                    ((msg.blindResult?.labRunId &&
+                      tl.liveTaskCard?.blindResult?.labRunId === msg.blindResult.labRunId) ||
+                      tl.liveTaskCard?.workers?.some((w) =>
+                        msg.blindResult?.rankings?.some((r) => r.workerId === w.id),
+                      )),
+                )?.id ??
+                null)
+              : null;
+            return (
+              <MessageBubbleRow
+                key={msg.id}
+                msg={msg}
+                quoted={msg.replyToId ? messages.find((m) => m.id === msg.replyToId) : undefined}
+                bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+                friends={snapshot.friends}
+                groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+                skills={snapshot.skills}
+                reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+                modelOptions={modelOptions}
+                blindTaskLineId={matchedBlindTaskLineId}
+                isSearchMatch={searchMatchSet.has(msg.id)}
+                isActiveSearchMatch={activeSearchMatchId === msg.id}
+                isFlashHighlighted={flashMessageId === msg.id}
+                isStreaming={streamingMessageIds.has(msg.id)}
+                showWakeMember={wakeMemberMessageIds.has(msg.id)}
+                onReply={(m) => {
+                  setReplyTo(m);
+                  inputRef.current?.focus();
+                }}
+                onTogglePin={(m) => void togglePinMessage(thread.id, m.id, !m.pinned)}
+                onPickBot={group && !isRemovedByPeer ? handlePickBot : undefined}
+                onResolveCard={(cardId, decision) => void resolveActionCard(cardId, decision)}
+                onResolveReview={(reviewId, decision) => void resolveReview(reviewId, decision)}
+                onPreviewDiff={(rev) =>
+                  focusLiveSurface("file", {
+                    docId: rev.docId ?? null,
+                    reviewId: rev.id,
+                    botId: rev.botId,
+                  })
+                }
+                onFocusLiveSurface={focusLiveSurface}
+                onOpenDoc={(docId) => openDocInWorkspace(docId, { summonThreadId: thread.id })}
+                onRefresh={refreshSnapshot}
+              />
+            );
+          })}
         </div>
       </div>
 
@@ -2378,6 +2397,7 @@ export function ChatStream({
                 memberBots={memberBots}
                 modelOptions={modelOptions}
                 liveEngines={liveEngines}
+                skills={snapshot.skills}
                 coreWorkflows={effectiveRhythms}
                 armedRhythmId={armedRhythmId}
                 discussion={activeDiscussion}

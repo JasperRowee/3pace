@@ -698,12 +698,55 @@ export function buildSystemContext(
       activeWorkflow?.requirePlanApproval ||
       activeRhythm?.execution === "confirm_first",
   );
+
+  // Inject Room Workflow Execution Mode, Spec Mode, Approval Gate, and Active Skills
+  const roomWorkflowMode =
+    group?.workflowMode === "solo" ||
+    group?.workflowMode === "parallel" ||
+    group?.workflowMode === "self_claim" ||
+    group?.workflowMode === "blind"
+      ? group.workflowMode
+      : null;
+  const roomSpecEnabled = Boolean(group?.specEnabled);
+  const roomActiveSkillIds = Array.isArray(group?.activeSkillIds) ? group.activeSkillIds.filter(Boolean) : [];
+  if (roomWorkflowMode || roomSpecEnabled || roomActiveSkillIds.length > 0) {
+    const modeDesc: Record<string, string> = {
+      solo: "solo（独立单兵执行，由你亲自闭环完成）",
+      parallel: "parallel（并行委派模式：调用 `spawn_workers({ mode: 'parallel', workers: [...] })` 同时派发多个临时执行代理）",
+      self_claim: "self_claim（自领任务池模式：调用 `spawn_workers({ mode: 'self_claim', claimTasks: [{ title, prompt }], workers: [...] })` 让临时执行代理自动原子领取任务）",
+      blind: "blind（盲评竞速模式：调用 `spawn_workers({ mode: 'blind', workers: [...] })` 让多组模型/配置独立解题后由你盲评排名）",
+    };
+    const wfLines: string[] = ["[Room Workflow Configuration]"];
+    if (roomWorkflowMode) {
+      wfLines.push(`- workflowMode: ${modeDesc[roomWorkflowMode]}`);
+    }
+    wfLines.push(`- specEnabled: ${roomSpecEnabled ? "true（先明确规范/验收标准再动手实施）" : "false"}`);
+    wfLines.push(`- requirePlanApproval: ${requirePlanApproval ? "true" : "false"}`);
+    if (roomActiveSkillIds.length > 0) {
+      const resolvedSkills = roomActiveSkillIds
+        .map((sid) => (snap.skills ?? []).find((s) => s.id === sid || s.slug === sid))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s));
+      const skillLabels =
+        resolvedSkills.length > 0
+          ? resolvedSkills.map((s) => `${s.name} (/${s.slug})`).join(", ")
+          : roomActiveSkillIds.join(", ");
+      wfLines.push(`- activeSkillIds: ${skillLabels}`);
+      for (const sk of resolvedSkills) {
+        const compiled = compileSkillForModel(sk, bot.model, bot.engine);
+        if (compiled) {
+          wfLines.push(`\n### Active Room Skill: ${sk.name}\n${compiled.slice(0, 2400)}`);
+        }
+      }
+    }
+    parts.push(wfLines.join("\n"));
+  }
+
   if (requirePlanApproval) {
     parts.push(
       [
         "[Plan Approval Gate — Mandatory Before Execution]",
         "This room/workflow has `requirePlanApproval: true`.",
-        "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` and end your turn to wait for the user to click 「确认开工」.",
+        "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` (or `spawn_workers` which will automatically pause in `awaiting_approval` until approved) and end your turn to wait for the user to click 「确认开工」.",
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
@@ -1387,6 +1430,7 @@ export interface StartThreadAiRunParams {
   taskLineId?: string | null;
   taskStepId?: string | null;
   trackTaskLine?: boolean;
+  omitReplyTo?: boolean;
   customRunner?: (ctx: {
     signal: AbortSignal;
     onDelta: (delta: string) => void;
@@ -1425,7 +1469,8 @@ export function startThreadAiRun(
   const startedAt = Date.now();
   const placeholder: Message = {
     id: makeId("msg"), threadId: params.threadId, role: "bot", senderBotId: params.bot.id,
-    senderName: params.bot.name, kind: "text", text: "", replyToId: params.userMsg.id,
+    senderName: params.bot.name, kind: "text", text: "",
+    replyToId: params.omitReplyTo || !params.userMsg.id ? null : params.userMsg.id,
     contextCapsule: params.contextCapsule ?? null, createdAt: startedAt,
   };
 
@@ -1732,11 +1777,21 @@ export function startThreadAiRun(
         const isFailure = Boolean(runErr || timedOut);
         store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap) => {
           const bot = snap.bots.find((b) => b.id === params.bot.id);
-          if (bot) {
+          const hasActiveDispatchedCard = (snap.taskLines ?? []).some(
+            (tl) =>
+              tl.threadId === params.threadId &&
+              tl.leadBotId === params.bot.id &&
+              tl.status === "running" &&
+              (tl.liveTaskCard?.phase === "dispatching" || tl.liveTaskCard?.phase === "running"),
+          );
+          if (bot && !hasActiveDispatchedCard) {
             bot.busy = false;
             bot.turnPhase = "idle";
             bot.activeSurface = null;
             bot.currentActivity = null;
+          } else if (bot && hasActiveDispatchedCard) {
+            bot.busy = true;
+            bot.turnPhase = "thinking";
           }
           const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (msg) {

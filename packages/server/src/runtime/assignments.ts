@@ -6,10 +6,21 @@ import type {
   AssignmentItem,
   AssignmentStatus,
   Bot,
+  LiveTaskBlindResult,
+  LiveTaskCardPayload,
+  LiveTaskClaimItem,
+  LiveTaskWorkerSlot,
   Message,
   SubagentRun,
   TaskLineItem,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
+import {
+  type ModelLabArenaResultItem,
+  type ModelLabArenaRunRecord,
+  estimateTokenCount,
+  saveModelLabRun,
+} from "../ai/model-lab-arena.ts";
 import { resolveThreadExecutionWorkspace, runSinglePrompt, startThreadAiRun } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -19,12 +30,14 @@ export interface WorkerAssignmentRecord extends AssignmentItem {
   workerRole?: string;
   workerEngine?: AiEngineId;
   workerModel?: string;
+  workerEffortLevel?: Bot["effortLevel"];
   workerSessionId?: string;
 }
 
 export interface WorkerSubagentRun extends SubagentRun {
   model?: string;
   engine?: AiEngineId;
+  effortLevel?: Bot["effortLevel"];
   workerSessionId?: string;
   isWorker?: boolean;
 }
@@ -32,6 +45,42 @@ export interface WorkerSubagentRun extends SubagentRun {
 export const ASSIGNMENTS_FILENAME = "assignments.json";
 export const MAX_ASSIGNMENT_HOPS = 4;
 const MAX_PERSISTED_ASSIGNMENTS = 500;
+const MAX_WORKER_OUTPUT_CHARS_FOR_LEAD = 6000;
+
+const activeWorkerControllers = new Map<string, Set<AbortController>>();
+
+function registerWorkerController(taskLineId: string, controller: AbortController): void {
+  let set = activeWorkerControllers.get(taskLineId);
+  if (!set) {
+    set = new Set();
+    activeWorkerControllers.set(taskLineId, set);
+  }
+  set.add(controller);
+}
+
+function unregisterWorkerController(taskLineId: string, controller: AbortController): void {
+  const set = activeWorkerControllers.get(taskLineId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) activeWorkerControllers.delete(taskLineId);
+}
+
+function abortTaskLineWorkers(taskLineId: string): void {
+  const set = activeWorkerControllers.get(taskLineId);
+  if (!set) return;
+  for (const ctrl of set) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore abort errors
+    }
+  }
+  activeWorkerControllers.delete(taskLineId);
+}
+
+export function stripFileMarkdownLinks(text: string): string {
+  return text.replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, "$1");
+}
 
 export type AssignmentTurnScheduler = (
   store: ThreePaceStore,
@@ -41,7 +90,15 @@ export type AssignmentTurnScheduler = (
     userMsg: Message;
     promptText: string;
     isGroup: boolean;
-    onTurnComplete?: (info: { threadId: string; bot: Bot; finalText: string; aborted: boolean }) => void;
+    taskLineId?: string | null;
+    omitReplyTo?: boolean;
+    onTurnComplete?: (info: {
+      threadId: string;
+      bot: Bot;
+      finalText: string;
+      botMessageId?: string;
+      aborted: boolean;
+    }) => void;
   },
 ) => void;
 
@@ -141,12 +198,15 @@ function dispatchTurn(
     promptText: params.promptText,
     isGroup: params.isGroup,
     allowConcurrentInThread: true,
+    taskLineId: params.taskLineId,
+    omitReplyTo: params.omitReplyTo,
     onTurnComplete: params.onTurnComplete
       ? (info) =>
           params.onTurnComplete?.({
             threadId: info.threadId,
             bot: info.bot,
             finalText: info.finalText,
+            botMessageId: info.botMessageId,
             aborted: info.aborted,
           })
       : undefined,
@@ -575,14 +635,29 @@ export interface SpawnWorkerSpec {
   role: string;
   engine?: AiEngineId;
   model?: string;
+  effortLevel?: Bot["effortLevel"];
   task: string;
   resumeSessionId?: string;
+}
+
+export interface SpawnClaimTaskInput {
+  id?: string;
+  title: string;
+  prompt: string;
 }
 
 export interface SpawnWorkersInput {
   parentThreadId: string;
   fromBotId: string;
   workers: SpawnWorkerSpec[];
+  mode?: WorkflowExecutionMode;
+  title?: string;
+  specEnabled?: boolean;
+  approvalRequired?: boolean;
+  approved?: boolean;
+  taskLineId?: string;
+  steps?: LiveTaskCardPayload["steps"];
+  claimTasks?: SpawnClaimTaskInput[];
   hopDepth?: number;
   triggerAsync?: boolean;
 }
@@ -592,6 +667,7 @@ export interface SpawnWorkerReceipt {
   role: string;
   engine: AiEngineId;
   model: string;
+  effortLevel?: Bot["effortLevel"];
   status: AssignmentStatus;
   workerSessionId?: string;
 }
@@ -599,13 +675,19 @@ export interface SpawnWorkerReceipt {
 export interface SpawnWorkersResult {
   ok: boolean;
   error?: string;
+  awaitingApproval?: boolean;
   batchId?: string;
   taskLineId?: string;
+  liveTaskCard?: LiveTaskCardPayload;
   workers: SpawnWorkerReceipt[];
 }
 
 const MAX_SPAWN_WORKERS_PER_BATCH = 12;
 const WORKER_TIMEOUT_MS = 10 * 60_000;
+
+function isWorkflowExecutionMode(v: unknown): v is WorkflowExecutionMode {
+  return v === "solo" || v === "parallel" || v === "self_claim" || v === "blind";
+}
 
 function inferEngineFromModel(model?: string, fallback: AiEngineId = "claude"): AiEngineId {
   const lower = (model ?? "").trim().toLowerCase();
@@ -673,7 +755,7 @@ function buildRecentExecutionDigest(dataDir: string, parentThreadId: string): st
   const lines = recent.map((a) => {
     const role = a.workerRole || a.toBotName;
     const status = a.status === "done" ? "done" : a.status;
-    return `- ${role} [${status}]: ${(a.resultSummary ?? "").replace(/\s+/g, " ").trim().slice(0, 220)}`;
+    return `- ${role} [${status}]: ${stripFileMarkdownLinks(a.resultSummary ?? "").replace(/\s+/g, " ").trim().slice(0, 220)}`;
   });
   return `[Recent Execution Digest]\n${lines.join("\n")}`;
 }
@@ -690,6 +772,774 @@ function updateWorkerRecordInDisk(
   writeAssignments(dataDir, all);
 }
 
+function upsertLiveTaskCardMessage(
+  draft: AppBootstrapSnapshot,
+  helpers: { emitMessage: (msg: Message) => void },
+  threadId: string,
+  leadBotId: string,
+  leadBotName: string,
+  card: LiveTaskCardPayload,
+): Message {
+  const list = (draft.messagesByThread[threadId] ??= []);
+  const existing = list.find(
+    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === card.taskLineId,
+  );
+  if (existing) {
+    existing.text = card.title;
+    existing.liveTaskCard = structuredClone(card);
+    return existing;
+  }
+  const msg: Message = {
+    id: makeId("msg"),
+    threadId,
+    role: "bot",
+    senderBotId: leadBotId,
+    senderName: leadBotName,
+    kind: "task_card",
+    text: card.title,
+    liveTaskCard: structuredClone(card),
+    createdAt: card.startedAt,
+  };
+  list.push(msg);
+  helpers.emitMessage(msg);
+  return msg;
+}
+
+function syncTaskCardMessageInDraft(
+  draft: AppBootstrapSnapshot,
+  threadId: string,
+  card: LiveTaskCardPayload,
+): void {
+  const list = draft.messagesByThread[threadId] ?? [];
+  const existing = list.find(
+    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === card.taskLineId,
+  );
+  if (existing) {
+    existing.text = card.title;
+    existing.liveTaskCard = structuredClone(card);
+  }
+}
+
+function removeLiveTaskCardMessageInDraft(
+  draft: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string,
+): void {
+  const list = draft.messagesByThread[threadId];
+  if (!list) return;
+  draft.messagesByThread[threadId] = list.filter(
+    (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === taskLineId),
+  );
+}
+
+function setLeadOccupiedInDraft(
+  draft: AppBootstrapSnapshot,
+  leadBotId: string,
+  doneCount: number,
+  totalCount: number,
+): void {
+  const bot = draft.bots.find((b) => b.id === leadBotId);
+  if (!bot) return;
+  bot.busy = true;
+  bot.turnPhase = "thinking";
+  bot.currentActivity = `统筹执行中 · 已完成 ${doneCount}/${totalCount}`;
+}
+
+function releaseLeadInDraft(draft: AppBootstrapSnapshot, leadBotId: string): void {
+  const bot = draft.bots.find((b) => b.id === leadBotId);
+  if (!bot) return;
+  bot.busy = false;
+  bot.turnPhase = "idle";
+  bot.activeSurface = null;
+  bot.currentActivity = null;
+}
+
+function finalizeLiveTaskCardOnLeadComplete(
+  store: ThreePaceStore,
+  params: {
+    taskLineId: string;
+    parentThreadId: string;
+    leadBotId: string;
+    botMessageId?: string;
+    blindResult?: LiveTaskBlindResult;
+    aborted?: boolean;
+  },
+): void {
+  const completedAt = Date.now();
+  store.mutate("live_task_card_completed", (draft) => {
+    removeLiveTaskCardMessageInDraft(draft, params.parentThreadId, params.taskLineId);
+    const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+    if (tl) {
+      tl.status = params.aborted ? "failed" : "done";
+      tl.progressPct = 100;
+      tl.completedAt = completedAt;
+      tl.updatedAt = completedAt;
+      if (tl.liveTaskCard) {
+        tl.liveTaskCard.phase = "completed";
+        tl.liveTaskCard.updatedAt = completedAt;
+        if (params.blindResult) {
+          tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+        }
+      }
+    }
+    if (params.blindResult) {
+      const msgs = draft.messagesByThread[params.parentThreadId] ?? [];
+      const targetMsg =
+        (params.botMessageId ? msgs.find((m) => m.id === params.botMessageId) : undefined) ??
+        [...msgs].reverse().find((m) => m.role === "bot" && m.senderBotId === params.leadBotId && m.kind === "text");
+      if (targetMsg) {
+        targetMsg.blindResult = structuredClone(params.blindResult);
+      }
+    }
+    releaseLeadInDraft(draft, params.leadBotId);
+  });
+}
+
+function buildWorkerSystemContext(params: {
+  role: string;
+  fromBotName: string;
+  workspaceCwd: string;
+  projectMemory: string;
+  executionDigest: string;
+}): string {
+  const systemParts: string[] = [
+    `You are an ephemeral specialist worker (${params.role}) spawned by ${params.fromBotName}.`,
+    "Complete the assigned task directly, concisely, and accurately. Return a structured summary of changes, findings, and verification results.",
+    `WORKSPACE PATH HYGIENE: Return your complete findings, code, and report directly in your final response. Only write files inside the explicitly bound workspace cwd (${params.workspaceCwd}) if file edits are needed — NEVER attempt to write into another session's brain/ directory or outside the workspace.`,
+  ];
+  if (params.projectMemory) {
+    systemParts.push(params.projectMemory);
+  }
+  if (params.executionDigest) {
+    systemParts.push(params.executionDigest);
+  }
+  return systemParts.join("\n\n");
+}
+
+function buildTempWorkerBot(params: {
+  workerBotId: string;
+  role: string;
+  engine: AiEngineId;
+  model: string;
+  effortLevel?: Bot["effortLevel"];
+  parentThreadId: string;
+  createdAt: number;
+  fromBot: Bot | undefined;
+  snap: AppBootstrapSnapshot;
+}): Bot {
+  return {
+    id: params.workerBotId,
+    name: params.role,
+    title: "Ephemeral Worker",
+    ownerId: params.fromBot?.ownerId ?? params.snap.me.id,
+    ownerName: params.fromBot?.ownerName ?? params.snap.me.name ?? "User",
+    ownerDeviceName: params.fromBot?.ownerDeviceName ?? params.snap.me.deviceName ?? "Mac",
+    engine: params.engine,
+    model: params.model,
+    ...(params.effortLevel ? { effortLevel: params.effortLevel } : {}),
+    accountProfileId: params.fromBot?.engine === params.engine ? (params.fromBot.accountProfileId ?? null) : null,
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt: `You are an ephemeral specialist worker (${params.role}).`,
+    callPolicy: params.fromBot?.callPolicy
+      ? { ...params.fromBot.callPolicy }
+      : {
+          allowedCallers: ["*"],
+          allowChatAndRead: true,
+          allowDocAndSheetWrite: true,
+          allowShellExecution: true,
+          allowMiniAppWrite: true,
+          allowBrowserControl: false,
+          allowOsControl: false,
+          exposeOwnerPrivateMemoryInGroups: false,
+        },
+    skillIds: [],
+    busy: false,
+    currentActivity: null,
+    dmThreadId: params.parentThreadId,
+    createdAt: params.createdAt,
+  };
+}
+
+async function runSingleWorkerExecution(
+  store: ThreePaceStore,
+  params: {
+    taskLineId: string;
+    assignmentId: string;
+    workerBotId: string;
+    role: string;
+    engine: AiEngineId;
+    model: string;
+    effortLevel?: Bot["effortLevel"];
+    task: string;
+    resumeSessionId?: string;
+    fromBot: Bot | undefined;
+    fromBotName: string;
+    parentThreadId: string;
+    workspace: { cwd: string; addDirs: string[] };
+    projectMemory: string;
+    executionDigest: string;
+    createdAt: number;
+  },
+): Promise<{
+  id: string;
+  role: string;
+  engine: AiEngineId;
+  model: string;
+  effortLevel?: Bot["effortLevel"];
+  status: "done" | "failed";
+  summary: string;
+  output: string;
+  durationMs: number;
+  workerSessionId?: string;
+}> {
+  const snap = store.getSnapshot();
+  const leanSystemContext = buildWorkerSystemContext({
+    role: params.role,
+    fromBotName: params.fromBotName,
+    workspaceCwd: params.workspace.cwd,
+    projectMemory: params.projectMemory,
+    executionDigest: params.executionDigest,
+  });
+  const workerTaskPrompt = `[Working Directory]\n${params.workspace.cwd}\n\n[Assigned Task]\n${params.task}`;
+  const tempWorkerBot = buildTempWorkerBot({
+    workerBotId: params.workerBotId,
+    role: params.role,
+    engine: params.engine,
+    model: params.model,
+    effortLevel: params.effortLevel,
+    parentThreadId: params.parentThreadId,
+    createdAt: params.createdAt,
+    fromBot: params.fromBot,
+    snap,
+  });
+
+  let capturedSessionId = params.resumeSessionId;
+  const handleSessionId = (sid: string) => {
+    const cleanSid = sid.trim();
+    if (!cleanSid) return;
+    capturedSessionId = cleanSid;
+    updateWorkerRecordInDisk(store.dataDir, params.assignmentId, { workerSessionId: cleanSid });
+    store.mutate("worker_session_updated", (draft) => {
+      const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+      const sub = tl?.subagents.find((s) => s.id === params.assignmentId) as WorkerSubagentRun | undefined;
+      if (sub) sub.workerSessionId = cleanSid;
+      const slot = tl?.liveTaskCard?.workers?.find((w) => w.id === params.assignmentId);
+      if (slot) slot.workerSessionId = cleanSid;
+      if (tl?.liveTaskCard) syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
+    });
+  };
+
+  const runHandle = { controller: new AbortController() };
+  registerWorkerController(params.taskLineId, runHandle.controller);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const startedAt = Date.now();
+
+  try {
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        runHandle.controller.abort();
+        reject(new Error(`Worker timed out after ${WORKER_TIMEOUT_MS}ms`));
+      }, WORKER_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    timeoutPromise.catch(() => {});
+
+    const workPromise = runSinglePrompt(store, {
+      bot: tempWorkerBot,
+      systemContext: leanSystemContext,
+      userPrompt: workerTaskPrompt,
+      cwd: params.workspace.cwd,
+      addDirs: params.workspace.addDirs,
+      disableCollabMcp: true,
+      resumeSessionId: params.resumeSessionId,
+      onSessionId: handleSessionId,
+      run: runHandle,
+    });
+    workPromise.catch(() => {});
+
+    const rawOut = (await Promise.race([workPromise, timeoutPromise])).trim();
+    const durationMs = Math.max(1, Date.now() - startedAt);
+    const fullOutput = (rawOut || "（已完成，无文本输出）").slice(0, MAX_WORKER_OUTPUT_CHARS_FOR_LEAD);
+    const cleanSummary = stripFileMarkdownLinks(fullOutput).replace(/\s+/g, " ").trim().slice(0, 200);
+
+    return {
+      id: params.assignmentId,
+      role: params.role,
+      engine: params.engine,
+      model: params.model,
+      effortLevel: params.effortLevel,
+      status: "done",
+      summary: cleanSummary,
+      output: fullOutput,
+      durationMs,
+      workerSessionId: capturedSessionId,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const durationMs = Math.max(1, Date.now() - startedAt);
+    const cleanErr = stripFileMarkdownLinks(errMsg).replace(/\s+/g, " ").trim();
+    return {
+      id: params.assignmentId,
+      role: params.role,
+      engine: params.engine,
+      model: params.model,
+      effortLevel: params.effortLevel,
+      status: "failed",
+      summary: `执行失败：${cleanErr.slice(0, 160)}`,
+      output: cleanErr.slice(0, MAX_WORKER_OUTPUT_CHARS_FOR_LEAD),
+      durationMs,
+      workerSessionId: capturedSessionId,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+    unregisterWorkerController(params.taskLineId, runHandle.controller);
+  }
+}
+
+function silentlyResumeLeadForTaskCard(
+  store: ThreePaceStore,
+  params: {
+    taskLineId: string;
+    parentThreadId: string;
+    leadBotId: string;
+    resumePrompt: string;
+    blindResult?: LiveTaskBlindResult;
+  },
+): void {
+  const latestSnap = store.getSnapshot();
+  const leadBot = latestSnap.bots.find((b) => b.id === params.leadBotId);
+  if (!leadBot) {
+    finalizeLiveTaskCardOnLeadComplete(store, {
+      taskLineId: params.taskLineId,
+      parentThreadId: params.parentThreadId,
+      leadBotId: params.leadBotId,
+      blindResult: params.blindResult,
+    });
+    return;
+  }
+
+  const parentThread = latestSnap.threads.find((t) => t.id === params.parentThreadId);
+  const isGroup = parentThread?.kind === "group";
+  const now = Date.now();
+
+  // Transition liveTaskCard phase -> "summarizing" WITHOUT inserting any visible system message
+  store.mutate("live_task_card_summarizing", (draft) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+    if (tl?.liveTaskCard) {
+      tl.liveTaskCard.phase = "summarizing";
+      tl.liveTaskCard.updatedAt = now;
+      if (params.blindResult) {
+        tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+      }
+      syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
+    }
+    const bot = draft.bots.find((b) => b.id === params.leadBotId);
+    if (bot) {
+      bot.busy = true;
+      bot.turnPhase = "thinking";
+      bot.currentActivity = "正在汇总交付结果…";
+    }
+  });
+
+  // Synthetic ephemeral userMsg (NOT persisted in messagesByThread, omitReplyTo: true)
+  const syntheticUserMsg: Message = {
+    id: "",
+    threadId: params.parentThreadId,
+    role: "system",
+    kind: "text",
+    text: params.resumePrompt,
+    createdAt: now,
+  };
+
+  try {
+    dispatchTurn(store, {
+      threadId: params.parentThreadId,
+      bot: structuredClone(leadBot),
+      userMsg: syntheticUserMsg,
+      promptText: params.resumePrompt,
+      isGroup,
+      taskLineId: params.taskLineId,
+      omitReplyTo: true,
+      onTurnComplete: (info) => {
+        finalizeLiveTaskCardOnLeadComplete(store, {
+          taskLineId: params.taskLineId,
+          parentThreadId: params.parentThreadId,
+          leadBotId: params.leadBotId,
+          botMessageId: info.botMessageId,
+          blindResult: params.blindResult,
+          aborted: info.aborted,
+        });
+      },
+    });
+  } catch {
+    finalizeLiveTaskCardOnLeadComplete(store, {
+      taskLineId: params.taskLineId,
+      parentThreadId: params.parentThreadId,
+      leadBotId: params.leadBotId,
+      blindResult: params.blindResult,
+      aborted: true,
+    });
+  }
+}
+
+function launchWorkersExecutionAsync(
+  store: ThreePaceStore,
+  params: {
+    taskLineId: string;
+    batchId: string;
+    mode: WorkflowExecutionMode;
+    parentThreadId: string;
+    effectiveFromBotId: string;
+    fromBot: Bot | undefined;
+    fromBotName: string;
+    workspace: { cwd: string; addDirs: string[] };
+    projectMemory: string;
+    executionDigest: string;
+    workerDescriptors: Array<{
+      record: WorkerAssignmentRecord;
+      spec: SpawnWorkerSpec;
+      engine: AiEngineId;
+      model: string;
+      effortLevel?: Bot["effortLevel"];
+      workerBotId: string;
+    }>;
+  },
+): void {
+  const {
+    taskLineId,
+    batchId,
+    mode,
+    parentThreadId,
+    effectiveFromBotId,
+    fromBot,
+    fromBotName,
+    workspace,
+    projectMemory,
+    executionDigest,
+    workerDescriptors,
+  } = params;
+
+  setImmediate(() => {
+    void (async () => {
+      if (mode === "self_claim") {
+        // Atomic self-claim pool loop: pool workers concurrently pull pending tasks until empty
+        const snapNow = store.getSnapshot();
+        const tlNow = (snapNow.taskLines ?? []).find((t) => t.id === taskLineId);
+        const poolTasks = tlNow?.liveTaskCard?.claimPool?.tasks ?? [];
+        const poolWorkers = tlNow?.liveTaskCard?.claimPool?.workers ?? [];
+        const totalTasks = poolTasks.length;
+
+        // Shared in-memory pending queue indices (Node single-threaded sync claim before await = atomic)
+        const claimedTaskIds = new Set<string>();
+        const claimOutcomes: Array<{
+          taskId: string;
+          title: string;
+          workerRole: string;
+          model: string;
+          status: "done" | "failed";
+          summary: string;
+          output: string;
+        }> = [];
+        let completedCount = 0;
+
+        await Promise.all(
+          poolWorkers.map(async (pw) => {
+            while (true) {
+              // Atomically find next unclaimed pending task
+              const curSnap = store.getSnapshot();
+              const curTl = (curSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+              if (!curTl || curTl.status === "failed" || curTl.liveTaskCard?.phase === "completed") {
+                return;
+              }
+              const nextTask = (curTl.liveTaskCard?.claimPool?.tasks ?? []).find(
+                (t) => t.status === "pending" && !claimedTaskIds.has(t.id),
+              );
+              if (!nextTask) {
+                store.mutate("claim_worker_done", (draft) => {
+                  const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+                  const w = tl?.liveTaskCard?.claimPool?.workers.find((x) => x.id === pw.id);
+                  if (w) w.status = "done";
+                  if (tl?.liveTaskCard) {
+                    tl.liveTaskCard.updatedAt = Date.now();
+                    syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+                  }
+                });
+                return;
+              }
+
+              claimedTaskIds.add(nextTask.id);
+              const claimedAt = Date.now();
+              const workerLabel = `${pw.role} (${pw.model})`;
+
+              store.mutate("claim_task_claimed", (draft) => {
+                const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+                if (!tl?.liveTaskCard?.claimPool) return;
+                const taskItem = tl.liveTaskCard.claimPool.tasks.find((t) => t.id === nextTask.id);
+                if (taskItem) {
+                  taskItem.status = "claimed";
+                  taskItem.claimedByWorkerId = pw.id;
+                  taskItem.claimedByLabel = workerLabel;
+                  taskItem.startedAt = claimedAt;
+                }
+                const w = tl.liveTaskCard.claimPool.workers.find((x) => x.id === pw.id);
+                if (w) w.status = "running";
+                tl.liveTaskCard.updatedAt = claimedAt;
+                tl.updatedAt = claimedAt;
+                syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+                setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalTasks);
+              });
+
+              const outcome = await runSingleWorkerExecution(store, {
+                taskLineId,
+                assignmentId: nextTask.id,
+                workerBotId: `worker_${pw.id}_${nextTask.id}`,
+                role: pw.role,
+                engine: pw.engine,
+                model: pw.model,
+                effortLevel: pw.effortLevel,
+                task: `${nextTask.title}\n\n${nextTask.prompt}`,
+                fromBot,
+                fromBotName,
+                parentThreadId,
+                workspace,
+                projectMemory,
+                executionDigest,
+                createdAt: claimedAt,
+              });
+
+              completedCount += 1;
+              const settledAt = Date.now();
+              claimOutcomes.push({
+                taskId: nextTask.id,
+                title: nextTask.title,
+                workerRole: pw.role,
+                model: pw.model,
+                status: outcome.status,
+                summary: outcome.summary,
+                output: outcome.output,
+              });
+
+              store.mutate("claim_task_settled", (draft) => {
+                const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+                if (!tl?.liveTaskCard?.claimPool) return;
+                const taskItem = tl.liveTaskCard.claimPool.tasks.find((t) => t.id === nextTask.id);
+                if (taskItem) {
+                  taskItem.status = outcome.status;
+                  taskItem.completedAt = settledAt;
+                  taskItem.summary = outcome.summary;
+                  taskItem.output = outcome.output;
+                }
+                const w = tl.liveTaskCard.claimPool.workers.find((x) => x.id === pw.id);
+                if (w) w.status = "idle";
+                const sub = tl.subagents.find((s) => s.id === pw.id);
+                if (sub) {
+                  sub.summary = stripFileMarkdownLinks(`${nextTask.title}：${outcome.summary}`).slice(0, 180);
+                }
+                tl.progressPct = totalTasks > 0 ? Math.round((completedCount / totalTasks) * 100) : 100;
+                tl.liveTaskCard.updatedAt = settledAt;
+                tl.updatedAt = settledAt;
+                syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+                setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalTasks);
+              });
+            }
+          }),
+        );
+
+        // Check if cancelled mid-flight
+        const postSnap = store.getSnapshot();
+        const postTl = (postSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+        if (!postTl || postTl.status === "failed" || postTl.liveTaskCard?.phase === "completed") {
+          return;
+        }
+
+        // Mark all pool subagents done
+        store.mutate("claim_pool_settled", (draft) => {
+          const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+          if (!tl) return;
+          for (const sub of tl.subagents) {
+            if (sub.status === "running") sub.status = "done";
+          }
+          if (tl.liveTaskCard?.claimPool) {
+            for (const w of tl.liveTaskCard.claimPool.workers) {
+              w.status = "done";
+            }
+          }
+        });
+
+        const detailSections = claimOutcomes.map((o, idx) => {
+          const label = o.status === "done" ? "已完成" : "执行失败";
+          return `### ${idx + 1}. ${o.title} — ${o.workerRole} (${o.model} · ${label})\n${o.output.slice(0, MAX_WORKER_OUTPUT_CHARS_FOR_LEAD)}`;
+        });
+        const resumePrompt = [
+          `[自领任务池全部完成 · 批次 ${batchId} · 共 ${claimOutcomes.length} 项]`,
+          ...detailSections,
+          "\n请基于以上所有任务池执行结果，直接向用户输出清晰的最终整合交付结论（不要再重复派发已完成任务）。",
+        ].join("\n\n");
+
+        silentlyResumeLeadForTaskCard(store, {
+          taskLineId,
+          parentThreadId,
+          leadBotId: effectiveFromBotId,
+          resumePrompt,
+        });
+        return;
+      }
+
+      // Parallel or Blind execution
+      const totalWorkers = workerDescriptors.length;
+      let completedCount = 0;
+
+      const settledOutcomes = await Promise.all(
+        workerDescriptors.map(async (desc) => {
+          const outcome = await runSingleWorkerExecution(store, {
+            taskLineId,
+            assignmentId: desc.record.id,
+            workerBotId: desc.workerBotId,
+            role: desc.spec.role,
+            engine: desc.engine,
+            model: desc.model,
+            effortLevel: desc.effortLevel,
+            task: desc.spec.task,
+            resumeSessionId: desc.spec.resumeSessionId,
+            fromBot,
+            fromBotName,
+            parentThreadId,
+            workspace,
+            projectMemory,
+            executionDigest,
+            createdAt: desc.record.createdAt,
+          });
+
+          completedCount += 1;
+          const settledAt = Date.now();
+          updateWorkerRecordInDisk(store.dataDir, desc.record.id, {
+            status: outcome.status,
+            resultSummary: outcome.output.slice(0, 1200),
+            ...(outcome.workerSessionId ? { workerSessionId: outcome.workerSessionId } : {}),
+            completedAt: settledAt,
+          });
+
+          store.mutate("worker_settled", (draft) => {
+            const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+            if (!tl) return;
+            const sub = tl.subagents.find((s) => s.id === desc.record.id) as WorkerSubagentRun | undefined;
+            if (sub) {
+              sub.status = outcome.status;
+              sub.summary = stripFileMarkdownLinks(outcome.summary).slice(0, 180);
+              if (outcome.workerSessionId) sub.workerSessionId = outcome.workerSessionId;
+            }
+            const slot = tl.liveTaskCard?.workers?.find((w) => w.id === desc.record.id);
+            if (slot) {
+              slot.status = outcome.status;
+              slot.completedAt = settledAt;
+              slot.summary = stripFileMarkdownLinks(outcome.summary).slice(0, 200);
+              slot.output = outcome.output;
+              if (outcome.workerSessionId) slot.workerSessionId = outcome.workerSessionId;
+            }
+            const totalSub = tl.subagents.length;
+            const settledSub = tl.subagents.filter((s) => s.status !== "running").length;
+            if (totalSub > 0 && tl.steps.length === 0) {
+              tl.progressPct = Math.round((settledSub / totalSub) * 100);
+            }
+            tl.updatedAt = settledAt;
+            if (tl.liveTaskCard) {
+              tl.liveTaskCard.updatedAt = settledAt;
+              syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+            }
+            setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalWorkers);
+          });
+
+          return outcome;
+        }),
+      );
+
+      // Check if cancelled mid-flight
+      const postSnap = store.getSnapshot();
+      const postTl = (postSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+      if (!postTl || postTl.status === "failed" || postTl.liveTaskCard?.phase === "completed") {
+        return;
+      }
+
+      let blindResult: LiveTaskBlindResult | undefined;
+      if (mode === "blind") {
+        const labRunId = makeId("lab");
+        const promptForLab = workerDescriptors[0]?.spec.task ?? postTl.title;
+        const arenaResults: ModelLabArenaResultItem[] = settledOutcomes.map((o) => {
+          const inTok = estimateTokenCount(promptForLab);
+          const outTok = estimateTokenCount(o.output);
+          return {
+            id: o.id,
+            engine: o.engine,
+            model: o.model,
+            label: `${o.role} (${o.model})`,
+            skillNames: [],
+            rhythmName: null,
+            output: o.output,
+            durationMs: o.durationMs,
+            charCount: o.output.length,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            totalTokens: inTok + outTok,
+            estimatedCostUsd: Number(((inTok + outTok) * 0.000005).toFixed(6)),
+            metricsEstimated: true,
+            ok: o.status === "done",
+            ...(o.status === "failed" ? { error: o.summary } : {}),
+          };
+        });
+        const record: ModelLabArenaRunRecord = {
+          id: labRunId,
+          createdAt: Date.now(),
+          prompt: promptForLab,
+          results: arenaResults,
+        };
+        saveModelLabRun(store.dataDir, record);
+
+        blindResult = {
+          labRunId,
+          summary: `盲评竞速已完成（共 ${settledOutcomes.length} 个候选方案）`,
+          winnerWorkerId: settledOutcomes.find((o) => o.status === "done")?.id ?? null,
+          rankings: settledOutcomes.map((o) => ({
+            workerId: o.id,
+            role: o.role,
+            model: o.model,
+            ...(o.effortLevel ? { effortLevel: o.effortLevel } : {}),
+            output: o.output,
+            durationMs: o.durationMs,
+          })),
+        };
+      }
+
+      const detailSections = settledOutcomes.map((o, idx) => {
+        const label = o.status === "done" ? "已完成" : "执行失败";
+        const sidTag = o.workerSessionId ? ` [session=${o.workerSessionId}]` : "";
+        return `### ${idx + 1}. ${o.role} (${o.model} · ${label})${sidTag}\n${o.output.slice(0, MAX_WORKER_OUTPUT_CHARS_FOR_LEAD)}`;
+      });
+
+      const resumePrompt =
+        mode === "blind"
+          ? [
+              `[盲评竞速结果回执 · 批次 ${batchId} · 共 ${settledOutcomes.length} 位候选者]`,
+              ...detailSections,
+              "\n请对以上所有候选方案进行客观对比评估、排名，说明各自优缺点并给出推荐采纳的方案结论；用户随后可通过「一键采用」或「进入模型实验室预览」进一步操作。",
+            ].join("\n\n")
+          : [
+              `[临时执行代理回执 · 批次 ${batchId} 已全部结束 · 共 ${settledOutcomes.length} 项]`,
+              ...detailSections,
+              "\n请基于以上临时执行代理的交付结果，直接向用户输出清晰完整的最终整合答复（不要重复派发已完成任务；如需某代理返工，可调用 `spawn_workers` 并传入其 `resumeSessionId`）。",
+            ].join("\n\n");
+
+      silentlyResumeLeadForTaskCard(store, {
+        taskLineId,
+        parentThreadId,
+        leadBotId: effectiveFromBotId,
+        resumePrompt,
+        blindResult,
+      });
+    })();
+  });
+}
+
 export function spawnWorkers(
   store: ThreePaceStore,
   input: SpawnWorkersInput,
@@ -699,30 +1549,6 @@ export function spawnWorkers(
     return {
       ok: false,
       error: `已达到协同派单最大跳数上限 (${MAX_ASSIGNMENT_HOPS})，已停止以防循环`,
-      workers: [],
-    };
-  }
-
-  const rawWorkers = Array.isArray(input.workers) ? input.workers : [];
-  const validSpecs = rawWorkers
-    .filter((w): w is SpawnWorkerSpec => Boolean(w && typeof w === "object"))
-    .map((w) => ({
-      role: String(w.role ?? "").trim(),
-      engine: w.engine ? (String(w.engine).trim() as AiEngineId) : undefined,
-      model: typeof w.model === "string" && w.model.trim() ? w.model.trim() : undefined,
-      task: String(w.task ?? "").trim(),
-      resumeSessionId:
-        typeof w.resumeSessionId === "string" && w.resumeSessionId.trim()
-          ? w.resumeSessionId.trim()
-          : undefined,
-    }))
-    .filter((w) => w.role.length > 0 && w.task.length > 0)
-    .slice(0, MAX_SPAWN_WORKERS_PER_BATCH);
-
-  if (validSpecs.length === 0) {
-    return {
-      ok: false,
-      error: "请至少提供一个包含 role 和 task 的临时执行代理 (workers)",
       workers: [],
     };
   }
@@ -740,6 +1566,59 @@ export function spawnWorkers(
     };
   }
 
+  const parentGroup = snap.groups.find(
+    (g) => g.threadId === parentThreadId || g.id === parentThreadId,
+  );
+  const activeRhythm = parentGroup?.activeRhythmId
+    ? (snap.coreWorkflows ?? []).find((r) => r.id === parentGroup.activeRhythmId)
+    : undefined;
+  const activeWorkflow = parentGroup?.activeWorkflowId
+    ? (snap.workflows ?? []).find((w) => w.id === parentGroup.activeWorkflowId)
+    : undefined;
+
+  const mode: WorkflowExecutionMode = isWorkflowExecutionMode(input.mode)
+    ? input.mode
+    : isWorkflowExecutionMode(parentGroup?.workflowMode)
+      ? parentGroup.workflowMode
+      : "parallel";
+  const specEnabled = input.specEnabled ?? Boolean(parentGroup?.specEnabled);
+  const approvalRequired =
+    input.approved === true
+      ? false
+      : Boolean(
+          input.approvalRequired ??
+            parentGroup?.requirePlanApproval ??
+            activeRhythm?.requirePlanApproval ??
+            activeWorkflow?.requirePlanApproval,
+        );
+
+  const rawWorkers = Array.isArray(input.workers) ? input.workers : [];
+  const rawClaimTasks = Array.isArray(input.claimTasks) ? input.claimTasks : [];
+
+  const validSpecs = rawWorkers
+    .filter((w): w is SpawnWorkerSpec => Boolean(w && typeof w === "object"))
+    .map((w) => ({
+      role: String(w.role ?? "").trim(),
+      engine: w.engine ? (String(w.engine).trim() as AiEngineId) : undefined,
+      model: typeof w.model === "string" && w.model.trim() ? w.model.trim() : undefined,
+      effortLevel: w.effortLevel,
+      task: String(w.task ?? "").trim(),
+      resumeSessionId:
+        typeof w.resumeSessionId === "string" && w.resumeSessionId.trim()
+          ? w.resumeSessionId.trim()
+          : undefined,
+    }))
+    .filter((w) => w.role.length > 0 && (mode === "self_claim" ? true : w.task.length > 0))
+    .slice(0, MAX_SPAWN_WORKERS_PER_BATCH);
+
+  if (validSpecs.length === 0) {
+    return {
+      ok: false,
+      error: "请至少提供一个包含 role 和 task 的临时执行代理 (workers)",
+      workers: [],
+    };
+  }
+
   const workspace = resolveThreadExecutionWorkspace(snap, parentThreadId);
   const projectMemory = buildDistilledProjectMemory(snap, parentThreadId);
   const executionDigest = buildRecentExecutionDigest(store.dataDir, parentThreadId);
@@ -752,6 +1631,7 @@ export function spawnWorkers(
     spec: SpawnWorkerSpec;
     engine: AiEngineId;
     model: string;
+    effortLevel?: Bot["effortLevel"];
     workerBotId: string;
   }> = [];
 
@@ -759,7 +1639,11 @@ export function spawnWorkers(
     const spec = validSpecs[i]!;
     const fallbackEngine: AiEngineId = fromBot?.engine ?? "claude";
     const engine: AiEngineId = spec.engine || inferEngineFromModel(spec.model, fallbackEngine);
-    const model = spec.model || (engine === fromBot?.engine ? fromBot.model : "") || fromBot?.model || "claude-sonnet-4-6";
+    const model =
+      spec.model ||
+      (engine === fromBot?.engine ? fromBot.model : "") ||
+      fromBot?.model ||
+      "claude-sonnet-4-6";
     const assignmentId = makeId("wrk");
     const workerBotId = `worker_${assignmentId}`;
 
@@ -772,19 +1656,159 @@ export function spawnWorkers(
       toBotId: workerBotId,
       toBotName: spec.role,
       message: spec.task,
-      status: "running",
+      status: approvalRequired ? "queued" : "running",
       hopDepth,
       isWorker: true,
       workerRole: spec.role,
       workerEngine: engine,
       workerModel: model,
+      ...(spec.effortLevel ? { workerEffortLevel: spec.effortLevel } : {}),
       ...(spec.resumeSessionId ? { workerSessionId: spec.resumeSessionId } : {}),
       createdAt: now + i,
       updatedAt: now + i,
       completedAt: null,
     };
     createdRecords.push(record);
-    workerDescriptors.push({ record, spec, engine, model, workerBotId });
+    workerDescriptors.push({
+      record,
+      spec,
+      engine,
+      model,
+      effortLevel: spec.effortLevel,
+      workerBotId,
+    });
+  }
+
+  const titlePreview =
+    input.title?.trim() ||
+    (mode === "blind"
+      ? `盲评竞速 · ${validSpecs.length} 组模型`
+      : mode === "self_claim"
+        ? `自领任务池 · ${rawClaimTasks.length || validSpecs.length} 项任务`
+        : validSpecs.length === 1
+          ? `${validSpecs[0]!.role}：${validSpecs[0]!.task.slice(0, 48)}`
+          : `并行委派 ${validSpecs.length} 名临时执行代理`);
+
+  const claimPoolTasks: LiveTaskClaimItem[] =
+    mode === "self_claim"
+      ? (rawClaimTasks.length > 0
+          ? rawClaimTasks.map((ct, idx) => ({
+              id: ct.id?.trim() || makeId("ctask"),
+              title: String(ct.title ?? `任务 ${idx + 1}`).trim(),
+              prompt: String(ct.prompt ?? ct.title ?? "").trim(),
+              status: "pending" as const,
+              claimedByWorkerId: null,
+              claimedByLabel: null,
+            }))
+          : workerDescriptors
+              .filter((d) => d.spec.task.length > 0)
+              .map((d) => ({
+                id: makeId("ctask"),
+                title: d.spec.role,
+                prompt: d.spec.task,
+                status: "pending" as const,
+                claimedByWorkerId: null,
+                claimedByLabel: null,
+              })))
+      : [];
+
+  const workerSlots: LiveTaskWorkerSlot[] = workerDescriptors.map((d) => ({
+    id: d.record.id,
+    role: d.spec.role,
+    engine: d.engine,
+    model: d.model,
+    ...(d.effortLevel ? { effortLevel: d.effortLevel } : {}),
+    task: d.spec.task,
+    status: approvalRequired ? "pending" : "running",
+    ...(!approvalRequired ? { startedAt: now } : {}),
+    summary: stripFileMarkdownLinks(d.spec.task).replace(/\s+/g, " ").trim().slice(0, 140),
+    ...(d.spec.resumeSessionId ? { workerSessionId: d.spec.resumeSessionId } : {}),
+  }));
+
+  // Hard Approval Gate: do NOT spawn workers or persist running assignments yet!
+  if (approvalRequired && !input.approved) {
+    const gated = store.mutate("workers_awaiting_approval", (draft, helpers) => {
+      let activeTaskLine: TaskLineItem | undefined = input.taskLineId
+        ? (draft.taskLines ?? []).find((tl) => tl.id === input.taskLineId)
+        : (draft.taskLines ?? []).find(
+            (tl) =>
+              tl.threadId === parentThreadId &&
+              tl.leadBotId === effectiveFromBotId &&
+              (tl.status === "running" || tl.status === "waiting_user"),
+          );
+
+      if (!activeTaskLine) {
+        activeTaskLine = {
+          id: input.taskLineId || makeId("task"),
+          threadId: parentThreadId,
+          title: titlePreview,
+          status: "waiting_user",
+          leadBotId: effectiveFromBotId,
+          steps: [],
+          subagents: [],
+          progressPct: 0,
+          createdAt: now,
+          completedAt: null,
+          source: "live",
+          updatedAt: now,
+        };
+        (draft.taskLines ??= []).unshift(activeTaskLine);
+      }
+
+      const liveCard: LiveTaskCardPayload = {
+        taskLineId: activeTaskLine.id,
+        mode,
+        specEnabled,
+        approvalRequired: true,
+        phase: "awaiting_approval",
+        leadBotId: effectiveFromBotId,
+        title: titlePreview,
+        startedAt: activeTaskLine.createdAt ?? now,
+        updatedAt: now,
+        ...(input.steps?.length ? { steps: structuredClone(input.steps) } : {}),
+        workers: workerSlots,
+        ...(mode === "self_claim"
+          ? {
+              claimPool: {
+                tasks: claimPoolTasks,
+                workers: workerDescriptors.map((d) => ({
+                  id: d.record.id,
+                  role: d.spec.role,
+                  engine: d.engine,
+                  model: d.model,
+                  ...(d.effortLevel ? { effortLevel: d.effortLevel } : {}),
+                  status: "idle" as const,
+                })),
+              },
+            }
+          : {}),
+      };
+
+      activeTaskLine.title = titlePreview;
+      activeTaskLine.status = "waiting_user";
+      activeTaskLine.liveTaskCard = structuredClone(liveCard);
+      activeTaskLine.updatedAt = now;
+
+      upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, liveCard);
+      return { taskLineId: activeTaskLine.id, liveCard };
+    });
+
+    return {
+      ok: true,
+      awaitingApproval: true,
+      batchId,
+      taskLineId: gated.taskLineId,
+      liveTaskCard: gated.liveCard,
+      workers: workerDescriptors.map((d) => ({
+        id: d.record.id,
+        role: d.spec.role,
+        engine: d.engine,
+        model: d.model,
+        ...(d.effortLevel ? { effortLevel: d.effortLevel } : {}),
+        status: "queued" as const,
+        ...(d.record.workerSessionId ? { workerSessionId: d.record.workerSessionId } : {}),
+      })),
+    };
   }
 
   // Persist to assignments.json without touching snap.bots
@@ -792,18 +1816,20 @@ export function spawnWorkers(
   existingAssignments.push(...createdRecords);
   writeAssignments(store.dataDir, existingAssignments);
 
-  // Attach live SubagentRun entries on the parent thread's active TaskLineItem (creating one if needed)
-  const taskLineId = store.mutate("workers_spawned", (draft) => {
-    let activeTaskLine: TaskLineItem | undefined = (draft.taskLines ?? []).find(
-      (tl) => tl.threadId === parentThreadId && (tl.status === "running" || tl.status === "waiting_user"),
-    );
+  // Strictly match TaskLineItem belonging to THIS Lead bot in THIS thread (prevent cross-contamination!)
+  const { taskLineId, liveTaskCard } = store.mutate("workers_spawned", (draft, helpers) => {
+    let activeTaskLine: TaskLineItem | undefined = input.taskLineId
+      ? (draft.taskLines ?? []).find((tl) => tl.id === input.taskLineId)
+      : (draft.taskLines ?? []).find(
+          (tl) =>
+            tl.threadId === parentThreadId &&
+            tl.leadBotId === effectiveFromBotId &&
+            (tl.status === "running" || tl.status === "waiting_user"),
+        );
+
     if (!activeTaskLine) {
-      const titlePreview =
-        validSpecs.length === 1
-          ? `${validSpecs[0]!.role}：${validSpecs[0]!.task.slice(0, 48)}`
-          : `并行委派 ${validSpecs.length} 名临时执行代理`;
       activeTaskLine = {
-        id: makeId("task"),
+        id: input.taskLineId || makeId("task"),
         threadId: parentThreadId,
         title: titlePreview,
         status: "running",
@@ -825,18 +1851,57 @@ export function spawnWorkers(
         role: desc.spec.role,
         botId: desc.workerBotId,
         status: "running",
-        summary: desc.spec.task.replace(/\s+/g, " ").trim().slice(0, 140),
+        summary: stripFileMarkdownLinks(desc.spec.task).replace(/\s+/g, " ").trim().slice(0, 140),
         startedAt: desc.record.createdAt,
         model: desc.model,
         engine: desc.engine,
+        ...(desc.effortLevel ? { effortLevel: desc.effortLevel } : {}),
         isWorker: true,
         ...(desc.spec.resumeSessionId ? { workerSessionId: desc.spec.resumeSessionId } : {}),
       };
       activeTaskLine.subagents.push(sub);
     }
+
+    const existingCard = activeTaskLine.liveTaskCard;
+    const mergedWorkers = [...(existingCard?.workers ?? []), ...workerSlots];
+    const card: LiveTaskCardPayload = {
+      taskLineId: activeTaskLine.id,
+      mode,
+      specEnabled,
+      approvalRequired: false,
+      phase: "running",
+      leadBotId: effectiveFromBotId,
+      title: existingCard?.title || titlePreview,
+      startedAt: existingCard?.startedAt ?? activeTaskLine.createdAt ?? now,
+      updatedAt: now,
+      ...(input.steps?.length ? { steps: structuredClone(input.steps) } : existingCard?.steps ? { steps: existingCard.steps } : {}),
+      workers: mergedWorkers,
+      ...(mode === "self_claim"
+        ? {
+            claimPool: {
+              tasks: claimPoolTasks,
+              workers: workerDescriptors.map((d) => ({
+                id: d.record.id,
+                role: d.spec.role,
+                engine: d.engine,
+                model: d.model,
+                ...(d.effortLevel ? { effortLevel: d.effortLevel } : {}),
+                status: "idle" as const,
+              })),
+            },
+          }
+        : {}),
+    };
+
     activeTaskLine.status = "running";
+    activeTaskLine.liveTaskCard = structuredClone(card);
     activeTaskLine.updatedAt = now;
-    return activeTaskLine.id;
+
+    upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, card);
+    const totalCount = mode === "self_claim" ? claimPoolTasks.length || workerDescriptors.length : workerDescriptors.length;
+    setLeadOccupiedInDraft(draft, effectiveFromBotId, 0, totalCount);
+
+    return { taskLineId: activeTaskLine.id, liveTaskCard: card };
   });
 
   const shouldTriggerAsync =
@@ -844,230 +1909,18 @@ export function spawnWorkers(
     (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
   if (shouldTriggerAsync) {
-    setImmediate(() => {
-      void (async () => {
-        const settledOutcomes = await Promise.all(
-          workerDescriptors.map(async (desc) => {
-            const systemParts: string[] = [
-              `You are an ephemeral specialist worker (${desc.spec.role}) spawned by ${fromBotName}.`,
-              "Complete the assigned task directly, concisely, and accurately. Return a structured summary of changes, findings, and verification results.",
-            ];
-            if (projectMemory) {
-              systemParts.push(projectMemory);
-            }
-            if (executionDigest) {
-              systemParts.push(executionDigest);
-            }
-            const leanSystemContext = systemParts.join("\n\n");
-            const workerTaskPrompt = `[Working Directory]\n${workspace.cwd}\n\n[Assigned Task]\n${desc.spec.task}`;
-
-            const tempWorkerBot: Bot = {
-              id: desc.workerBotId,
-              name: desc.spec.role,
-              title: "Ephemeral Worker",
-              ownerId: fromBot?.ownerId ?? snap.me.id,
-              ownerName: fromBot?.ownerName ?? snap.me.name ?? "User",
-              ownerDeviceName: fromBot?.ownerDeviceName ?? snap.me.deviceName ?? "Mac",
-              engine: desc.engine,
-              model: desc.model,
-              accountProfileId: fromBot?.engine === desc.engine ? (fromBot.accountProfileId ?? null) : null,
-              memoryGeneral: "",
-              memoryOwnerPrivate: "",
-              systemPrompt: systemParts[0]!,
-              callPolicy: fromBot?.callPolicy
-                ? { ...fromBot.callPolicy }
-                : {
-                    allowedCallers: ["*"],
-                    allowChatAndRead: true,
-                    allowDocAndSheetWrite: true,
-                    allowShellExecution: true,
-                    allowMiniAppWrite: true,
-                    allowBrowserControl: false,
-                    allowOsControl: false,
-                    exposeOwnerPrivateMemoryInGroups: false,
-                  },
-              skillIds: [],
-              busy: false,
-              currentActivity: null,
-              dmThreadId: parentThreadId,
-              createdAt: desc.record.createdAt,
-            };
-
-            let capturedSessionId = desc.spec.resumeSessionId;
-            const handleSessionId = (sid: string) => {
-              const cleanSid = sid.trim();
-              if (!cleanSid) return;
-              capturedSessionId = cleanSid;
-              updateWorkerRecordInDisk(store.dataDir, desc.record.id, { workerSessionId: cleanSid });
-              store.mutate("worker_session_updated", (draft) => {
-                const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                const sub = tl?.subagents.find((s) => s.id === desc.record.id) as WorkerSubagentRun | undefined;
-                if (sub) {
-                  sub.workerSessionId = cleanSid;
-                }
-              });
-            };
-
-            const runHandle = { controller: new AbortController() };
-            let timer: ReturnType<typeof setTimeout> | null = null;
-            try {
-              const timeoutPromise = new Promise<never>((_resolve, reject) => {
-                timer = setTimeout(() => {
-                  runHandle.controller.abort();
-                  reject(new Error(`Worker timed out after ${WORKER_TIMEOUT_MS}ms`));
-                }, WORKER_TIMEOUT_MS);
-                timer.unref?.();
-              });
-              timeoutPromise.catch(() => {});
-
-              const workPromise = runSinglePrompt(store, {
-                bot: tempWorkerBot,
-                systemContext: leanSystemContext,
-                userPrompt: workerTaskPrompt,
-                cwd: workspace.cwd,
-                addDirs: workspace.addDirs,
-                disableCollabMcp: true,
-                resumeSessionId: desc.spec.resumeSessionId,
-                onSessionId: handleSessionId,
-                run: runHandle,
-              });
-              workPromise.catch(() => {});
-
-              const rawOut = (await Promise.race([workPromise, timeoutPromise])).trim();
-              const summary = (rawOut || "（已完成，无文本输出）").slice(0, 1200);
-              const doneAt = Date.now();
-
-              updateWorkerRecordInDisk(store.dataDir, desc.record.id, {
-                status: "done",
-                resultSummary: summary,
-                ...(capturedSessionId ? { workerSessionId: capturedSessionId } : {}),
-                completedAt: doneAt,
-              });
-
-              store.mutate("worker_settled", (draft) => {
-                const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                if (!tl) return;
-                const sub = tl.subagents.find((s) => s.id === desc.record.id) as WorkerSubagentRun | undefined;
-                if (sub) {
-                  sub.status = "done";
-                  sub.summary = summary.replace(/\s+/g, " ").slice(0, 180);
-                  if (capturedSessionId) sub.workerSessionId = capturedSessionId;
-                }
-                const totalSub = tl.subagents.length;
-                const settledSub = tl.subagents.filter((s) => s.status !== "running").length;
-                if (totalSub > 0 && tl.steps.length === 0) {
-                  tl.progressPct = Math.round((settledSub / totalSub) * 100);
-                }
-                tl.updatedAt = doneAt;
-              });
-
-              return {
-                id: desc.record.id,
-                role: desc.spec.role,
-                model: desc.model,
-                status: "done" as const,
-                summary,
-                workerSessionId: capturedSessionId,
-              };
-            } catch (err) {
-              const errMsg = err instanceof Error ? err.message : String(err);
-              const failedAt = Date.now();
-
-              updateWorkerRecordInDisk(store.dataDir, desc.record.id, {
-                status: "failed",
-                resultSummary: errMsg.slice(0, 1200),
-                ...(capturedSessionId ? { workerSessionId: capturedSessionId } : {}),
-                completedAt: failedAt,
-              });
-
-              store.mutate("worker_settled", (draft) => {
-                const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                if (!tl) return;
-                const sub = tl.subagents.find((s) => s.id === desc.record.id) as WorkerSubagentRun | undefined;
-                if (sub) {
-                  sub.status = "failed";
-                  sub.summary = `执行失败：${errMsg.slice(0, 160)}`;
-                  if (capturedSessionId) sub.workerSessionId = capturedSessionId;
-                }
-                tl.updatedAt = failedAt;
-              });
-
-              return {
-                id: desc.record.id,
-                role: desc.spec.role,
-                model: desc.model,
-                status: "failed" as const,
-                summary: errMsg,
-                workerSessionId: capturedSessionId,
-              };
-            } finally {
-              if (timer) clearTimeout(timer);
-            }
-          }),
-        );
-
-        const finishedAt = Date.now();
-        const digestLines = settledOutcomes.map((o) => {
-          const label = o.status === "done" ? "已完成" : "执行失败";
-          const sidTag = o.workerSessionId ? ` [session=${o.workerSessionId}]` : "";
-          return `- ${o.role} (${o.model} · ${label})${sidTag}：${o.summary.slice(0, 420)}`;
-        });
-        const digestText = `[临时执行代理汇总 · ${settledOutcomes.length} 项]\n${digestLines.join("\n")}`;
-
-        // Update TaskLine completion if all steps and subagents are settled
-        let callbackMsg: Message | null = null;
-        store.mutate("workers_batch_settled", (draft, helpers) => {
-          const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-          if (tl) {
-            const anyRunning =
-              tl.subagents.some((s) => s.status === "running") ||
-              tl.steps.some((s) => s.status === "running" || s.status === "pending");
-            if (!anyRunning) {
-              const allFailed =
-                tl.subagents.length > 0 && tl.subagents.every((s) => s.status === "failed");
-              tl.status = allFailed ? "failed" : "done";
-              tl.progressPct = 100;
-              tl.completedAt = finishedAt;
-            }
-            tl.updatedAt = finishedAt;
-          }
-
-          callbackMsg = {
-            id: makeId("msg"),
-            threadId: parentThreadId,
-            role: "system",
-            kind: "text",
-            text: digestText,
-            createdAt: finishedAt,
-          };
-          (draft.messagesByThread[parentThreadId] ??= []).push(callbackMsg);
-          helpers.emitMessage(callbackMsg);
-        });
-
-        // Auto-resume fromBotId in parentThreadId with all workers' outputs
-        const latestSnap = store.getSnapshot();
-        const leadBot = latestSnap.bots.find((b) => b.id === effectiveFromBotId);
-        if (leadBot && callbackMsg) {
-          const parentThread = latestSnap.threads.find((t) => t.id === parentThreadId);
-          const isGroup = parentThread?.kind === "group";
-          const resumePrompt = [
-            `[临时执行代理回执 · 批次 ${batchId} 已全部结束]`,
-            ...digestLines,
-            "请基于以上临时执行代理的交付结果进行汇总回复给用户或推进下一步；如需某代理返工，可调用 `spawn_workers` 并传入其 `resumeSessionId` 复用原会话。",
-          ].join("\n");
-          try {
-            dispatchTurn(store, {
-              threadId: parentThreadId,
-              bot: structuredClone(leadBot),
-              userMsg: callbackMsg,
-              promptText: resumePrompt,
-              isGroup,
-            });
-          } catch {
-            // ignore resume dispatch errors
-          }
-        }
-      })();
+    launchWorkersExecutionAsync(store, {
+      taskLineId,
+      batchId,
+      mode,
+      parentThreadId,
+      effectiveFromBotId,
+      fromBot,
+      fromBotName,
+      workspace,
+      projectMemory,
+      executionDigest,
+      workerDescriptors,
     });
   }
 
@@ -1075,13 +1928,449 @@ export function spawnWorkers(
     ok: true,
     batchId,
     taskLineId,
+    liveTaskCard,
     workers: workerDescriptors.map((d) => ({
       id: d.record.id,
       role: d.spec.role,
       engine: d.engine,
       model: d.model,
+      ...(d.effortLevel ? { effortLevel: d.effortLevel } : {}),
       status: d.record.status,
       ...(d.record.workerSessionId ? { workerSessionId: d.record.workerSessionId } : {}),
     })),
   };
+}
+
+export function patchLiveTaskCard(
+  store: ThreePaceStore,
+  taskLineId: string,
+  patch: {
+    title?: string;
+    mode?: WorkflowExecutionMode;
+    specEnabled?: boolean;
+    steps?: LiveTaskCardPayload["steps"];
+    workers?: LiveTaskWorkerSlot[];
+    claimPool?: LiveTaskCardPayload["claimPool"];
+  },
+): { ok: boolean; error?: string; taskLine?: TaskLineItem; liveTaskCard?: LiveTaskCardPayload } {
+  const updated = store.mutate("live_task_card_patched", (draft) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return null;
+    const now = Date.now();
+    if (!tl.liveTaskCard) {
+      tl.liveTaskCard = {
+        taskLineId: tl.id,
+        mode: patch.mode ?? "parallel",
+        specEnabled: Boolean(patch.specEnabled),
+        approvalRequired: tl.status === "waiting_user",
+        phase: tl.status === "waiting_user" ? "awaiting_approval" : "running",
+        leadBotId: tl.leadBotId,
+        title: tl.title,
+        startedAt: tl.createdAt ?? now,
+        updatedAt: now,
+      };
+    }
+    const card = tl.liveTaskCard;
+    if (typeof patch.title === "string" && patch.title.trim()) {
+      card.title = patch.title.trim();
+      tl.title = card.title;
+    }
+    if (isWorkflowExecutionMode(patch.mode)) {
+      card.mode = patch.mode;
+    }
+    if (typeof patch.specEnabled === "boolean") {
+      card.specEnabled = patch.specEnabled;
+    }
+    if (Array.isArray(patch.steps)) {
+      card.steps = structuredClone(patch.steps);
+    }
+    if (Array.isArray(patch.workers)) {
+      card.workers = structuredClone(patch.workers);
+    }
+    if (patch.claimPool && typeof patch.claimPool === "object") {
+      card.claimPool = structuredClone(patch.claimPool);
+    }
+    card.updatedAt = now;
+    tl.updatedAt = now;
+    syncTaskCardMessageInDraft(draft, tl.threadId, card);
+    return { taskLine: structuredClone(tl), liveTaskCard: structuredClone(card) };
+  });
+
+  if (!updated) {
+    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+  return { ok: true, ...updated };
+}
+
+export function approveLiveTaskCard(
+  store: ThreePaceStore,
+  taskLineId: string,
+  opts?: { triggerAsync?: boolean },
+): {
+  ok: boolean;
+  error?: string;
+  taskLineId?: string;
+  phase?: LiveTaskCardPayload["phase"];
+  liveTaskCard?: LiveTaskCardPayload;
+} {
+  const snap = store.getSnapshot();
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl || !tl.liveTaskCard) {
+    return { ok: false, error: `Live task card not found: ${taskLineId}` };
+  }
+
+  const card = structuredClone(tl.liveTaskCard);
+  const mode = card.mode;
+  const now = Date.now();
+  const leadBot = snap.bots.find((b) => b.id === card.leadBotId) ?? snap.bots[0];
+  const leadBotId = leadBot?.id ?? card.leadBotId;
+  const leadBotName = leadBot?.name ?? "Lead";
+
+  const shouldTriggerAsync =
+    opts?.triggerAsync === true ||
+    (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+  if (mode === "solo") {
+    const nextCard = store.mutate("live_task_card_approved", (draft, helpers) => {
+      const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+      if (!targetTl?.liveTaskCard) return null;
+      targetTl.status = "running";
+      targetTl.updatedAt = now;
+      targetTl.liveTaskCard.approvalRequired = false;
+      targetTl.liveTaskCard.phase = "running";
+      targetTl.liveTaskCard.updatedAt = now;
+      upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+      setLeadOccupiedInDraft(draft, leadBotId, 0, Math.max(1, targetTl.liveTaskCard.steps?.length ?? 1));
+      return structuredClone(targetTl.liveTaskCard);
+    });
+
+    if (shouldTriggerAsync && nextCard) {
+      const stepsList = (nextCard.steps ?? [])
+        .map((s, idx) => `${idx + 1}. ${s.title}${s.prompt ? `：${s.prompt}` : ""}`)
+        .join("\n");
+      const resumePrompt = [
+        `[执行方案已获用户批准开工 · ${nextCard.title}]`,
+        stepsList ? `批准步骤：\n${stepsList}` : "",
+        "请直接按已批准的方案独立执行并向用户交付最终结果。",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      silentlyResumeLeadForTaskCard(store, {
+        taskLineId,
+        parentThreadId: tl.threadId,
+        leadBotId,
+        resumePrompt,
+      });
+    }
+
+    return {
+      ok: true,
+      taskLineId,
+      phase: nextCard?.phase ?? "running",
+      liveTaskCard: nextCard ?? undefined,
+    };
+  }
+
+  // Parallel / Self-claim / Blind: transition in-place and execute workers
+  const batchId = makeId("wbatch");
+  const workspace = resolveThreadExecutionWorkspace(snap, tl.threadId);
+  const projectMemory = buildDistilledProjectMemory(snap, tl.threadId);
+  const executionDigest = buildRecentExecutionDigest(store.dataDir, tl.threadId);
+
+  const sourceWorkers =
+    mode === "self_claim" && card.claimPool?.workers?.length
+      ? card.claimPool.workers.map((w) => ({
+          id: w.id,
+          role: w.role,
+          engine: w.engine,
+          model: w.model,
+          effortLevel: w.effortLevel,
+          task: "",
+          resumeSessionId: undefined,
+        }))
+      : (card.workers ?? []).map((w) => ({
+          id: w.id,
+          role: w.role,
+          engine: w.engine,
+          model: w.model,
+          effortLevel: w.effortLevel,
+          task: w.task,
+          resumeSessionId: w.workerSessionId,
+        }));
+
+  const createdRecords: WorkerAssignmentRecord[] = [];
+  const workerDescriptors: Array<{
+    record: WorkerAssignmentRecord;
+    spec: SpawnWorkerSpec;
+    engine: AiEngineId;
+    model: string;
+    effortLevel?: Bot["effortLevel"];
+    workerBotId: string;
+  }> = [];
+
+  for (let i = 0; i < sourceWorkers.length; i += 1) {
+    const sw = sourceWorkers[i]!;
+    const assignmentId = sw.id || makeId("wrk");
+    const workerBotId = `worker_${assignmentId}`;
+    const record: WorkerAssignmentRecord = {
+      id: assignmentId,
+      batchId,
+      parentThreadId: tl.threadId,
+      targetThreadId: tl.threadId,
+      fromBotId: leadBotId,
+      toBotId: workerBotId,
+      toBotName: sw.role,
+      message: sw.task,
+      status: "running",
+      hopDepth: 0,
+      isWorker: true,
+      workerRole: sw.role,
+      workerEngine: sw.engine,
+      workerModel: sw.model,
+      ...(sw.effortLevel ? { workerEffortLevel: sw.effortLevel } : {}),
+      ...(sw.resumeSessionId ? { workerSessionId: sw.resumeSessionId } : {}),
+      createdAt: now + i,
+      updatedAt: now + i,
+      completedAt: null,
+    };
+    createdRecords.push(record);
+    workerDescriptors.push({
+      record,
+      spec: {
+        role: sw.role,
+        engine: sw.engine,
+        model: sw.model,
+        effortLevel: sw.effortLevel,
+        task: sw.task,
+        resumeSessionId: sw.resumeSessionId,
+      },
+      engine: sw.engine,
+      model: sw.model,
+      effortLevel: sw.effortLevel,
+      workerBotId,
+    });
+  }
+
+  const existingAssignments = readAssignments(store.dataDir);
+  existingAssignments.push(...createdRecords);
+  writeAssignments(store.dataDir, existingAssignments);
+
+  const nextCard = store.mutate("live_task_card_approved", (draft, helpers) => {
+    const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!targetTl?.liveTaskCard) return null;
+    targetTl.status = "running";
+    targetTl.updatedAt = now;
+    targetTl.liveTaskCard.approvalRequired = false;
+    targetTl.liveTaskCard.phase = "running";
+    targetTl.liveTaskCard.updatedAt = now;
+
+    if (targetTl.liveTaskCard.workers) {
+      for (const w of targetTl.liveTaskCard.workers) {
+        w.status = "running";
+        w.startedAt = now;
+      }
+    }
+
+    for (const desc of workerDescriptors) {
+      if (!targetTl.subagents.some((s) => s.id === desc.record.id)) {
+        const sub: WorkerSubagentRun = {
+          id: desc.record.id,
+          role: desc.spec.role,
+          botId: desc.workerBotId,
+          status: "running",
+          summary: stripFileMarkdownLinks(desc.spec.task || desc.spec.role).replace(/\s+/g, " ").trim().slice(0, 140),
+          startedAt: now,
+          model: desc.model,
+          engine: desc.engine,
+          ...(desc.effortLevel ? { effortLevel: desc.effortLevel } : {}),
+          isWorker: true,
+        };
+        targetTl.subagents.push(sub);
+      }
+    }
+
+    upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+    const totalCount =
+      mode === "self_claim"
+        ? targetTl.liveTaskCard.claimPool?.tasks.length || workerDescriptors.length
+        : workerDescriptors.length;
+    setLeadOccupiedInDraft(draft, leadBotId, 0, totalCount);
+    return structuredClone(targetTl.liveTaskCard);
+  });
+
+  if (shouldTriggerAsync && nextCard) {
+    launchWorkersExecutionAsync(store, {
+      taskLineId,
+      batchId,
+      mode,
+      parentThreadId: tl.threadId,
+      effectiveFromBotId: leadBotId,
+      fromBot: leadBot,
+      fromBotName: leadBotName,
+      workspace,
+      projectMemory,
+      executionDigest,
+      workerDescriptors,
+    });
+  }
+
+  return {
+    ok: true,
+    taskLineId,
+    phase: nextCard?.phase ?? "running",
+    liveTaskCard: nextCard ?? undefined,
+  };
+}
+
+export function cancelLiveTaskCard(
+  store: ThreePaceStore,
+  taskLineId: string,
+): { ok: boolean; error?: string; taskLineId?: string; cancelled?: boolean } {
+  abortTaskLineWorkers(taskLineId);
+  const now = Date.now();
+  const res = store.mutate("live_task_card_cancelled", (draft) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return null;
+    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
+    tl.status = "failed";
+    tl.completedAt = now;
+    tl.updatedAt = now;
+    for (const sub of tl.subagents) {
+      if (sub.status === "running") sub.status = "failed";
+    }
+    if (tl.liveTaskCard) {
+      tl.liveTaskCard.phase = "completed";
+      tl.liveTaskCard.updatedAt = now;
+    }
+    releaseLeadInDraft(draft, tl.leadBotId);
+    return { taskLineId: tl.id };
+  });
+
+  if (!res) {
+    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+  return { ok: true, taskLineId: res.taskLineId, cancelled: true };
+}
+
+export function adoptBlindContender(
+  store: ThreePaceStore,
+  taskLineId: string,
+  workerId: string,
+): { ok: boolean; error?: string; taskLineId?: string; winnerWorkerId?: string; message?: Message } {
+  const cleanWorkerId = workerId.trim();
+  if (!cleanWorkerId) {
+    return { ok: false, error: "workerId 不能为空" };
+  }
+
+  const now = Date.now();
+  const res = store.mutate("blind_contender_adopted", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return null;
+    const msgs = draft.messagesByThread[tl.threadId] ?? [];
+    const blindMsg = [...msgs].reverse().find((m) => m.blindResult?.rankings?.some((r) => r.workerId === cleanWorkerId));
+    const blindResult = tl.liveTaskCard?.blindResult ?? blindMsg?.blindResult;
+    const matched = blindResult?.rankings?.find((r) => r.workerId === cleanWorkerId);
+    if (!matched) {
+      return { notFoundContender: true as const };
+    }
+
+    if (tl.liveTaskCard?.blindResult) {
+      tl.liveTaskCard.blindResult.winnerWorkerId = cleanWorkerId;
+      tl.liveTaskCard.updatedAt = now;
+    }
+    if (blindMsg?.blindResult) {
+      blindMsg.blindResult.winnerWorkerId = cleanWorkerId;
+    }
+
+    const leadBot = draft.bots.find((b) => b.id === tl.leadBotId) ?? draft.bots[0];
+    const adoptionText = `已采用盲评方案：**${matched.role}** (${matched.model})${matched.output ? `\n\n${matched.output.slice(0, 2000)}` : ""}`;
+    const confirmMsg: Message = {
+      id: makeId("msg"),
+      threadId: tl.threadId,
+      role: "bot",
+      senderBotId: leadBot?.id ?? tl.leadBotId,
+      senderName: leadBot?.name ?? "Lead",
+      kind: "text",
+      text: adoptionText,
+      createdAt: now,
+    };
+    (draft.messagesByThread[tl.threadId] ??= []).push(confirmMsg);
+    const thread = draft.threads.find((t) => t.id === tl.threadId);
+    if (thread) {
+      thread.lastMessagePreview = adoptionText.slice(0, 120);
+      thread.lastMessageAt = now;
+    }
+    helpers.emitMessage(confirmMsg);
+    return { notFoundContender: false as const, message: confirmMsg };
+  });
+
+  if (!res) {
+    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+  if (res.notFoundContender) {
+    return { ok: false, error: `Blind contender not found: ${cleanWorkerId}` };
+  }
+  return {
+    ok: true,
+    taskLineId,
+    winnerWorkerId: cleanWorkerId,
+    message: res.message,
+  };
+}
+
+export function findActiveLiveTaskCardForThread(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+): TaskLineItem | undefined {
+  return (snap.taskLines ?? []).find(
+    (tl) =>
+      tl.threadId === threadId &&
+      tl.status === "running" &&
+      Boolean(tl.liveTaskCard) &&
+      (tl.liveTaskCard!.phase === "running" || tl.liveTaskCard!.phase === "dispatching"),
+  );
+}
+
+export function buildActiveLiveTaskCardSummary(tl: TaskLineItem): string {
+  const card = tl.liveTaskCard;
+  if (!card) return `任务「${tl.title}」正在执行中。`;
+  const lines: string[] = [
+    `[当前活跃任务卡 · taskLineId=${card.taskLineId} · mode=${card.mode} · phase=${card.phase}]`,
+    `标题：${card.title}`,
+  ];
+  if (card.workers?.length) {
+    lines.push(
+      "执行代理状态：" +
+        card.workers.map((w) => `${w.role}(${w.model}:${w.status})`).join("、"),
+    );
+  }
+  if (card.claimPool?.tasks?.length) {
+    const done = card.claimPool.tasks.filter((t) => t.status === "done").length;
+    lines.push(`自领任务池进度：${done}/${card.claimPool.tasks.length}`);
+  }
+  return lines.join("\n");
+}
+
+export function recordMidFlightSteeringNote(
+  snap: AppBootstrapSnapshot,
+  taskLineId: string,
+  note: string,
+): void {
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl?.liveTaskCard) return;
+  const now = Date.now();
+  const cleanNote = note.trim();
+  if (!cleanNote) return;
+  const steps = (tl.liveTaskCard.steps ??= []);
+  steps.push({
+    id: makeId("st"),
+    title: `中途指令：${cleanNote.slice(0, 60)}`,
+    prompt: cleanNote,
+    status: "pending",
+    startedAt: now,
+  });
+  tl.liveTaskCard.updatedAt = now;
+  tl.updatedAt = now;
+  syncTaskCardMessageInDraft(snap, tl.threadId, tl.liveTaskCard);
 }

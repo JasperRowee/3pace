@@ -162,11 +162,20 @@ const TOOLS = [
   {
     name: "spawn_workers",
     description:
-      "Spawn one or more ephemeral subagent workers to execute heavy coding, research, or parallel tasks concurrently without adding them to contacts/groups. Workers automatically receive distilled Project Memory and return their outputs to resume you. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
+      "Spawn one or more ephemeral subagent workers to execute heavy coding, research, parallel, self-claim pool, or blind-race tasks concurrently without adding them to contacts/groups. Workers automatically receive distilled Project Memory and return their outputs to resume you. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
+        mode: {
+          type: "string",
+          enum: ["parallel", "self_claim", "blind"],
+          description: "Execution mode: 'parallel' (default), 'self_claim' (atomic task pool), or 'blind' (multi-model blind race).",
+        },
+        title: {
+          type: "string",
+          description: "Optional concise title for the Live Task Card.",
+        },
         workers: {
           type: "array",
           items: {
@@ -184,18 +193,35 @@ const TOOLS = [
                 type: "string",
                 description: "Optional model override for this worker.",
               },
+              effortLevel: {
+                type: "string",
+                enum: ["low", "medium", "high", "max"],
+                description: "Optional thinking effort level for this worker.",
+              },
               task: {
                 type: "string",
-                description: "Exact, self-contained task instruction for this worker.",
+                description: "Exact, self-contained task instruction for this worker (optional when mode='self_claim' and claimTasks is provided).",
               },
               resumeSessionId: {
                 type: "string",
                 description: "Optional previous workerSessionId to resume the exact same CLI session for rework.",
               },
             },
-            required: ["role", "task"],
+            required: ["role"],
           },
           description: "List of ephemeral workers to run concurrently.",
+        },
+        claimTasks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short task title." },
+              prompt: { type: "string", description: "Detailed prompt for any worker that claims this task." },
+            },
+            required: ["title", "prompt"],
+          },
+          description: "Optional atomic task queue for mode='self_claim'.",
         },
         parentThreadId: {
           type: "string",
@@ -311,6 +337,9 @@ async function handleToolCall(name, args = {}) {
       parentThreadId: safeArgs.parentThreadId || DEFAULT_THREAD_ID,
       fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
       workers: Array.isArray(safeArgs.workers) ? safeArgs.workers : [],
+      ...(typeof safeArgs.mode === "string" && safeArgs.mode.trim() ? { mode: safeArgs.mode.trim() } : {}),
+      ...(typeof safeArgs.title === "string" && safeArgs.title.trim() ? { title: safeArgs.title.trim() } : {}),
+      ...(Array.isArray(safeArgs.claimTasks) ? { claimTasks: safeArgs.claimTasks } : {}),
     });
   }
 

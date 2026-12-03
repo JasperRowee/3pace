@@ -526,4 +526,183 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     const listAfterDel = await api<{ ok: boolean; runs: Array<{ id: string }> }>("/api/model-lab/runs");
     expect(listAfterDel.body.runs.some((r) => r.id === arenaRes.body.runId)).toBe(false);
   });
+
+  it("8. Live Task Card Hard Approval Gate, cross-contamination isolation, file:// link stripping, PATCH/approve/cancel/rewrite-prompt, and group workflowMode/specEnabled/activeSkillIds", async () => {
+    const snap = srv.store.getSnapshot();
+    const group = snap.groups[0]!;
+    const botA = snap.bots[0]!;
+    const botB = snap.bots.find((b) => b.id !== botA.id)!;
+    const skillIds = (snap.skills ?? []).slice(0, 1).map((s) => s.id);
+
+    // Patch group with workflowMode, specEnabled, activeSkillIds, requirePlanApproval
+    const patchGrp = await api<{
+      ok: boolean;
+      group: { workflowMode?: string; specEnabled?: boolean; activeSkillIds?: string[]; requirePlanApproval?: boolean };
+    }>(`/api/groups/${group.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        workflowMode: "self_claim",
+        specEnabled: true,
+        activeSkillIds: skillIds,
+        requirePlanApproval: true,
+      }),
+    });
+    expect(patchGrp.status).toBe(200);
+    expect(patchGrp.body.group.workflowMode).toBe("self_claim");
+    expect(patchGrp.body.group.specEnabled).toBe(true);
+    expect(patchGrp.body.group.activeSkillIds).toEqual(skillIds);
+
+    // System context reflects workflowMode, specEnabled, activeSkillIds
+    const sysCtx = buildSystemContext(srv.store.getSnapshot(), group.threadId, botA, true, null, srv.store);
+    expect(sysCtx).toContain("self_claim");
+    expect(sysCtx).toContain("specEnabled: true");
+    expect(sysCtx).toContain("activeSkillIds");
+
+    // Hard Approval Gate: spawn_workers pauses in awaiting_approval without spawning workers
+    const gatedSpawn = await api<{
+      ok: boolean;
+      awaitingApproval?: boolean;
+      taskLineId: string;
+      liveTaskCard?: {
+        taskLineId: string;
+        mode: string;
+        phase: string;
+        approvalRequired: boolean;
+        claimPool?: { tasks: Array<{ title: string; status: string }>; workers: Array<{ role: string; status: string }> };
+      };
+    }>("/api/internal/collab/spawn-workers", {
+      method: "POST",
+      body: JSON.stringify({
+        parentThreadId: group.threadId,
+        fromBotId: botA.id,
+        mode: "self_claim",
+        title: "重构任务池",
+        claimTasks: [
+          { title: "实现路由", prompt: "补齐 [routes-ext.ts](file:///Users/sen/Code/3pace/routes-ext.ts) 接口" },
+          { title: "补齐单测", prompt: "增加自领池单元测试" },
+        ],
+        workers: [
+          { role: "Worker-1", engine: "codex", model: "gpt-5.4", effortLevel: "high", task: "" },
+          { role: "Worker-2", engine: "claude", model: "claude-sonnet-4-6", effortLevel: "medium", task: "" },
+        ],
+      }),
+    });
+    expect(gatedSpawn.status).toBe(200);
+    expect(gatedSpawn.body.ok).toBe(true);
+    expect(gatedSpawn.body.awaitingApproval).toBe(true);
+    expect(gatedSpawn.body.liveTaskCard?.phase).toBe("awaiting_approval");
+    expect(gatedSpawn.body.liveTaskCard?.approvalRequired).toBe(true);
+    expect(gatedSpawn.body.liveTaskCard?.claimPool?.tasks).toHaveLength(2);
+
+    const taskLineIdA = gatedSpawn.body.taskLineId;
+    const msgsAfterGate = srv.store.getSnapshot().messagesByThread[group.threadId] ?? [];
+    const cardMsgsA = msgsAfterGate.filter((m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === taskLineIdA);
+    expect(cardMsgsA).toHaveLength(1);
+
+    // Cross-contamination fix: botB spawning workers in the same thread MUST NOT hijack botA's TaskLine
+    const spawnB = await api<{ ok: boolean; taskLineId: string }>("/api/internal/collab/spawn-workers", {
+      method: "POST",
+      body: JSON.stringify({
+        parentThreadId: group.threadId,
+        fromBotId: botB.id,
+        approved: true,
+        mode: "parallel",
+        workers: [
+          {
+            role: "Audit Worker",
+            engine: "claude",
+            model: "claude-sonnet-4-6",
+            task: "检查 [models.ts](file:///Users/sen/Code/3pace/models.ts) 类型定义",
+          },
+        ],
+      }),
+    });
+    expect(spawnB.status).toBe(200);
+    expect(spawnB.body.taskLineId).not.toBe(taskLineIdA);
+
+    // Markdown file:// link stripped in SubagentRun & LiveTaskWorkerSlot summary
+    const tlB = srv.store.getSnapshot().taskLines.find((t) => t.id === spawnB.body.taskLineId)!;
+    expect(tlB.leadBotId).toBe(botB.id);
+    expect(tlB.subagents[0]!.summary).toContain("models.ts");
+    expect(tlB.subagents[0]!.summary).not.toContain("file://");
+    expect(tlB.liveTaskCard?.workers?.[0]?.summary).not.toContain("file://");
+
+    // PATCH /api/task-cards/:taskLineId updates title & specEnabled in both TaskLine and chat message
+    const patched = await api<{ ok: boolean; liveTaskCard: { title: string; specEnabled: boolean } }>(
+      `/api/task-cards/${taskLineIdA}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ title: "重构任务池（已修订）", specEnabled: false }),
+      },
+    );
+    expect(patched.status).toBe(200);
+    expect(patched.body.liveTaskCard.title).toBe("重构任务池（已修订）");
+    expect(patched.body.liveTaskCard.specEnabled).toBe(false);
+
+    // POST /api/task-cards/:taskLineId/rewrite-prompt returns clean rewritten prompt
+    const rewriteRes = await api<{ ok: boolean; rewritten: string }>(
+      `/api/task-cards/${taskLineIdA}/rewrite-prompt`,
+      {
+        method: "POST",
+        body: JSON.stringify({ draft: "帮我把任务卡审批和盲评接口写好并测通" }),
+      },
+    );
+    expect(rewriteRes.status).toBe(200);
+    expect(rewriteRes.body.ok).toBe(true);
+    expect(rewriteRes.body.rewritten.length).toBeGreaterThan(10);
+
+    // POST /api/task-cards/:taskLineId/approve transitions awaiting_approval -> running in-place
+    const approveRes = await api<{ ok: boolean; phase: string; liveTaskCard: { phase: string; approvalRequired: boolean } }>(
+      `/api/task-cards/${taskLineIdA}/approve`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.phase).toBe("running");
+    expect(approveRes.body.liveTaskCard.approvalRequired).toBe(false);
+
+    // Lead bot is occupied while dispatched
+    const leadAfterApprove = srv.store.getSnapshot().bots.find((b) => b.id === botA.id)!;
+    expect(leadAfterApprove.busy).toBe(true);
+    expect(leadAfterApprove.turnPhase).toBe("thinking");
+    expect(leadAfterApprove.currentActivity).toContain("统筹执行中");
+
+    // POST /api/task-cards/:taskLineId/cancel removes card from chat, marks failed, releases Lead
+    const cancelRes = await api<{ ok: boolean; cancelled: boolean }>(
+      `/api/task-cards/${taskLineIdA}/cancel`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.cancelled).toBe(true);
+
+    const snapAfterCancel = srv.store.getSnapshot();
+    expect(
+      (snapAfterCancel.messagesByThread[group.threadId] ?? []).some(
+        (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === taskLineIdA,
+      ),
+    ).toBe(false);
+    expect(snapAfterCancel.bots.find((b) => b.id === botA.id)!.busy).toBe(false);
+    expect(snapAfterCancel.taskLines.find((t) => t.id === taskLineIdA)!.status).toBe("failed");
+
+    // Blind adoption endpoint: attach blindResult and adopt winner
+    srv.store.mutate("seed_blind_result", (draft) => {
+      const targetTl = draft.taskLines.find((t) => t.id === spawnB.body.taskLineId);
+      if (targetTl?.liveTaskCard) {
+        targetTl.liveTaskCard.blindResult = {
+          labRunId: "lab_test_01",
+          summary: "盲评结果",
+          rankings: [
+            { workerId: "wrk_win_1", role: "Contender A", model: "gpt-5.4", output: "采用方案 A 的架构设计" },
+          ],
+        };
+      }
+    });
+    const adoptRes = await api<{ ok: boolean; winnerWorkerId: string; message: Message }>(
+      `/api/task-cards/${spawnB.body.taskLineId}/adopt-blind`,
+      { method: "POST", body: JSON.stringify({ workerId: "wrk_win_1" }) },
+    );
+    expect(adoptRes.status).toBe(200);
+    expect(adoptRes.body.ok).toBe(true);
+    expect(adoptRes.body.winnerWorkerId).toBe("wrk_win_1");
+    expect(adoptRes.body.message.text).toContain("Contender A");
+  });
 });

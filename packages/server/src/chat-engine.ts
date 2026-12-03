@@ -15,6 +15,7 @@ import {
   type ReviewDiffItem,
   type SkillItem,
   type TaskLineItem,
+  type WorkflowExecutionMode,
   compileSkillForModel,
 } from "@3pace/shared";
 import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
@@ -34,7 +35,13 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
-import { notifyAssignmentOutcome, registerAssignmentTurnScheduler } from "./runtime/assignments.ts";
+import {
+  buildActiveLiveTaskCardSummary,
+  findActiveLiveTaskCardForThread,
+  notifyAssignmentOutcome,
+  recordMidFlightSteeringNote,
+  registerAssignmentTurnScheduler,
+} from "./runtime/assignments.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { applySheetCenterAndOps } from "./tool-doc-ops.ts";
@@ -804,12 +811,15 @@ registerAssignmentTurnScheduler((store, params) => {
       promptText: params.promptText,
       isGroup: params.isGroup,
       allowConcurrentInThread: true,
+      taskLineId: params.taskLineId,
+      omitReplyTo: params.omitReplyTo,
       onTurnComplete: params.onTurnComplete
         ? (info) =>
             params.onTurnComplete?.({
               threadId: info.threadId,
               bot: info.bot,
               finalText: info.finalText,
+              botMessageId: info.botMessageId,
               aborted: info.aborted,
             })
         : undefined,
@@ -1560,7 +1570,7 @@ export function postThreadMessage(
     senderUserId?: string;
     senderName?: string;
     targetBotId?: string;
-    workflowMode?: "chat" | "orchestrated";
+    workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
@@ -1620,10 +1630,26 @@ export function postThreadMessage(
       ? snap.bots.find((b) => b.id === activeWorkflow.steps[0]!.botId) ?? null
       : null;
 
+    // Check for active mid-flight Live Task Card in this thread
+    const activeLiveTaskLine = findActiveLiveTaskCardForThread(snap, threadId);
+    let midFlightSteeringPrefix = "";
+    if (activeLiveTaskLine && body.text.trim()) {
+      recordMidFlightSteeringNote(snap, activeLiveTaskLine.id, body.text);
+      midFlightSteeringPrefix = [
+        buildActiveLiveTaskCardSummary(activeLiveTaskLine),
+        "[用户中途补充指令 / Mid-flight Steering]",
+        "当前已有正在执行的任务卡，用户中途发送了新指示。请结合活跃任务卡状态响应用户：如需新增或调整子任务可直接调用 `spawn_workers`，或简短确认方向调整。",
+      ].join("\n");
+    }
+
     // Resolve responding bot via unified priority state machine BEFORE pushing userMsg
     // so replyToId lookup sees clean prior history
     const bot = pickRespondingBot(snap, threadId, body.text, {
-      explicitBotId: body.targetBotId,
+      explicitBotId:
+        body.targetBotId ??
+        (!explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
+          ? activeLiveTaskLine.liveTaskCard.leadBotId
+          : undefined),
       replyToId: body.replyToId,
       recipientRouting: body.recipientRouting,
       workflowFirstBotId: workflowFirstBot?.id ?? null,
@@ -1648,6 +1674,9 @@ export function postThreadMessage(
 
     const matchedSlash = slashInv && bot && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
     let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : body.text;
+    if (midFlightSteeringPrefix) {
+      effectivePrompt = `${midFlightSteeringPrefix}\n\n[用户新消息]\n${effectivePrompt}`;
+    }
     const botMessages: Message[] = [];
     let createdReview: ReviewDiffItem | null = null;
     if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };

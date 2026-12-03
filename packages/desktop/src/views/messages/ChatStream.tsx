@@ -21,6 +21,7 @@ import {
   ChevronUp,
   Clock3,
   FolderOpen,
+  LayoutList,
   Mic,
   MoreHorizontal,
   PanelRight,
@@ -41,6 +42,7 @@ import {
   useState,
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
+  type RefObject,
 } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
@@ -61,6 +63,13 @@ export interface ChatStreamProps {
   dockOpen: boolean;
   roomPanelOpen?: boolean;
   onToggleDock: () => void;
+  menuOpen?: boolean;
+  menuMuted?: boolean;
+  onToggleMenu?: () => void;
+  menuTriggerRef?: RefObject<HTMLButtonElement | null>;
+  menuPendingCount?: number;
+  menuHasActive?: boolean;
+  rightFloatingInset?: number;
   onOpenRoomPanel?: (section?: "overview" | "members" | "skills" | "settings") => void;
   onFocusLiveSurface?: (
     surface: "file" | "terminal" | "web",
@@ -222,6 +231,13 @@ export function ChatStream({
   dockOpen,
   roomPanelOpen = false,
   onToggleDock,
+  menuOpen = false,
+  menuMuted = false,
+  onToggleMenu,
+  menuTriggerRef,
+  menuPendingCount = 0,
+  menuHasActive = false,
+  rightFloatingInset = 0,
   onOpenRoomPanel,
   onFocusLiveSurface,
   onOpenThreadInfo,
@@ -258,6 +274,7 @@ export function ChatStream({
   const draftRef = useRef<string>(draft);
   draftRef.current = draft;
   const [caretIndex, setCaretIndex] = useState<number>(0);
+  const [composerFocused, setComposerFocused] = useState(false);
 
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
@@ -570,6 +587,11 @@ export function ChatStream({
     [snapshot.threads, snapshot.groups, botMap],
   );
 
+  const groupFriends = useMemo(
+    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, snapshot.friends],
+  );
+
   // Live Recipient Feedback calculation
   const explicitMentionBots = useMemo<Bot[]>(() => {
     if (!group || !draft) return [];
@@ -587,9 +609,27 @@ export function ChatStream({
     return matched;
   }, [group, draft, memberBots]);
 
+  const explicitMentionFriends = useMemo<Friend[]>(() => {
+    if (!group || !draft || groupFriends.length === 0) return [];
+    const matched: Friend[] = [];
+    const lowerDraft = draft.toLowerCase();
+    for (const f of groupFriends) {
+      const needle = f.name.toLowerCase();
+      if (!needle) continue;
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?:^|\\s|\\/)@${escaped}(?:$|\\s|[，,。.!！?？:：])`, "i");
+      if (re.test(lowerDraft)) {
+        matched.push(f);
+      }
+    }
+    return matched;
+  }, [group, draft, groupFriends]);
+
   const recipientBots = useMemo<Bot[]>(() => {
     if (!group) return dmBot ? [dmBot] : [];
     if (explicitMentionBots.length > 0) return explicitMentionBots;
+    // If user only @mentioned human friend(s) in the group, no AI bot is targeted
+    if (explicitMentionFriends.length > 0) return [];
 
     // Replying directly to a Bot's message takes precedence over auto/model routing
     if (replyTo?.senderBotId) {
@@ -598,7 +638,10 @@ export function ChatStream({
     }
 
     const isBotIdle = (b: Bot) =>
-      !b.busy && b.turnPhase !== "thinking" && b.turnPhase !== "starting";
+      !b.busy &&
+      b.turnPhase !== "thinking" &&
+      b.turnPhase !== "starting" &&
+      b.turnPhase !== "queued";
 
     if (effectiveGroupRouting.startsWith("model:")) {
       const targetModel = effectiveGroupRouting.slice(6).trim().toLowerCase();
@@ -639,6 +682,7 @@ export function ChatStream({
     group,
     dmBot,
     explicitMentionBots,
+    explicitMentionFriends,
     effectiveGroupRouting,
     replyTo,
     workflowMode,
@@ -667,11 +711,51 @@ export function ChatStream({
     return ids;
   }, [threadQueuedMessages]);
 
-  // Auto-flush next queued message when thread becomes idle
+  const isBotOccupied = useCallback(
+    (bot: Bot): boolean =>
+      Boolean(
+        bot.busy ||
+          bot.turnPhase === "starting" ||
+          bot.turnPhase === "thinking" ||
+          bot.turnPhase === "queued" ||
+          queuedBotIds.has(bot.id),
+      ),
+    [queuedBotIds],
+  );
+
+  const currentRecipientBots = recipientBots;
+
+  const occupiedRecipients = useMemo(
+    () => currentRecipientBots.filter(isBotOccupied),
+    [currentRecipientBots, isBotOccupied],
+  );
+
+  const isRecipientBusy = occupiedRecipients.length > 0;
+
+  const isQueuedItemBlocked = useCallback(
+    (item: QueuedChatItem): boolean => {
+      if (item.targetBotIds.length > 0) {
+        return item.targetBotIds.some((id) => {
+          const b = botMap.get(id);
+          return Boolean(
+            b &&
+              (b.busy ||
+                b.turnPhase === "starting" ||
+                b.turnPhase === "thinking" ||
+                b.turnPhase === "queued"),
+          );
+        });
+      }
+      return isSpecificThreadBusy(item.threadId);
+    },
+    [botMap, isSpecificThreadBusy],
+  );
+
+  // Auto-flush next queued message when its target bots (or thread) become idle
   useEffect(() => {
     if (queuedMessages.length === 0) return;
     const readyItem = queuedMessages.find(
-      (item) => !flushingQueueIdsRef.current.has(item.id) && !isSpecificThreadBusy(item.threadId),
+      (item) => !flushingQueueIdsRef.current.has(item.id) && !isQueuedItemBlocked(item),
     );
     if (!readyItem) return;
 
@@ -690,7 +774,44 @@ export function ChatStream({
     }).finally(() => {
       flushingQueueIdsRef.current.delete(readyItem.id);
     });
-  }, [queuedMessages, isSpecificThreadBusy, sendMessage]);
+  }, [queuedMessages, isQueuedItemBlocked, sendMessage]);
+
+  const anyGroupBotActiveOrQueued = useMemo(
+    () =>
+      memberBots.some(
+        (b) =>
+          b.busy ||
+          b.turnPhase === "starting" ||
+          b.turnPhase === "thinking" ||
+          b.turnPhase === "queued",
+      ),
+    [memberBots],
+  );
+
+  const wakeMemberMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!group || isRemovedByPeer || memberBots.length === 0 || anyGroupBotActiveOrQueued) {
+      return ids;
+    }
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (!m || m.role !== "user") continue;
+      let hasBotReply = false;
+      for (let j = i + 1; j < messages.length; j += 1) {
+        const next = messages[j];
+        if (!next) continue;
+        if (next.role === "user") break;
+        if (next.role === "bot") {
+          hasBotReply = true;
+          break;
+        }
+      }
+      if (!hasBotReply) {
+        ids.add(m.id);
+      }
+    }
+    return ids;
+  }, [group, isRemovedByPeer, memberBots.length, anyGroupBotActiveOrQueued, messages]);
 
   const modelOptions = useMemo(
     () => buildLiveModelOptions(liveEngines, snapshot.models),
@@ -1196,7 +1317,7 @@ export function ChatStream({
     setAttachedCapsule(null);
     setReplyTo(null);
 
-    if (isThreadBusy && !forceImmediate) {
+    if (isRecipientBusy && !forceImmediate) {
       setQueuedMessages((prev) => [
         ...prev,
         {
@@ -1493,12 +1614,9 @@ export function ChatStream({
       return null;
     }
 
-    const names = recipientBots.map((b) => b.name).join("、");
-    const busyBot = recipientBots.find(
-      (b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting",
-    );
-    if (busyBot) {
-      return `${busyBot.name} 正在思考 · 发送后自动排队`;
+    const names = currentRecipientBots.map((b) => b.name).join("、");
+    if (occupiedRecipients.length > 0) {
+      return `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`;
     }
     if (workflowMode === "orchestrated" && activeWorkflow && explicitMentionBots.length === 0) {
       return `即将发给 ${names} · 按「${activeWorkflow.name}」依序接力`;
@@ -1544,24 +1662,34 @@ export function ChatStream({
       >
         <div className="min-w-0 flex-1" aria-hidden="true" />
 
-        <TopRoomPill
-          thread={thread}
-          snapshot={snapshot}
-          group={group}
-          dmBot={dmBot}
-          project={project}
-          memberBots={memberBots}
-          recipientBotIds={recipientBotIds}
-          queuedBotIds={queuedBotIds}
-          modelOptions={modelOptions}
-          liveEngines={liveEngines}
-          stopping={stopping}
-          onMentionBot={mentionBot}
-          onStopTurn={() => void handleStop()}
-          onOpenOverview={() => openRoomSection("overview")}
-          onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
-          onUpdateBot={updateBot}
-        />
+        <div
+          className="transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={
+            rightFloatingInset > 0
+              ? { transform: `translateX(-${Math.round(rightFloatingInset / 2)}px)` }
+              : undefined
+          }
+        >
+          <TopRoomPill
+            thread={thread}
+            snapshot={snapshot}
+            group={group}
+            dmBot={dmBot}
+            project={project}
+            memberBots={memberBots}
+            recipientBotIds={recipientBotIds}
+            queuedBotIds={queuedBotIds}
+            modelOptions={modelOptions}
+            liveEngines={liveEngines}
+            stopping={stopping}
+            composerActive={composerFocused || draft.trim().length > 0}
+            onMentionBot={mentionBot}
+            onStopTurn={() => void handleStop()}
+            onOpenOverview={() => openRoomSection("overview")}
+            onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
+            onUpdateBot={updateBot}
+          />
+        </div>
 
         {/* Top-Right Clean Icon Bar */}
         <div className="app-no-drag pointer-events-auto flex shrink-0 flex-1 items-center justify-end gap-1">
@@ -1647,31 +1775,62 @@ export function ChatStream({
               onClick={() => setChatSearchOpen(true)}
               className="tp-icon-btn tp-icon-btn-md"
             >
-              <Search size={16} strokeWidth={1.7} />
+              <Search size={15.5} strokeWidth={1.65} />
             </button>
           )}
 
+          {onToggleMenu ? (
+            <button
+              ref={menuTriggerRef}
+              type="button"
+              aria-label={menuMuted ? "显示菜单" : menuOpen ? "收起菜单" : "菜单"}
+              aria-expanded={menuOpen}
+              title="菜单（终端 · 屏幕 · 文件 · 小程序 · 任务）"
+              onClick={onToggleMenu}
+              className={cn(
+                "tp-icon-btn tp-icon-btn-md relative",
+                menuOpen && "tp-is-active",
+                menuMuted && "opacity-45",
+              )}
+            >
+              <LayoutList size={15.5} strokeWidth={1.65} />
+              {menuPendingCount > 0 ? (
+                <span
+                  className="tp-tabular absolute -top-0.5 -right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] font-medium leading-none"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--accent-ink)",
+                  }}
+                >
+                  {menuPendingCount}
+                </span>
+              ) : menuHasActive && !menuOpen ? (
+                <span
+                  className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full animate-pulse"
+                  style={{ background: "var(--status-online)" }}
+                />
+              ) : null}
+            </button>
+          ) : null}
+
           <button
             type="button"
-            aria-label={dockOpen ? "收起任务栏" : "展开任务栏"}
-            title={dockOpen ? "收起任务栏" : "展开任务栏"}
+            aria-label={dockOpen ? "收起侧边栏" : "展开侧边栏"}
+            title={dockOpen ? "收起侧边栏" : "展开侧边栏"}
             onClick={onToggleDock}
             className={cn("tp-icon-btn tp-icon-btn-md relative", dockOpen && "tp-is-active")}
           >
-            <PanelRight size={17} strokeWidth={1.7} />
-            {!dockOpen && hasActiveTasksOrNeeds ? (
-              <span
-                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
-                style={{ background: "var(--ink-primary)" }}
-              />
-            ) : null}
+            <PanelRight size={15.5} strokeWidth={1.65} />
           </button>
         </div>
       </header>
 
       {/* Sleek 32px Pinned Message Banner below Top Bar */}
       {pinnedMessages.length > 0 && latestPinned ? (
-        <div className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6">
+        <div
+          className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6 transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset + 24 } : undefined}
+        >
           <button
             type="button"
             onClick={() => {
@@ -1705,7 +1864,8 @@ export function ChatStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleStreamScroll}
-        className="flex-1 overflow-y-auto"
+        className="flex-1 overflow-y-auto transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset } : undefined}
       >
         <div
           className={cn(
@@ -1734,6 +1894,7 @@ export function ChatStream({
               isSearchMatch={searchMatchSet.has(msg.id)}
               isActiveSearchMatch={activeSearchMatchId === msg.id}
               isFlashHighlighted={flashMessageId === msg.id}
+              showWakeMember={wakeMemberMessageIds.has(msg.id)}
               onReply={(m) => {
                 setReplyTo(m);
                 inputRef.current?.focus();
@@ -1758,7 +1919,10 @@ export function ChatStream({
       </div>
 
       {/* Composer Footer */}
-      <footer className="shrink-0 pb-4">
+      <footer
+        className="shrink-0 pb-4 transition-[padding] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={rightFloatingInset > 0 ? { paddingRight: rightFloatingInset } : undefined}
+      >
         <div className={COLUMN}>
           {isRemovedByPeer ? (
             <div
@@ -1863,7 +2027,7 @@ export function ChatStream({
               <span
                 className="h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{
-                  background: recipientBots.some((b) => b.busy)
+                  background: isRecipientBusy
                     ? "var(--status-warning)"
                     : "var(--ink-muted)",
                 }}
@@ -2057,6 +2221,8 @@ export function ChatStream({
               ref={inputRef}
               rows={1}
               value={draft}
+              onFocus={() => setComposerFocused(true)}
+              onBlur={() => setComposerFocused(false)}
               onPaste={handleTextareaPaste}
               onChange={(e) => {
                 setDraft(e.target.value);
@@ -2151,8 +2317,8 @@ export function ChatStream({
                 }
               }}
               placeholder={
-                isThreadBusy
-                  ? "正在回复…现在发送会自动进入待发队列"
+                isRecipientBusy
+                  ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
                   : activeDiscussion.enabled
                     ? "只读讨论模式：只分析讨论，不改动任何文件…"
                     : group
@@ -2257,7 +2423,7 @@ export function ChatStream({
               <button
                 type="button"
                 aria-label="发送"
-                title={isThreadBusy ? "加入排队待发（Enter）" : "发送（Enter）"}
+                title={isRecipientBusy ? "加入排队待发（Enter）" : "发送（Enter）"}
                 className="tp-round-btn tp-round-btn-solid"
                 style={{ width: 32, height: 32 }}
                 disabled={!canSend}

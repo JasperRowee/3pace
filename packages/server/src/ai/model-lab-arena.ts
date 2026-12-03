@@ -1,6 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   type AiEngineId,
   type Bot,
+  type CoreWorkflowRhythm,
   type ScoreboardDomainId,
   compileSkillForModel,
 } from "@3pace/shared";
@@ -16,6 +19,8 @@ export interface ModelLabCandidateInput {
   model: string;
   label: string;
   accountProfileId?: string | null;
+  skillIds?: string[];
+  rhythmId?: string | null;
 }
 
 export type ModelLabArenaCandidate = ModelLabCandidateInput;
@@ -52,17 +57,169 @@ export interface ModelLabArenaResultItem {
   engine: AiEngineId;
   model: string;
   label: string;
+  skillIds?: string[];
+  skillNames: string[];
+  rhythmId?: string | null;
+  rhythmName?: string | null;
   compiledSkillPreview?: string;
   output: string;
   durationMs: number;
   charCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  metricsEstimated: boolean;
   ok: boolean;
   error?: string;
+}
+
+export interface ModelLabArenaRunRecord {
+  id: string;
+  createdAt: number;
+  prompt: string;
+  domain?: ScoreboardDomainId;
+  results: ModelLabArenaResultItem[];
+  judgeResults?: ModelLabJudgeResult[];
+  bestScore?: number | null;
 }
 
 const MAX_ARENA_CANDIDATES = 12;
 const ARENA_TIMEOUT_MS = 60_000;
 const JUDGE_TIMEOUT_MS = 45_000;
+export const MODEL_LAB_RUNS_FILENAME = "model-lab-runs.json";
+const MAX_PERSISTED_RUNS = 100;
+
+function getRunsFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), MODEL_LAB_RUNS_FILENAME);
+}
+
+export function listModelLabRuns(dataDir: string): ModelLabArenaRunRecord[] {
+  try {
+    const filePath = getRunsFilePath(dataDir);
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ModelLabArenaRunRecord =>
+          Boolean(item && typeof item === "object" && typeof (item as ModelLabArenaRunRecord).id === "string"),
+      )
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  } catch {
+    return [];
+  }
+}
+
+function writeModelLabRuns(dataDir: string, runs: ModelLabArenaRunRecord[]): void {
+  const dirKey = path.resolve(dataDir);
+  const filePath = getRunsFilePath(dirKey);
+  const tmpPath = path.join(dirKey, `.${MODEL_LAB_RUNS_FILENAME}.${process.pid}.${Date.now()}.tmp`);
+  const bounded = runs
+    .slice()
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+    .slice(0, MAX_PERSISTED_RUNS);
+  try {
+    fs.mkdirSync(dirKey, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(bounded, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+export function saveModelLabRun(dataDir: string, record: ModelLabArenaRunRecord): ModelLabArenaRunRecord {
+  const existing = listModelLabRuns(dataDir).filter((r) => r.id !== record.id);
+  existing.unshift(record);
+  writeModelLabRuns(dataDir, existing);
+  return record;
+}
+
+export function deleteModelLabRun(dataDir: string, id: string): boolean {
+  const cleanId = id.trim();
+  if (!cleanId) return false;
+  const existing = listModelLabRuns(dataDir);
+  const next = existing.filter((r) => r.id !== cleanId);
+  if (next.length === existing.length) return false;
+  writeModelLabRuns(dataDir, next);
+  return true;
+}
+
+export function estimateTokenCount(text: string): number {
+  const cleaned = (text ?? "").trim();
+  if (!cleaned) return 0;
+  let cjkChars = 0;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const code = cleaned.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjkChars += 1;
+    }
+  }
+  const nonCjkChars = cleaned.length - cjkChars;
+  return Math.max(1, Math.round(cjkChars / 1.5 + nonCjkChars / 4));
+}
+
+/** Realistic per-1M-token reference pricing [inputUsdPer1M, outputUsdPer1M] by model family */
+function resolveReferencePricingPer1M(model: string): [number, number] {
+  const lower = (model ?? "").toLowerCase();
+  if (lower.includes("opus") || lower.includes("fable")) return [15, 75];
+  if (lower.includes("sonnet")) return [3, 15];
+  if (lower.includes("haiku")) return [0.8, 4];
+  if (lower.includes("gpt-5") && lower.includes("mini")) return [0.4, 1.6];
+  if (lower.includes("gpt-4.1-mini") || lower.includes("gpt-4o-mini") || lower.includes("luna")) return [0.4, 1.6];
+  if (lower.includes("gpt-6") || lower.includes("gpt-5") || lower.includes("gpt-4.1") || lower.includes("o3") || lower.includes("o1") || lower.includes("codex")) {
+    return [2.5, 10];
+  }
+  if (lower.includes("gemini") && (lower.includes("flash") || lower.includes("argon") || lower.includes("hydrogen"))) {
+    return [0.15, 0.6];
+  }
+  if (lower.includes("gemini")) return [1.25, 10];
+  if (lower.includes("deepseek")) return [0.27, 1.1];
+  if (lower.includes("qwen") || lower.includes("kimi") || lower.includes("glm") || lower.includes("minimax")) {
+    return [0.5, 2.0];
+  }
+  if (lower.includes("grok")) return [3, 15];
+  return [2.0, 8.0];
+}
+
+export function estimateCostUsd(model: string, inputTokens: number, outputTokens: number): number {
+  const [inRate, outRate] = resolveReferencePricingPer1M(model);
+  const usd = (inputTokens * inRate + outputTokens * outRate) / 1_000_000;
+  return Number(usd.toFixed(6));
+}
+
+function compileRhythmDirective(rhythm: CoreWorkflowRhythm): string {
+  const lines: string[] = [
+    `[Active Workflow Rhythm: ${rhythm.name}]`,
+    ...(rhythm.description ? [`Description: ${rhythm.description}`] : []),
+    `Execution style: ${rhythm.execution} | Work mode: ${rhythm.workMode} | Effort: ${rhythm.defaultEffort} | Dispatch: ${rhythm.dispatchStrategy} | Verification: ${rhythm.verification}`,
+  ];
+  if (rhythm.execution === "tdd") {
+    lines.push("Directive: Follow Test-Driven Development — define verifiable test cases and edge conditions before proposing implementation.");
+  } else if (rhythm.execution === "sdd") {
+    lines.push("Directive: Follow Spec-Driven Development — lay out explicit interface contracts, invariants, and acceptance criteria first.");
+  } else if (rhythm.execution === "confirm_first") {
+    lines.push("Directive: Present a concise structured plan with clear trade-offs and risks before concrete execution details.");
+  } else if (rhythm.execution === "verify_on_edit") {
+    lines.push("Directive: Pair every concrete change with an explicit verification command or invariant check.");
+  }
+  if (rhythm.verification === "independent_review") {
+    lines.push("Verification: Include a self-audit checklist of potential failure modes, edge cases, and regressions.");
+  } else if (rhythm.verification === "auto_check") {
+    lines.push("Verification: Provide concrete automated verification steps.");
+  }
+  return lines.join("\n");
+}
 
 function slotLabelForIndex(idx: number): string {
   if (idx < 26) return String.fromCharCode(65 + idx);
@@ -177,6 +334,7 @@ export async function runModelLabArena(
   input: ModelLabArenaInput,
 ): Promise<{
   ok: boolean;
+  runId?: string;
   results: ModelLabArenaResultItem[];
   judgeResults?: ModelLabJudgeResult[];
   error?: string;
@@ -193,10 +351,8 @@ export async function runModelLabArena(
   }
 
   const snap = store.getSnapshot();
-  const selectedSkill =
-    typeof input.skillId === "string" && input.skillId.trim()
-      ? (snap.skills ?? []).find((s) => s.id === input.skillId!.trim())
-      : undefined;
+  const fallbackGlobalSkillId =
+    typeof input.skillId === "string" && input.skillId.trim() ? input.skillId.trim() : null;
 
   const rawPresetId =
     input.thinkingPresetId !== undefined ? input.thinkingPresetId : snap.activeThinkingPresetId;
@@ -214,9 +370,41 @@ export async function runModelLabArena(
       const label = String(cand.label ?? "").trim() || formatModelDisplayName(model) || model;
       const startedAt = Date.now();
 
-      const compiledSkillPreview = selectedSkill
-        ? compileSkillForModel(selectedSkill, model, engine)
+      // Resolve per-candidate multi-select skills (or fallback to global input.skillId)
+      const requestedSkillIds = Array.isArray(cand.skillIds)
+        ? Array.from(new Set(cand.skillIds.map((s) => String(s ?? "").trim()).filter(Boolean)))
+        : fallbackGlobalSkillId
+          ? [fallbackGlobalSkillId]
+          : [];
+
+      const matchedSkills = requestedSkillIds
+        .map((sid) => (snap.skills ?? []).find((s) => s.id === sid))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s));
+      const skillNames = matchedSkills.map((s) => s.name);
+
+      const compiledSkillBlocks: string[] = [];
+      for (const sk of matchedSkills) {
+        const compiled = compileSkillForModel(sk, model, engine);
+        if (compiled.trim()) {
+          compiledSkillBlocks.push(`### ${sk.name}\n${compiled}`);
+        }
+      }
+      const compiledSkillPreview =
+        compiledSkillBlocks.length > 0 ? compiledSkillBlocks.join("\n\n") : undefined;
+
+      // Resolve per-candidate workflow / rhythm
+      const rawRhythmId =
+        typeof cand.rhythmId === "string" && cand.rhythmId.trim() && cand.rhythmId.trim() !== "none"
+          ? cand.rhythmId.trim()
+          : null;
+      const matchedRhythm = rawRhythmId
+        ? (snap.coreWorkflows ?? []).find((r) => r.id === rawRhythmId)
         : undefined;
+      const matchedCustomWorkflow =
+        !matchedRhythm && rawRhythmId
+          ? (snap.workflows ?? []).find((w) => w.id === rawRhythmId)
+          : undefined;
+      const rhythmName = matchedRhythm?.name ?? matchedCustomWorkflow?.name ?? null;
 
       const ctxParts: string[] = [
         `You are ${label} (${engine} · ${model}) participating in a side-by-side Model Lab benchmark.`,
@@ -240,8 +428,19 @@ export async function runModelLabArena(
         }
       }
 
-      if (selectedSkill && compiledSkillPreview && compiledSkillPreview.trim()) {
-        ctxParts.push(`[Equipped Bot Skills]\n### ${selectedSkill.name}\n${compiledSkillPreview}`);
+      if (compiledSkillPreview) {
+        ctxParts.push(`[Equipped Bot Skills]\n${compiledSkillPreview}`);
+      }
+
+      if (matchedRhythm) {
+        ctxParts.push(compileRhythmDirective(matchedRhythm));
+      } else if (matchedCustomWorkflow) {
+        const stepLines = (matchedCustomWorkflow.steps ?? [])
+          .map((st, sIdx) => `${sIdx + 1}. ${st.title}: ${st.instruction}`)
+          .join("\n");
+        ctxParts.push(
+          `[Active Workflow: ${matchedCustomWorkflow.name}]\n${matchedCustomWorkflow.description ? `${matchedCustomWorkflow.description}\n` : ""}${stepLines}`,
+        );
       }
 
       const tempBot: Bot = {
@@ -267,7 +466,7 @@ export async function runModelLabArena(
           allowOsControl: false,
           exposeOwnerPrivateMemoryInGroups: false,
         },
-        skillIds: selectedSkill ? [selectedSkill.id] : [],
+        skillIds: matchedSkills.map((s) => s.id),
         busy: false,
         currentActivity: null,
         dmThreadId: `thr_arena_${candId}`,
@@ -275,6 +474,7 @@ export async function runModelLabArena(
       };
 
       const systemContext = ctxParts.join("\n\n");
+      const inputTokens = estimateTokenCount(`${systemContext}\n\n${prompt}`);
       const runHandle: StreamRunHandle = { controller: new AbortController() };
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -287,7 +487,11 @@ export async function runModelLabArena(
 
         let output = "";
         if (process.env.THREE_PACE_TEST_MODE === "1" && !isLocalMockOpenAi) {
-          output = `[${label}] 已按模型适配规则处理请求：${prompt.slice(0, 80)}${compiledSkillPreview ? `\n\n[Compiled Skill]\n${compiledSkillPreview}` : ""}`;
+          const tagParts: string[] = [];
+          if (skillNames.length > 0) tagParts.push(`Skills=${skillNames.join(",")}`);
+          if (rhythmName) tagParts.push(`Workflow=${rhythmName}`);
+          const tagNote = tagParts.length > 0 ? ` [${tagParts.join(" | ")}]` : "";
+          output = `[${label}]${tagNote} 已按模型适配规则处理请求：${prompt.slice(0, 80)}${compiledSkillPreview ? `\n\n[Compiled Skill]\n${compiledSkillPreview}` : ""}${matchedRhythm ? `\n\n[Workflow]\n${compileRhythmDirective(matchedRhythm)}` : ""}`;
         } else {
           const timeoutPromise = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
@@ -308,6 +512,7 @@ export async function runModelLabArena(
             bot: tempBot,
             systemContext,
             userPrompt: prompt,
+            disableCollabMcp: true,
             run: runHandle,
           });
           workPromise.catch(() => {});
@@ -316,16 +521,28 @@ export async function runModelLabArena(
         }
 
         const durationMs = Math.max(1, Date.now() - startedAt);
+        const outputTokens = estimateTokenCount(output);
+        const totalTokens = inputTokens + outputTokens;
+        const estimatedCostUsd = estimateCostUsd(model, inputTokens, outputTokens);
         return {
           id: candId,
           slot,
           engine,
           model,
           label,
+          ...(requestedSkillIds.length > 0 ? { skillIds: requestedSkillIds } : {}),
+          skillNames,
+          ...(rawRhythmId ? { rhythmId: rawRhythmId } : {}),
+          rhythmName,
           ...(compiledSkillPreview !== undefined ? { compiledSkillPreview } : {}),
           output,
           durationMs,
           charCount: output.length,
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          estimatedCostUsd,
+          metricsEstimated: true,
           ok: true,
         };
       } catch (err) {
@@ -341,10 +558,19 @@ export async function runModelLabArena(
           engine,
           model,
           label,
+          ...(requestedSkillIds.length > 0 ? { skillIds: requestedSkillIds } : {}),
+          skillNames,
+          ...(rawRhythmId ? { rhythmId: rawRhythmId } : {}),
+          rhythmName,
           ...(compiledSkillPreview !== undefined ? { compiledSkillPreview } : {}),
           output: `（评测失败：${errorMsg}）`,
           durationMs,
           charCount: 0,
+          inputTokens,
+          outputTokens: 0,
+          totalTokens: inputTokens,
+          estimatedCostUsd: estimateCostUsd(model, inputTokens, 0),
+          metricsEstimated: true,
           ok: false,
           error: errorMsg,
         };
@@ -528,8 +754,41 @@ export async function runModelLabArena(
     }
   });
 
+  // Persist run record to <dataDir>/model-lab-runs.json (max 100 runs, newest first)
+  let bestScore: number | null = null;
+  if (judgeResults && judgeResults.length > 0) {
+    const scoreByCand = new Map<string, number[]>();
+    for (const jr of judgeResults) {
+      if (!jr.ok) continue;
+      for (const sc of jr.scores) {
+        const arr = scoreByCand.get(sc.candidateId) ?? [];
+        arr.push(sc.score);
+        scoreByCand.set(sc.candidateId, arr);
+      }
+    }
+    for (const arr of scoreByCand.values()) {
+      if (arr.length === 0) continue;
+      const avg = Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(1));
+      if (bestScore === null || avg > bestScore) {
+        bestScore = avg;
+      }
+    }
+  }
+
+  const runRecord: ModelLabArenaRunRecord = {
+    id: makeId("mlrun"),
+    createdAt: Date.now(),
+    prompt,
+    ...(input.domain ? { domain: input.domain } : {}),
+    results,
+    ...(judgeResults ? { judgeResults } : {}),
+    bestScore,
+  };
+  saveModelLabRun(store.dataDir, runRecord);
+
   return {
     ok: true,
+    runId: runRecord.id,
     results,
     ...(judgeResults ? { judgeResults } : {}),
   };

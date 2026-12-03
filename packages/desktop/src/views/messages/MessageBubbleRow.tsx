@@ -25,17 +25,19 @@ import {
   RotateCcw,
   Sparkles,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Undo2,
   Volume2,
   Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { FilePreviewModal } from "../../components/FilePreviewModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import {
-  AttachmentLightbox,
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
@@ -51,6 +53,7 @@ export interface MessageBubbleRowProps {
   isSearchMatch?: boolean;
   isActiveSearchMatch?: boolean;
   isFlashHighlighted?: boolean;
+  showWakeMember?: boolean;
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
   onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
@@ -70,6 +73,40 @@ export interface MessageBubbleRowProps {
 
 const AVATAR = 28;
 const GUTTER = AVATAR + 8;
+
+type MessageFeedback = "up" | "down" | null;
+const MSG_FEEDBACK_STORAGE_KEY = "3pace:msg-feedback";
+
+function readMessageFeedback(messageId: string): MessageFeedback {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(MSG_FEEDBACK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const val = parsed?.[messageId];
+    return val === "up" || val === "down" ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeMessageFeedback(messageId: string, next: MessageFeedback): void {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(MSG_FEEDBACK_STORAGE_KEY);
+    const parsed: Record<string, "up" | "down"> = raw
+      ? (JSON.parse(raw) as Record<string, "up" | "down">)
+      : {};
+    if (next === null) {
+      delete parsed[messageId];
+    } else {
+      parsed[messageId] = next;
+    }
+    window.localStorage.setItem(MSG_FEEDBACK_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -384,12 +421,16 @@ function Tool({
   label,
   disabled,
   danger,
+  active,
+  activeColor,
   onClick,
   children,
 }: {
   label: string;
   disabled?: boolean;
   danger?: boolean;
+  active?: boolean;
+  activeColor?: string;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -397,6 +438,7 @@ function Tool({
     <button
       type="button"
       aria-label={label}
+      aria-pressed={active !== undefined ? active : undefined}
       title={label}
       disabled={disabled}
       onClick={onClick}
@@ -404,7 +446,11 @@ function Tool({
       style={{
         width: 26,
         height: 26,
-        color: danger ? "var(--status-danger)" : undefined,
+        color: active && activeColor ? activeColor : danger ? "var(--status-danger)" : undefined,
+        background:
+          active && activeColor
+            ? `color-mix(in srgb, ${activeColor} 12%, transparent)`
+            : undefined,
       }}
     >
       {children}
@@ -415,38 +461,15 @@ function Tool({
 function MessageAttachmentsList({
   attachments,
   align,
-  senderBotId,
-  onOpenLightbox,
-  onFocusLiveSurface,
+  onOpenPreview,
 }: {
   attachments: ChatAttachment[];
   align: "start" | "end";
-  senderBotId?: string;
-  onOpenLightbox: (att: ChatAttachment) => void;
-  onFocusLiveSurface?: MessageBubbleRowProps["onFocusLiveSurface"];
+  onOpenPreview: (att: ChatAttachment) => void;
 }) {
   if (attachments.length === 0) return null;
   const images = attachments.filter((a) => a.kind === "image");
   const files = attachments.filter((a) => a.kind !== "image");
-
-  const handleOpenFile = (att: ChatAttachment) => {
-    if (onFocusLiveSurface) {
-      onFocusLiveSurface("file", { botId: senderBotId ?? null });
-      return;
-    }
-    if (att.localPath && window.threePace?.revealInFinder) {
-      void window.threePace.revealInFinder(att.localPath);
-      return;
-    }
-    const url = resolveAttachmentUrl(att.url);
-    if (url) {
-      if (window.threePace?.openExternal) {
-        void window.threePace.openExternal(url);
-      } else {
-        window.open(url, "_blank", "noopener,noreferrer");
-      }
-    }
-  };
 
   return (
     <div
@@ -466,8 +489,8 @@ function MessageAttachmentsList({
             <button
               key={img.id}
               type="button"
-              title={`${img.name} · 点击查看原图`}
-              onClick={() => onOpenLightbox(img)}
+              title={`${img.name} · 点击预览`}
+              onClick={() => onOpenPreview(img)}
               className="tp-press overflow-hidden rounded-[14px] border-0 bg-[var(--bg-subtle)] p-0 cursor-zoom-in shadow-[var(--shadow-xs)]"
               style={{ boxShadow: "0 0 0 0.5px var(--edge-hairline)" }}
             >
@@ -502,7 +525,7 @@ function MessageAttachmentsList({
               >
                 <button
                   type="button"
-                  onClick={() => handleOpenFile(file)}
+                  onClick={() => onOpenPreview(file)}
                   className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
                 >
                   <FileText size={16} className="shrink-0 text-[var(--ink-secondary)]" />
@@ -724,6 +747,7 @@ export function MessageBubbleRow({
   isSearchMatch = false,
   isActiveSearchMatch = false,
   isFlashHighlighted = false,
+  showWakeMember = false,
   onReply,
   onTogglePin,
   onPickBot,
@@ -738,10 +762,23 @@ export function MessageBubbleRow({
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(msg.text);
   const [busyAction, setBusyAction] = useState(false);
-  const [lightboxAttachment, setLightboxAttachment] = useState<ChatAttachment | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<MessageFeedback>(() => readMessageFeedback(msg.id));
   const pickPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setFeedback(readMessageFeedback(msg.id));
+  }, [msg.id]);
+
+  const handleToggleFeedback = (kind: "up" | "down") => {
+    setFeedback((prev) => {
+      const next: MessageFeedback = prev === kind ? null : kind;
+      writeMessageFeedback(msg.id, next);
+      return next;
+    });
+  };
 
   const speakingMessageId = useSyncExternalStore(subscribeTts, getSpeakingMessageId);
   const isSpeaking = speakingMessageId === msg.id;
@@ -878,7 +915,7 @@ export function MessageBubbleRow({
 
   const tools = (
     <>
-      {groupBots && groupBots.length > 0 && onPickBot ? (
+      {showWakeMember && groupBots && groupBots.length > 0 && onPickBot ? (
         <div ref={pickPopoverRef} className="relative flex items-center">
           <button
             type="button"
@@ -953,9 +990,27 @@ export function MessageBubbleRow({
         <CornerUpLeft size={13.5} />
       </Tool>
       {msg.role === "bot" && !isRemoteHuman ? (
-        <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
-          <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
-        </Tool>
+        <>
+          <Tool
+            label={feedback === "up" ? "取消赞同" : "赞同"}
+            active={feedback === "up"}
+            activeColor="var(--status-online)"
+            onClick={() => handleToggleFeedback("up")}
+          >
+            <ThumbsUp size={13} />
+          </Tool>
+          <Tool
+            label={feedback === "down" ? "取消差评" : "不满意"}
+            active={feedback === "down"}
+            activeColor="var(--status-danger)"
+            onClick={() => handleToggleFeedback("down")}
+          >
+            <ThumbsDown size={13} />
+          </Tool>
+          <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
+            <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
+          </Tool>
+        </>
       ) : msg.role === "user" ? (
         <Tool
           label="编辑重发"
@@ -988,14 +1043,14 @@ export function MessageBubbleRow({
     </>
   );
 
-  const keepToolsVisible = isSpeaking || pickOpen;
+  const keepToolsVisible = isSpeaking || pickOpen || feedback !== null;
 
   if (msg.role === "user") {
     return (
       <div
         id={`msg-${msg.id}`}
         data-message-id={msg.id}
-        className="group flex w-full flex-col items-end gap-1.5"
+        className="group flex w-full flex-col items-end gap-1"
       >
         {quoted ? <QuotePill quoted={quoted} align="end" /> : null}
         {msg.contextCapsule ? (
@@ -1011,21 +1066,10 @@ export function MessageBubbleRow({
 
         {attachments.length > 0 ? (
           <div className="flex w-full items-center justify-end gap-1.5">
-            {isSyntheticAttachmentText && !editing ? (
-              <div
-                className={cn(
-                  "flex items-center gap-0.5 transition-opacity",
-                  keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
-                )}
-              >
-                {tools}
-              </div>
-            ) : null}
             <MessageAttachmentsList
               attachments={attachments}
               align="end"
-              onOpenLightbox={setLightboxAttachment}
-              onFocusLiveSurface={onFocusLiveSurface}
+              onOpenPreview={setPreviewAttachment}
             />
           </div>
         ) : null}
@@ -1072,14 +1116,6 @@ export function MessageBubbleRow({
           </div>
         ) : !isSyntheticAttachmentText ? (
           <div className="flex w-full items-center justify-end gap-1.5">
-            <div
-              className={cn(
-                "flex items-center gap-0.5 transition-opacity",
-                keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
-              )}
-            >
-              {tools}
-            </div>
             {msg.pinned ? <Pin size={12} style={{ color: "var(--ink-muted)" }} /> : null}
             <div
               className={cn(
@@ -1098,10 +1134,24 @@ export function MessageBubbleRow({
           </div>
         ) : null}
 
+        {!editing ? (
+          <div
+            className={cn(
+              "flex items-center justify-end gap-0.5 text-[var(--ink-tertiary)] transition-opacity",
+              keepToolsVisible
+                ? "opacity-100"
+                : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+            )}
+          >
+            {tools}
+          </div>
+        ) : null}
+
         {skill ? <SkillShareCard skill={skill} installed={skillInstalled} onRefresh={onRefresh} /> : null}
-        <AttachmentLightbox
-          attachment={lightboxAttachment}
-          onClose={() => setLightboxAttachment(null)}
+        <FilePreviewModal
+          target={previewAttachment ? { attachment: previewAttachment } : null}
+          onClose={() => setPreviewAttachment(null)}
+          onRefresh={onRefresh}
         />
       </div>
     );
@@ -1165,102 +1215,55 @@ export function MessageBubbleRow({
               <MessageAttachmentsList
                 attachments={attachments}
                 align="start"
-                senderBotId={msg.senderBotId}
-                onOpenLightbox={setLightboxAttachment}
-                onFocusLiveSurface={onFocusLiveSurface}
+                onOpenPreview={setPreviewAttachment}
               />
-              {!hasBody && !isStopped ? (
-                <div
-                  className={cn(
-                    "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                    keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
-                  )}
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    boxShadow: "var(--shadow-xs)",
-                  }}
-                >
-                  {tools}
-                </div>
-              ) : null}
             </div>
           ) : null}
 
           {hasBody ? (
-            <div className="flex max-w-full items-start gap-2">
-              <div
-                className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
-                style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
-              >
-                {hasTextBody ? <Markdown text={bodyText} /> : null}
-                {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
-                  <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
-                    <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", marginBottom: 2 }}>
-                      派单进度
-                    </div>
-                    {msg.workflowSteps.map((step) => (
-                      <div
-                        key={step.id}
-                        className="flex items-center justify-between gap-4"
-                        style={{ fontSize: 13.5 }}
-                      >
-                        <span className="flex items-center gap-2">
-                          <span
-                            className="h-2 w-2 rounded-full"
-                            style={{
-                              background:
-                                step.status === "done"
-                                  ? "var(--status-online)"
-                                  : step.status === "running"
-                                    ? "var(--accent-text)"
-                                    : "var(--edge-strong)",
-                            }}
-                          />
-                          {step.title}
-                        </span>
-                        <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-                          {step.botName}
-                        </span>
-                      </div>
-                    ))}
+            <div
+              className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
+              style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
+            >
+              {hasTextBody ? <Markdown text={bodyText} /> : null}
+              {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
+                <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
+                  <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", marginBottom: 2 }}>
+                    派单进度
                   </div>
-                ) : null}
-              </div>
-              <div
-                className={cn(
-                  "mt-1 flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                  keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
-                )}
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  boxShadow: "var(--shadow-xs)",
-                }}
-              >
-                {tools}
-              </div>
+                  {msg.workflowSteps.map((step) => (
+                    <div
+                      key={step.id}
+                      className="flex items-center justify-between gap-4"
+                      style={{ fontSize: 13.5 }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            background:
+                              step.status === "done"
+                                ? "var(--status-online)"
+                                : step.status === "running"
+                                  ? "var(--accent-text)"
+                                  : "var(--edge-strong)",
+                          }}
+                        />
+                        {step.title}
+                      </span>
+                      <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                        {step.botName}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
           {isStopped ? (
             <div className="flex max-w-full items-center gap-2">
               <StoppedStatusChip />
-              {!hasBody ? (
-                <div
-                  className={cn(
-                    "flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-opacity",
-                    keepToolsVisible ? "opacity-100" : "opacity-0 group-hover:opacity-100",
-                  )}
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    boxShadow: "var(--shadow-xs)",
-                  }}
-                >
-                  {tools}
-                </div>
-              ) : null}
             </div>
           ) : null}
 
@@ -1301,9 +1304,22 @@ export function MessageBubbleRow({
         </div>
       </div>
 
-      <AttachmentLightbox
-        attachment={lightboxAttachment}
-        onClose={() => setLightboxAttachment(null)}
+      <div
+        style={{ paddingLeft: GUTTER }}
+        className={cn(
+          "flex items-center gap-0.5 text-[var(--ink-tertiary)] transition-opacity",
+          keepToolsVisible
+            ? "opacity-100"
+            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+        )}
+      >
+        {tools}
+      </div>
+
+      <FilePreviewModal
+        target={previewAttachment ? { attachment: previewAttachment } : null}
+        onClose={() => setPreviewAttachment(null)}
+        onRefresh={onRefresh}
       />
     </div>
   );

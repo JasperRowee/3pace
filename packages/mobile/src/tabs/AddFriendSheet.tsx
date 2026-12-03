@@ -13,6 +13,7 @@ export interface LookedUpPeerProfile {
 
 export interface AddFriendSheetProps {
   myIrohNodeId: string;
+  myName?: string;
   onLookupProfile?: (irohNodeId: string) => Promise<LookedUpPeerProfile | null>;
   onAdd: (
     name: string,
@@ -45,12 +46,14 @@ function normalizeNodeForSubmit(rawInput: string): string {
 
 export function AddFriendSheet({
   myIrohNodeId,
+  myName,
   onLookupProfile,
   onAdd,
   onClose,
 }: AddFriendSheetProps) {
+  const defaultGreeting = `你好，我是 ${myName?.trim() || "我"}，加个好友一起协作`;
   const [friendIrohId, setFriendIrohId] = useState("");
-  const [greeting, setGreeting] = useState("");
+  const [greeting, setGreeting] = useState(defaultGreeting);
   const [copied, setCopied] = useState(false);
   const [lookingUp, setLookingUp] = useState(false);
   const [lookupResult, setLookupResult] = useState<LookedUpPeerProfile | null>(null);
@@ -414,12 +417,12 @@ export function AddFriendSheet({
                 color: "var(--m-ink-2)",
               }}
             >
-              验证消息（可选）
+              打招呼附言
             </label>
             <input
               value={greeting}
               onChange={(e) => setGreeting(e.target.value)}
-              placeholder="例如：我是 Sen，一起协作项目"
+              placeholder={defaultGreeting}
               style={{
                 height: 42,
                 borderRadius: 12,

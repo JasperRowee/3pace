@@ -6,7 +6,7 @@ import type {
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch } from "@3pace/ui";
-import { AlertTriangle, Box, Check, ChevronDown, ChevronRight, Laptop, MonitorPlay, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { AlertTriangle, Box, Check, ChevronDown, ChevronRight, Laptop, MonitorPlay, Pencil, Plus, RefreshCw, Terminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
@@ -113,9 +113,25 @@ function QuotaMeterLine({
     : null;
 
   const modelQuotas = quota.modelQuotas ?? [];
+  const modelAvgLeft =
+    modelQuotas.length > 0
+      ? clampPct(modelQuotas.reduce((sum, item) => sum + item.leftPct, 0) / modelQuotas.length)
+      : null;
   const turns = quota.turnsToday ?? 0;
   const costUsd = (quota.estimatedCostUsd ?? 0).toFixed(2);
-  const hasAnyWindow = fiveHourLeft !== null || sevenDayLeft !== null || modelQuotas.length > 0;
+
+  const activeBars: Array<{ leftPct: number; secondary?: boolean }> = [];
+  if (fiveHourLeft !== null && sevenDayLeft !== null) {
+    activeBars.push({ leftPct: fiveHourLeft }, { leftPct: sevenDayLeft, secondary: true });
+  } else if (fiveHourLeft !== null) {
+    activeBars.push({ leftPct: fiveHourLeft });
+  } else if (sevenDayLeft !== null) {
+    activeBars.push({ leftPct: sevenDayLeft });
+  } else if (modelAvgLeft !== null) {
+    activeBars.push({ leftPct: modelAvgLeft });
+  }
+
+  const hasAnyWindow = activeBars.length > 0;
 
   const lowestLeft = Math.min(
     fiveHourLeft ?? 100,
@@ -142,9 +158,6 @@ function QuotaMeterLine({
       </div>
     );
   }
-
-  const barLeftPct = fiveHourLeft ?? sevenDayLeft ?? clampPct(modelQuotas[0]?.leftPct ?? 100);
-  const barUsedPct = clampPct(100 - barLeftPct);
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -266,17 +279,27 @@ function QuotaMeterLine({
         </div>
       ) : null}
 
-      <div
-        className="h-[4px] w-full overflow-hidden rounded-full"
-        style={{ background: "var(--bg-subtle)" }}
-      >
-        <div
-          className="h-full rounded-full transition-all duration-300"
-          style={{
-            width: `${Math.max(barUsedPct, 3)}%`,
-            background: isWarning ? "var(--status-warning)" : "var(--ink-primary)",
-          }}
-        />
+      <div className={`grid gap-1.5 ${activeBars.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}>
+        {activeBars.map((bar, idx) => (
+          <div
+            key={idx}
+            className="h-[4px] w-full overflow-hidden rounded-full"
+            style={{ background: "var(--bg-subtle)" }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-300"
+              style={{
+                width: `${bar.leftPct}%`,
+                background:
+                  bar.leftPct <= 20 || quota.status === "warning" || quota.status === "rerouted"
+                    ? "var(--status-warning)"
+                    : bar.secondary
+                      ? "var(--ink-secondary)"
+                      : "var(--ink-primary)",
+              }}
+            />
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -289,14 +312,15 @@ function normalizeEngineAccounts(eng: EngineAccountStatus): EngineAccountProfile
     return existing.map((acc) => (acc.isDefault && !acc.quota && eng.quota ? { ...acc, quota: eng.quota } : acc));
   }
   const fallbackDefault: EngineAccountProfile = {
-    id: `default-${eng.engine}`,
+    id: `default_${eng.engine}`,
     engine: eng.engine,
-    label: "默认本机账号",
+    label: eng.accountName || `${eng.label} 默认账号`,
     profileDir: "~/.3pace/profiles/default",
     apiKeyConfigured: eng.apiKeyConfigured,
     baseUrl: eng.baseUrl,
     defaultModel: eng.defaultModel,
     isDefault: true,
+    active: true,
     authenticated: eng.available,
     quota: eng.quota,
     createdAt: 0,
@@ -351,6 +375,8 @@ export function AiSettingsTab({
   const [newAccKey, setNewAccKey] = useState("");
   const [creatingAcc, setCreatingAcc] = useState(false);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState("");
   const [accountFeedback, setAccountFeedback] = useState<{ engine: AiEngineId; text: string } | null>(null);
   const [environments, setEnvironments] = useState<RuntimeEnvironmentStatus[]>([]);
 
@@ -405,6 +431,7 @@ export function AiSettingsTab({
             ? `已添加账号「${label}」并保存独立 API Key`
             : `已创建隔离目录账号「${label}」，可点击「终端登录」完成 CLI 授权`,
         });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
         onReload();
       } else {
         setAccountFeedback({ engine, text: res.error ?? "创建账号失败" });
@@ -414,11 +441,52 @@ export function AiSettingsTab({
     }
   };
 
+  const handleStartRename = (acc: EngineAccountProfile) => {
+    setEditingAccountId(acc.id);
+    setEditingLabel(acc.label);
+    setAccountFeedback(null);
+  };
+
+  const handleCancelRename = () => {
+    setEditingAccountId(null);
+    setEditingLabel("");
+  };
+
+  const handleSaveRename = async (engine: AiEngineId, acc: EngineAccountProfile) => {
+    const trimmed = editingLabel.trim();
+    if (!trimmed) {
+      setAccountFeedback({ engine, text: "账号名称不能为空" });
+      return;
+    }
+    if (trimmed === acc.label) {
+      setEditingAccountId(null);
+      setEditingLabel("");
+      return;
+    }
+    setBusyAccountId(acc.id);
+    setAccountFeedback(null);
+    try {
+      const res = await desktopApi.renameEngineAccount(acc.id, trimmed);
+      if (res.ok) {
+        setEditingAccountId(null);
+        setEditingLabel("");
+        setAccountFeedback({ engine, text: `已将账号重命名为「${trimmed}」` });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReload();
+      } else {
+        setAccountFeedback({ engine, text: res.error ?? "重命名账号失败" });
+      }
+    } finally {
+      setBusyAccountId(null);
+    }
+  };
+
   const handleSetActiveAccount = async (engine: AiEngineId, accountId: string) => {
     setBusyAccountId(accountId);
     try {
       const ok = await desktopApi.setActiveEngineAccount(engine, accountId);
       if (ok) {
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
         onReload();
       } else {
         setAccountFeedback({ engine, text: "切换默认账号失败，请确认本机服务连接正常" });
@@ -456,6 +524,7 @@ export function AiSettingsTab({
       const ok = await desktopApi.deleteEngineAccount(acc.id);
       if (ok) {
         setAccountFeedback({ engine, text: `已移除账号「${acc.label}」` });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
         onReload();
       }
     } finally {
@@ -556,13 +625,80 @@ export function AiSettingsTab({
                         }}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span style={{ fontSize: 12.5, fontWeight: isActive ? 600 : 480, color: "var(--ink-primary)" }}>
-                              {acc.label}
-                            </span>
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {editingAccountId === acc.id ? (
+                              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <input
+                                  autoFocus
+                                  type="text"
+                                  value={editingLabel}
+                                  disabled={isBusy}
+                                  onChange={(e) => setEditingLabel(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void handleSaveRename(eng.engine, acc);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      handleCancelRename();
+                                    }
+                                  }}
+                                  placeholder="输入账号名称"
+                                  className="tp-input min-w-0 flex-1"
+                                  style={{
+                                    height: 26,
+                                    maxWidth: 220,
+                                    fontSize: 12.5,
+                                    padding: "0 8px",
+                                    background: "var(--bg-elevated)",
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  aria-label="保存账号名称"
+                                  title="保存"
+                                  disabled={isBusy || !editingLabel.trim()}
+                                  onClick={() => void handleSaveRename(eng.engine, acc)}
+                                  className="tp-icon-btn tp-icon-btn-sm"
+                                  style={{ color: "var(--ink-primary)" }}
+                                >
+                                  <Check size={12.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="取消重命名"
+                                  title="取消"
+                                  disabled={isBusy}
+                                  onClick={handleCancelRename}
+                                  className="tp-icon-btn tp-icon-btn-sm"
+                                >
+                                  <X size={12.5} />
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <span
+                                  className="truncate"
+                                  style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                                >
+                                  {acc.label}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`重命名账号 ${acc.label}`}
+                                  title="重命名账号"
+                                  disabled={isBusy}
+                                  onClick={() => handleStartRename(acc)}
+                                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                                  style={{ color: "var(--ink-muted)" }}
+                                >
+                                  <Pencil size={11.5} />
+                                </button>
+                              </>
+                            )}
                             {isActive ? (
                               <span
-                                className="rounded-full px-2 py-0.5"
+                                className="shrink-0 rounded-full px-2 py-0.5"
                                 style={{
                                   background: "var(--bg-elevated)",
                                   border: "0.5px solid var(--edge-hairline)",
@@ -574,7 +710,7 @@ export function AiSettingsTab({
                                 当前默认
                               </span>
                             ) : null}
-                            <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            <span className="shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                               {acc.authenticated || acc.apiKeyConfigured ? "已授权" : "待登录"}
                             </span>
                           </div>

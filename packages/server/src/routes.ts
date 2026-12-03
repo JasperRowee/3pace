@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
 import { saveAaApiKey } from "./ai/engines.ts";
@@ -8,8 +10,10 @@ import { saveUploadedAttachment, serveAttachmentFile } from "./attachments.ts";
 import {
   clearOrCompactThread,
   deleteThreadMessage,
+  dispatchBotToThread,
   pickMessageForBot,
   postThreadMessage,
+  registerP2pMessagePusher,
   resolveActionCard,
   resolveReviewDiff,
   retryOrEditThreadMessage,
@@ -25,7 +29,7 @@ import {
   resolveSafeMountedFile,
   scanMountedFolderTree,
 } from "./fs-ops.ts";
-import type { IrohP2pEngine } from "./p2p/iroh.ts";
+import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
 import { registerP2pAndMiniAppRoutes } from "./routes-p2p-miniapp.ts";
@@ -38,7 +42,10 @@ import {
   redactPushToken,
   registerMobilePushDevice,
   removeMobilePushDevice,
+  unregisterMobilePushDevice,
 } from "./runtime/push-notify.ts";
+import { RemoteAccessManager, checkApiBearerAuth } from "./runtime/remote-access.ts";
+import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { getSystemPermissionsStatus, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
@@ -95,10 +102,19 @@ function matchPath(pathname: string, pattern: string): Record<string, string> | 
   return params;
 }
 
-export function createRequestHandler(store: ThreePaceStore, getPort: () => number, p2pEngine?: IrohP2pEngine) {
+export function createRequestHandler(
+  store: ThreePaceStore,
+  getPort: () => number,
+  p2pEngine?: IrohP2pEngine,
+  remoteAccess?: RemoteAccessManager,
+) {
   const crud = handleEntityMutations(store);
   const p2pMiniApp = registerP2pAndMiniAppRoutes(null, { store, p2p: p2pEngine });
+  const remoteAccessMgr = remoteAccess ?? new RemoteAccessManager(store.dataDir, getPort, { autoStart: false });
+  const remoteControlMgr = new RemoteControlManager();
+  remoteAccessMgr.onStop(() => remoteControlMgr.stop());
   p2pMiniApp.sync.startBackgroundPullSync();
+  registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     applyCorsHeaders(req, res);
@@ -111,6 +127,15 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
 
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const { pathname } = url;
+
+    const authCheck = checkApiBearerAuth(req, url, remoteAccessMgr.getConfig());
+    if (!authCheck.allowed) {
+      sendJson(res, authCheck.status ?? 401, {
+        error: authCheck.error ?? "unauthorized",
+        message: authCheck.message ?? "需要手机配对令牌",
+      });
+      return;
+    }
 
     try {
       if (method === "GET" && pathname === "/api/health") {
@@ -182,7 +207,81 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
           ...d,
           pushToken: redactPushToken(d.pushToken),
         }));
-        sendJson(res, 200, { ok: true, devices });
+        sendJson(res, 200, {
+          ok: true,
+          count: devices.length,
+          registeredCount: devices.length,
+          devices,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/connect/mobile") {
+        const snap = store.getSnapshot();
+        const status = await remoteAccessMgr.getMobileConnectStatus(snap.me.deviceName || os.hostname());
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (pathname.startsWith("/api/remote-control/") || pathname === "/api/remote-control") {
+        if (!remoteAccessMgr.isRemoteControlEnabled()) {
+          sendJson(res, 403, {
+            error: "remote_control_disabled",
+            message: "请先在电脑端「设置 → 连接手机 App」开启远程控制开关",
+          });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/remote-control/status") {
+          const status = await remoteControlMgr.getStatus(remoteAccessMgr.isRemoteControlEnabled());
+          sendJson(res, 200, status);
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/remote-control/screen") {
+          const displayParam = url.searchParams.get("display");
+          const scaleParam = url.searchParams.get("scale");
+          const formatParam = url.searchParams.get("format");
+          const display = displayParam !== null ? Number(displayParam) : undefined;
+          const scale = scaleParam !== null ? Number(scaleParam) : undefined;
+          try {
+            const shot = await remoteControlMgr.captureScreen({
+              display: Number.isFinite(display) ? display : undefined,
+              scale: Number.isFinite(scale) ? scale : undefined,
+            });
+            if (formatParam === "json") {
+              sendJson(res, 200, {
+                ok: true,
+                mime: shot.mime,
+                dataUrl: `data:${shot.mime};base64,${shot.buffer.toString("base64")}`,
+                width: shot.width,
+                height: shot.height,
+                capturedAt: shot.capturedAt,
+              });
+            } else {
+              res.statusCode = 200;
+              res.setHeader("Content-Type", shot.mime);
+              res.setHeader("Cache-Control", "no-store");
+              res.end(shot.buffer);
+            }
+          } catch (err) {
+            sendJson(res, 500, {
+              ok: false,
+              error: "screen_capture_failed",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/remote-control/action") {
+          const actionBody = await readJsonBody(req);
+          const result = await remoteControlMgr.executeAction(actionBody);
+          sendJson(res, result.status ?? (result.ok ? 200 : 400), result);
+          return;
+        }
+
+        sendJson(res, 404, { ok: false, error: `Unknown remote-control route: ${method} ${pathname}` });
         return;
       }
 
@@ -207,6 +306,11 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
 
+      if ((method === "GET" || method === "HEAD") && pathname === "/api/files/raw") {
+        handleGetRawFile(store, url, req, res);
+        return;
+      }
+
       if (method === "GET" && (params = matchPath(pathname, "/api/folders/:folderId/tree"))) {
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
@@ -226,7 +330,7 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
 
-      const body = method === "DELETE" ? {} : await readJsonBody(req);
+      const body = await readJsonBody(req);
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/stop"))) {
         const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
@@ -245,20 +349,68 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       const p2pMut = await p2pMiniApp.handleMutation(method, pathname, body, matchPath);
       if (p2pMut.handled) return sendJson(res, p2pMut.status ?? 200, p2pMut.payload);
 
-      if (method === "POST" && pathname === "/api/mobile/push/register") {
-        const device = registerMobilePushDevice(
-          {
-            deviceId: String(body.deviceId ?? ""),
-            deviceName: typeof body.deviceName === "string" ? body.deviceName : undefined,
-            pushToken: String(body.pushToken ?? ""),
-            gatewayUrl: String(body.gatewayUrl ?? ""),
-          },
-          store.dataDir,
-        );
-        sendJson(res, 200, {
-          ok: true,
-          device: { ...device, pushToken: redactPushToken(device.pushToken) },
+      if (method === "POST" && pathname === "/api/connect/mobile/config") {
+        remoteAccessMgr.updateConfig({
+          tunnelEnabled: typeof body.tunnelEnabled === "boolean" ? body.tunnelEnabled : undefined,
+          customDomain: typeof body.customDomain === "string" ? body.customDomain : undefined,
+          rotateToken: body.rotateToken === true,
+          requireLanAuth: typeof body.requireLanAuth === "boolean" ? body.requireLanAuth : undefined,
+          remoteControlEnabled:
+            typeof body.remoteControlEnabled === "boolean" ? body.remoteControlEnabled : undefined,
         });
+        if (!remoteAccessMgr.isRemoteControlEnabled()) {
+          remoteControlMgr.stopCaffeinate();
+        }
+        const snap = store.getSnapshot();
+        const status = await remoteAccessMgr.getMobileConnectStatus(snap.me.deviceName || os.hostname());
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/mobile/push/register") {
+        try {
+          const device = registerMobilePushDevice(
+            {
+              deviceId: String(body.deviceId ?? ""),
+              deviceName: typeof body.deviceName === "string" ? body.deviceName : undefined,
+              pushToken: String(body.pushToken ?? ""),
+              gatewayUrl: String(body.gatewayUrl ?? ""),
+              platform: typeof body.platform === "string" ? body.platform : undefined,
+              bundleId: typeof body.bundleId === "string" ? body.bundleId : undefined,
+              sandbox: typeof body.sandbox === "boolean" ? body.sandbox : undefined,
+            },
+            store.dataDir,
+          );
+          sendJson(res, 200, {
+            ok: true,
+            device: { ...device, pushToken: redactPushToken(device.pushToken) },
+          });
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+      if (
+        (method === "DELETE" && pathname === "/api/mobile/push/register") ||
+        (method === "POST" && pathname === "/api/mobile/push/unregister")
+      ) {
+        const deviceId =
+          typeof body.deviceId === "string" && body.deviceId.trim()
+            ? body.deviceId.trim()
+            : (url.searchParams.get("deviceId") ?? "").trim() || undefined;
+        const pushToken =
+          typeof body.pushToken === "string" && body.pushToken.trim()
+            ? body.pushToken.trim()
+            : (url.searchParams.get("pushToken") ?? "").trim() || undefined;
+        if (!deviceId && !pushToken) {
+          sendJson(res, 400, { ok: false, error: "Missing deviceId or pushToken" });
+          return;
+        }
+        const out = unregisterMobilePushDevice({ deviceId, pushToken }, store.dataDir);
+        sendJson(res, 200, { ok: true, removed: out.removed, removedCount: out.removedCount });
         return;
       }
       if (method === "POST" && pathname === "/api/mobile/push/test") {
@@ -277,7 +429,11 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return;
       }
       if (method === "POST" && pathname === "/api/p2p/profile/lookup") {
-        const nodeCard = String(body.nodeCard ?? body.nodeId ?? body.shareCard ?? "").trim();
+        const rawInput = String(
+          body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.nodeId ?? body.shareCard ?? "",
+        ).trim();
+        const normalized = normalizeFriendInput(rawInput);
+        const nodeCard = normalized.nodeCard || rawInput;
         const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
         const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
         const lookedUp = await p2pMiniApp.sync.lookupPeerProfile(nodeCard, { peerUrl, timeoutMs });
@@ -352,6 +508,11 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
 
       if (method === "POST" && pathname === "/api/attachments") {
         sendJson(res, 200, saveUploadedAttachment(store, body));
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/files/rename") {
+        handleRenameFile(store, body, res);
         return;
       }
 
@@ -461,7 +622,18 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
       if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.deleteProject(params.projectId!));
 
       if (method === "POST" && pathname === "/api/friends") {
-        const created = crud.createFriend(body);
+        const rawFriendInput = String(
+          body.irohNodeId ?? body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.nodeId ?? "",
+        ).trim();
+        const normalizedFriend = normalizeFriendInput(rawFriendInput);
+        const friendBody = {
+          ...body,
+          ...(normalizedFriend.nodeCard ? { irohNodeId: normalizedFriend.nodeCard } : {}),
+          ...(!(typeof body.name === "string" && body.name.trim()) && normalizedFriend.name
+            ? { name: normalizedFriend.name }
+            : {}),
+        };
+        const created = crud.createFriend(friendBody);
         const greeting = typeof body.greeting === "string" ? body.greeting : undefined;
         const p2pDelivery = await p2pMiniApp.sync
           .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting })
@@ -511,6 +683,28 @@ export function createRequestHandler(store: ThreePaceStore, getPort: () => numbe
         return sendJson(res, out.ok ? 200 : 400, out);
       }
       if (method === "POST" && pathname === "/api/bots") return sendJson(res, 200, crud.createBot(body));
+      if (method === "POST" && (params = matchPath(pathname, "/api/bots/:botId/dispatch"))) {
+        const out = dispatchBotToThread(store, {
+          fromBotId: params.botId!,
+          targetThreadId: typeof body.targetThreadId === "string" ? body.targetThreadId : undefined,
+          targetGroupId: typeof body.targetGroupId === "string" ? body.targetGroupId : undefined,
+          targetGroupName: typeof body.targetGroupName === "string" ? body.targetGroupName : undefined,
+          text: String(body.text ?? ""),
+          workMode: body.workMode === "dispatch" ? "dispatch" : body.workMode === "chat" ? "chat" : undefined,
+          dispatchStrategy: typeof body.dispatchStrategy === "string" ? body.dispatchStrategy : undefined,
+          reportBackThreadId: typeof body.reportBackThreadId === "string" ? body.reportBackThreadId : undefined,
+          hopDepth: typeof body.hopDepth === "number" ? body.hopDepth : undefined,
+        });
+        const status = out.ok
+          ? 200
+          : out.error?.includes("无权")
+            ? 403
+            : out.error?.includes("not found") || out.error?.includes("未找到")
+              ? 404
+              : 400;
+        sendJson(res, status, out);
+        return;
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));
       if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.deleteBot(params.botId!));
 
@@ -709,4 +903,405 @@ function isThreadRemovedByPeer(store: ThreePaceStore, threadId: string): boolean
 function pathDirname(p: string): string {
   const idx = p.lastIndexOf("/");
   return idx <= 0 ? "/" : p.slice(0, idx);
+}
+
+const FILE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".m4v": "video/x-m4v",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".aac": "audio/aac",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".jsx": "text/plain; charset=utf-8",
+  ".py": "text/plain; charset=utf-8",
+  ".rs": "text/plain; charset=utf-8",
+  ".go": "text/plain; charset=utf-8",
+  ".java": "text/plain; charset=utf-8",
+  ".c": "text/plain; charset=utf-8",
+  ".cpp": "text/plain; charset=utf-8",
+  ".h": "text/plain; charset=utf-8",
+  ".sh": "text/plain; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".toml": "text/plain; charset=utf-8",
+  ".sql": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".ini": "text/plain; charset=utf-8",
+  ".env": "text/plain; charset=utf-8",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+function inferContentTypeFromName(filename: string, fallbackMime?: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext && FILE_MIME_BY_EXT[ext]) return FILE_MIME_BY_EXT[ext]!;
+  if (fallbackMime && fallbackMime.trim() && fallbackMime !== "application/octet-stream") {
+    return fallbackMime.trim();
+  }
+  return "application/octet-stream";
+}
+
+function safeRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function getAllowedFileRoots(store: ThreePaceStore): string[] {
+  const roots = new Set<string>();
+  const addRoot = (raw: string | undefined) => {
+    if (!raw || !raw.trim()) return;
+    const resolved = path.resolve(raw);
+    roots.add(resolved);
+    if (fs.existsSync(resolved)) {
+      try {
+        roots.add(fs.realpathSync(resolved));
+      } catch {
+        // ignore
+      }
+    }
+  };
+  addRoot(store.dataDir);
+  const snap = store.getSnapshot();
+  for (const folder of snap.mountedFolders) {
+    addRoot(folder.rootPath);
+  }
+  return Array.from(roots);
+}
+
+function isPathInsideAnyRoot(targetPath: string, allowedRoots: string[]): boolean {
+  const normalized = path.resolve(targetPath);
+  for (const root of allowedRoots) {
+    if (normalized === root || normalized.startsWith(root + path.sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function lookupAttachmentInStore(
+  store: ThreePaceStore,
+  attachmentId: string,
+): { localPath: string; name: string; mimeType?: string } | null {
+  const snap = store.getSnapshot();
+  for (const messages of Object.values(snap.messagesByThread)) {
+    for (const m of messages) {
+      for (const att of m.attachments ?? []) {
+        if (att.id === attachmentId && att.localPath) {
+          return { localPath: att.localPath, name: att.name, mimeType: att.mimeType };
+        }
+      }
+    }
+  }
+  const safeId = attachmentId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!safeId) return null;
+  const attDir = path.resolve(store.dataDir, "attachments");
+  if (!fs.existsSync(attDir)) return null;
+  const prefix = `${safeId}-`;
+  const match = fs.readdirSync(attDir).find((f) => f.startsWith(prefix));
+  if (!match) return null;
+  return {
+    localPath: path.resolve(attDir, match),
+    name: match.slice(prefix.length) || match,
+  };
+}
+
+type SafeFileResolution =
+  | {
+      ok: true;
+      realPath: string;
+      displayName: string;
+      mimeHint?: string;
+      attachmentId?: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    };
+
+function resolveSafeFileTarget(
+  store: ThreePaceStore,
+  input: { reqPath?: string; attachmentId?: string },
+): SafeFileResolution {
+  const allowedRoots = getAllowedFileRoots(store);
+  const attachmentId = (input.attachmentId ?? "").trim();
+  const reqPath = (input.reqPath ?? "").trim();
+
+  if (!attachmentId && !reqPath) {
+    return { ok: false, status: 400, error: "Missing path or attachmentId" };
+  }
+
+  let candidatePath = "";
+  let displayName = "";
+  let mimeHint: string | undefined;
+
+  if (attachmentId) {
+    const found = lookupAttachmentInStore(store, attachmentId);
+    if (!found) {
+      return { ok: false, status: 404, error: "Attachment not found" };
+    }
+    candidatePath = found.localPath;
+    displayName = found.name;
+    mimeHint = found.mimeType;
+  } else if (path.isAbsolute(reqPath)) {
+    candidatePath = path.resolve(reqPath);
+    displayName = path.basename(candidatePath);
+  } else {
+    // Relative path: try store.dataDir first, then mounted folders
+    const searchBases = [
+      path.resolve(store.dataDir),
+      ...store.getSnapshot().mountedFolders.map((f) => path.resolve(f.rootPath)),
+    ];
+    let insideCandidate = "";
+    let existingCandidate = "";
+    for (const base of searchBases) {
+      const resolved = path.resolve(base, reqPath);
+      if (resolved === base || resolved.startsWith(base + path.sep)) {
+        if (!insideCandidate) insideCandidate = resolved;
+        if (fs.existsSync(resolved)) {
+          existingCandidate = resolved;
+          break;
+        }
+      }
+    }
+    if (!existingCandidate && !insideCandidate) {
+      return { ok: false, status: 403, error: "Forbidden: path escapes allowed roots" };
+    }
+    candidatePath = existingCandidate || insideCandidate;
+    displayName = path.basename(candidatePath);
+  }
+
+  if (!fs.existsSync(candidatePath)) {
+    if (!isPathInsideAnyRoot(candidatePath, allowedRoots)) {
+      return { ok: false, status: 403, error: "Forbidden: path is outside allowed roots" };
+    }
+    return { ok: false, status: 404, error: "File not found" };
+  }
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(candidatePath);
+  } catch {
+    return { ok: false, status: 404, error: "File not found" };
+  }
+
+  if (!isPathInsideAnyRoot(realPath, allowedRoots)) {
+    return { ok: false, status: 403, error: "Forbidden: path is outside allowed roots" };
+  }
+
+  const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    return { ok: false, status: 400, error: "Target is not a regular file" };
+  }
+
+  return {
+    ok: true,
+    realPath,
+    displayName: displayName || path.basename(realPath),
+    mimeHint,
+    attachmentId: attachmentId || undefined,
+  };
+}
+
+function handleGetRawFile(
+  store: ThreePaceStore,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  const reqPath = url.searchParams.get("path") ?? undefined;
+  const attachmentId = url.searchParams.get("attachmentId") ?? undefined;
+  const download = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+
+  const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId });
+  if (!resolved.ok) {
+    sendJson(res, resolved.status, { ok: false, error: resolved.error });
+    return;
+  }
+
+  const { realPath, displayName, mimeHint } = resolved;
+  const stat = fs.statSync(realPath);
+  const contentType = inferContentTypeFromName(displayName, mimeHint);
+  const disposition = download ? "attachment" : "inline";
+  const asciiFallback = displayName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const encodedName = encodeURIComponent(displayName);
+  const contentDisposition = `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`;
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+    const [startStr, endStr] = rangeHeader.slice(6).split("-");
+    const start = startStr ? Number.parseInt(startStr, 10) : 0;
+    const end = endStr ? Math.min(Number.parseInt(endStr, 10), stat.size - 1) : stat.size - 1;
+    if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < stat.size) {
+      res.writeHead(206, {
+        "Content-Type": contentType,
+        "Content-Disposition": contentDisposition,
+        "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+        "Content-Length": String(end - start + 1),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+      });
+      if ((req.method || "GET").toUpperCase() === "HEAD") {
+        res.end();
+      } else {
+        fs.createReadStream(realPath, { start, end }).pipe(res);
+      }
+      return;
+    }
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Disposition": contentDisposition,
+    "Content-Length": String(stat.size),
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+  });
+  if ((req.method || "GET").toUpperCase() === "HEAD") {
+    res.end();
+  } else {
+    fs.createReadStream(realPath).pipe(res);
+  }
+}
+
+function handleRenameFile(
+  store: ThreePaceStore,
+  body: Record<string, unknown>,
+  res: ServerResponse,
+): void {
+  const rawNewName = typeof body.newName === "string" ? body.newName.trim() : "";
+  if (
+    !rawNewName ||
+    rawNewName === "." ||
+    rawNewName === ".." ||
+    rawNewName.includes("..") ||
+    rawNewName.includes("/") ||
+    rawNewName.includes("\\") ||
+    rawNewName.includes("\0") ||
+    rawNewName.length > 200
+  ) {
+    sendJson(res, 400, { ok: false, error: "Invalid file name" });
+    return;
+  }
+
+  const reqPath = typeof body.path === "string" ? body.path : undefined;
+  const attachmentId = typeof body.attachmentId === "string" ? body.attachmentId : undefined;
+  const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId });
+  if (!resolved.ok) {
+    sendJson(res, resolved.status, { ok: false, error: resolved.error });
+    return;
+  }
+
+  const oldPath = resolved.realPath;
+  const dir = path.dirname(oldPath);
+  const attDirReal = safeRealpath(path.join(store.dataDir, "attachments"));
+  const oldBase = path.basename(oldPath);
+  const attPrefixMatch = oldBase.match(/^(att_[a-zA-Z0-9_-]+)-/);
+  const isAttachmentFile =
+    (dir === attDirReal || dir.startsWith(attDirReal + path.sep)) &&
+    Boolean(resolved.attachmentId || attPrefixMatch);
+
+  let diskNewName = rawNewName;
+  let displayNewName = rawNewName;
+  let matchedAttId = resolved.attachmentId || (attPrefixMatch ? attPrefixMatch[1] : undefined);
+
+  if (isAttachmentFile && matchedAttId) {
+    const prefix = `${matchedAttId}-`;
+    if (rawNewName.startsWith(prefix)) {
+      diskNewName = rawNewName;
+      displayNewName = rawNewName.slice(prefix.length) || rawNewName;
+    } else {
+      diskNewName = `${prefix}${rawNewName}`;
+      displayNewName = rawNewName;
+    }
+  }
+
+  const newPath = path.resolve(dir, diskNewName);
+  const allowedRoots = getAllowedFileRoots(store);
+  if (!isPathInsideAnyRoot(newPath, allowedRoots)) {
+    sendJson(res, 403, { ok: false, error: "Forbidden: target path is outside allowed roots" });
+    return;
+  }
+
+  if (newPath !== oldPath && fs.existsSync(newPath)) {
+    sendJson(res, 409, { ok: false, error: "Target file already exists" });
+    return;
+  }
+
+  if (newPath !== oldPath) {
+    fs.renameSync(oldPath, newPath);
+  }
+
+  const newMime = inferContentTypeFromName(displayNewName);
+  let snapshotUpdated = false;
+  store.mutate("attachment_renamed", (snap) => {
+    for (const messages of Object.values(snap.messagesByThread)) {
+      for (const m of messages) {
+        if (!m.attachments || m.attachments.length === 0) continue;
+        for (const att of m.attachments) {
+          const attReal = att.localPath ? safeRealpath(att.localPath) : "";
+          const isMatch =
+            (matchedAttId && att.id === matchedAttId) ||
+            (att.localPath && (att.localPath === oldPath || attReal === oldPath));
+          if (isMatch) {
+            att.name = displayNewName;
+            att.localPath = newPath;
+            if (att.url && att.url.startsWith("/api/attachments/")) {
+              att.url = `/api/attachments/${encodeURIComponent(att.id)}/${encodeURIComponent(displayNewName)}`;
+            }
+            if (newMime !== "application/octet-stream") {
+              att.mimeType = newMime.split(";")[0]!.trim();
+            }
+            snapshotUpdated = true;
+          }
+        }
+      }
+    }
+  });
+
+  sendJson(res, 200, {
+    ok: true,
+    oldPath,
+    newPath,
+    name: displayNewName,
+    snapshotUpdated,
+  });
 }

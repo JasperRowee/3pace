@@ -1,0 +1,955 @@
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_AUDIT_ENTRIES = 30;
+const STATUS_CMD_TIMEOUT_MS = 1_500;
+const ACTION_CMD_TIMEOUT_MS = 5_000;
+const CAPTURE_CMD_TIMEOUT_MS = 6_000;
+const DEFAULT_MAX_SCREEN_WIDTH = 1280;
+
+const ACCESSIBILITY_HINT =
+  "需要授予辅助功能权限：请在 Mac 上打开「系统设置 → 隐私与安全性 → 辅助功能」允许 3pace / 终端控制电脑";
+const SCREEN_RECORDING_HINT =
+  "截屏失败：请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」允许 3pace 录制屏幕";
+
+export interface RemoteControlActionLog {
+  id: string;
+  action: string;
+  detail: string;
+  at: number;
+  ok: boolean;
+}
+
+export interface RemoteControlBatteryInfo {
+  pct: number;
+  charging: boolean;
+}
+
+export interface RemoteControlStatus {
+  ok: true;
+  enabled: boolean;
+  platform: NodeJS.Platform;
+  hostname: string;
+  uptimeSec: number;
+  cpuLoad: [number, number, number];
+  memory: {
+    totalBytes: number;
+    usedBytes: number;
+    usedPct: number;
+  };
+  battery: RemoteControlBatteryInfo | null;
+  frontmostApp: string | null;
+  caffeinateActive: boolean;
+  recentActions: RemoteControlActionLog[];
+}
+
+export interface ScreenCaptureResult {
+  buffer: Buffer;
+  mime: "image/jpeg";
+  width: number;
+  height: number;
+  capturedAt: number;
+}
+
+export interface RemoteControlActionResult {
+  ok: boolean;
+  status?: number;
+  action?: string;
+  detail?: string;
+  caffeinateActive?: boolean;
+  error?: string;
+  message?: string;
+}
+
+const SPECIAL_KEY_CODES: Record<string, number> = {
+  return: 36,
+  enter: 36,
+  tab: 48,
+  space: 49,
+  delete: 51,
+  backspace: 51,
+  escape: 53,
+  esc: 53,
+  forwarddelete: 117,
+  home: 115,
+  end: 119,
+  pageup: 116,
+  pagedown: 121,
+  left: 123,
+  arrowleft: 123,
+  right: 124,
+  arrowright: 124,
+  down: 125,
+  arrowdown: 125,
+  up: 126,
+  arrowup: 126,
+  f1: 122,
+  f2: 120,
+  f3: 99,
+  f4: 118,
+  f5: 96,
+  f6: 97,
+  f7: 98,
+  f8: 100,
+  f9: 101,
+  f10: 109,
+  f11: 103,
+  f12: 111,
+};
+
+const MODIFIER_MAP: Record<string, string> = {
+  cmd: "command down",
+  command: "command down",
+  meta: "command down",
+  ctrl: "control down",
+  control: "control down",
+  alt: "option down",
+  opt: "option down",
+  option: "option down",
+  shift: "shift down",
+};
+
+function isAccessibilityError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("not allowed assistive access") ||
+    msg.includes("ACCESSIBILITY_DENIED") ||
+    msg.includes("(-10004)") ||
+    msg.includes("(1002)") ||
+    msg.includes("osascript is not allowed to send keystrokes")
+  );
+}
+
+function parseBatteryOutput(stdout: string): RemoteControlBatteryInfo | null {
+  const pctMatch = stdout.match(/(\d{1,3})%/);
+  if (!pctMatch?.[1]) return null;
+  const pct = Math.min(100, Math.max(0, Number(pctMatch[1])));
+  if (!Number.isFinite(pct)) return null;
+  const lower = stdout.toLowerCase();
+  const charging =
+    (lower.includes("ac power") || lower.includes("charging;") || lower.includes("charged;")) &&
+    !lower.includes("discharging;");
+  return { pct, charging };
+}
+
+async function readMacBattery(): Promise<RemoteControlBatteryInfo | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const { stdout } = await execFileAsync("pmset", ["-g", "batt"], {
+      timeout: STATUS_CMD_TIMEOUT_MS,
+      encoding: "utf8",
+    });
+    return parseBatteryOutput(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function readFrontmostApp(): Promise<string | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const { stdout } = await execFileAsync(
+      "osascript",
+      ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
+      {
+        timeout: STATUS_CMD_TIMEOUT_MS,
+        encoding: "utf8",
+      },
+    );
+    const name = stdout.trim();
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+async function readImageDimensions(filePath: string): Promise<{ width: number; height: number }> {
+  try {
+    const { stdout } = await execFileAsync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
+      timeout: 3_000,
+      encoding: "utf8",
+    });
+    const wMatch = stdout.match(/pixelWidth:\s*(\d+)/);
+    const hMatch = stdout.match(/pixelHeight:\s*(\d+)/);
+    const width = wMatch?.[1] ? Number(wMatch[1]) : 0;
+    const height = hMatch?.[1] ? Number(hMatch[1]) : 0;
+    return {
+      width: Number.isFinite(width) ? width : 0,
+      height: Number.isFinite(height) ? height : 0,
+    };
+  } catch {
+    return { width: 0, height: 0 };
+  }
+}
+
+function parseHotkeySpec(rawKeys: string): {
+  modifiers: string[];
+  keyCode?: number;
+  keyChar?: string;
+} | null {
+  const parts = rawKeys
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const modifiers: string[] = [];
+  let keyToken: string | null = null;
+
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    const mod = MODIFIER_MAP[lower];
+    if (mod) {
+      if (!modifiers.includes(mod)) modifiers.push(mod);
+    } else if (keyToken === null) {
+      keyToken = part;
+    } else {
+      return null;
+    }
+  }
+
+  if (!keyToken) return null;
+  const lowerKey = keyToken.toLowerCase();
+  if (lowerKey in SPECIAL_KEY_CODES) {
+    return { modifiers, keyCode: SPECIAL_KEY_CODES[lowerKey] };
+  }
+  if (keyToken.length === 1 && /^[\x20-\x7e]$/.test(keyToken)) {
+    return { modifiers, keyChar: lowerKey };
+  }
+  return null;
+}
+
+export class RemoteControlManager {
+  private caffeinateProc: ChildProcess | null = null;
+  private readonly recentActions: RemoteControlActionLog[] = [];
+
+  private recordAction(action: string, detail: string, ok: boolean): void {
+    this.recentActions.unshift({
+      id: `rc_${crypto.randomBytes(6).toString("hex")}`,
+      action,
+      detail,
+      at: Date.now(),
+      ok,
+    });
+    if (this.recentActions.length > MAX_AUDIT_ENTRIES) {
+      this.recentActions.length = MAX_AUDIT_ENTRIES;
+    }
+  }
+
+  public isCaffeinateActive(): boolean {
+    return Boolean(
+      this.caffeinateProc && !this.caffeinateProc.killed && this.caffeinateProc.exitCode === null,
+    );
+  }
+
+  public getRecentActions(): RemoteControlActionLog[] {
+    return this.recentActions.map((entry) => ({ ...entry }));
+  }
+
+  public stopCaffeinate(): void {
+    const proc = this.caffeinateProc;
+    this.caffeinateProc = null;
+    if (!proc) return;
+    try {
+      if (!proc.killed && proc.exitCode === null) {
+        proc.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          try {
+            if (!proc.killed && proc.exitCode === null) {
+              proc.kill("SIGKILL");
+            }
+          } catch {
+            // ignore
+          }
+        }, 1_500);
+        killTimer.unref?.();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public stop(): void {
+    this.stopCaffeinate();
+  }
+
+  public async getStatus(enabled: boolean): Promise<RemoteControlStatus> {
+    const totalBytes = os.totalmem();
+    const freeBytes = os.freemem();
+    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    const usedPct = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0;
+    const rawLoad = os.loadavg();
+    const cpuLoad: [number, number, number] = [
+      Math.round((rawLoad[0] ?? 0) * 100) / 100,
+      Math.round((rawLoad[1] ?? 0) * 100) / 100,
+      Math.round((rawLoad[2] ?? 0) * 100) / 100,
+    ];
+
+    const [battery, frontmostApp] = await Promise.all([readMacBattery(), readFrontmostApp()]);
+
+    return {
+      ok: true,
+      enabled,
+      platform: process.platform,
+      hostname: os.hostname(),
+      uptimeSec: Math.floor(os.uptime()),
+      cpuLoad,
+      memory: {
+        totalBytes,
+        usedBytes,
+        usedPct,
+      },
+      battery,
+      frontmostApp,
+      caffeinateActive: this.isCaffeinateActive(),
+      recentActions: this.getRecentActions(),
+    };
+  }
+
+  public async captureScreen(options?: {
+    display?: number;
+    scale?: number;
+  }): Promise<ScreenCaptureResult> {
+    if (process.platform !== "darwin") {
+      throw new Error("当前仅支持 macOS 屏幕捕获");
+    }
+
+    const tmpFile = path.join(os.tmpdir(), `3pace-rc-screen-${crypto.randomUUID()}.jpg`);
+    try {
+      const args = ["-x", "-t", "jpg"];
+      if (
+        typeof options?.display === "number" &&
+        Number.isInteger(options.display) &&
+        options.display >= 1 &&
+        options.display <= 16
+      ) {
+        args.push("-D", String(options.display));
+      }
+      args.push(tmpFile);
+
+      try {
+        await execFileAsync("screencapture", args, { timeout: CAPTURE_CMD_TIMEOUT_MS });
+      } catch {
+        throw new Error(SCREEN_RECORDING_HINT);
+      }
+
+      if (!fs.existsSync(tmpFile)) {
+        throw new Error(SCREEN_RECORDING_HINT);
+      }
+
+      let dims = await readImageDimensions(tmpFile);
+      const maxDim = Math.max(dims.width, dims.height);
+
+      let targetMaxDim: number | null = null;
+      if (
+        typeof options?.scale === "number" &&
+        Number.isFinite(options.scale) &&
+        options.scale > 0 &&
+        options.scale < 1
+      ) {
+        const clampedScale = Math.min(1, Math.max(0.1, options.scale));
+        const baseMax = maxDim > 0 ? maxDim : DEFAULT_MAX_SCREEN_WIDTH;
+        targetMaxDim = Math.max(160, Math.round(baseMax * clampedScale));
+      } else if (dims.width > DEFAULT_MAX_SCREEN_WIDTH || maxDim > DEFAULT_MAX_SCREEN_WIDTH) {
+        targetMaxDim = DEFAULT_MAX_SCREEN_WIDTH;
+      }
+
+      if (targetMaxDim && (maxDim === 0 || targetMaxDim < maxDim)) {
+        try {
+          await execFileAsync("sips", ["-Z", String(targetMaxDim), tmpFile], {
+            timeout: CAPTURE_CMD_TIMEOUT_MS,
+          });
+          dims = await readImageDimensions(tmpFile);
+        } catch {
+          // keep original capture if sips fails
+        }
+      }
+
+      const buffer = fs.readFileSync(tmpFile);
+      if (buffer.length === 0) {
+        throw new Error(SCREEN_RECORDING_HINT);
+      }
+
+      return {
+        buffer,
+        mime: "image/jpeg",
+        width: dims.width,
+        height: dims.height,
+        capturedAt: Date.now(),
+      };
+    } finally {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  public async executeAction(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const action = typeof body.action === "string" ? body.action.trim() : "";
+    if (!action) {
+      return {
+        ok: false,
+        status: 400,
+        error: "missing_action",
+        message: "缺少 action 参数",
+      };
+    }
+
+    if (action === "toggle_caffeinate") {
+      return this.handleToggleCaffeinate(body);
+    }
+
+    if (process.platform !== "darwin") {
+      this.recordAction(action, "unsupported_platform", false);
+      return {
+        ok: false,
+        status: 400,
+        action,
+        error: "unsupported_platform",
+        message: "远程控制动作目前仅支持 macOS",
+      };
+    }
+
+    switch (action) {
+      case "lock_screen":
+        return this.handleLockScreen();
+      case "volume_set":
+        return this.handleVolumeSet(body);
+      case "volume_mute":
+        return this.handleVolumeMute(body);
+      case "media_toggle":
+        return this.handleMediaToggle();
+      case "open_app":
+        return this.handleOpenApp(body);
+      case "quit_app":
+        return this.handleQuitApp(body);
+      case "click":
+        return this.handleClick(body);
+      case "scroll":
+        return this.handleScroll(body);
+      case "type_text":
+        return this.handleTypeText(body);
+      case "hotkey":
+        return this.handleHotkey(body);
+      default:
+        return {
+          ok: false,
+          status: 400,
+          action,
+          error: "unknown_action",
+          message: `不支持的远程控制动作: ${action}`,
+        };
+    }
+  }
+
+  private handleToggleCaffeinate(body: Record<string, unknown>): RemoteControlActionResult {
+    const currentlyActive = this.isCaffeinateActive();
+    const desired = typeof body.active === "boolean" ? body.active : !currentlyActive;
+
+    if (!desired) {
+      this.stopCaffeinate();
+      this.recordAction("toggle_caffeinate", "关闭防休眠", true);
+      return {
+        ok: true,
+        action: "toggle_caffeinate",
+        detail: "已关闭防休眠",
+        caffeinateActive: false,
+      };
+    }
+
+    if (currentlyActive) {
+      this.recordAction("toggle_caffeinate", "保持防休眠开启", true);
+      return {
+        ok: true,
+        action: "toggle_caffeinate",
+        detail: "防休眠已开启",
+        caffeinateActive: true,
+      };
+    }
+
+    if (process.platform !== "darwin") {
+      this.recordAction("toggle_caffeinate", "当前系统不支持 caffeinate", false);
+      return {
+        ok: false,
+        status: 400,
+        action: "toggle_caffeinate",
+        caffeinateActive: false,
+        error: "unsupported_platform",
+        message: "防休眠功能仅支持 macOS",
+      };
+    }
+
+    try {
+      const proc = spawn("caffeinate", ["-d", "-i"], {
+        stdio: "ignore",
+      });
+      this.caffeinateProc = proc;
+      proc.on("exit", () => {
+        if (this.caffeinateProc === proc) {
+          this.caffeinateProc = null;
+        }
+      });
+      proc.on("error", () => {
+        if (this.caffeinateProc === proc) {
+          this.caffeinateProc = null;
+        }
+      });
+      this.recordAction("toggle_caffeinate", "开启防休眠", true);
+      return {
+        ok: true,
+        action: "toggle_caffeinate",
+        detail: "已开启防休眠",
+        caffeinateActive: true,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("toggle_caffeinate", `开启失败: ${message}`, false);
+      return {
+        ok: false,
+        status: 500,
+        action: "toggle_caffeinate",
+        caffeinateActive: false,
+        error: "caffeinate_failed",
+        message: `启动防休眠失败: ${message}`,
+      };
+    }
+  }
+
+  private async handleLockScreen(): Promise<RemoteControlActionResult> {
+    try {
+      await execFileAsync("pmset", ["displaysleepnow"], { timeout: ACTION_CMD_TIMEOUT_MS });
+      this.recordAction("lock_screen", "锁定屏幕", true);
+      return { ok: true, action: "lock_screen", detail: "已锁定屏幕" };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("lock_screen", `锁屏失败: ${message}`, false);
+      return { ok: false, status: 500, action: "lock_screen", error: "lock_failed", message };
+    }
+  }
+
+  private async handleVolumeSet(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const level = body.level;
+    if (typeof level !== "number" || !Number.isFinite(level) || level < 0 || level > 100) {
+      return {
+        ok: false,
+        status: 400,
+        action: "volume_set",
+        error: "invalid_volume",
+        message: "level 需为 0 到 100 之间的数字",
+      };
+    }
+    const rounded = Math.round(level);
+    try {
+      await execFileAsync("osascript", ["-e", `set volume output volume ${rounded}`], {
+        timeout: ACTION_CMD_TIMEOUT_MS,
+      });
+      this.recordAction("volume_set", `音量设为 ${rounded}%`, true);
+      return { ok: true, action: "volume_set", detail: `音量已设为 ${rounded}%` };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("volume_set", `设置音量失败`, false);
+      return { ok: false, status: 500, action: "volume_set", error: "volume_failed", message };
+    }
+  }
+
+  private async handleVolumeMute(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    if (typeof body.muted !== "boolean") {
+      return {
+        ok: false,
+        status: 400,
+        action: "volume_mute",
+        error: "invalid_muted",
+        message: "muted 需为布尔值",
+      };
+    }
+    const muted = body.muted;
+    try {
+      await execFileAsync("osascript", ["-e", `set volume output muted ${muted ? "true" : "false"}`], {
+        timeout: ACTION_CMD_TIMEOUT_MS,
+      });
+      this.recordAction("volume_mute", muted ? "已静音" : "取消静音", true);
+      return { ok: true, action: "volume_mute", detail: muted ? "已静音" : "已取消静音" };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("volume_mute", "静音切换失败", false);
+      return { ok: false, status: 500, action: "volume_mute", error: "mute_failed", message };
+    }
+  }
+
+  private async handleMediaToggle(): Promise<RemoteControlActionResult> {
+    const jxa = [
+      'ObjC.import("AppKit");',
+      'ObjC.import("CoreGraphics");',
+      "function postMediaKey(down) {",
+      "  const flags = down ? 0x0a00 : 0x0b00;",
+      "  const data1 = (16 << 16) | flags;",
+      "  const ev = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(",
+      "    14, $.NSMakePoint(0, 0), flags, 0, 0, $(), 8, data1, -1",
+      "  );",
+      "  const cg = ev.CGEvent;",
+      "  if (cg) $.CGEventPost($.kCGHIDEventTap, cg);",
+      "}",
+      "postMediaKey(true);",
+      "postMediaKey(false);",
+    ].join("\n");
+
+    try {
+      await execFileAsync("osascript", ["-l", "JavaScript", "-e", jxa], {
+        timeout: ACTION_CMD_TIMEOUT_MS,
+      });
+      this.recordAction("media_toggle", "播放/暂停媒体", true);
+      return { ok: true, action: "media_toggle", detail: "已切换媒体播放状态" };
+    } catch (err) {
+      const message = isAccessibilityError(err)
+        ? ACCESSIBILITY_HINT
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      this.recordAction("media_toggle", "媒体切换失败", false);
+      return {
+        ok: false,
+        status: isAccessibilityError(err) ? 403 : 500,
+        action: "media_toggle",
+        error: isAccessibilityError(err) ? "accessibility_denied" : "media_failed",
+        message,
+      };
+    }
+  }
+
+  private async handleOpenApp(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const appName = typeof body.appName === "string" ? body.appName.trim() : "";
+    if (!appName || appName.length > 120 || /[\r\n\0]/.test(appName)) {
+      return {
+        ok: false,
+        status: 400,
+        action: "open_app",
+        error: "invalid_app_name",
+        message: "无效的应用名称",
+      };
+    }
+    try {
+      await execFileAsync("open", ["-a", appName], { timeout: ACTION_CMD_TIMEOUT_MS });
+      this.recordAction("open_app", `打开 ${appName}`, true);
+      return { ok: true, action: "open_app", detail: `已打开 ${appName}` };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("open_app", `打开 ${appName} 失败`, false);
+      return { ok: false, status: 500, action: "open_app", error: "open_app_failed", message };
+    }
+  }
+
+  private async handleQuitApp(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const appName = typeof body.appName === "string" ? body.appName.trim() : "";
+    if (!appName || appName.length > 120 || /[\r\n\0]/.test(appName)) {
+      return {
+        ok: false,
+        status: 400,
+        action: "quit_app",
+        error: "invalid_app_name",
+        message: "无效的应用名称",
+      };
+    }
+    const script = [
+      "on run argv",
+      "  set targetApp to item 1 of argv",
+      "  tell application targetApp to quit",
+      "end run",
+    ].join("\n");
+    try {
+      await execFileAsync("osascript", ["-e", script, appName], {
+        timeout: ACTION_CMD_TIMEOUT_MS,
+      });
+      this.recordAction("quit_app", `退出 ${appName}`, true);
+      return { ok: true, action: "quit_app", detail: `已请求退出 ${appName}` };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAction("quit_app", `退出 ${appName} 失败`, false);
+      return { ok: false, status: 500, action: "quit_app", error: "quit_app_failed", message };
+    }
+  }
+
+  private async handleClick(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const x = body.x;
+    const y = body.y;
+    const button = typeof body.button === "string" ? body.button.trim() : "left";
+
+    if (
+      typeof x !== "number" ||
+      !Number.isFinite(x) ||
+      x < 0 ||
+      x > 1 ||
+      typeof y !== "number" ||
+      !Number.isFinite(y) ||
+      y < 0 ||
+      y > 1
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        action: "click",
+        error: "invalid_coords",
+        message: "点击坐标 x、y 需为 0 到 1 之间的归一化数值",
+      };
+    }
+
+    if (button !== "left" && button !== "right" && button !== "double") {
+      return {
+        ok: false,
+        status: 400,
+        action: "click",
+        error: "invalid_button",
+        message: "button 仅支持 left、right 或 double",
+      };
+    }
+
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("ApplicationServices");',
+      "function run(argv) {",
+      "  if (!$.AXIsProcessTrusted()) {",
+      '    throw new Error("ACCESSIBILITY_DENIED");',
+      "  }",
+      "  const nx = parseFloat(argv[0]);",
+      "  const ny = parseFloat(argv[1]);",
+      "  const btn = argv[2];",
+      "  const mainId = $.CGMainDisplayID();",
+      "  const w = Number($.CGDisplayPixelsWide(mainId));",
+      "  const h = Number($.CGDisplayPixelsHigh(mainId));",
+      "  const pt = $.CGPointMake(Math.round(nx * w), Math.round(ny * h));",
+      "  const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
+      "  $.CGEventPost($.kCGHIDEventTap, moveEv);",
+      '  if (btn === "right") {',
+      "    const down = $.CGEventCreateMouseEvent($(), 3, pt, 1);",
+      "    const up = $.CGEventCreateMouseEvent($(), 4, pt, 1);",
+      "    $.CGEventPost($.kCGHIDEventTap, down);",
+      "    $.CGEventPost($.kCGHIDEventTap, up);",
+      "  } else {",
+      "    const down1 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
+      "    const up1 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
+      "    $.CGEventPost($.kCGHIDEventTap, down1);",
+      "    $.CGEventPost($.kCGHIDEventTap, up1);",
+      '    if (btn === "double") {',
+      "      const down2 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
+      "      const up2 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
+      "      $.CGEventSetIntegerValueField(down2, 1, 2);",
+      "      $.CGEventSetIntegerValueField(up2, 1, 2);",
+      "      $.CGEventPost($.kCGHIDEventTap, down2);",
+      "      $.CGEventPost($.kCGHIDEventTap, up2);",
+      "    }",
+      "  }",
+      "}",
+    ].join("\n");
+
+    const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
+    try {
+      await execFileAsync(
+        "osascript",
+        ["-l", "JavaScript", "-e", jxa, String(x), String(y), button],
+        { timeout: ACTION_CMD_TIMEOUT_MS },
+      );
+      this.recordAction("click", `点击 ${coordLabel}`, true);
+      return { ok: true, action: "click", detail: `已点击 ${coordLabel}` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      this.recordAction("click", `点击失败 ${coordLabel}`, false);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "click",
+        error: denied ? "accessibility_denied" : "click_failed",
+        message,
+      };
+    }
+  }
+
+  private async handleScroll(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const dy = body.dy;
+    const dx = body.dx === undefined ? 0 : body.dx;
+
+    if (
+      typeof dy !== "number" ||
+      !Number.isFinite(dy) ||
+      typeof dx !== "number" ||
+      !Number.isFinite(dx)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        action: "scroll",
+        error: "invalid_scroll",
+        message: "滚动量 dy / dx 需为有效数字",
+      };
+    }
+
+    const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
+    const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
+
+    const jxa = [
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("ApplicationServices");',
+      "function run(argv) {",
+      "  if (!$.AXIsProcessTrusted()) {",
+      '    throw new Error("ACCESSIBILITY_DENIED");',
+      "  }",
+      "  const dy = parseInt(argv[0], 10);",
+      "  const dx = parseInt(argv[1], 10);",
+      "  const ev = $.CGEventCreateScrollWheelEvent($(), 0, 2, dy, dx);",
+      "  $.CGEventPost($.kCGHIDEventTap, ev);",
+      "}",
+    ].join("\n");
+
+    try {
+      await execFileAsync(
+        "osascript",
+        ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
+        { timeout: ACTION_CMD_TIMEOUT_MS },
+      );
+      this.recordAction("scroll", `滚动 dy=${clampedDy} dx=${clampedDx}`, true);
+      return { ok: true, action: "scroll", detail: `已滚动 dy=${clampedDy}, dx=${clampedDx}` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      this.recordAction("scroll", "滚动失败", false);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "scroll",
+        error: denied ? "accessibility_denied" : "scroll_failed",
+        message,
+      };
+    }
+  }
+
+  private async handleTypeText(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const text = body.text;
+    if (typeof text !== "string" || text.length === 0 || text.length > 2000) {
+      return {
+        ok: false,
+        status: 400,
+        action: "type_text",
+        error: "invalid_text",
+        message: "text 需为 1 到 2000 字符的非空字符串",
+      };
+    }
+
+    const isAsciiPrintable = /^[\x20-\x7e]+$/.test(text);
+    const preview = text.length > 24 ? `${text.slice(0, 24)}…` : text;
+
+    try {
+      if (isAsciiPrintable) {
+        const script = [
+          "on run argv",
+          "  set txt to item 1 of argv",
+          '  tell application "System Events" to keystroke txt',
+          "end run",
+        ].join("\n");
+        await execFileAsync("osascript", ["-e", script, text], {
+          timeout: ACTION_CMD_TIMEOUT_MS,
+        });
+      } else {
+        // Use clipboard paste for Unicode/Chinese/multiline text so macOS inputs it accurately
+        let prevClipboard: string | null = null;
+        try {
+          const prev = await execFileAsync("pbpaste", [], { timeout: 1_500, encoding: "utf8" });
+          prevClipboard = prev.stdout;
+        } catch {
+          prevClipboard = null;
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+          child.on("error", reject);
+          child.on("close", (code) =>
+            code === 0 ? resolve() : reject(new Error(`pbcopy exited with code ${code}`)),
+          );
+          child.stdin.end(text, "utf8");
+        });
+
+        await execFileAsync(
+          "osascript",
+          ["-e", 'tell application "System Events" to keystroke "v" using command down'],
+          { timeout: ACTION_CMD_TIMEOUT_MS },
+        );
+
+        if (prevClipboard !== null) {
+          const restoreText = prevClipboard;
+          const restoreTimer = setTimeout(() => {
+            try {
+              const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+              child.stdin.end(restoreText, "utf8");
+            } catch {
+              // ignore
+            }
+          }, 300);
+          restoreTimer.unref?.();
+        }
+      }
+
+      this.recordAction("type_text", `输入文本 (${text.length} 字): ${preview}`, true);
+      return { ok: true, action: "type_text", detail: `已输入 ${text.length} 个字符` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      this.recordAction("type_text", "输入文本失败", false);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "type_text",
+        error: denied ? "accessibility_denied" : "type_text_failed",
+        message,
+      };
+    }
+  }
+
+  private async handleHotkey(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const keys = typeof body.keys === "string" ? body.keys.trim() : "";
+    const parsed = parseHotkeySpec(keys);
+    if (!parsed) {
+      return {
+        ok: false,
+        status: 400,
+        action: "hotkey",
+        error: "invalid_hotkey",
+        message: "无效的快捷键格式，例如 Return、Escape、Tab、cmd+c、cmd+v、space",
+      };
+    }
+
+    const usingClause =
+      parsed.modifiers.length > 0 ? ` using {${parsed.modifiers.join(", ")}}` : "";
+    let appleScript: string;
+    if (typeof parsed.keyCode === "number") {
+      appleScript = `tell application "System Events" to key code ${parsed.keyCode}${usingClause}`;
+    } else {
+      const escapedChar = (parsed.keyChar ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      appleScript = `tell application "System Events" to keystroke "${escapedChar}"${usingClause}`;
+    }
+
+    try {
+      await execFileAsync("osascript", ["-e", appleScript], {
+        timeout: ACTION_CMD_TIMEOUT_MS,
+      });
+      this.recordAction("hotkey", `快捷键 ${keys}`, true);
+      return { ok: true, action: "hotkey", detail: `已发送快捷键 ${keys}` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      this.recordAction("hotkey", `快捷键失败 ${keys}`, false);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "hotkey",
+        error: denied ? "accessibility_denied" : "hotkey_failed",
+        message,
+      };
+    }
+  }
+}

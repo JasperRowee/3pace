@@ -1,6 +1,7 @@
 import {
   inferMiniAppKind,
   normalizeMiniAppPermissions,
+  type Friend,
   type Message,
   type MiniAppAutomation,
   type MiniAppIconMode,
@@ -8,14 +9,31 @@ import {
   type MiniAppKind,
 } from "@3pace/shared";
 import crypto from "node:crypto";
+import QRCode from "qrcode";
+import { postThreadMessage } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
-import type { IrohP2pEngine } from "./p2p/iroh.ts";
+import {
+  type IrohP2pEngine,
+  buildFriendQrUri,
+  normalizeFriendInput,
+  parsePeerCard,
+} from "./p2p/iroh.ts";
 import {
   type P2pMessageEnvelope,
   type P2pSyncCoordinator,
   getP2pSyncCoordinator,
 } from "./p2p/sync.ts";
 import type { ExtRouteResult } from "./routes-ext.ts";
+import {
+  createPlan,
+  deletePlan,
+  getPlan,
+  listPlans,
+  updatePlan,
+  type PlanPriority,
+  type PlanRepeatRule,
+  type PlanStatus,
+} from "./runtime/plans.ts";
 import {
   type MiniAppDomAction,
   invokeMiniAppDomToolAsync,
@@ -333,6 +351,169 @@ export function registerP2pAndMiniAppRoutes(
     payload: { ok: true, ...sync.getP2pSyncStatus() },
   });
 
+  const onMyCard = async (): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const p2pStatus = ctx.p2p?.getStatus();
+    const rawNodeId = p2pStatus?.nodeId || snap.me.irohNodeId || "";
+    const nodeId = rawNodeId
+      ? rawNodeId.startsWith("iroh://")
+        ? rawNodeId
+        : `iroh://${rawNodeId}`
+      : "iroh://local";
+    const name = (snap.me.name || "").trim();
+    const shareCard = p2pStatus?.shareCard || (name ? `${nodeId}?name=${encodeURIComponent(name)}` : nodeId);
+    const friendQrUri = buildFriendQrUri({
+      nodeId,
+      name,
+      shareCard,
+    });
+    const friendQrSvg = await QRCode.toString(friendQrUri, {
+      type: "svg",
+      margin: 1,
+      width: 184,
+      color: { dark: "#111111", light: "#ffffff" },
+    });
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        online: Boolean(p2pStatus?.online),
+        nodeId,
+        shareCard,
+        name,
+        bio: snap.me.bio ?? "",
+        avatarUrl: snap.me.avatarUrl ?? null,
+        presence: snap.me.presence ?? "online",
+        friendQrUri,
+        friendQrSvg,
+      },
+    };
+  };
+
+  const onFriendsLookup = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const rawInput = String(
+      body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.nodeId ?? body.shareCard ?? "",
+    ).trim();
+    const normalized = normalizeFriendInput(rawInput);
+    if (!normalized.rawNodeId) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "Invalid friend card or QR URI" },
+      };
+    }
+    const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
+    const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
+    const lookedUp = await sync.lookupPeerProfile(normalized.nodeCard, { peerUrl, timeoutMs });
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ...lookedUp,
+        parsed: {
+          isFriendQrUri: normalized.isFriendQrUri,
+          nodeId: normalized.nodeId,
+          shareCard: normalized.nodeCard,
+          name: normalized.name,
+          relayUrl: normalized.relayUrl,
+          directAddrs: normalized.directAddrs,
+        },
+      },
+    };
+  };
+
+  const onFriendsRequest = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const rawInput = String(
+      body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.irohNodeId ?? body.nodeId ?? body.shareCard ?? "",
+    ).trim();
+    const normalized = normalizeFriendInput(rawInput);
+    if (!normalized.rawNodeId) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "Invalid friend card or QR URI" },
+      };
+    }
+
+    const requestedName =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : normalized.name || `节点 ${normalized.rawNodeId.slice(0, 8)}`;
+    const greeting =
+      typeof body.greeting === "string" && body.greeting.trim()
+        ? body.greeting.trim()
+        : typeof body.note === "string" && body.note.trim()
+          ? body.note.trim()
+          : undefined;
+    const avatarUrl =
+      typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
+    const bio = typeof body.bio === "string" ? body.bio.trim() : undefined;
+
+    const created = ctx.store.mutate("friend_created", (snap) => {
+      const existing = snap.friends.find(
+        (f) => parsePeerCard(f.irohNodeId).rawNodeId === normalized.rawNodeId,
+      );
+      if (existing) {
+        if (normalized.nodeCard.length > existing.irohNodeId.length) {
+          existing.irohNodeId = normalized.nodeCard;
+        }
+        return { friend: existing, alreadyExists: true };
+      }
+
+      const now = Date.now();
+      const id = makeShortId("fr");
+      const dmThreadId = `thr_dm_${id}`;
+      const friend: Friend = {
+        id,
+        name: requestedName,
+        note: greeting ?? "",
+        avatarUrl,
+        ...(bio ? { bio } : {}),
+        irohNodeId: normalized.nodeCard,
+        status: "pending_out",
+        dmThreadId,
+        addedAt: now,
+      };
+      snap.friends.push(friend);
+      snap.threads.push({
+        id: dmThreadId,
+        kind: "friend_dm",
+        targetId: id,
+        title: friend.name,
+        subtitle: friend.note,
+        pinned: false,
+        hidden: false,
+        unreadCount: 0,
+        lastMessagePreview: "已发送好友申请",
+        lastMessageAt: now,
+      });
+      snap.messagesByThread[dmThreadId] = [];
+      return { friend, alreadyExists: false };
+    });
+
+    const p2pDelivery = await sync
+      .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting })
+      .catch((e) => ({ ok: false, error: String(e) }));
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        friend: created.friend,
+        alreadyExists: created.alreadyExists,
+        parsed: {
+          isFriendQrUri: normalized.isFriendQrUri,
+          nodeId: normalized.nodeId,
+          shareCard: normalized.nodeCard,
+          name: normalized.name,
+        },
+        p2pDelivery,
+      },
+    };
+  };
+
   const onAvatarGet = async (botId: string, searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
     const size = Number(searchParams?.get("size") ?? 96) || 96;
     const payload = sync.getBotAvatarPayload(botId, size);
@@ -374,6 +555,29 @@ export function registerP2pAndMiniAppRoutes(
     const envelope = (body.envelope ?? body) as Partial<P2pMessageEnvelope>;
     const result = sync.handleIncomingEnvelope(envelope);
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  };
+
+  const onSyncReconcile = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    // Inbound reconcile request from a remote peer
+    if (body.mode === "serve" || (typeof body.fromNodeId === "string" && !body.peerNodeId)) {
+      const bundle = sync.handleIncomingReconcile(body);
+      return { handled: true, status: 200, payload: bundle };
+    }
+
+    // Local trigger to reconcile with a specific peer
+    if (typeof body.peerNodeId === "string" && body.peerNodeId.trim()) {
+      const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
+      const sinceTs = typeof body.sinceTs === "number" ? body.sinceTs : undefined;
+      const result = await sync.reconcileWithPeer(body.peerNodeId.trim(), {
+        peerUrl,
+        sinceTs,
+      });
+      return { handled: true, status: 200, payload: result };
+    }
+
+    // Local trigger to flush outbox & reconcile with all known peers
+    const results = await sync.reconcileAllPeers();
+    return { handled: true, status: 200, payload: { ok: true, results } };
   };
 
   const onCreateMiniApp = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
@@ -668,15 +872,173 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: 200, payload: res };
   };
 
+  const onListPlans = async (): Promise<ExtRouteResult> => {
+    const plans = listPlans(ctx.store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, plans } };
+  };
+
+  const onCreatePlan = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    if (!title) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Plan title is required" } };
+    }
+    const plan = createPlan(ctx.store.dataDir, {
+      title,
+      note: typeof body.note === "string" ? body.note : undefined,
+      dueAt:
+        body.dueAt === null || body.dueAt === undefined
+          ? null
+          : typeof body.dueAt === "number"
+            ? body.dueAt
+            : Number(body.dueAt),
+      repeatRule: typeof body.repeatRule === "string" ? (body.repeatRule as PlanRepeatRule) : undefined,
+      priority: typeof body.priority === "string" ? (body.priority as PlanPriority) : undefined,
+      status: typeof body.status === "string" ? (body.status as PlanStatus) : undefined,
+      linkedBotId:
+        typeof body.linkedBotId === "string" ? body.linkedBotId : body.linkedBotId === null ? null : undefined,
+      linkedThreadId:
+        typeof body.linkedThreadId === "string"
+          ? body.linkedThreadId
+          : body.linkedThreadId === null
+            ? null
+            : undefined,
+    });
+    return { handled: true, status: 200, payload: { ok: true, plan } };
+  };
+
+  const onPatchPlan = async (planId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const patch: Parameters<typeof updatePlan>[2] = {};
+    if (typeof body.title === "string") patch.title = body.title;
+    if (body.note === null || typeof body.note === "string") patch.note = body.note;
+    if (body.dueAt === null || typeof body.dueAt === "number" || typeof body.dueAt === "string") {
+      patch.dueAt = body.dueAt === null || body.dueAt === "" ? null : Number(body.dueAt);
+    }
+    if (typeof body.repeatRule === "string") patch.repeatRule = body.repeatRule as PlanRepeatRule;
+    if (typeof body.priority === "string") patch.priority = body.priority as PlanPriority;
+    if (typeof body.status === "string") patch.status = body.status as PlanStatus;
+    if (body.linkedBotId === null || typeof body.linkedBotId === "string") {
+      patch.linkedBotId = body.linkedBotId;
+    }
+    if (body.linkedThreadId === null || typeof body.linkedThreadId === "string") {
+      patch.linkedThreadId = body.linkedThreadId;
+    }
+    if (body.completedAt === null || typeof body.completedAt === "number") {
+      patch.completedAt = body.completedAt;
+    }
+
+    const plan = updatePlan(ctx.store.dataDir, planId, patch);
+    if (!plan) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Plan not found: ${planId}` } };
+    }
+    return { handled: true, status: 200, payload: { ok: true, plan } };
+  };
+
+  const onDeletePlan = async (planId: string): Promise<ExtRouteResult> => {
+    const deleted = deletePlan(ctx.store.dataDir, planId);
+    if (!deleted) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Plan not found: ${planId}` } };
+    }
+    return { handled: true, status: 200, payload: { ok: true, deletedId: planId } };
+  };
+
+  const onDispatchPlan = async (planId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const plan = getPlan(ctx.store.dataDir, planId);
+    if (!plan) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Plan not found: ${planId}` } };
+    }
+
+    const snap = ctx.store.getSnapshot();
+    const explicitBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : null;
+    const requestedBotId = explicitBotId ?? plan.linkedBotId ?? snap.me.assistantBotId ?? null;
+    const targetBot =
+      (requestedBotId ? snap.bots.find((b) => b.id === requestedBotId) : undefined) ??
+      snap.bots.find((b) => b.id === snap.me.assistantBotId) ??
+      snap.bots.find((b) => b.name.trim().toLowerCase() === "celine") ??
+      snap.bots[0];
+
+    const explicitThreadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;
+    const canReuseLinkedThread =
+      Boolean(plan.linkedThreadId) &&
+      (!explicitBotId || explicitBotId === plan.linkedBotId) &&
+      snap.threads.some((t) => t.id === plan.linkedThreadId);
+
+    const resolvedThread =
+      (explicitThreadId ? snap.threads.find((t) => t.id === explicitThreadId) : undefined) ??
+      (canReuseLinkedThread ? snap.threads.find((t) => t.id === plan.linkedThreadId) : undefined) ??
+      (targetBot?.dmThreadId ? snap.threads.find((t) => t.id === targetBot.dmThreadId) : undefined) ??
+      (targetBot ? snap.threads.find((t) => t.kind === "bot_dm" && t.targetId === targetBot.id) : undefined);
+
+    if (!resolvedThread) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: "No target bot thread available for plan dispatch" },
+      };
+    }
+
+    const priorityLabel = plan.priority === "high" ? "高" : plan.priority === "low" ? "低" : "普通";
+    const lines: string[] = [`请帮我执行这项计划：「${plan.title}」`];
+    if (plan.note) lines.push(`备注：${plan.note}`);
+    if (plan.dueAt) {
+      const dueStr = new Date(plan.dueAt).toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      lines.push(`截止时间：${dueStr}`);
+    }
+    lines.push(`优先级：${priorityLabel}`);
+
+    const posted = postThreadMessage(ctx.store, resolvedThread.id, {
+      text: lines.join("\n"),
+      ...(targetBot ? { targetBotId: targetBot.id } : {}),
+    });
+
+    const updatedPlan = updatePlan(ctx.store.dataDir, plan.id, {
+      linkedBotId: targetBot?.id ?? plan.linkedBotId ?? null,
+      linkedThreadId: resolvedThread.id,
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        threadId: resolvedThread.id,
+        messageId: posted.message.id,
+        botId: targetBot?.id ?? null,
+        plan: updatedPlan ?? plan,
+      },
+    };
+  };
+
+  const onDeleteRoutine = async (routineId: string): Promise<ExtRouteResult> => {
+    const existing = ctx.store.getSnapshot().routines.find((r) => r.id === routineId);
+    if (!existing) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Routine not found: ${routineId}` } };
+    }
+    ctx.store.mutate("routine_deleted", (snap) => {
+      snap.routines = snap.routines.filter((r) => r.id !== routineId);
+    });
+    return { handled: true, status: 200, payload: { ok: true, deletedId: routineId } };
+  };
+
   // Optional router registration when mounted onto a registrar-style app object
   if (app?.get) {
     app.get("/api/p2p/sync/status", () => onSyncStatus());
+    app.get("/api/p2p/my-card", () => onMyCard());
+    app.get("/api/p2p/card", () => onMyCard());
     app.get("/api/p2p/avatar/:botId", (req) => onAvatarGet(req.params?.botId ?? "", req.searchParams));
     app.get("/api/mini-apps/:id/favicon", (req) => onGetMiniAppFavicon(req.params?.id ?? "", req.searchParams));
+    app.get("/api/plans", () => onListPlans());
   }
   if (app?.post) {
     app.post("/api/p2p/sync/pull", (req) => onSyncPull(req.body ?? {}));
     app.post("/api/p2p/sync/envelope", (req) => onSyncEnvelope(req.body ?? {}));
+    app.post("/api/p2p/sync/reconcile", (req) => onSyncReconcile(req.body ?? {}));
+    app.post("/api/p2p/friends/lookup", (req) => onFriendsLookup(req.body ?? {}));
+    app.post("/api/p2p/friends/request", (req) => onFriendsRequest(req.body ?? {}));
     app.post("/api/mini-apps", (req) => onCreateMiniApp(req.body ?? {}));
     app.post("/api/mini-apps/resolve-favicon", (req) => onResolveMiniAppFavicon(req.body ?? {}));
     app.post("/api/mini-apps/:id/automations/:autoId/run", (req) =>
@@ -684,16 +1046,23 @@ export function registerP2pAndMiniAppRoutes(
     );
     app.post("/api/mini-apps/:id/dom-command", (req) => onMiniAppDomCommand(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/mini-apps/:id/dom-result", (req) => onMiniAppDomResult(req.params?.id ?? "", req.body ?? {}));
+    app.post("/api/plans", (req) => onCreatePlan(req.body ?? {}));
+    app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
   if (app?.patch) {
     app.patch("/api/mini-apps/:id", (req) => onPatchMiniApp(req.params?.id ?? "", req.body ?? {}));
+    app.patch("/api/plans/:id", (req) => onPatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
   if (app?.delete) {
     app.delete("/api/mini-apps/:id", (req) => onDeleteMiniApp(req.params?.id ?? ""));
+    app.delete("/api/plans/:id", (req) => onDeletePlan(req.params?.id ?? ""));
+    app.delete("/api/routines/:id", (req) => onDeleteRoutine(req.params?.id ?? ""));
   }
 
   const handleGet = async (pathname: string, searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
     if (pathname === "/api/p2p/sync/status") return onSyncStatus();
+    if (pathname === "/api/p2p/my-card" || pathname === "/api/p2p/card") return onMyCard();
+    if (pathname === "/api/plans") return onListPlans();
     const avatarParams = defaultMatchPath(pathname, "/api/p2p/avatar/:botId");
     if (avatarParams?.botId) return onAvatarGet(avatarParams.botId, searchParams);
     const faviconParams = defaultMatchPath(pathname, "/api/mini-apps/:id/favicon");
@@ -712,12 +1081,18 @@ export function registerP2pAndMiniAppRoutes(
     if (upper === "PATCH") {
       const patchAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (patchAppParams?.id) return onPatchMiniApp(patchAppParams.id, body);
+      const patchPlanParams = matchPathFn(pathname, "/api/plans/:id");
+      if (patchPlanParams?.id) return onPatchPlan(patchPlanParams.id, body);
       return { handled: false };
     }
 
     if (upper === "DELETE") {
       const delAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (delAppParams?.id) return onDeleteMiniApp(delAppParams.id);
+      const delPlanParams = matchPathFn(pathname, "/api/plans/:id");
+      if (delPlanParams?.id) return onDeletePlan(delPlanParams.id);
+      const delRoutineParams = matchPathFn(pathname, "/api/routines/:id");
+      if (delRoutineParams?.id) return onDeleteRoutine(delRoutineParams.id);
       return { handled: false };
     }
 
@@ -725,8 +1100,15 @@ export function registerP2pAndMiniAppRoutes(
 
     if (pathname === "/api/p2p/sync/pull") return onSyncPull(body);
     if (pathname === "/api/p2p/sync/envelope") return onSyncEnvelope(body);
+    if (pathname === "/api/p2p/sync/reconcile") return onSyncReconcile(body);
+    if (pathname === "/api/p2p/friends/lookup") return onFriendsLookup(body);
+    if (pathname === "/api/p2p/friends/request") return onFriendsRequest(body);
     if (pathname === "/api/mini-apps") return onCreateMiniApp(body);
     if (pathname === "/api/mini-apps/resolve-favicon") return onResolveMiniAppFavicon(body);
+    if (pathname === "/api/plans") return onCreatePlan(body);
+
+    const dispatchPlanParams = matchPathFn(pathname, "/api/plans/:id/dispatch");
+    if (dispatchPlanParams?.id) return onDispatchPlan(dispatchPlanParams.id, body);
 
     const runAutoParams = matchPathFn(pathname, "/api/mini-apps/:id/automations/:autoId/run");
     if (runAutoParams?.id && runAutoParams?.autoId) {

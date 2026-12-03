@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("threePace", {
   openExternal: (url) => ipcRenderer.invoke("3pace:open-external", url),
   setLoginItem: (enabled) => ipcRenderer.invoke("3pace:set-login-item", Boolean(enabled)),
   revealInFinder: (absPath) => ipcRenderer.invoke("threePace:revealInFinder", absPath),
+  copyFileToClipboard: (absPath) => ipcRenderer.invoke("threePace:copyFileToClipboard", absPath),
   ...macPermBridge,
   getPathForFile: (file) => {
     try {

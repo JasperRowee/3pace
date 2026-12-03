@@ -327,6 +327,7 @@ export interface StoredEngineAccountRecord extends EngineAccountProfile {
 export interface StoredEngineAccountsFile {
   accounts: StoredEngineAccountRecord[];
   activeByEngine: Partial<Record<AiEngineId, string>>;
+  defaultLabels?: Partial<Record<AiEngineId, string>>;
 }
 
 export function getEngineAccountsPath(dataDir: string): string {
@@ -335,7 +336,7 @@ export function getEngineAccountsPath(dataDir: string): string {
 
 export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsFile {
   const filePath = getEngineAccountsPath(dataDir);
-  if (!fs.existsSync(filePath)) return { accounts: [], activeByEngine: {} };
+  if (!fs.existsSync(filePath)) return { accounts: [], activeByEngine: {}, defaultLabels: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<StoredEngineAccountsFile>;
     const accounts = Array.isArray(raw.accounts)
@@ -343,10 +344,51 @@ export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsF
       : [];
     const activeByEngine =
       raw.activeByEngine && typeof raw.activeByEngine === "object" ? raw.activeByEngine : {};
-    return { accounts, activeByEngine };
+    const defaultLabels =
+      raw.defaultLabels && typeof raw.defaultLabels === "object" ? raw.defaultLabels : {};
+    return { accounts, activeByEngine, defaultLabels };
   } catch {
-    return { accounts: [], activeByEngine: {} };
+    return { accounts: [], activeByEngine: {}, defaultLabels: {} };
   }
+}
+
+export function parseDefaultAccountEngine(accountId: string): AiEngineId | null {
+  const trimmed = String(accountId ?? "").trim();
+  const prefixes = ["default_", "default:", "default-"];
+  for (const prefix of prefixes) {
+    if (trimmed.startsWith(prefix)) {
+      const rawEng = trimmed.slice(prefix.length) as AiEngineId;
+      if (ENGINE_META.some((m) => m.engine === rawEng)) {
+        return rawEng;
+      }
+    }
+  }
+  return null;
+}
+
+export function getDefaultAccountFallbackLabel(engine: AiEngineId): string {
+  switch (engine) {
+    case "claude":
+      return "Claude 默认账号";
+    case "codex":
+      return "Codex 默认账号";
+    case "antigravity":
+    case "antigravity-acp":
+    case "gemini":
+      return "Gemini 默认账号";
+    case "openai":
+      return "OpenAI 默认账号";
+    default: {
+      const meta = ENGINE_META.find((m) => m.engine === engine);
+      return `${meta?.label ?? String(engine)} 默认账号`;
+    }
+  }
+}
+
+export function getDefaultAccountLabel(engine: AiEngineId, storedAccounts: StoredEngineAccountsFile): string {
+  const custom = storedAccounts.defaultLabels?.[engine]?.trim();
+  if (custom) return custom;
+  return getDefaultAccountFallbackLabel(engine);
 }
 
 function writeStoredEngineAccounts(dataDir: string, payload: StoredEngineAccountsFile): void {
@@ -509,7 +551,7 @@ export function deleteEngineAccount(
   dataDir: string,
   accountId: string,
 ): { ok: true; deletedId: string; engines: EngineAccountStatus[] } {
-  if (accountId.startsWith("default_")) {
+  if (parseDefaultAccountEngine(accountId)) {
     throw new Error("默认本机账号不可删除");
   }
   const stored = loadStoredEngineAccounts(dataDir);
@@ -538,6 +580,42 @@ export function deleteEngineAccount(
   return { ok: true, deletedId: accountId, engines: getEngineStatuses(dataDir) };
 }
 
+export function renameEngineAccount(
+  dataDir: string,
+  accountId: string,
+  label: string,
+  store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
+): { ok: true; accountId: string; label: string; engines: EngineAccountStatus[] } {
+  const trimmed = String(label ?? "").trim();
+  if (!trimmed) {
+    throw new Error("账号名称不能为空");
+  }
+  const stored = loadStoredEngineAccounts(dataDir);
+  const defaultEngine = parseDefaultAccountEngine(accountId);
+  if (defaultEngine) {
+    stored.defaultLabels = { ...(stored.defaultLabels ?? {}), [defaultEngine]: trimmed };
+    writeStoredEngineAccounts(dataDir, stored);
+    return {
+      ok: true,
+      accountId: `default_${defaultEngine}`,
+      label: trimmed,
+      engines: getEngineStatuses(dataDir, store),
+    };
+  }
+  const target = stored.accounts.find((a) => a.id === accountId);
+  if (!target) {
+    throw new Error(`Engine account not found: ${accountId}`);
+  }
+  target.label = trimmed;
+  writeStoredEngineAccounts(dataDir, stored);
+  return {
+    ok: true,
+    accountId: target.id,
+    label: trimmed,
+    engines: getEngineStatuses(dataDir, store),
+  };
+}
+
 export function setActiveEngineAccount(
   dataDir: string,
   engine: AiEngineId,
@@ -547,14 +625,16 @@ export function setActiveEngineAccount(
   if (!meta) throw new Error(`Unsupported engine: ${String(engine)}`);
   const stored = loadStoredEngineAccounts(dataDir);
   const defaultId = `default_${engine}`;
-  const isDefault = accountId === defaultId;
+  const parsedDefault = parseDefaultAccountEngine(accountId);
+  const isDefault = accountId === defaultId || parsedDefault === engine;
   const custom = stored.accounts.find((a) => a.id === accountId && a.engine === engine);
   if (!isDefault && !custom) {
     throw new Error(`Engine account not found: ${accountId}`);
   }
-  stored.activeByEngine[engine] = accountId;
+  const normalizedId = isDefault ? defaultId : accountId;
+  stored.activeByEngine[engine] = normalizedId;
   writeStoredEngineAccounts(dataDir, stored);
-  return { ok: true, engine, activeAccountId: accountId, engines: getEngineStatuses(dataDir) };
+  return { ok: true, engine, activeAccountId: normalizedId, engines: getEngineStatuses(dataDir) };
 }
 
 function appleScriptQuote(raw: string): string {
@@ -571,13 +651,12 @@ export function launchEngineAccountLogin(
   let isDefault = false;
   let label = "默认本机账号";
 
-  if (accountId.startsWith("default_")) {
-    const rawEng = accountId.slice("default_".length) as AiEngineId;
-    const meta = ENGINE_META.find((m) => m.engine === rawEng);
-    if (!meta) throw new Error(`Engine account not found: ${accountId}`);
-    engine = meta.engine;
+  const parsedDefault = parseDefaultAccountEngine(accountId);
+  if (parsedDefault) {
+    engine = parsedDefault;
     profileDir = os.homedir();
     isDefault = true;
+    label = getDefaultAccountLabel(engine, stored);
   } else {
     const found = stored.accounts.find((a) => a.id === accountId);
     if (!found) throw new Error(`Engine account not found: ${accountId}`);
@@ -639,9 +718,10 @@ export function resolveAccountExecutionContext(
       profile: {
         id: defaultId,
         engine,
-        label: "默认本机账号",
+        label: getDefaultAccountLabel(engine, storedAccounts),
         profileDir: os.homedir(),
         isDefault: true,
+        active: true,
         createdAt: 0,
       },
       env: { PATH: enrichedPath },
@@ -814,7 +894,7 @@ export function getEngineStatuses(
     const defaultAccount: EngineAccountProfile = {
       id: defaultId,
       engine: meta.engine,
-      label: "默认本机账号",
+      label: getDefaultAccountLabel(meta.engine, storedAccounts),
       profileDir: homeDir,
       apiKeyConfigured: sysApiKeyConfigured,
       baseUrl: baseUrl ?? null,
@@ -824,7 +904,7 @@ export function getEngineStatuses(
       quota: computeQuotaForEngine(meta.engine, homeDir, defaultId, true, cliInstalled || sysApiKeyConfigured, store),
       createdAt: 0,
     };
-    const accounts: EngineAccountProfile[] = [
+    const rawAccounts: EngineAccountProfile[] = [
       defaultAccount,
       ...customForEngine.map((rec) => {
         const pub = toPublicAccountProfile(rec);
@@ -834,12 +914,17 @@ export function getEngineStatuses(
     ];
     const savedActive = storedAccounts.activeByEngine[meta.engine];
     const activeAccountId =
-      savedActive && accounts.some((a) => a.id === savedActive) ? savedActive : defaultAccount.id;
-    const activeProfile = accounts.find((a) => a.id === activeAccountId) ?? defaultAccount;
+      savedActive && rawAccounts.some((a) => a.id === savedActive) ? savedActive : defaultAccount.id;
+    const accounts: EngineAccountProfile[] = rawAccounts.map((acc) => ({
+      ...acc,
+      active: acc.id === activeAccountId,
+    }));
+    const activeProfile = accounts.find((a) => a.id === activeAccountId) ?? accounts[0]!;
 
     return {
       engine: meta.engine,
       label: meta.label,
+      accountName: activeProfile.label,
       cliInstalled,
       cliPath,
       apiKeyConfigured,

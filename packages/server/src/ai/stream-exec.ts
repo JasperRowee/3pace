@@ -20,6 +20,8 @@ export interface RunCliEngineOptions {
   autoApprove?: boolean;
   imagePaths?: string[];
   resumeSessionId?: string;
+  claudeMcpConfigPath?: string;
+  codexConfigOverrides?: string[];
   onStatus?: (statusText: string) => void;
   onSessionId?: (sessionId: string) => void;
   onActivity?: () => void;
@@ -488,12 +490,20 @@ function resolveExistingDirs(dirs?: string[]): string[] {
 export function buildCliEngineArgs(
   engine: CliEngineId,
   prompt: string,
-  options?: Pick<RunCliEngineOptions, "model" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove">,
+  options?: Pick<
+    RunCliEngineOptions,
+    "model" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "claudeMcpConfigPath" | "codexConfigOverrides"
+  >,
 ): string[] {
   const imageFlags = options?.imagePaths?.length ? options.imagePaths.flatMap((p) => ["-i", p]) : [];
   const resumeId = options?.resumeSessionId?.trim() || "";
   const validCwd = resolveExistingDir(options?.cwd);
   const validAddDirs = resolveExistingDirs(options?.addDirs);
+  const codexOverrides = (options?.codexConfigOverrides ?? []).flatMap((ov) => ["-c", ov]);
+  const claudeMcpFlags =
+    options?.claudeMcpConfigPath && fs.existsSync(options.claudeMcpConfigPath)
+      ? ["--mcp-config", options.claudeMcpConfigPath]
+      : [];
 
   if (engine === "codex") {
     const autoFlags =
@@ -505,9 +515,9 @@ export function buildCliEngineArgs(
     const cwdFlags = validCwd ? ["-C", validCwd] : [];
     const addDirFlags = validAddDirs.flatMap((dir) => ["--add-dir", dir]);
     if (resumeId) {
-      return ["exec", ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
+      return ["exec", ...codexOverrides, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
     }
-    return ["exec", "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
+    return ["exec", ...codexOverrides, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
   }
   if (engine === "claude") {
     const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
@@ -520,6 +530,7 @@ export function buildCliEngineArgs(
       "--include-partial-messages",
       "--permission-mode",
       permissionMode,
+      ...claudeMcpFlags,
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
     ];

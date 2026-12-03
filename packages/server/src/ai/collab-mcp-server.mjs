@@ -1,0 +1,374 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency 3pace Collaboration MCP Server (stdio, JSON-RPC 2.0).
+ * Bridges MCP tools to the local 3pace server's /api/internal/collab/* endpoints.
+ */
+import readline from "node:readline";
+
+const SERVER_URL = (process.env.THREEPACE_SERVER_URL || "http://127.0.0.1:19300").replace(/\/+$/, "");
+const DEFAULT_THREAD_ID = process.env.THREEPACE_THREAD_ID || "";
+const DEFAULT_BOT_ID = process.env.THREEPACE_BOT_ID || "";
+
+const SAFE_COLLAB_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
+const TOOLS = [
+  {
+    name: "list_bots",
+    description:
+      "List all fixed 3pace teammates (id, name, role, engine, model, busy, turnPhase, dmThreadId). Call this before delegating tasks so you pick real teammates.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_rooms",
+    description:
+      "List all 3pace group rooms (id, name, threadId, memberBotIds, memberNames).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coordinate_bots",
+    description:
+      "Delegate work to one or more real fixed teammates asynchronously. Returns assignment receipts immediately; finish your turn after calling this and results will automatically resume you.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        botIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Target teammate bot IDs or names (self-assignment is automatically skipped).",
+        },
+        message: {
+          type: "string",
+          description: "Clear, actionable task instructions for the target teammate(s).",
+        },
+        groupId: {
+          type: "string",
+          description: "Optional target group/room ID or name to post the handoff into.",
+        },
+        parentThreadId: {
+          type: "string",
+          description: "Optional parent thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional delegating bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["botIds", "message"],
+    },
+  },
+  {
+    name: "assignment_status",
+    description: "Check the status and result summary of delegated assignments.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        parentThreadId: {
+          type: "string",
+          description: "Filter by parent thread ID.",
+        },
+        id: {
+          type: "string",
+          description: "Filter by specific assignment ID.",
+        },
+      },
+    },
+  },
+  {
+    name: "post_to_room",
+    description: "Post a message into a target 3pace room by group ID or room name.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomIdOrName: {
+          type: "string",
+          description: "Target room groupId, threadId, or display name.",
+        },
+        message: {
+          type: "string",
+          description: "Message text to post into the room.",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional sender bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["roomIdOrName", "message"],
+    },
+  },
+  {
+    name: "propose_execution_plan",
+    description:
+      "Propose a structured execution plan to the user as an approval ActionCard (「确认开工」) before editing files or dispatching teammates. Stop your turn after calling this and wait for user approval.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "Short title of the execution plan.",
+        },
+        summary: {
+          type: "string",
+          description: "Concise summary of the approach and expected outcome.",
+        },
+        steps: {
+          type: "array",
+          items: { type: "string" },
+          description: "Ordered list of concrete execution steps.",
+        },
+        dispatches: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              botName: { type: "string" },
+              model: { type: "string" },
+              task: { type: "string" },
+            },
+            required: ["botName", "task"],
+          },
+          description: "Optional planned teammate dispatches.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional proposing bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["title", "summary", "steps"],
+    },
+  },
+  {
+    name: "spawn_workers",
+    description:
+      "Spawn one or more ephemeral subagent workers to execute heavy coding, research, or parallel tasks concurrently without adding them to contacts/groups. Workers automatically receive distilled Project Memory and return their outputs to resume you. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        workers: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              role: {
+                type: "string",
+                description: "Short specialist role label (e.g. 'Backend Coder', 'Test Reviewer').",
+              },
+              engine: {
+                type: "string",
+                description: "Optional engine override ('claude' | 'codex' | 'gemini' | 'openai' | 'antigravity-acp').",
+              },
+              model: {
+                type: "string",
+                description: "Optional model override for this worker.",
+              },
+              task: {
+                type: "string",
+                description: "Exact, self-contained task instruction for this worker.",
+              },
+              resumeSessionId: {
+                type: "string",
+                description: "Optional previous workerSessionId to resume the exact same CLI session for rework.",
+              },
+            },
+            required: ["role", "task"],
+          },
+          description: "List of ephemeral workers to run concurrently.",
+        },
+        parentThreadId: {
+          type: "string",
+          description: "Optional parent thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional delegating bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["workers"],
+    },
+  },
+];
+
+function sendJson(msg) {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function sendResult(id, result) {
+  sendJson({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  sendJson({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+async function callServer(method, endpoint, body) {
+  const res = await fetch(`${SERVER_URL}${endpoint}`, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { ok: res.ok, raw: text };
+  }
+  if (!res.ok) {
+    return { ok: false, status: res.status, ...data };
+  }
+  return data;
+}
+
+async function handleToolCall(name, args = {}) {
+  const safeArgs = args && typeof args === "object" ? args : {};
+
+  if (name === "list_bots") {
+    return await callServer("GET", "/api/internal/collab/bots");
+  }
+
+  if (name === "list_rooms") {
+    return await callServer("GET", "/api/internal/collab/rooms");
+  }
+
+  if (name === "coordinate_bots") {
+    return await callServer("POST", "/api/internal/collab/coordinate", {
+      parentThreadId: safeArgs.parentThreadId || DEFAULT_THREAD_ID,
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      botIds: Array.isArray(safeArgs.botIds) ? safeArgs.botIds : [],
+      message: typeof safeArgs.message === "string" ? safeArgs.message : "",
+      ...(typeof safeArgs.groupId === "string" && safeArgs.groupId.trim()
+        ? { groupId: safeArgs.groupId.trim() }
+        : {}),
+    });
+  }
+
+  if (name === "assignment_status") {
+    const qs = new URLSearchParams();
+    const filterParent =
+      typeof safeArgs.parentThreadId === "string" && safeArgs.parentThreadId.trim()
+        ? safeArgs.parentThreadId.trim()
+        : "";
+    const filterId =
+      typeof safeArgs.id === "string" && safeArgs.id.trim() ? safeArgs.id.trim() : "";
+    if (filterParent) qs.set("parentThreadId", filterParent);
+    if (filterId) qs.set("id", filterId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await callServer("GET", `/api/internal/collab/assignments${suffix}`);
+    if (data && Array.isArray(data.assignments)) {
+      data.assignments = data.assignments.filter((a) => {
+        if (filterId && a.id !== filterId) return false;
+        if (filterParent && a.parentThreadId !== filterParent) return false;
+        return true;
+      });
+    }
+    return data;
+  }
+
+  if (name === "post_to_room") {
+    return await callServer("POST", "/api/internal/collab/post-to-room", {
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      roomIdOrName: typeof safeArgs.roomIdOrName === "string" ? safeArgs.roomIdOrName : "",
+      message: typeof safeArgs.message === "string" ? safeArgs.message : "",
+    });
+  }
+
+  if (name === "propose_execution_plan") {
+    return await callServer("POST", "/api/internal/collab/propose-plan", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      title: typeof safeArgs.title === "string" ? safeArgs.title : "执行方案",
+      summary: typeof safeArgs.summary === "string" ? safeArgs.summary : "",
+      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
+      ...(Array.isArray(safeArgs.dispatches) ? { dispatches: safeArgs.dispatches } : {}),
+    });
+  }
+
+  if (name === "spawn_workers") {
+    return await callServer("POST", "/api/internal/collab/spawn-workers", {
+      parentThreadId: safeArgs.parentThreadId || DEFAULT_THREAD_ID,
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      workers: Array.isArray(safeArgs.workers) ? safeArgs.workers : [],
+    });
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try {
+    req = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  const { id, method, params } = req;
+  // Notifications (no id) require no response
+  if (id === undefined || id === null) {
+    return;
+  }
+
+  try {
+    if (method === "initialize") {
+      sendResult(id, {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "threepace-collab", version: "1.0.0" },
+      });
+      return;
+    }
+
+    if (method === "ping") {
+      sendResult(id, {});
+      return;
+    }
+
+    if (method === "tools/list") {
+      sendResult(id, { tools: TOOLS });
+      return;
+    }
+
+    if (method === "tools/call") {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments ?? {};
+      const output = await handleToolCall(toolName, toolArgs);
+      const isError = output && output.ok === false;
+      sendResult(id, {
+        content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
+        ...(isError ? { isError: true } : {}),
+      });
+      return;
+    }
+
+    sendError(id, -32601, `Method not found: ${method}`);
+  } catch (err) {
+    sendError(id, -32603, err instanceof Error ? err.message : String(err));
+  }
+});

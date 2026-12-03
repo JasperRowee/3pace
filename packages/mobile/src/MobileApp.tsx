@@ -45,7 +45,7 @@ export function MobileApp({
   onToggleTheme: propOnToggleTheme,
   embeddedPreview = false,
 }: MobileAppProps) {
-  const { snapshot, theme, onToggleTheme, onRefresh } = useStandaloneBridge({
+  const { snapshot, theme, isOffline, onToggleTheme, onRefresh } = useStandaloneBridge({
     snapshot: propSnapshot,
     apiBase,
     onRefresh: propOnRefresh,
@@ -287,6 +287,7 @@ export function MobileApp({
           thread={activeThread}
           snapshot={snapshot}
           api={api}
+          isOffline={isOffline}
           localMessages={localMessagesByThread[activeThread.id] ?? []}
           cardStatusOverrides={cardStatusOverrides}
           installedSkillOverrides={installedSkillOverrides}

@@ -5,10 +5,12 @@ import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, M
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
-import { notifyPairedMobiles } from "../runtime/push-notify.ts";
+import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
 const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
+const MAX_OUTBOX_ENTRIES = 500;
 
 type WireAttachment = ChatAttachment & {
   storagePath?: string;
@@ -117,6 +119,53 @@ export interface PeerSyncCursor {
   lastError?: string | null;
 }
 
+export interface OutboxEntry {
+  id: string;
+  peerNodeId: string;
+  peerRawId: string;
+  reqPath: string;
+  dedupeKey: string;
+  body: Record<string, unknown>;
+  attempts: number;
+  nextRetryAt: number;
+  createdAt: number;
+  lastError?: string;
+}
+
+export interface OutboxFlushResult {
+  attempted: number;
+  delivered: number;
+  remaining: number;
+}
+
+export interface P2pReconcileBundle {
+  ok: boolean;
+  fromNodeId: string;
+  serverTime: number;
+  profile: P2pPeerProfilePayload;
+  isFriend: boolean;
+  pendingIncomingFriendRequest?: boolean;
+  groups: P2pGroupInvitePayload[];
+  projects: P2pProjectInvitePayload[];
+  messages: P2pMessageEnvelope[];
+  botProfiles: P2pBotProfile[];
+}
+
+export interface ReconcileResult {
+  ok: boolean;
+  peerNodeId: string;
+  transport: "iroh" | "http" | "none";
+  profileUpdated: boolean;
+  syncedGroups: number;
+  syncedProjects: number;
+  pulledMessages: number;
+  deduplicated: number;
+  syncedBots: number;
+  outboxDelivered: number;
+  lastSyncAt: number;
+  error?: string;
+}
+
 export interface P2pSyncStatus {
   nodeId: string;
   online: boolean;
@@ -125,6 +174,7 @@ export interface P2pSyncStatus {
   deliveredCount: number;
   receivedCount: number;
   deduplicatedCount: number;
+  outboxCount?: number;
   peers: PeerSyncCursor[];
 }
 
@@ -493,6 +543,9 @@ export class P2pSyncCoordinator {
   private readonly avatarCache = new Map<string, BotAvatarPayload>();
   private readonly seenMessageIds = new Set<string>();
   private readonly pendingRequestMeta = new Map<string, { bio?: string; note?: string }>();
+  private outbox: OutboxEntry[] = [];
+  private readonly inFlightOutboxIds = new Set<string>();
+  private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
   private lastPullAt: number | null = null;
   private deliveredCount = 0;
@@ -502,8 +555,240 @@ export class P2pSyncCoordinator {
   constructor(store: ThreePaceStore, p2p?: IrohP2pEngine) {
     this.store = store;
     this.p2p = p2p;
+    this.loadCursors();
+    this.loadOutbox();
     this.hydrateSeenMessages();
     this.attachIrohHandler();
+  }
+
+  private getOutboxPath(): string {
+    return path.join(this.store.dataDir, "p2p-outbox.json");
+  }
+
+  private getCursorsPath(): string {
+    return path.join(this.store.dataDir, "p2p-cursors.json");
+  }
+
+  private atomicWriteJson(filePath: string, data: unknown): void {
+    try {
+      const dir = path.dirname(filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Ignore transient disk write failures so sync never crashes
+    }
+  }
+
+  private loadCursors(): void {
+    const filePath = this.getCursorsPath();
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return;
+      for (const raw of parsed) {
+        if (!raw || typeof raw !== "object") continue;
+        const c = raw as Partial<PeerSyncCursor>;
+        if (typeof c.peerNodeId !== "string" || !c.peerNodeId.trim()) continue;
+        const cursor: PeerSyncCursor = {
+          peerNodeId: c.peerNodeId.trim(),
+          peerUrl: typeof c.peerUrl === "string" && c.peerUrl.trim() ? c.peerUrl.trim() : null,
+          lastPullAt: typeof c.lastPullAt === "number" && Number.isFinite(c.lastPullAt) ? c.lastPullAt : 0,
+          lastPushAt: typeof c.lastPushAt === "number" && Number.isFinite(c.lastPushAt) ? c.lastPushAt : 0,
+          lastSyncAt: typeof c.lastSyncAt === "number" && Number.isFinite(c.lastSyncAt) ? c.lastSyncAt : 0,
+          deliveredCount: typeof c.deliveredCount === "number" && Number.isFinite(c.deliveredCount) ? c.deliveredCount : 0,
+          receivedCount: typeof c.receivedCount === "number" && Number.isFinite(c.receivedCount) ? c.receivedCount : 0,
+          lastError: typeof c.lastError === "string" ? c.lastError : null,
+        };
+        this.cursors.set(cursor.peerNodeId, cursor);
+        if (cursor.peerUrl) {
+          this.peerUrls.set(cursor.peerNodeId, cursor.peerUrl);
+        }
+      }
+    } catch {
+      // Ignore malformed cursor file
+    }
+  }
+
+  private persistCursors(): void {
+    this.atomicWriteJson(this.getCursorsPath(), Array.from(this.cursors.values()));
+  }
+
+  private loadOutbox(): void {
+    const filePath = this.getOutboxPath();
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const loaded: OutboxEntry[] = [];
+      for (const raw of parsed) {
+        if (!raw || typeof raw !== "object") continue;
+        const e = raw as Partial<OutboxEntry>;
+        if (
+          typeof e.id !== "string" ||
+          typeof e.peerNodeId !== "string" ||
+          typeof e.reqPath !== "string" ||
+          typeof e.dedupeKey !== "string" ||
+          !e.body ||
+          typeof e.body !== "object"
+        ) {
+          continue;
+        }
+        const peerRawId =
+          typeof e.peerRawId === "string" && e.peerRawId.trim()
+            ? e.peerRawId.trim()
+            : (normalizeRawNodeId(e.peerNodeId) || e.peerNodeId.trim());
+        loaded.push({
+          id: e.id,
+          peerNodeId: e.peerNodeId,
+          peerRawId,
+          reqPath: e.reqPath,
+          dedupeKey: e.dedupeKey,
+          body: e.body as Record<string, unknown>,
+          attempts: typeof e.attempts === "number" && Number.isFinite(e.attempts) ? Math.max(0, e.attempts) : 1,
+          nextRetryAt: typeof e.nextRetryAt === "number" && Number.isFinite(e.nextRetryAt) ? e.nextRetryAt : Date.now(),
+          createdAt: typeof e.createdAt === "number" && Number.isFinite(e.createdAt) ? e.createdAt : Date.now(),
+          ...(typeof e.lastError === "string" ? { lastError: e.lastError } : {}),
+        });
+      }
+      this.outbox = loaded.slice(-MAX_OUTBOX_ENTRIES);
+    } catch {
+      // Ignore malformed outbox file
+    }
+  }
+
+  private persistOutbox(): void {
+    this.atomicWriteJson(this.getOutboxPath(), this.outbox);
+  }
+
+  private enqueueOutbox(params: {
+    peerNodeId: string;
+    reqPath: string;
+    dedupeKey: string;
+    body: Record<string, unknown>;
+    lastError?: string;
+  }): OutboxEntry {
+    const now = Date.now();
+    const peerRawId = normalizeRawNodeId(params.peerNodeId) || params.peerNodeId.trim();
+    const existing = this.outbox.find(
+      (e) =>
+        e.peerRawId === peerRawId &&
+        e.reqPath === params.reqPath &&
+        e.dedupeKey === params.dedupeKey,
+    );
+    if (existing) {
+      existing.peerNodeId = params.peerNodeId;
+      existing.body = params.body;
+      existing.nextRetryAt = now + OUTBOX_BACKOFF_MS[0];
+      if (params.lastError) existing.lastError = params.lastError;
+      this.persistOutbox();
+      return existing;
+    }
+
+    const entry: OutboxEntry = {
+      id: makeId("out"),
+      peerNodeId: params.peerNodeId,
+      peerRawId,
+      reqPath: params.reqPath,
+      dedupeKey: params.dedupeKey,
+      body: params.body,
+      attempts: 1,
+      nextRetryAt: now + OUTBOX_BACKOFF_MS[0],
+      createdAt: now,
+      ...(params.lastError ? { lastError: params.lastError } : {}),
+    };
+    this.outbox.push(entry);
+    if (this.outbox.length > MAX_OUTBOX_ENTRIES) {
+      this.outbox = this.outbox.slice(-MAX_OUTBOX_ENTRIES);
+    }
+    this.persistOutbox();
+    return entry;
+  }
+
+  public getOutboxEntries(): OutboxEntry[] {
+    return this.outbox.map((e) => ({ ...e }));
+  }
+
+  public async flushOutbox(targetPeerRawId?: string): Promise<OutboxFlushResult> {
+    if (this.outbox.length === 0) {
+      return { attempted: 0, delivered: 0, remaining: 0 };
+    }
+    const normalizedTarget = targetPeerRawId
+      ? (normalizeRawNodeId(targetPeerRawId) || targetPeerRawId.trim())
+      : null;
+    const now = Date.now();
+    const candidates = this.outbox.filter((entry) => {
+      if (this.inFlightOutboxIds.has(entry.id)) return false;
+      if (normalizedTarget) {
+        return entry.peerRawId === normalizedTarget;
+      }
+      return entry.nextRetryAt <= now;
+    });
+
+    if (candidates.length === 0) {
+      return { attempted: 0, delivered: 0, remaining: this.outbox.length };
+    }
+
+    let attempted = 0;
+    let delivered = 0;
+    let dirty = false;
+    const deliveredIds = new Set<string>();
+    const snap = this.store.getSnapshot();
+
+    for (const entry of candidates) {
+      if (this.inFlightOutboxIds.has(entry.id)) continue;
+      this.inFlightOutboxIds.add(entry.id);
+      attempted += 1;
+      try {
+        const latestFriend = snap.friends.find(
+          (f) => normalizeRawNodeId(f.irohNodeId) === entry.peerRawId,
+        );
+        const effectivePeerNodeId = latestFriend?.irohNodeId?.trim() || entry.peerNodeId;
+        const peerUrl = this.resolvePeerHttpUrl(effectivePeerNodeId, latestFriend?.note);
+        const res = await this.sendPeerRequest(
+          effectivePeerNodeId,
+          entry.reqPath,
+          entry.body,
+          { peerUrl, timeoutMs: 6_000 },
+        );
+        if (res.ok) {
+          delivered += 1;
+          deliveredIds.add(entry.id);
+          dirty = true;
+          if (entry.reqPath === "/api/p2p/friend-request" && res.data?.ok && latestFriend) {
+            this.applyFriendRequestAck(latestFriend.id, res.data);
+          }
+        } else {
+          entry.attempts += 1;
+          entry.lastError = res.error ?? "Outbox delivery failed";
+          const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
+          entry.nextRetryAt = Date.now() + OUTBOX_BACKOFF_MS[backoffIdx]!;
+          dirty = true;
+        }
+      } catch (err) {
+        entry.attempts += 1;
+        entry.lastError = err instanceof Error ? err.message : String(err);
+        const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
+        entry.nextRetryAt = Date.now() + OUTBOX_BACKOFF_MS[backoffIdx]!;
+        dirty = true;
+      } finally {
+        this.inFlightOutboxIds.delete(entry.id);
+      }
+    }
+
+    if (deliveredIds.size > 0) {
+      this.outbox = this.outbox.filter((e) => !deliveredIds.has(e.id));
+    }
+    if (dirty) {
+      this.persistOutbox();
+    }
+
+    return {
+      attempted,
+      delivered,
+      remaining: this.outbox.length,
+    };
   }
 
   public attachP2pEngine(p2p?: IrohP2pEngine): void {
@@ -517,6 +802,7 @@ export class P2pSyncCoordinator {
       this.peerUrls.set(peerNodeId, clean);
       const cursor = this.ensureCursor(peerNodeId);
       cursor.peerUrl = clean;
+      this.persistCursors();
     }
   }
 
@@ -524,9 +810,11 @@ export class P2pSyncCoordinator {
     const trimmed = (nodeId || "").trim();
     if (!trimmed) return;
     const targetRaw = normalizeRawNodeId(trimmed);
+    let cursorsChanged = false;
     for (const key of Array.from(this.cursors.keys())) {
       if (key === trimmed || (targetRaw && normalizeRawNodeId(key) === targetRaw)) {
         this.cursors.delete(key);
+        cursorsChanged = true;
       }
     }
     for (const key of Array.from(this.peerUrls.keys())) {
@@ -534,6 +822,12 @@ export class P2pSyncCoordinator {
         this.peerUrls.delete(key);
       }
     }
+    const prevOutboxLen = this.outbox.length;
+    this.outbox = this.outbox.filter(
+      (e) => !(e.peerNodeId === trimmed || (targetRaw && e.peerRawId === targetRaw)),
+    );
+    if (cursorsChanged) this.persistCursors();
+    if (this.outbox.length !== prevOutboxLen) this.persistOutbox();
   }
 
   private hydrateSeenMessages(): void {
@@ -592,6 +886,9 @@ export class P2pSyncCoordinator {
           fromNodeId: remoteNodeId,
           threadIds,
         }) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/reconcile") {
+        return this.handleIncomingReconcile(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       const avatarPrefix = "/api/p2p/avatar/";
       if (reqPath.startsWith(avatarPrefix)) {
@@ -955,19 +1252,29 @@ export class P2pSyncCoordinator {
     const snap = this.store.getSnapshot();
     const status = this.p2p?.getStatus();
     const peerUrl = this.resolvePeerHttpUrl(friend.irohNodeId, friend.note);
+    const payload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      fromName: snap.me.name,
+      fromBio: snap.me.bio ?? "",
+      fromAvatarUrl: snap.me.avatarUrl ?? null,
+      fromRelayUrl: status?.relayUrl ?? null,
+      fromDirectAddrs: status?.directAddrs ?? [],
+    };
     const res = await this.sendPeerRequest(
       friend.irohNodeId,
       "/api/p2p/friend-accept",
-      {
-        fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
-        fromName: snap.me.name,
-        fromBio: snap.me.bio ?? "",
-        fromAvatarUrl: snap.me.avatarUrl ?? null,
-        fromRelayUrl: status?.relayUrl ?? null,
-        fromDirectAddrs: status?.directAddrs ?? [],
-      },
+      payload,
       { peerUrl, timeoutMs: opts?.timeoutMs ?? 5_000 },
     );
+    if (!res.ok) {
+      this.enqueueOutbox({
+        peerNodeId: friend.irohNodeId,
+        reqPath: "/api/p2p/friend-accept",
+        dedupeKey: "friend-accept",
+        body: payload,
+        lastError: res.error,
+      });
+    }
     return { ok: res.ok, transport: res.transport, error: res.error };
   }
 
@@ -1105,15 +1412,25 @@ export class P2pSyncCoordinator {
     const snap = this.store.getSnapshot();
     const status = this.p2p?.getStatus();
     const peerUrl = this.resolvePeerHttpUrl(friend.irohNodeId, friend.note);
+    const payload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      fromName: snap.me.name,
+    };
     const res = await this.sendPeerRequest(
       friend.irohNodeId,
       "/api/p2p/friend-remove",
-      {
-        fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
-        fromName: snap.me.name,
-      },
+      payload,
       { peerUrl, timeoutMs: opts?.timeoutMs ?? 4_000 },
     );
+    if (!res.ok) {
+      this.enqueueOutbox({
+        peerNodeId: friend.irohNodeId,
+        reqPath: "/api/p2p/friend-remove",
+        dedupeKey: "friend-remove",
+        body: payload,
+        lastError: res.error,
+      });
+    }
     return { ok: res.ok, transport: res.transport, error: res.error };
   }
 
@@ -1188,33 +1505,84 @@ export class P2pSyncCoordinator {
     return outcome;
   }
 
+  private applyFriendRequestAck(friendId: string, response: Record<string, unknown>): void {
+    const remoteName =
+      typeof response.name === "string" && response.name.trim()
+        ? response.name.trim()
+        : null;
+    const remoteBio =
+      typeof response.bio === "string" && response.bio.trim()
+        ? response.bio.trim()
+        : null;
+    const remoteAvatarUrl =
+      typeof response.avatarUrl === "string" && response.avatarUrl.trim()
+        ? response.avatarUrl.trim()
+        : null;
+    const remoteRelayUrl =
+      typeof response.relayUrl === "string" && response.relayUrl.trim()
+        ? response.relayUrl.trim()
+        : null;
+    const remoteDirectAddrs = Array.isArray(response.directAddrs)
+      ? response.directAddrs
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+          .map((a) => a.trim())
+      : null;
+    const isPending = response.pending === true && response.accepted !== true;
+    this.store.mutate("p2p_friend_request_ack", (s) => {
+      const target = s.friends.find((f) => f.id === friendId);
+      if (!target) return;
+      target.status = isPending ? "pending_out" : "online";
+      if (remoteBio) target.bio = remoteBio;
+      if (remoteAvatarUrl) target.avatarUrl = remoteAvatarUrl;
+      if (remoteRelayUrl || (remoteDirectAddrs && remoteDirectAddrs.length > 0)) {
+        target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl, remoteDirectAddrs);
+      }
+      if (remoteName && (!target.name || target.name === "新联系人")) {
+        target.name = remoteName;
+        const dm = s.threads.find((t) => t.id === target.dmThreadId);
+        if (dm) dm.title = remoteName;
+      }
+    });
+  }
+
   public async sendFriendRequest(
     friend: Friend,
     opts?: { timeoutMs?: number; greeting?: string },
   ): Promise<{ ok: boolean; response?: Record<string, unknown>; error?: string }> {
-    if (!this.p2p) {
-      return { ok: false, error: "Iroh P2P engine is not attached" };
-    }
     const parsed = parsePeerCard(friend.irohNodeId);
     if (!parsed.rawNodeId) {
       return { ok: false, error: `Invalid friend nodeId: ${friend.irohNodeId}` };
     }
     const snap = this.store.getSnapshot();
-    const status = this.p2p.getStatus();
+    const status = this.p2p?.getStatus();
     const greeting = typeof opts?.greeting === "string" ? opts.greeting.trim() : (friend.note ?? "");
+    const payload = {
+      fromNodeId: snap.me.irohNodeId,
+      fromName: snap.me.name,
+      fromBio: snap.me.bio ?? "",
+      fromAvatarUrl: snap.me.avatarUrl ?? null,
+      greeting,
+      fromRelayUrl: status?.relayUrl ?? null,
+      fromDirectAddrs: status?.directAddrs ?? [],
+      note: friend.note,
+    };
+
+    if (!this.p2p) {
+      const errMsg = "Iroh P2P engine is not attached";
+      this.enqueueOutbox({
+        peerNodeId: friend.irohNodeId,
+        reqPath: "/api/p2p/friend-request",
+        dedupeKey: "friend-request",
+        body: payload,
+        lastError: errMsg,
+      });
+      return { ok: false, error: errMsg };
+    }
+
     const res = await this.p2p.sendJsonToPeer(
       friend.irohNodeId,
       "/api/p2p/friend-request",
-      {
-        fromNodeId: snap.me.irohNodeId,
-        fromName: snap.me.name,
-        fromBio: snap.me.bio ?? "",
-        fromAvatarUrl: snap.me.avatarUrl ?? null,
-        greeting,
-        fromRelayUrl: status.relayUrl,
-        fromDirectAddrs: status.directAddrs,
-        note: friend.note,
-      },
+      payload,
       {
         relayUrl: parsed.relayUrl,
         directAddrs: parsed.directAddrs,
@@ -1223,58 +1591,31 @@ export class P2pSyncCoordinator {
     );
 
     if (res.ok && res.response?.ok) {
-      const remoteName =
-        typeof res.response.name === "string" && res.response.name.trim()
-          ? res.response.name.trim()
-          : null;
-      const remoteBio =
-        typeof res.response.bio === "string" && res.response.bio.trim()
-          ? res.response.bio.trim()
-          : null;
-      const remoteAvatarUrl =
-        typeof res.response.avatarUrl === "string" && res.response.avatarUrl.trim()
-          ? res.response.avatarUrl.trim()
-          : null;
-      const remoteRelayUrl =
-        typeof res.response.relayUrl === "string" && res.response.relayUrl.trim()
-          ? res.response.relayUrl.trim()
-          : null;
-      const remoteDirectAddrs = Array.isArray(res.response.directAddrs)
-        ? res.response.directAddrs
-            .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
-            .map((a) => a.trim())
-        : null;
-      const isPending = res.response.pending === true && res.response.accepted !== true;
-      this.store.mutate("p2p_friend_request_ack", (s) => {
-        const target = s.friends.find((f) => f.id === friend.id);
-        if (!target) return;
-        target.status = isPending ? "pending_out" : "online";
-        if (remoteBio) target.bio = remoteBio;
-        if (remoteAvatarUrl) target.avatarUrl = remoteAvatarUrl;
-        if (remoteRelayUrl || (remoteDirectAddrs && remoteDirectAddrs.length > 0)) {
-          target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl, remoteDirectAddrs);
-        }
-        if (remoteName && (!target.name || target.name === "新联系人")) {
-          target.name = remoteName;
-          const dm = s.threads.find((t) => t.id === target.dmThreadId);
-          if (dm) dm.title = remoteName;
-        }
+      this.applyFriendRequestAck(friend.id, res.response);
+    }
+
+    const ok = Boolean(res.ok && res.response?.ok !== false);
+    if (!ok) {
+      this.enqueueOutbox({
+        peerNodeId: friend.irohNodeId,
+        reqPath: "/api/p2p/friend-request",
+        dedupeKey: "friend-request",
+        body: payload,
+        lastError: res.error ?? "Friend request delivery failed",
       });
     }
 
     return {
-      ok: Boolean(res.ok && res.response?.ok !== false),
+      ok,
       response: res.response,
       error: res.error,
     };
   }
 
-  public async sendGroupInvite(
+  private buildGroupInvitePayload(
+    snap: ReturnType<ThreePaceStore["getSnapshot"]>,
     group: Group,
-    targetFriendIds?: string[],
-    opts?: { timeoutMs?: number },
-  ): Promise<GroupSyncDispatchResult> {
-    const snap = this.store.getSnapshot();
+  ): P2pGroupInvitePayload {
     const status = this.p2p?.getStatus();
     const project = group.projectId ? snap.projects.find((p) => p.id === group.projectId) ?? null : null;
 
@@ -1296,7 +1637,7 @@ export class P2pSyncCoordinator {
       ? snap.miniApps.filter((a) => a.projectId === group.projectId).map(sanitizeMiniAppForP2p)
       : [];
 
-    const payload: P2pGroupInvitePayload = {
+    return {
       inviter: {
         nodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
         name: snap.me.name,
@@ -1324,6 +1665,15 @@ export class P2pSyncCoordinator {
       ...(sharedDocs.length > 0 ? { docs: sharedDocs } : {}),
       ...(sharedMiniApps.length > 0 ? { miniApps: sharedMiniApps } : {}),
     };
+  }
+
+  public async sendGroupInvite(
+    group: Group,
+    targetFriendIds?: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const payload = this.buildGroupInvitePayload(snap, group);
 
     const friendIdList =
       targetFriendIds && targetFriendIds.length > 0 ? targetFriendIds : group.memberFriendIds;
@@ -1358,6 +1708,13 @@ export class P2pSyncCoordinator {
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
       } else {
         cursor.lastError = res.error ?? "Group invite delivery failed";
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/group-invite",
+          dedupeKey: `group-invite:${group.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: cursor.lastError,
+        });
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
       }
     }
@@ -1620,9 +1977,11 @@ export class P2pSyncCoordinator {
           normalizeRawNodeId(entry.fromNodeId) === rawId,
       );
       if (existingInviteNotice) {
-        existingInviteNotice.syncedSummary = syncedSummary;
-        existingInviteNotice.body = syncedSummary;
-        existingInviteNotice.createdAt = now;
+        if (existingInviteNotice.syncedSummary !== syncedSummary) {
+          existingInviteNotice.syncedSummary = syncedSummary;
+          existingInviteNotice.body = syncedSummary;
+          existingInviteNotice.createdAt = now;
+        }
       } else {
         inbox.unshift({
           id: makeId("inb"),
@@ -1728,6 +2087,13 @@ export class P2pSyncCoordinator {
         delivered += 1;
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
       } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/group-remove",
+          dedupeKey: `group-remove:${groupId}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Group remove delivery failed",
+        });
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
       }
     }
@@ -1831,12 +2197,10 @@ export class P2pSyncCoordinator {
     return { ok: outcome.ok, removed: outcome.removed, groupId: outcome.groupId };
   }
 
-  public async sendProjectInvite(
+  private buildProjectInvitePayload(
+    snap: ReturnType<ThreePaceStore["getSnapshot"]>,
     project: Project,
-    targetFriendIds?: string[],
-    opts?: { timeoutMs?: number },
-  ): Promise<GroupSyncDispatchResult> {
-    const snap = this.store.getSnapshot();
+  ): P2pProjectInvitePayload {
     const status = this.p2p?.getStatus();
     const projectGroups = snap.groups.filter((g) => g.projectId === project.id);
     const projectGroupIdSet = new Set(projectGroups.map((g) => g.id));
@@ -1865,7 +2229,7 @@ export class P2pSyncCoordinator {
       .filter((a) => a.projectId === project.id)
       .map(sanitizeMiniAppForP2p);
 
-    const payload: P2pProjectInvitePayload = {
+    return {
       inviter: {
         nodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
         name: snap.me.name,
@@ -1893,6 +2257,15 @@ export class P2pSyncCoordinator {
       ...(sharedDocs.length > 0 ? { docs: sharedDocs } : {}),
       ...(sharedMiniApps.length > 0 ? { miniApps: sharedMiniApps } : {}),
     };
+  }
+
+  public async sendProjectInvite(
+    project: Project,
+    targetFriendIds?: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const payload = this.buildProjectInvitePayload(snap, project);
 
     const friendIdList =
       targetFriendIds && targetFriendIds.length > 0 ? targetFriendIds : project.memberFriendIds;
@@ -1928,6 +2301,13 @@ export class P2pSyncCoordinator {
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
       } else {
         cursor.lastError = res.error ?? "Project invite delivery failed";
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/project-invite",
+          dedupeKey: `project-invite:${project.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: cursor.lastError,
+        });
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
       }
     }
@@ -2236,9 +2616,11 @@ export class P2pSyncCoordinator {
           normalizeRawNodeId(entry.fromNodeId) === rawId,
       );
       if (existingNotice) {
-        existingNotice.syncedSummary = syncedSummary;
-        existingNotice.body = syncedSummary;
-        existingNotice.createdAt = now;
+        if (existingNotice.syncedSummary !== syncedSummary) {
+          existingNotice.syncedSummary = syncedSummary;
+          existingNotice.body = syncedSummary;
+          existingNotice.createdAt = now;
+        }
       } else {
         inbox.unshift({
           id: makeId("inb"),
@@ -2322,6 +2704,13 @@ export class P2pSyncCoordinator {
         delivered += 1;
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
       } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/project-remove",
+          dedupeKey: `project-remove:${project.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Project remove delivery failed",
+        });
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
       }
     }
@@ -2487,6 +2876,13 @@ export class P2pSyncCoordinator {
           cursor.lastError = null;
           return { peerNodeId: target.peerNodeId, transport: res.transport, ok: true };
         }
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/profile-update",
+          dedupeKey: "profile-update",
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Profile update delivery failed",
+        });
         return { peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error };
       }),
     );
@@ -2639,6 +3035,13 @@ export class P2pSyncCoordinator {
         delivered += 1;
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
       } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/sync/doc",
+          dedupeKey: `doc-sync:${doc.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Doc sync delivery failed",
+        });
         results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
       }
     }
@@ -2990,6 +3393,10 @@ export class P2pSyncCoordinator {
       }
     }
 
+    if (targets.length > 0) {
+      this.persistCursors();
+    }
+
     return {
       ok: targets.length === 0 || delivered > 0,
       envelopeId: envelope.envelopeId,
@@ -3178,7 +3585,12 @@ export class P2pSyncCoordinator {
       cursor.receivedCount += 1;
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, result.message?.createdAt ?? Date.now());
       cursor.lastError = null;
-      void notifyPairedMobiles({ kind: "message", threadId: result.threadId }, { baseDir: this.store.dataDir }).catch(() => {});
+      this.persistCursors();
+      const myName = this.store.getSnapshot().me.name;
+      void notifyPairedMobiles(
+        { kind: classifyMessagePushKind(result.message?.text, myName), threadId: result.threadId },
+        { baseDir: this.store.dataDir },
+      ).catch(() => {});
     }
     return result;
   }
@@ -3362,6 +3774,7 @@ export class P2pSyncCoordinator {
 
     cursor.lastSyncAt = maxCreatedAt;
     cursor.lastError = null;
+    this.persistCursors();
 
     return {
       ok: true,
@@ -3372,6 +3785,260 @@ export class P2pSyncCoordinator {
       syncedBots,
       lastSyncAt: cursor.lastSyncAt,
     };
+  }
+
+  public handleIncomingReconcile(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): P2pReconcileBundle {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const profile = this.getLocalProfilePayload();
+
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    const sinceTs = typeof body.sinceTs === "number" ? body.sinceTs : Number(body.sinceTs ?? 0) || 0;
+
+    if (rawId) {
+      this.p2p?.registerPeer(`iroh://${rawId}`);
+    }
+
+    // 1. Update Peer A's cached profile on Peer B if included
+    if (body.profile && typeof body.profile === "object") {
+      this.handleIncomingProfileUpdate(
+        {
+          ...(body.profile as Record<string, unknown>),
+          fromNodeId: rawFromInput || remoteNodeId || "",
+        },
+        remoteNodeId,
+      );
+    }
+
+    // 2. Flush any queued outbox items targeting Peer A asynchronously
+    if (rawId) {
+      void this.flushOutbox(rawId).catch(() => {});
+    }
+
+    const latestSnap = this.store.getSnapshot();
+    const friend = rawId
+      ? latestSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer)
+      : undefined;
+    const pendingIncomingFriendRequest = Boolean(
+      rawId &&
+        (latestSnap.inbox ?? []).some(
+          (item) =>
+            item.kind === "friend_request" &&
+            item.status === "pending" &&
+            normalizeRawNodeId(item.fromNodeId) === rawId,
+        ),
+    );
+
+    if (!friend) {
+      return {
+        ok: true,
+        fromNodeId: myNodeId,
+        serverTime: Date.now(),
+        profile,
+        isFriend: false,
+        pendingIncomingFriendRequest,
+        groups: [],
+        projects: [],
+        messages: [],
+        botProfiles: [],
+      };
+    }
+
+    const groups = latestSnap.groups
+      .filter((g) => !g.removedByPeer && g.memberFriendIds.includes(friend.id))
+      .map((g) => this.buildGroupInvitePayload(latestSnap, g));
+
+    const projects = latestSnap.projects
+      .filter((p) => p.memberFriendIds.includes(friend.id))
+      .map((p) => this.buildProjectInvitePayload(latestSnap, p));
+
+    const missed = this.exportMissedSince(sinceTs, {
+      fromNodeId: rawFromInput || `iroh://${rawId}`,
+    });
+
+    return {
+      ok: true,
+      fromNodeId: myNodeId,
+      serverTime: Date.now(),
+      profile,
+      isFriend: true,
+      pendingIncomingFriendRequest,
+      groups,
+      projects,
+      messages: missed.messages,
+      botProfiles: missed.botProfiles,
+    };
+  }
+
+  public async reconcileWithPeer(
+    peerNodeId: string,
+    opts?: { peerUrl?: string | null; sinceTs?: number; timeoutMs?: number },
+  ): Promise<ReconcileResult> {
+    const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
+    const effectiveSince =
+      typeof opts?.sinceTs === "number" && Number.isFinite(opts.sinceTs) ? opts.sinceTs : cursor.lastSyncAt;
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const localProfile = this.getLocalProfilePayload();
+
+    const res = await this.sendPeerRequest(
+      peerNodeId,
+      "/api/p2p/sync/reconcile",
+      {
+        mode: "serve",
+        fromNodeId: myNodeId,
+        profile: {
+          ...localProfile,
+          fromNodeId: myNodeId,
+          relayUrl: status?.relayUrl ?? null,
+          directAddrs: status?.directAddrs ?? [],
+        },
+        sinceTs: effectiveSince,
+      },
+      { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 8_000 },
+    );
+
+    const now = Date.now();
+    cursor.lastPullAt = now;
+    this.lastPullAt = now;
+
+    if (!res.ok || !res.data) {
+      cursor.lastError = res.error ?? "Reconcile failed";
+      this.persistCursors();
+      return {
+        ok: false,
+        peerNodeId,
+        transport: res.transport,
+        profileUpdated: false,
+        syncedGroups: 0,
+        syncedProjects: 0,
+        pulledMessages: 0,
+        deduplicated: 0,
+        syncedBots: 0,
+        outboxDelivered: 0,
+        lastSyncAt: cursor.lastSyncAt,
+        error: cursor.lastError,
+      };
+    }
+
+    // 1. Apply remote friend's latest profile
+    let profileUpdated = false;
+    if (res.data.profile && typeof res.data.profile === "object") {
+      const profRes = this.handleIncomingProfileUpdate(
+        {
+          ...(res.data.profile as Record<string, unknown>),
+          fromNodeId: peerNodeId,
+        },
+        peerNodeId,
+      );
+      profileUpdated = Boolean(profRes.ok && profRes.updated);
+    }
+
+    // 2. Idempotently upsert shared projects (with groups, docs, miniApps)
+    const rawProjects = Array.isArray(res.data.projects) ? (res.data.projects as Array<Record<string, unknown>>) : [];
+    let syncedProjects = 0;
+    for (const projPayload of rawProjects) {
+      const r = this.handleIncomingProjectInvite(projPayload, peerNodeId);
+      if (r.ok) syncedProjects += 1;
+    }
+
+    // 3. Idempotently upsert shared groups (with metadata, normDocs, botProfiles, docs, miniApps)
+    const rawGroups = Array.isArray(res.data.groups) ? (res.data.groups as Array<Record<string, unknown>>) : [];
+    let syncedGroups = 0;
+    for (const grpPayload of rawGroups) {
+      const r = this.handleIncomingGroupInvite(grpPayload, peerNodeId);
+      if (r.ok) syncedGroups += 1;
+    }
+
+    // 4. Merge botProfiles
+    const botProfiles = Array.isArray(res.data.botProfiles) ? (res.data.botProfiles as P2pBotProfile[]) : [];
+    let syncedBots = 0;
+    if (botProfiles.length > 0) {
+      syncedBots = this.store.mutate("p2p_reconcile_bot_profiles", (draft) => {
+        let count = 0;
+        for (const bp of botProfiles) {
+          if (this.mergeRemoteBotProfileIntoSnapshot(draft, bp)) count += 1;
+        }
+        return count;
+      });
+    }
+
+    // 5. Ingest missed messages
+    const rawMessages = Array.isArray(res.data.messages) ? (res.data.messages as P2pMessageEnvelope[]) : [];
+    let pulledMessages = 0;
+    let deduplicated = 0;
+    let maxCreatedAt = cursor.lastSyncAt;
+    for (const env of rawMessages) {
+      const handled = this.handleIncomingEnvelope({
+        ...env,
+        fromNodeId: env.fromNodeId || peerNodeId,
+      });
+      if (handled.ok) {
+        if (handled.deduplicated) deduplicated += 1;
+        else pulledMessages += 1;
+        if (handled.message?.createdAt) {
+          maxCreatedAt = Math.max(maxCreatedAt, handled.message.createdAt);
+        }
+      }
+    }
+
+    cursor.lastSyncAt = maxCreatedAt;
+    cursor.lastError = null;
+    this.persistCursors();
+
+    // 6. Peer is confirmed reachable — flush any queued outbox items targeting this peer immediately
+    const flushRes = await this.flushOutbox(peerNodeId);
+
+    return {
+      ok: true,
+      peerNodeId,
+      transport: res.transport,
+      profileUpdated,
+      syncedGroups,
+      syncedProjects,
+      pulledMessages,
+      deduplicated,
+      syncedBots,
+      outboxDelivered: flushRes.delivered,
+      lastSyncAt: cursor.lastSyncAt,
+    };
+  }
+
+  public async reconcileAllPeers(): Promise<ReconcileResult[]> {
+    await this.flushOutbox();
+    const snap = this.store.getSnapshot();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const peerByRaw = new Map<string, string>();
+    for (const f of snap.friends) {
+      if (f.removedByPeer) continue;
+      const nodeId = f.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const key = rawId || nodeId;
+      if (nodeId && (!myRawId || rawId !== myRawId) && nodeId !== snap.me.irohNodeId) {
+        peerByRaw.set(key, nodeId);
+      }
+    }
+    for (const key of this.cursors.keys()) {
+      const rawId = normalizeRawNodeId(key);
+      const dedupKey = rawId || key;
+      if ((!myRawId || rawId !== myRawId) && key !== snap.me.irohNodeId && !peerByRaw.has(dedupKey)) {
+        peerByRaw.set(dedupKey, key);
+      }
+    }
+    const results: ReconcileResult[] = [];
+    for (const peerNodeId of peerByRaw.values()) {
+      results.push(await this.reconcileWithPeer(peerNodeId));
+    }
+    return results;
   }
 
   public getBotAvatarPayload(botId: string, size = 96): BotAvatarPayload | null {
@@ -3456,13 +4123,28 @@ export class P2pSyncCoordinator {
   public startBackgroundPullSync(intervalMs = 30_000): void {
     if (process.env.THREE_PACE_TEST_MODE === "1") return;
     if (this.backgroundTimer) return;
+    if (!this.startupSyncTimer) {
+      this.startupSyncTimer = setTimeout(() => {
+        this.startupSyncTimer = null;
+        void this.flushOutbox()
+          .then(() => this.reconcileAllPeers())
+          .catch(() => {});
+      }, 2_000);
+      this.startupSyncTimer.unref?.();
+    }
     this.backgroundTimer = setInterval(() => {
-      void this.pullAllKnownPeers();
+      void this.flushOutbox()
+        .then(() => this.reconcileAllPeers())
+        .catch(() => {});
     }, Math.max(5_000, intervalMs));
     this.backgroundTimer.unref?.();
   }
 
   public stopBackgroundPullSync(): void {
+    if (this.startupSyncTimer) {
+      clearTimeout(this.startupSyncTimer);
+      this.startupSyncTimer = null;
+    }
     if (!this.backgroundTimer) return;
     clearInterval(this.backgroundTimer);
     this.backgroundTimer = null;
@@ -3505,6 +4187,7 @@ export class P2pSyncCoordinator {
       deliveredCount: this.deliveredCount,
       receivedCount: this.receivedCount,
       deduplicatedCount: this.deduplicatedCount,
+      outboxCount: this.outbox.length,
       peers: Array.from(this.cursors.values()),
     };
   }

@@ -1,6 +1,7 @@
 import type { AppBootstrapSnapshot, Bot, MiniAppItem } from "@3pace/shared";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
 import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
+import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 
 export type MiniAppDomAction = "read_page" | "click" | "type" | "navigate" | "eval";
 
@@ -411,6 +412,11 @@ export async function invokeMiniAppDomToolAsync(
   }
 
   if (!policyCheck.policy.allowed) {
+    if (policyCheck.policy.actionCard) {
+      const targetThreadId =
+        (policyCheck.policy.needsYou as { threadId?: string } | undefined)?.threadId ?? input.threadId;
+      void notifyPairedMobiles({ kind: "approval", threadId: targetThreadId }, { baseDir: store.dataDir }).catch(() => {});
+    }
     return {
       ok: false,
       status: policyCheck.policy.requiresConfirmation ? "confirmation_required" : "error",

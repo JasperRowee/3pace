@@ -8,3 +8,4 @@ dist-release/
 .env
 .env.*
 coverage/
+packages/tailnet/bin/

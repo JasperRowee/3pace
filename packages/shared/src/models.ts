@@ -216,9 +216,12 @@ export interface WorkflowDefinition {
   name: string;
   description?: string;
   groupId?: string | null;
+  requirePlanApproval?: boolean;
   steps: WorkflowStepDef[];
   updatedAt: number;
 }
+
+export type WorkflowItem = WorkflowDefinition;
 
 export type RhythmWorkMode = "auto" | "solo" | "dispatch";
 export type RhythmExecution = "auto" | "direct" | "confirm_first" | "verify_on_edit" | "tdd" | "sdd";
@@ -238,6 +241,7 @@ export interface CoreWorkflowRhythm {
   dispatchStrategy: RhythmDispatchStrategy;
   modelTier: RhythmModelTier;
   verification: RhythmVerification;
+  requirePlanApproval?: boolean;
   updatedAt?: number;
 }
 
@@ -276,6 +280,8 @@ export interface Group {
   activeWorkflowId?: string | null;
   /** Optional sticky or last-used CoreWorkflowRhythm ID */
   activeRhythmId?: string | null;
+  /** Orthogonal plan-approval gate: require execution_plan ActionCard before edits/dispatch */
+  requirePlanApproval?: boolean;
   /** Optional read-only discussion channel state for this group */
   discussionState?: DiscussionChannelState | null;
   /** Group-level ordered norm docs when group has no parent project */
@@ -310,14 +316,37 @@ export interface FileContextCapsule {
 
 export interface ActionCardPayload {
   id: string;
-  kind: "permission_confirm" | "login_required";
-  status: "pending" | "approved_once" | "approved_always" | "denied" | "signed_in";
+  kind: "permission_confirm" | "login_required" | "execution_plan";
+  status: "pending" | "approved_once" | "approved_always" | "approved_session" | "denied" | "signed_in";
   botId: string;
   botName: string;
   surface: "mini_app" | "browser" | "shell" | "file_share" | "os_control";
   targetName: string;
   actionSummary: string;
+  planSteps?: string[];
+  planDispatches?: Array<{ botName: string; model?: string; task: string }>;
   resolvedAt?: number;
+}
+
+export type ActionCard = ActionCardPayload;
+
+export type AssignmentStatus = "queued" | "running" | "waiting_user" | "done" | "failed" | "cancelled";
+
+export interface AssignmentItem {
+  id: string;
+  batchId?: string;
+  parentThreadId: string;
+  targetThreadId: string;
+  fromBotId: string;
+  toBotId: string;
+  toBotName: string;
+  message: string;
+  status: AssignmentStatus;
+  resultSummary?: string;
+  hopDepth?: number;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
 }
 
 export interface SkillSharePayload {
@@ -761,6 +790,7 @@ export interface EngineAccountProfile {
   baseUrl?: string | null;
   defaultModel?: string | null;
   isDefault?: boolean;
+  active?: boolean;
   authenticated?: boolean;
   quota?: EngineQuotaReading;
   createdAt: number;
@@ -769,6 +799,7 @@ export interface EngineAccountProfile {
 export interface EngineAccountStatus {
   engine: AiEngineId;
   label: string;
+  accountName?: string;
   cliInstalled: boolean;
   cliPath?: string | null;
   apiKeyConfigured: boolean;

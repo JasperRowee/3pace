@@ -5,8 +5,10 @@ import {
   RoomDetailSidebar,
   type RoomDetailSection,
 } from "./messages/RoomDetailSidebar.tsx";
+import { StageSidebar, type StageTabKind } from "./messages/StageSidebar.tsx";
 import {
-  FloatingTaskDock,
+  RightDock,
+  useRightMenuCounts,
   type UpperDockTab,
   type WorkspaceToolKind,
 } from "./RightDock.tsx";
@@ -17,31 +19,44 @@ export interface FocusLiveSurfaceOpts {
   botId?: string | null;
 }
 
+export type RightSidebarMode = "none" | "room" | "stage";
+
 const DETAIL_MIN_W = 340;
 const DETAIL_MAX_W = 720;
 const DETAIL_DEFAULT_W = 420;
 
-function mapSurfaceToTool(surface: UpperDockTab | WorkspaceToolKind): WorkspaceToolKind {
+function mapSurfaceToStageTab(surface: UpperDockTab | WorkspaceToolKind): StageTabKind {
   switch (surface) {
     case "terminal":
       return "terminal";
     case "web":
     case "browser":
-      return "browser";
+    case "screen":
+      return "screen";
     case "miniapp":
       return "miniapp";
     case "file":
-    case "screen":
-      return "screen";
+    case "files":
+      return "files";
   }
 }
 
 export function MessagesView() {
   const chatWrapperRef = useRef<HTMLDivElement | null>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const [dockOpen, setDockOpen] = useState(() => {
+  const menuCounts = useRightMenuCounts();
+
+  const [rightSidebarMode, setRightSidebarMode] = useState<RightSidebarMode>("none");
+  const [detailSection, setDetailSection] = useState<RoomDetailSection>("overview");
+  const [openStageTabs, setOpenStageTabs] = useState<StageTabKind[]>([]);
+  const [activeStageTab, setActiveStageTab] = useState<StageTabKind>("terminal");
+
+  const [floatingMenuVisible, setFloatingMenuVisible] = useState(true);
+  const [menuPopoverOpen, setMenuPopoverOpen] = useState(false);
+  const [tasksExpanded, setTasksExpanded] = useState(() => {
     if (typeof window === "undefined") return false;
-    return window.localStorage.getItem("3pace-floating-task-open") === "true";
+    return window.localStorage.getItem("3pace-right-menu-tasks-open") === "true";
   });
 
   const [detailWidth, setDetailWidth] = useState(() => {
@@ -52,9 +67,6 @@ export function MessagesView() {
       : DETAIL_DEFAULT_W;
   });
 
-  const [activeLiveTool, setActiveLiveTool] = useState<WorkspaceToolKind>("terminal");
-  const [roomDetailOpen, setRoomDetailOpen] = useState(false);
-  const [detailSection, setDetailSection] = useState<RoomDetailSection>("overview");
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
   const [focusedReviewId, setFocusedReviewId] = useState<string | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
@@ -65,31 +77,56 @@ export function MessagesView() {
     mentionName?: string;
   } | null>(null);
 
-  // Close Room Detail sidebar on Escape
+  const sidebarOpen = rightSidebarMode !== "none";
+
+  // Close popover whenever sidebar closes
   useEffect(() => {
-    if (!roomDetailOpen) return;
+    if (!sidebarOpen && menuPopoverOpen) {
+      setMenuPopoverOpen(false);
+    }
+  }, [sidebarOpen, menuPopoverOpen]);
+
+  // Close active right sidebar on Escape (when no modal or popover is handling it)
+  useEffect(() => {
+    if (!sidebarOpen || menuPopoverOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector(".tp-modal-backdrop")) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-      setRoomDetailOpen(false);
+      setRightSidebarMode("none");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [roomDetailOpen]);
+  }, [sidebarOpen, menuPopoverOpen]);
 
-  const toggleDock = useCallback((next?: boolean) => {
-    setDockOpen((prev) => {
-      const val = typeof next === "boolean" ? next : !prev;
-      try {
-        window.localStorage.setItem("3pace-floating-task-open", String(val));
-      } catch {
-        // ignore
-      }
-      return val;
-    });
+  const handleTasksExpandedChange = useCallback((next: boolean) => {
+    setTasksExpanded(next);
+    try {
+      window.localStorage.setItem("3pace-right-menu-tasks-open", String(next));
+    } catch {
+      // ignore
+    }
   }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setRightSidebarMode((prev) => {
+      if (prev === "none") {
+        setDetailSection("overview");
+        return "room";
+      }
+      return "none";
+    });
+    setMenuPopoverOpen(false);
+  }, []);
+
+  const handleToggleMenu = useCallback(() => {
+    if (sidebarOpen) {
+      setMenuPopoverOpen((prev) => !prev);
+    } else {
+      setFloatingMenuVisible((prev) => !prev);
+    }
+  }, [sidebarOpen]);
 
   const handleDetailWidthChange = useCallback((w: number) => {
     const clamped = Math.min(DETAIL_MAX_W, Math.max(DETAIL_MIN_W, w));
@@ -117,25 +154,49 @@ export function MessagesView() {
 
   const handleOpenRoomPanel = useCallback((sec?: RoomDetailSection) => {
     setDetailSection(sec ?? "overview");
-    setRoomDetailOpen(true);
+    setRightSidebarMode("room");
+    setMenuPopoverOpen(false);
+  }, []);
+
+  const handleOpenThreadInfo = useCallback((tab: RoomDetailSection) => {
+    setDetailSection(tab);
+    setRightSidebarMode("room");
+    setMenuPopoverOpen(false);
+  }, []);
+
+  const openStageTab = useCallback((tab: StageTabKind, opts?: FocusLiveSurfaceOpts) => {
+    setOpenStageTabs((prev) => (prev.includes(tab) ? prev : [...prev, tab]));
+    setActiveStageTab(tab);
+    if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
+    if (opts?.reviewId !== undefined) setFocusedReviewId(opts.reviewId);
+    if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
+    setRightSidebarMode("stage");
+    setMenuPopoverOpen(false);
+  }, []);
+
+  const closeStageTab = useCallback((tab: StageTabKind) => {
+    setOpenStageTabs((prev) => {
+      const idx = prev.indexOf(tab);
+      const next = prev.filter((t) => t !== tab);
+      if (next.length === 0) {
+        setRightSidebarMode("none");
+      } else {
+        setActiveStageTab((curr) => {
+          if (curr !== tab) return curr;
+          const fallbackIdx = Math.max(0, Math.min(idx - 1, next.length - 1));
+          return next[fallbackIdx]!;
+        });
+      }
+      return next;
+    });
   }, []);
 
   const handleFocusLiveSurface = useCallback(
     (surface: UpperDockTab | WorkspaceToolKind, opts?: FocusLiveSurfaceOpts) => {
-      setActiveLiveTool(mapSurfaceToTool(surface));
-      if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
-      if (opts?.reviewId !== undefined) setFocusedReviewId(opts.reviewId);
-      if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
-      setDetailSection("live");
-      setRoomDetailOpen(true);
+      openStageTab(mapSurfaceToStageTab(surface), opts);
     },
-    [],
+    [openStageTab],
   );
-
-  const handleOpenThreadInfo = useCallback((tab: RoomDetailSection) => {
-    setDetailSection(tab);
-    setRoomDetailOpen(true);
-  }, []);
 
   const handleSelectFileFocus = useCallback(
     (next: { docId?: string | null; reviewId?: string | null }) => {
@@ -145,13 +206,17 @@ export function MessagesView() {
     [],
   );
 
-  const handlePreviewDocInWorkspace = useCallback((docId: string) => {
-    setFocusedDocId(docId);
-    setFocusedReviewId(null);
-    setActiveLiveTool("screen");
-    setDetailSection("live");
-    setRoomDetailOpen(true);
-  }, []);
+  const handlePreviewDocInWorkspace = useCallback(
+    (docId: string) => {
+      openStageTab("files", { docId, reviewId: null });
+    },
+    [openStageTab],
+  );
+
+  const hasActiveBadge =
+    menuCounts.pendingApprovalCount > 0 || menuCounts.runningTaskCount > 0;
+
+  const floatingRightInset = !sidebarOpen && floatingMenuVisible ? 316 : 0;
 
   return (
     <div className="relative flex h-full w-full overflow-hidden">
@@ -160,9 +225,16 @@ export function MessagesView() {
         className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
       >
         <ChatStream
-          dockOpen={dockOpen}
-          roomPanelOpen={roomDetailOpen}
-          onToggleDock={() => toggleDock()}
+          dockOpen={sidebarOpen}
+          roomPanelOpen={rightSidebarMode === "room"}
+          onToggleDock={handleToggleSidebar}
+          menuOpen={sidebarOpen ? menuPopoverOpen : false}
+          menuMuted={!sidebarOpen && !floatingMenuVisible}
+          onToggleMenu={handleToggleMenu}
+          menuTriggerRef={menuTriggerRef}
+          menuPendingCount={menuCounts.pendingApprovalCount}
+          menuHasActive={hasActiveBadge}
+          rightFloatingInset={floatingRightInset}
           onOpenRoomPanel={handleOpenRoomPanel}
           onFocusLiveSurface={handleFocusLiveSurface}
           onOpenThreadInfo={handleOpenThreadInfo}
@@ -170,16 +242,23 @@ export function MessagesView() {
           onConsumeInsert={consumePendingInsert}
         />
 
-        <FloatingTaskDock
-          open={dockOpen}
-          onOpenChange={toggleDock}
+        {/* Always-Present Right Menu (Mode 1: Frameless Floating Margin Menu · Mode 2: Popover) */}
+        <RightDock
+          sidebarOpen={sidebarOpen}
+          floatingVisible={floatingMenuVisible}
+          popoverOpen={menuPopoverOpen}
+          onPopoverOpenChange={setMenuPopoverOpen}
+          popoverAnchorRef={menuTriggerRef}
+          tasksExpanded={tasksExpanded}
+          onTasksExpandedChange={handleTasksExpandedChange}
+          activeStageTab={rightSidebarMode === "stage" ? activeStageTab : null}
+          onSelectStageTab={(tab) => openStageTab(tab)}
           focusedBotId={focusedBotId}
-          onInsertIntoComposer={handleInsertIntoComposer}
-          containerRef={chatWrapperRef}
         />
       </div>
 
-      {roomDetailOpen ? (
+      {/* Mutually-Exclusive Right Sidebars: Room Sidebar OR Stage Sidebar */}
+      {sidebarOpen ? (
         <SplitPane
           side="right"
           width={detailWidth}
@@ -188,23 +267,37 @@ export function MessagesView() {
           onWidthChange={handleDetailWidthChange}
         >
           <div
-            aria-label="侧边栏"
-            className="h-full w-full bg-white"
-            style={{ borderLeft: "0.5px solid #EAEAEA" }}
+            aria-label={rightSidebarMode === "room" ? "群聊侧边栏" : "展示侧边栏"}
+            className="h-full w-full"
+            style={{
+              background: "var(--bg-canvas)",
+              borderLeft: "0.5px solid var(--edge-hairline)",
+            }}
           >
-            <RoomDetailSidebar
-              section={detailSection}
-              onSectionChange={setDetailSection}
-              onClose={() => setRoomDetailOpen(false)}
-              onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
-              onMentionBot={handleMentionBot}
-              onInsertIntoComposer={handleInsertIntoComposer}
-              activeLiveTool={activeLiveTool}
-              onChangeLiveTool={setActiveLiveTool}
-              focusedDocId={focusedDocId}
-              focusedReviewId={focusedReviewId}
-              onSelectFileFocus={handleSelectFileFocus}
-            />
+            {rightSidebarMode === "room" ? (
+              <RoomDetailSidebar
+                section={detailSection}
+                onSectionChange={setDetailSection}
+                onClose={() => setRightSidebarMode("none")}
+                onPreviewDocInWorkspace={handlePreviewDocInWorkspace}
+                onMentionBot={handleMentionBot}
+                onInsertIntoComposer={handleInsertIntoComposer}
+              />
+            ) : (
+              <StageSidebar
+                openTabs={openStageTabs}
+                activeTab={activeStageTab}
+                onSelectTab={setActiveStageTab}
+                onAddTab={(tab) => openStageTab(tab)}
+                onCloseTab={closeStageTab}
+                onClose={() => setRightSidebarMode("none")}
+                focusedDocId={focusedDocId}
+                focusedReviewId={focusedReviewId}
+                focusedBotId={focusedBotId}
+                onSelectBotFocus={setFocusedBotId}
+                onSelectFileFocus={handleSelectFileFocus}
+              />
+            )}
           </div>
         </SplitPane>
       ) : null}

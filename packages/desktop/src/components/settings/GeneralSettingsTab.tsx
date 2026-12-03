@@ -303,6 +303,10 @@ export function GeneralSettingsTab({
   );
   const currentCatMeta = CATEGORIES.find((c) => c.id === activeCategory)!;
   const enabledCount = items.filter((it) => it.enabled).length;
+  const isDownloadedForLatest =
+    downloadState.phase === "ready" &&
+    (!updaterStatus?.latestRelease?.version ||
+      downloadState.version === updaterStatus.latestRelease.version);
 
   return (
     <div className="flex flex-col gap-6">
@@ -775,11 +779,11 @@ export function GeneralSettingsTab({
               ) : null}
 
               {/* Ready state */}
-              {downloadState.phase === "ready" ? (
+              {isDownloadedForLatest ? (
                 <div className="flex flex-col gap-2.5">
                   <div className="flex flex-wrap items-center gap-2" style={{ fontSize: 12 }}>
                     <span className="flex items-center gap-1" style={{ color: "var(--ink-primary)", fontWeight: 520 }}>
-                      <Check size={13} /> 安装包已下载至「下载」目录
+                      <Check size={13} /> 安装包已下载并就绪
                     </span>
                     {downloadState.sha256Verified ? (
                       <span
@@ -833,7 +837,7 @@ export function GeneralSettingsTab({
               ) : null}
 
               {/* Idle action row */}
-              {downloadState.phase === "idle" ? (
+              {downloadState.phase === "idle" || (downloadState.phase === "ready" && !isDownloadedForLatest) ? (
                 <div className="flex flex-wrap items-center gap-2.5">
                   <Button size="xs" variant="primary" onClick={() => void handleStartDownload()}>
                     <Download size={12.5} /> 下载并安装更新

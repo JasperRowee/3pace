@@ -1,4 +1,11 @@
-import type { AiEngineId, AppBootstrapSnapshot, EngineAccountStatus, EngineQuotaReading, ModelFamily } from "@3pace/shared";
+import type {
+  AiEngineId,
+  AppBootstrapSnapshot,
+  EngineAccountProfile,
+  EngineAccountStatus,
+  EngineQuotaReading,
+  ModelFamily,
+} from "@3pace/shared";
 import { PersonAvatar, cn } from "@3pace/ui";
 import {
   ArrowUpCircle,
@@ -35,53 +42,41 @@ const RAIL_ITEMS: Array<{
   { id: "inbox", label: "收件箱", Icon: Mail },
   { id: "docs", label: "文档与代码", Icon: FileText },
   { id: "apps", label: "小程序", Icon: LayoutGrid },
-  { id: "routines", label: "定时任务", Icon: Clock },
+  { id: "routines", label: "计划", Icon: Clock },
   { id: "contacts", label: "通讯录", Icon: Users },
   { id: "modellab", label: "模型实验室", Icon: FlaskConical },
   { id: "studio", label: "连接应用与技能", Icon: Puzzle },
 ];
 
-interface UnifiedQuotaProviderSpec {
-  id: "claude" | "codex" | "antigravity";
-  label: string;
-  sublabel?: string;
-  family: ModelFamily;
-  matchEngines: ReadonlyArray<AiEngineId>;
-}
-
-const UNIFIED_QUOTA_PROVIDERS: ReadonlyArray<UnifiedQuotaProviderSpec> = [
-  {
-    id: "claude",
-    label: "Claude",
-    family: "claude",
-    matchEngines: ["claude"],
-  },
-  {
-    id: "codex",
-    label: "Codex",
-    family: "gpt",
-    matchEngines: ["codex", "openai"],
-  },
-  {
-    id: "antigravity",
-    label: "Antigravity",
-    sublabel: "Gemini",
-    family: "gemini",
-    matchEngines: ["antigravity", "antigravity-acp", "gemini"],
-  },
+const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
+  "claude",
+  "codex",
+  "antigravity",
+  "gemini",
+  "openai",
+  "antigravity-acp",
 ];
+
+function getEngineTag(engine: AiEngineId): string {
+  switch (engine) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "antigravity":
+    case "antigravity-acp":
+    case "gemini":
+      return "Gemini";
+    case "openai":
+      return "OpenAI";
+    default:
+      return String(engine);
+  }
+}
 
 function clampPct(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Math.max(0, Math.min(100, Math.round(val)));
-}
-
-function extractEffectiveQuota(eng: EngineAccountStatus): EngineQuotaReading | undefined {
-  if (eng.activeAccountId && eng.accounts?.length) {
-    const acc = eng.accounts.find((a) => a.id === eng.activeAccountId);
-    if (acc?.quota) return acc.quota;
-  }
-  return eng.quota;
 }
 
 function hasLiveQuotaWindow(q: EngineQuotaReading | undefined): boolean {
@@ -89,56 +84,78 @@ function hasLiveQuotaWindow(q: EngineQuotaReading | undefined): boolean {
   return Boolean(q.fiveHourAvailable || q.sevenDayAvailable || (q.modelQuotas && q.modelQuotas.length > 0));
 }
 
-function isEngineConnected(eng: EngineAccountStatus): boolean {
-  if (eng.available || eng.apiKeyConfigured) return true;
-  if (hasLiveQuotaWindow(extractEffectiveQuota(eng))) return true;
-  return Boolean(
-    eng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured || hasLiveQuotaWindow(a.quota)),
-  );
-}
-
-function inferModelFamily(eng: EngineAccountStatus): ModelFamily {
-  const key = `${eng.engine} ${eng.label}`.toLowerCase();
+function inferModelFamily(engine: AiEngineId, label?: string): ModelFamily {
+  const key = `${engine} ${label ?? ""}`.toLowerCase();
   if (key.includes("claude") || key.includes("anthropic")) return "claude";
   if (key.includes("gemini") || key.includes("antigravity")) return "gemini";
   return "gpt";
 }
 
+interface QuotaBarSlot {
+  pct: number;
+  secondary?: boolean;
+}
+
 interface QuotaRow {
   id: string;
-  label: string;
-  sublabel?: string;
+  accountName: string;
+  engineTag: string;
   family: ModelFamily;
   available: boolean;
   hasRealBars: boolean;
   summaryText: string;
-  leftBarPct: number | null;
-  rightBarPct: number | null;
+  bars: QuotaBarSlot[];
   isLow: boolean;
   tooltip: string;
 }
 
-function buildQuotaRow(
-  id: string,
-  label: string,
-  family: ModelFamily,
-  matched: EngineAccountStatus[],
-  sublabel?: string,
+function buildWindowMetrics(
+  fiveHourLeft: number | null,
+  sevenDayLeft: number | null,
+  fallbackAvgLeft: number | null,
+): { bars: QuotaBarSlot[]; summaryText: string | null; isLow: boolean } {
+  const bars: QuotaBarSlot[] = [];
+  if (fiveHourLeft !== null && sevenDayLeft !== null) {
+    bars.push({ pct: fiveHourLeft }, { pct: sevenDayLeft, secondary: true });
+  } else if (fiveHourLeft !== null) {
+    bars.push({ pct: fiveHourLeft });
+  } else if (sevenDayLeft !== null) {
+    bars.push({ pct: sevenDayLeft });
+  } else if (fallbackAvgLeft !== null) {
+    bars.push({ pct: fallbackAvgLeft });
+  }
+
+  let summaryText: string | null = null;
+  if (fiveHourLeft !== null && sevenDayLeft !== null) {
+    summaryText = `5h ${fiveHourLeft}% · 7天 ${sevenDayLeft}%`;
+  } else if (fiveHourLeft !== null) {
+    summaryText = `5h ${fiveHourLeft}%`;
+  } else if (sevenDayLeft !== null) {
+    summaryText = `7天 ${sevenDayLeft}%`;
+  } else if (fallbackAvgLeft !== null) {
+    summaryText = `余 ${fallbackAvgLeft}%`;
+  }
+
+  const isLow =
+    (fiveHourLeft !== null && fiveHourLeft < 20) ||
+    (sevenDayLeft !== null && sevenDayLeft < 20) ||
+    (fallbackAvgLeft !== null && fallbackAvgLeft < 20);
+
+  return { bars, summaryText, isLow };
+}
+
+function buildAccountQuotaRow(
+  eng: EngineAccountStatus,
+  acc: EngineAccountProfile,
 ): QuotaRow {
-  const available = matched.some((e) => e.available);
+  const q = acc.quota ?? (acc.isDefault ? eng.quota : undefined);
+  const available = Boolean(
+    acc.authenticated || acc.apiKeyConfigured || (acc.isDefault && eng.available) || hasLiveQuotaWindow(q),
+  );
+  const accountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
+  const engineTag = getEngineTag(eng.engine);
+  const family = inferModelFamily(eng.engine, eng.label);
 
-  const candidatesWithQuota = matched.map((eng) => ({
-    eng,
-    quota: extractEffectiveQuota(eng),
-  }));
-
-  const chosen =
-    candidatesWithQuota.find((c) => c.eng.available && hasLiveQuotaWindow(c.quota)) ??
-    candidatesWithQuota.find((c) => hasLiveQuotaWindow(c.quota)) ??
-    candidatesWithQuota.find((c) => c.eng.available && c.quota) ??
-    candidatesWithQuota[0];
-
-  const q = chosen?.quota;
   const fiveHourLeft = q?.fiveHourAvailable
     ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
     : null;
@@ -147,29 +164,24 @@ function buildQuotaRow(
     : null;
 
   const modelQuotas = q?.modelQuotas ?? [];
+  const primaryModelQuotas =
+    eng.engine === "antigravity" || eng.engine === "antigravity-acp" || eng.engine === "gemini"
+      ? modelQuotas.filter((item) => item.name.toLowerCase().includes("gemini"))
+      : modelQuotas;
+  const fallbackQuotas = primaryModelQuotas.length > 0 ? primaryModelQuotas : modelQuotas;
   const modelAvgLeft =
-    modelQuotas.length > 0
-      ? clampPct(modelQuotas.reduce((sum, item) => sum + item.leftPct, 0) / modelQuotas.length)
+    fallbackQuotas.length > 0
+      ? clampPct(fallbackQuotas.reduce((sum, item) => sum + item.leftPct, 0) / fallbackQuotas.length)
       : null;
 
-  const tokensToday = candidatesWithQuota.reduce(
-    (maxTok, c) => Math.max(maxTok, c.quota?.tokensToday ?? 0),
-    0,
-  );
-
-  const hasRealBars = fiveHourLeft !== null || sevenDayLeft !== null || modelAvgLeft !== null;
+  const metrics = buildWindowMetrics(fiveHourLeft, sevenDayLeft, modelAvgLeft);
+  const tokensToday = q?.tokensToday ?? 0;
 
   let summaryText: string;
-  if (!available && !hasRealBars) {
+  if (!available && metrics.bars.length === 0) {
     summaryText = "已配置";
-  } else if (fiveHourLeft !== null && sevenDayLeft !== null) {
-    summaryText = `5h ${fiveHourLeft}% · 7天 ${sevenDayLeft}%`;
-  } else if (fiveHourLeft !== null) {
-    summaryText = `5h ${fiveHourLeft}%`;
-  } else if (sevenDayLeft !== null) {
-    summaryText = `7天 ${sevenDayLeft}%`;
-  } else if (modelAvgLeft !== null) {
-    summaryText = `余 ${modelAvgLeft}%`;
+  } else if (metrics.summaryText) {
+    summaryText = metrics.summaryText;
   } else if (tokensToday > 0) {
     summaryText =
       tokensToday >= 1000
@@ -179,45 +191,19 @@ function buildQuotaRow(
     summaryText = "已就绪";
   }
 
-  const leftBarPct =
-    fiveHourLeft !== null
-      ? fiveHourLeft
-      : sevenDayLeft === null && modelQuotas.length > 0
-        ? clampPct(modelQuotas[0]!.leftPct)
-        : null;
+  const isLow = metrics.isLow || q?.status === "warning" || q?.status === "rerouted";
 
-  const rightBarPct =
-    sevenDayLeft !== null
-      ? sevenDayLeft
-      : fiveHourLeft === null && modelQuotas.length > 0
-        ? modelQuotas.length > 1
-          ? clampPct(modelQuotas[1]!.leftPct)
-          : modelAvgLeft
-        : null;
-
-  const isLow =
-    (fiveHourLeft !== null && fiveHourLeft < 20) ||
-    (sevenDayLeft !== null && sevenDayLeft < 20) ||
-    (modelAvgLeft !== null && modelAvgLeft < 20) ||
-    q?.status === "warning" ||
-    q?.status === "rerouted";
-
-  const tooltip = formatResetTooltip(
-    sublabel ? `${label} (${sublabel})` : label,
-    available,
-    q,
-  );
+  const tooltip = formatResetTooltip(`${accountName} (${engineTag})`, available, q);
 
   return {
-    id,
-    label,
-    sublabel,
+    id: `${eng.engine}:${acc.id}`,
+    accountName,
+    engineTag,
     family,
     available,
-    hasRealBars,
+    hasRealBars: metrics.bars.length > 0,
     summaryText,
-    leftBarPct,
-    rightBarPct,
+    bars: metrics.bars,
     isLow,
     tooltip,
   };
@@ -326,6 +312,13 @@ export function LeftNavRail() {
 
   useEffect(() => {
     void refreshQuotas();
+    const onEnginesUpdated = () => {
+      void refreshQuotas();
+    };
+    window.addEventListener("3pace:engines-updated", onEnginesUpdated);
+    return () => {
+      window.removeEventListener("3pace:engines-updated", onEnginesUpdated);
+    };
   }, [refreshQuotas]);
 
   useEffect(() => {
@@ -375,30 +368,91 @@ export function LeftNavRail() {
 
   const connectedQuotaRows = useMemo<QuotaRow[]>(() => {
     const rows: QuotaRow[] = [];
-    const coveredEngines = new Set<string>();
-
-    for (const spec of UNIFIED_QUOTA_PROVIDERS) {
-      for (const engId of spec.matchEngines) {
-        coveredEngines.add(engId);
-      }
-
-      const connectedMatched = spec.matchEngines
-        .map((engId) => engines.find((e) => e.engine === engId))
-        .filter((e): e is EngineAccountStatus => Boolean(e && isEngineConnected(e)));
-
-      if (connectedMatched.length === 0) continue;
-
-      const label =
-        spec.id === "codex" && connectedMatched.every((e) => e.engine === "openai")
-          ? connectedMatched[0]?.label || "OpenAI"
-          : spec.label;
-
-      rows.push(buildQuotaRow(spec.id, label, spec.family, connectedMatched, spec.sublabel));
+    const byEngine = new Map<AiEngineId, EngineAccountStatus>();
+    for (const eng of engines) {
+      byEngine.set(eng.engine, eng);
     }
 
+    const antigravityEng = byEngine.get("antigravity");
+    const hasAntigravityConnected = Boolean(
+      antigravityEng &&
+        (antigravityEng.available ||
+          antigravityEng.apiKeyConfigured ||
+          hasLiveQuotaWindow(antigravityEng.quota) ||
+          antigravityEng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured || hasLiveQuotaWindow(a.quota))),
+    );
+    let hasUnifiedGeminiDefault = false;
+
+    const orderedEngines: EngineAccountStatus[] = [];
+    const seen = new Set<string>();
+    for (const engId of ENGINE_DISPLAY_ORDER) {
+      const found = byEngine.get(engId);
+      if (found) {
+        orderedEngines.push(found);
+        seen.add(found.engine);
+      }
+    }
     for (const eng of engines) {
-      if (coveredEngines.has(eng.engine) || !isEngineConnected(eng)) continue;
-      rows.push(buildQuotaRow(eng.engine, eng.label || eng.engine, inferModelFamily(eng), [eng]));
+      if (!seen.has(eng.engine)) {
+        orderedEngines.push(eng);
+        seen.add(eng.engine);
+      }
+    }
+
+    for (const eng of orderedEngines) {
+      if (hasAntigravityConnected && eng.engine === "antigravity-acp") continue;
+
+      const rawAccounts: EngineAccountProfile[] =
+        eng.accounts && eng.accounts.length > 0
+          ? eng.accounts
+          : eng.available || eng.apiKeyConfigured || hasLiveQuotaWindow(eng.quota)
+            ? [
+                {
+                  id: `default_${eng.engine}`,
+                  engine: eng.engine,
+                  label: eng.accountName || eng.label || eng.engine,
+                  profileDir: "",
+                  apiKeyConfigured: eng.apiKeyConfigured,
+                  isDefault: true,
+                  active: true,
+                  authenticated: eng.available,
+                  quota: eng.quota,
+                  createdAt: 0,
+                },
+              ]
+            : [];
+
+      for (const acc of rawAccounts) {
+        const isConnected = Boolean(
+          acc.authenticated ||
+            acc.apiKeyConfigured ||
+            (acc.isDefault && eng.available) ||
+            hasLiveQuotaWindow(acc.quota),
+        );
+        if (!isConnected) continue;
+
+        // Deduplicate antigravity / antigravity-acp / gemini default accounts so Gemini only appears once
+        // when sharing the same default pool (no separate custom Gemini API key / distinct account).
+        if (
+          (eng.engine === "gemini" || eng.engine === "antigravity-acp") &&
+          acc.isDefault &&
+          hasUnifiedGeminiDefault &&
+          !acc.apiKeyConfigured &&
+          !eng.apiKeyConfigured &&
+          (acc.label === "Gemini 默认账号" || acc.label === "Antigravity 默认账号" || acc.label === "默认本机账号")
+        ) {
+          continue;
+        }
+
+        if (
+          (eng.engine === "antigravity" || eng.engine === "antigravity-acp" || eng.engine === "gemini") &&
+          acc.isDefault
+        ) {
+          hasUnifiedGeminiDefault = true;
+        }
+
+        rows.push(buildAccountQuotaRow(eng, acc));
+      }
     }
 
     return rows;
@@ -425,7 +479,6 @@ export function LeftNavRail() {
       className="app-drag-region flex h-full w-[72px] shrink-0 flex-col items-center pb-3.5 pt-[48px] select-none"
       style={{
         background: "var(--bg-panel)",
-        borderRight: "0.5px solid var(--edge-hairline)",
       }}
     >
       {/* Primary navigation icons */}
@@ -560,8 +613,8 @@ export function LeftNavRail() {
             <div
               ref={popoverRef}
               role="dialog"
-              aria-label="个人菜单与引擎实时额度"
-              className="tp-popover flex w-[252px] flex-col overflow-hidden p-0 select-none"
+              aria-label="个人菜单与账号实时额度"
+              className="tp-popover flex w-[272px] flex-col overflow-hidden p-0 select-none"
               style={{
                 position: "fixed",
                 left: popoverPos.left,
@@ -569,19 +622,19 @@ export function LeftNavRail() {
                 zIndex: 9500,
               }}
             >
-              {/* Top: Dynamic Connected Local Engine Quotas */}
+              {/* Top: Dynamic Connected Account Quotas */}
               <div
                 className="flex flex-col gap-2 px-3 pt-2.5 pb-2.5"
                 style={{ background: "var(--bg-elevated)" }}
               >
                 <div className="flex items-center justify-between">
-                  <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
-                    本机引擎额度
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    账号额度
                   </span>
                   <button
                     type="button"
                     onClick={() => void refreshQuotas()}
-                    title="刷新引擎实时额度"
+                    title="刷新账号实时额度"
                     className="flex h-5 w-5 items-center justify-center rounded-md border-0 bg-transparent hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
                     style={{ color: "var(--ink-muted)" }}
                   >
@@ -589,13 +642,13 @@ export function LeftNavRail() {
                   </button>
                 </div>
 
-                <div className="flex flex-col gap-1.5">
+                <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
                   {connectedQuotaRows.length === 0 ? (
                     <div
                       className="flex items-center justify-between gap-2 rounded-[7px] px-1 py-1"
                       style={{ fontSize: 11.5 }}
                     >
-                      <span style={{ color: "var(--ink-muted)" }}>暂未连接模型引擎</span>
+                      <span style={{ color: "var(--ink-muted)" }}>暂未连接模型账号</span>
                       <button
                         type="button"
                         onClick={() =>
@@ -616,7 +669,7 @@ export function LeftNavRail() {
                         title={row.tooltip}
                         className="flex flex-col gap-1 rounded-[7px] px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        {/* Row Line 1: Dot + Family Icon + Provider Name | Compact Tabular Quota */}
+                        {/* Row Line 1: Dot + Family Icon + Account Name + Engine Tag | Compact Tabular Quota */}
                         <div className="flex items-center justify-between gap-1.5">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
@@ -632,74 +685,64 @@ export function LeftNavRail() {
                             <ModelFamilyIcon family={row.family} size={11.5} />
                             <span
                               className="truncate"
-                              style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-primary)" }}
+                              style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-primary)" }}
                             >
-                              {row.label}
+                              {row.accountName}
                             </span>
-                            {row.sublabel ? (
-                              <span
-                                className="shrink-0 text-[10px]"
-                                style={{ color: "var(--ink-muted)" }}
-                              >
-                                {row.sublabel}
-                              </span>
-                            ) : null}
+                            <span
+                              className="shrink-0 rounded px-1 py-0.2"
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 500,
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-muted)",
+                              }}
+                            >
+                              {row.engineTag}
+                            </span>
                           </div>
 
-                          <span
-                            className="tp-tabular shrink-0 whitespace-nowrap"
-                            style={{
-                              fontSize: 10.5,
-                              color: !row.available
-                                ? "var(--ink-muted)"
-                                : row.isLow
-                                  ? "var(--status-warning)"
-                                  : "var(--ink-tertiary)",
-                              fontWeight: row.isLow ? 550 : 440,
-                            }}
-                          >
-                            {row.summaryText}
-                          </span>
+                          {row.summaryText ? (
+                            <span
+                              className="tp-tabular shrink-0 whitespace-nowrap"
+                              style={{
+                                fontSize: 10.5,
+                                color: !row.available
+                                  ? "var(--ink-muted)"
+                                  : row.isLow
+                                    ? "var(--status-warning)"
+                                    : "var(--ink-tertiary)",
+                                fontWeight: row.isLow ? 500 : 400,
+                              }}
+                            >
+                              {row.summaryText}
+                            </span>
+                          ) : null}
                         </div>
 
-                        {/* Row Line 2: Ultra-slim 2.5px dual micro-bars ONLY when real window/model quotas exist */}
-                        {row.hasRealBars ? (
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <div
-                              className="h-[2.5px] w-full overflow-hidden rounded-full"
-                              style={{ background: "var(--bg-subtle)" }}
-                            >
-                              {row.leftBarPct !== null ? (
+                        {/* Row Line 2: Ultra-slim 2.5px micro-bar(s) — 2 bars when both 5h & 7d exist, 1 full-width bar otherwise */}
+                        {row.bars.length > 0 ? (
+                          <div className={cn("grid gap-1.5", row.bars.length > 1 ? "grid-cols-2" : "grid-cols-1")}>
+                            {row.bars.map((bar, idx) => (
+                              <div
+                                key={idx}
+                                className="h-[2.5px] w-full overflow-hidden rounded-full"
+                                style={{ background: "var(--bg-subtle)" }}
+                              >
                                 <div
                                   className="h-full rounded-full transition-all duration-300"
                                   style={{
-                                    width: `${row.leftBarPct}%`,
+                                    width: `${bar.pct}%`,
                                     background:
-                                      row.leftBarPct < 20
+                                      bar.pct < 20
                                         ? "var(--status-warning)"
-                                        : "var(--ink-primary)",
+                                        : bar.secondary
+                                          ? "var(--ink-secondary)"
+                                          : "var(--ink-primary)",
                                   }}
                                 />
-                              ) : null}
-                            </div>
-
-                            <div
-                              className="h-[2.5px] w-full overflow-hidden rounded-full"
-                              style={{ background: "var(--bg-subtle)" }}
-                            >
-                              {row.rightBarPct !== null ? (
-                                <div
-                                  className="h-full rounded-full transition-all duration-300"
-                                  style={{
-                                    width: `${row.rightBarPct}%`,
-                                    background:
-                                      row.rightBarPct < 20
-                                        ? "var(--status-warning)"
-                                        : "var(--ink-secondary)",
-                                  }}
-                                />
-                              ) : null}
-                            </div>
+                              </div>
+                            ))}
                           </div>
                         ) : null}
                       </div>

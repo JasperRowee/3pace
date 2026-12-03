@@ -24,6 +24,7 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
+import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { createDefaultCoreWorkflows } from "./seed-studio.ts";
 
@@ -147,7 +148,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
     },
 
     patchDoc(docId: string, body: Partial<DocItem> & { actorUserId?: string; botId?: string; threadId?: string }) {
-      return store.mutate("doc_patched", (snap, helpers) => {
+      const result = store.mutate("doc_patched", (snap, helpers) => {
         const doc = snap.docs.find((d) => d.id === docId);
         if (!doc) throw new Error(`Doc not found: ${docId}`);
 
@@ -217,6 +218,11 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         }
         return { ok: true, doc };
       });
+      if ("actionCard" in result && result.actionCard) {
+        const targetThreadId = result.needsYou?.threadId ?? body.threadId;
+        void notifyPairedMobiles({ kind: "approval", threadId: targetThreadId }, { baseDir: store.dataDir }).catch(() => {});
+      }
+      return result;
     },
 
     deleteDoc(docId: string) {

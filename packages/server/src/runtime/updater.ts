@@ -219,7 +219,7 @@ function listInstalledVersions(baseDir = DEFAULT_BASE_DIR): string[] {
     return fs
       .readdirSync(dir)
       .filter((entry) => {
-        if (entry === ACTIVE_BUNDLE_FILENAME || entry.startsWith(".")) return false;
+        if (entry === ACTIVE_BUNDLE_FILENAME || entry === "downloads" || entry.startsWith(".")) return false;
         try {
           return fs.statSync(path.join(dir, entry)).isDirectory();
         } catch {
@@ -448,6 +448,15 @@ async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null
   return null;
 }
 
+function resetDownloadState(): void {
+  downloadState = {
+    phase: "idle",
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+  };
+}
+
 export function getDownloadState(): UpdaterDownloadState {
   return { ...downloadState };
 }
@@ -462,6 +471,15 @@ export function getUpdaterStatus(baseDir = DEFAULT_BASE_DIR): UpdaterStatus {
   const updateAvailable = Boolean(
     cachedLatestRelease && compareSemver(cachedLatestRelease.version, effectiveVersion) > 0,
   );
+
+  if (
+    cachedLatestRelease &&
+    downloadState.phase === "ready" &&
+    downloadState.version &&
+    compareSemver(cachedLatestRelease.version, downloadState.version) !== 0
+  ) {
+    resetDownloadState();
+  }
 
   return {
     ok: true,
@@ -541,6 +559,14 @@ export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<Updat
     }
 
     cachedLatestRelease = manifest;
+    if (
+      downloadState.phase !== "downloading" &&
+      downloadState.phase !== "verifying" &&
+      downloadState.version &&
+      compareSemver(manifest.version, downloadState.version) !== 0
+    ) {
+      resetDownloadState();
+    }
     const updateAvailable = compareSemver(manifest.version, effectiveVersion) > 0;
     return {
       ok: true,
@@ -571,6 +597,14 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+function detectTargetAppPath(): string {
+  const match = /^(.+\.app)\/Contents\//.exec(process.execPath);
+  if (match?.[1]) {
+    return match[1];
+  }
+  return "/Applications/3pace.app";
+}
+
 export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
   if (process.platform !== "darwin") {
     return {
@@ -592,52 +626,124 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     };
   }
 
+  const targetAppPath = detectTargetAppPath();
   const scriptPath = path.join(os.tmpdir(), `3pace-self-update-${Date.now()}.sh`);
   const scriptContent = [
     "#!/bin/sh",
     "set -u",
+    'PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"',
+    "export PATH",
+    "",
+    'LOG_DIR="$HOME/.3pace"',
+    'LOG="$LOG_DIR/updater.log"',
+    'mkdir -p "$LOG_DIR" 2>/dev/null || true',
+    'exec >>"$LOG" 2>&1',
+    "",
     `DMG=${shellSingleQuote(filePath)}`,
+    `TARGET_APP=${shellSingleQuote(targetAppPath)}`,
     `SCRIPT=${shellSingleQuote(scriptPath)}`,
     'MNT=""',
+    'STAGE_DIR=""',
+    "REOPEN_APP=0",
+    "REOPENED=0",
+    "",
+    'log() { echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] $*"; }',
     "",
     "cleanup() {",
     '  if [ -n "$MNT" ]; then',
     '    hdiutil detach "$MNT" -force >/dev/null 2>&1 || true',
     '    rmdir "$MNT" >/dev/null 2>&1 || true',
     "  fi",
+    '  if [ -n "$STAGE_DIR" ]; then',
+    '    rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true',
+    "  fi",
     '  rm -f "$SCRIPT" >/dev/null 2>&1 || true',
+    '  if [ "$REOPEN_APP" = "1" ] && [ "$REOPENED" = "0" ]; then',
+    '    log "EXIT trap: reopening $TARGET_APP"',
+    '    open -a "$TARGET_APP" >/dev/null 2>&1 || true',
+    "  fi",
     "}",
     "trap cleanup EXIT",
     "",
-    "sleep 0.6",
+    'log "Starting 3pace self-update: DMG=$DMG TARGET_APP=$TARGET_APP"',
     "",
+    "# Phase 1: Stage & verify DMG BEFORE quitting the running app",
+    'xattr -d com.apple.quarantine "$DMG" 2>/dev/null || true',
+    "",
+    'MNT=$(mktemp -d /tmp/3pace-update-XXXXXX)',
+    'if [ -z "$MNT" ]; then',
+    '  log "ERROR: failed to create mount directory"',
+    "  exit 1",
+    "fi",
+    "",
+    'if ! hdiutil attach -nobrowse -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
+    '  log "WARN: initial hdiutil attach failed; detaching existing mounts and retrying"',
+    '  DMG_BASE=$(basename "$DMG")',
+    '  hdiutil info 2>/dev/null | awk -v base="$DMG_BASE" \'/image-path/ { match_img = (index($0, base) > 0) } match_img && /^\\/dev\\// { print $1; match_img = 0 }\' | while read -r dev; do',
+    '    [ -n "$dev" ] && hdiutil detach "$dev" -force >/dev/null 2>&1 || true',
+    "  done",
+    "  for vol in /Volumes/3pace*; do",
+    '    [ -d "$vol" ] && hdiutil detach "$vol" -force >/dev/null 2>&1 || true',
+    "  done",
+    "  sleep 0.5",
+    '  if ! hdiutil attach -nobrowse -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
+    '    log "ERROR: hdiutil attach failed on retry; aborting without quitting running app"',
+    "    exit 1",
+    "  fi",
+    "fi",
+    "",
+    'if [ ! -d "$MNT/3pace.app" ]; then',
+    '  log "ERROR: $MNT/3pace.app not found inside DMG; aborting without quitting running app"',
+    "  exit 1",
+    "fi",
+    "",
+    'STAGE_DIR=$(mktemp -d /tmp/3pace-stage-XXXXXX)',
+    'if [ -z "$STAGE_DIR" ] || ! ditto "$MNT/3pace.app" "$STAGE_DIR/3pace.app"; then',
+    '  log "ERROR: failed to stage 3pace.app via ditto; aborting without quitting running app"',
+    "  exit 1",
+    "fi",
+    "",
+    'hdiutil detach "$MNT" -force >/dev/null 2>&1 || true',
+    'rmdir "$MNT" >/dev/null 2>&1 || true',
+    'MNT=""',
+    'log "Staged 3pace.app successfully in $STAGE_DIR"',
+    "",
+    "# Phase 2: Staging succeeded — arm REOPEN_APP trap, quit running app, replace bundle, relaunch",
+    "REOPEN_APP=1",
+    "sleep 0.4",
+    "",
+    'osascript -e \'tell application "3pace" to quit\' >/dev/null 2>&1 || true',
+    "sleep 0.8",
     'pkill -TERM -f "3pace.app" 2>/dev/null || true',
     "lsof -ti :19300 2>/dev/null | xargs kill -TERM 2>/dev/null || true",
     "sleep 1.0",
     "",
     'pkill -KILL -f "3pace.app" 2>/dev/null || true',
     "lsof -ti :19300 2>/dev/null | xargs kill -KILL 2>/dev/null || true",
-    "sleep 0.2",
+    "sleep 0.3",
     "",
-    'MNT=$(mktemp -d /tmp/3pace-update-XXXXXX)',
-    'if [ -z "$MNT" ] || ! hdiutil attach -nobrowse -quiet -mountpoint "$MNT" "$DMG"; then',
-    "  exit 1",
+    'TARGET_PARENT=$(dirname "$TARGET_APP")',
+    'if [ -w "$TARGET_PARENT" ]; then',
+    '  log "Replacing $TARGET_APP directly"',
+    '  if ! (rm -rf "$TARGET_APP" && ditto "$STAGE_DIR/3pace.app" "$TARGET_APP"); then',
+    '    log "ERROR: direct replacement failed"',
+    "    exit 1",
+    "  fi",
+    "else",
+    '  log "Target directory $TARGET_PARENT is not writable; requesting administrator privileges"',
+    '  if ! osascript -e "do shell script \\"rm -rf \\" & quoted form of \\"$TARGET_APP\\" & \\" && ditto \\" & quoted form of \\"$STAGE_DIR/3pace.app\\" & \\" \\" & quoted form of \\"$TARGET_APP\\" with administrator privileges"; then',
+    '    log "ERROR: privileged replacement failed"',
+    "    exit 1",
+    "  fi",
     "fi",
     "",
-    'if [ ! -d "$MNT/3pace.app" ]; then',
-    "  exit 1",
-    "fi",
+    'xattr -cr "$TARGET_APP" 2>/dev/null || true',
+    'rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true',
+    'STAGE_DIR=""',
     "",
-    'rm -rf "/Applications/3pace.app"',
-    'ditto "$MNT/3pace.app" "/Applications/3pace.app"',
-    'xattr -cr "/Applications/3pace.app" 2>/dev/null || true',
-    "",
-    'hdiutil detach "$MNT" -force >/dev/null 2>&1 || true',
-    'rmdir "$MNT" >/dev/null 2>&1 || true',
-    'MNT=""',
-    'rm -f "$SCRIPT" >/dev/null 2>&1 || true',
-    "",
-    'open -a "/Applications/3pace.app"',
+    'log "Update installed successfully; launching $TARGET_APP"',
+    "REOPENED=1",
+    'open -a "$TARGET_APP"',
     "",
   ].join("\n");
 
@@ -802,6 +908,17 @@ async function runInstallerDownloadTask(
 
     fs.renameSync(partPath, filePath);
 
+    if (process.platform === "darwin") {
+      try {
+        spawnSync("xattr", ["-d", "com.apple.quarantine", filePath], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
+      } catch {
+        // ignore if quarantine attribute is absent
+      }
+    }
+
     downloadState = {
       ...downloadState,
       phase: "ready",
@@ -875,7 +992,7 @@ export async function startInstallerDownload(options?: {
   }
 
   const assetName = sanitizeFilename(release.assetName || fallbackName);
-  const downloadsDir = path.join(os.homedir(), "Downloads");
+  const downloadsDir = path.join(baseDir, "updates", "downloads");
   const filePath = path.join(downloadsDir, assetName);
 
   downloadState = {

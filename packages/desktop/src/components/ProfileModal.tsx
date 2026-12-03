@@ -1,6 +1,6 @@
 import type { Friend, UserProfile } from "@3pace/shared";
 import { BotAvatar, Button, Modal, cn } from "@3pace/ui";
-import { Camera, Check, Copy, FolderKanban, MessageSquare, Trash2, Users } from "lucide-react";
+import { Camera, Check, Copy, FolderKanban, Link2, MessageSquare, QrCode, Trash2, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type UserPresence } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -165,7 +165,10 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [myShareCard, setMyShareCard] = useState("");
+  const [friendQrUri, setFriendQrUri] = useState("");
+  const [friendQrSvg, setFriendQrSvg] = useState("");
   const [copiedCard, setCopiedCard] = useState(false);
+  const [copiedQrLink, setCopiedQrLink] = useState(false);
 
   // Friend remove state
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -178,6 +181,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     setSaveError(null);
     setConfirmRemove(false);
     setCopiedCard(false);
+    setCopiedQrLink(false);
 
     if (mode === "me") {
       setName(me.name || "");
@@ -187,15 +191,13 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
       setPublicBotIds(Array.isArray(me.publicBotIds) ? me.publicBotIds : []);
 
       let cancelled = false;
-      const apiOrigin =
-        typeof window !== "undefined" && window.location.protocol === "file:"
-          ? "http://127.0.0.1:19300"
-          : "";
-      void fetch(`${apiOrigin}/api/p2p/status`)
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: { shareCard?: string; nodeId?: string } | null) => {
-          if (!cancelled && data) {
-            setMyShareCard(data.shareCard || data.nodeId || "");
+      void desktopApi
+        .getMyFriendCard()
+        .then((card) => {
+          if (!cancelled && card) {
+            setMyShareCard(card.shareCard || card.nodeId || "");
+            setFriendQrUri(card.friendQrUri || "");
+            setFriendQrSvg(card.friendQrSvg || "");
           }
         })
         .catch(() => {
@@ -243,6 +245,17 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
       await navigator.clipboard.writeText(value);
       setCopiedCard(true);
       window.setTimeout(() => setCopiedCard(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCopyFriendQrLink = async (value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedQrLink(true);
+      window.setTimeout(() => setCopiedQrLink(false), 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -650,29 +663,75 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
           </div>
         </div>
 
-        {/* My Node Card */}
+        {/* Scan-to-Add-Friend QR & Node Card */}
         <div
-          className="flex items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5"
+          className="flex flex-col gap-3 rounded-[14px] p-3.5"
           style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
         >
-          <div className="min-w-0">
-            <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>我的节点名片</div>
-            <div
-              className="font-mono-code truncate"
-              style={{ fontSize: 12, color: "var(--ink-primary)", marginTop: 1 }}
-              title={effectiveNodeCard}
-            >
-              {truncateNodeId(effectiveNodeCard)}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+              <QrCode size={13.5} style={{ color: "var(--ink-secondary)" }} />
+              <span>扫码加好友</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {friendQrUri ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFriendQrLink(friendQrUri)}
+                  className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+                >
+                  {copiedQrLink ? <Check size={12} /> : <Link2 size={12} />}
+                  {copiedQrLink ? "已复制链接" : "复制加好友链接"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleCopyNodeCard(effectiveNodeCard)}
+                className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+              >
+                {copiedCard ? <Check size={12} /> : <Copy size={12} />}
+                {copiedCard ? "已复制" : "复制名片"}
+              </button>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleCopyNodeCard(effectiveNodeCard)}
-            className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
-          >
-            {copiedCard ? <Check size={12} /> : <Copy size={12} />}
-            {copiedCard ? "已复制" : "复制节点名片"}
-          </button>
+
+          <div className="flex items-center gap-4">
+            <div
+              className="flex h-[132px] w-[132px] shrink-0 items-center justify-center overflow-hidden rounded-[12px] p-2"
+              style={{
+                background: "#ffffff",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {friendQrSvg ? (
+                <div
+                  className="h-full w-full [&>svg]:h-full [&>svg]:w-full"
+                  aria-label="扫码加好友二维码"
+                  dangerouslySetInnerHTML={{ __html: friendQrSvg }}
+                />
+              ) : (
+                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>生成中…</span>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div style={{ fontSize: 12.5, fontWeight: 540, color: "var(--ink-primary)" }}>
+                使用 3pace 扫一扫添加好友
+              </div>
+              <div className="mt-1" style={{ fontSize: 11.5, lineHeight: 1.5, color: "var(--ink-tertiary)" }}>
+                支持手机端扫码或桌面端粘贴链接，通过点对点直连建立好友关系。
+              </div>
+              <div className="mt-2.5">
+                <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>我的节点名片</div>
+                <div
+                  className="font-mono-code truncate"
+                  style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 1 }}
+                  title={effectiveNodeCard}
+                >
+                  {truncateNodeId(effectiveNodeCard)}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Public Resident Bots */}

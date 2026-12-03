@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { Bot, Friend, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { MoreHorizontal, Pin } from "lucide-react";
+import { EyeOff, Pin, PinOff } from "lucide-react";
 import { formatShortTime } from "../format.ts";
 
 export interface ChatThreadRowProps {
@@ -16,6 +16,8 @@ export interface ChatThreadRowProps {
   onHide: () => void;
 }
 
+const ACTION_TRAY_WIDTH = 136; // 68px Pin + 68px Hide
+
 function formatCleanPreview(raw: string): string {
   let text = (raw ?? "").trim();
   if (!text) return "点击开始对话";
@@ -23,12 +25,20 @@ function formatCleanPreview(raw: string): string {
     const nl = text.indexOf("\n");
     if (nl >= 0) {
       text = text.slice(nl + 1).trim();
-      if (!text) return "使用了工具";
+      if (!text) return "已完成工具调用";
     } else {
-      return "使用了工具";
+      const m = /tools?\s*[:：]\s*([^,，/·•|\n]+)/i.exec(text);
+      return m?.[1] ? `调用了 ${m[1].trim()}` : "已完成工具调用";
     }
   }
-  return text.replace(/\*\*/g, "").replace(/`/g, "");
+  return text
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^>\s+/gm, "")
+    .replace(/^[-*•]\s+/gm, "")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function ChatThreadRow({
@@ -42,7 +52,86 @@ export function ChatThreadRow({
   onPin,
   onHide,
 }: ChatThreadRowProps) {
-  const [touchStartX, setTouchStartX] = useState<number | null>(null);
+  const [dragOffset, setDragOffset] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const startXRef = useRef<number | null>(null);
+  const startYRef = useRef<number | null>(null);
+  const startBaseRef = useRef<number>(0);
+  const axisLockRef = useRef<"x" | "y" | null>(null);
+  const movedRef = useRef(false);
+
+  // Sync resting offset with parent's single-open-row state
+  useEffect(() => {
+    if (!isDragging) {
+      setDragOffset(isActionsOpen ? ACTION_TRAY_WIDTH : 0);
+    }
+  }, [isActionsOpen, isDragging]);
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    const t = e.touches[0];
+    if (!t) return;
+    startXRef.current = t.clientX;
+    startYRef.current = t.clientY;
+    startBaseRef.current = isActionsOpen ? ACTION_TRAY_WIDTH : 0;
+    axisLockRef.current = null;
+    movedRef.current = false;
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    const t = e.touches[0];
+    if (!t || startXRef.current === null || startYRef.current === null) return;
+    const dx = t.clientX - startXRef.current;
+    const dy = t.clientY - startYRef.current;
+
+    if (axisLockRef.current === null) {
+      if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx)) {
+        axisLockRef.current = "y";
+        return;
+      }
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+        axisLockRef.current = "x";
+        setIsDragging(true);
+      } else {
+        return;
+      }
+    }
+
+    if (axisLockRef.current !== "x") return;
+    movedRef.current = true;
+    // Left swipe increases offset (0 .. ACTION_TRAY_WIDTH + slight rubber band)
+    const raw = startBaseRef.current - dx;
+    const clamped = raw < 0 ? 0 : raw > ACTION_TRAY_WIDTH ? ACTION_TRAY_WIDTH + (raw - ACTION_TRAY_WIDTH) * 0.22 : raw;
+    setDragOffset(clamped);
+  };
+
+  const handleTouchEnd = () => {
+    if (axisLockRef.current === "x") {
+      const shouldOpen = dragOffset > ACTION_TRAY_WIDTH * 0.42;
+      setIsDragging(false);
+      setDragOffset(shouldOpen ? ACTION_TRAY_WIDTH : 0);
+      if (shouldOpen !== isActionsOpen) {
+        onToggleActions();
+      }
+    } else {
+      setIsDragging(false);
+    }
+    startXRef.current = null;
+    startYRef.current = null;
+    axisLockRef.current = null;
+  };
+
+  const handleRowClick = () => {
+    if (movedRef.current) {
+      movedRef.current = false;
+      return;
+    }
+    if (isActionsOpen) {
+      onToggleActions();
+      return;
+    }
+    onOpen();
+  };
 
   const renderAvatar = () => {
     if (thread.kind === "bot_dm") {
@@ -64,175 +153,173 @@ export function ChatThreadRow({
   return (
     <div
       className="tp-hairline-b"
-      onTouchStart={(e) => {
-        const x = e.touches[0]?.clientX;
-        if (x !== undefined) setTouchStartX(x);
+      style={{
+        position: "relative",
+        overflow: "hidden",
+        background: "var(--m-canvas)",
       }}
-      onTouchEnd={(e) => {
-        const endX = e.changedTouches[0]?.clientX;
-        if (touchStartX !== null && endX !== undefined) {
-          if (touchStartX - endX > 48 && !isActionsOpen) onToggleActions();
-          if (endX - touchStartX > 48 && isActionsOpen) onToggleActions();
-        }
-      }}
-      style={{ background: "var(--m-canvas)" }}
     >
-      <div style={{ display: "flex", alignItems: "center", padding: "11px 10px 11px 16px", gap: 12 }}>
+      {/* WeChat-style Underlying Right Action Tray (hidden when resting at 0 so zero bleed during vertical scroll) */}
+      {(isActionsOpen || dragOffset > 1) && (
         <div
-          onClick={onOpen}
-          style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0, cursor: "pointer" }}
-        >
-          <div style={{ flexShrink: 0, display: "inline-flex" }}>{renderAvatar()}</div>
-
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span
-                style={{
-                  fontSize: 15,
-                  fontWeight: thread.unreadCount > 0 ? 680 : 600,
-                  letterSpacing: "-0.012em",
-                  color: "var(--m-ink)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {thread.title}
-              </span>
-              {thread.projectName && (
-                <span
-                  style={{
-                    fontSize: 10.5,
-                    fontWeight: 550,
-                    padding: "1.5px 7px",
-                    borderRadius: 999,
-                    background: "var(--m-subtle)",
-                    color: "var(--m-ink-2)",
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  {thread.projectName}
-                </span>
-              )}
-              {thread.pinned && <Pin size={11} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
-              <span
-                className="tp-tabular"
-                style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}
-              >
-                {formatShortTime(thread.lastMessageAt)}
-              </span>
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
-              <span
-                style={{
-                  flex: 1,
-                  fontSize: 13,
-                  color: bot?.busy ? "var(--m-ink)" : "var(--m-ink-3)",
-                  fontWeight: bot?.busy ? 500 : 400,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {bot?.busy && bot.currentActivity
-                  ? `执行中 · ${bot.currentActivity}`
-                  : formatCleanPreview(thread.lastMessagePreview)}
-              </span>
-              {thread.unreadCount > 0 && (
-                <span
-                  className="tp-tabular"
-                  style={{
-                    minWidth: 19,
-                    height: 19,
-                    padding: "0 5.5px",
-                    borderRadius: 999,
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 11,
-                    fontWeight: 700,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
-                  {thread.unreadCount}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          aria-label="聊天操作"
-          className="tp-tap"
-          onClick={onToggleActions}
+          aria-hidden={!isActionsOpen && dragOffset < 8}
           style={{
-            background: "transparent",
-            border: "none",
-            color: "var(--m-ink-3)",
-            width: 34,
-            minWidth: 34,
-            height: 34,
-            minHeight: 34,
-          }}
-        >
-          <MoreHorizontal size={16} />
-        </button>
-      </div>
-
-      {isActionsOpen && (
-        <div
-          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: ACTION_TRAY_WIDTH,
             display: "flex",
-            justifyContent: "flex-end",
-            gap: 8,
-            padding: "8px 16px 10px",
-            background: "var(--m-card-soft)",
-            borderTop: "0.5px solid var(--m-hairline)",
+            alignItems: "stretch",
           }}
         >
           <button
             type="button"
             onClick={() => onPin(!thread.pinned)}
-            className="tp-tap"
             style={{
-              height: 30,
-              minHeight: 30,
-              padding: "0 12px",
-              borderRadius: 999,
-              border: "1px solid var(--m-border)",
-              background: "var(--m-surface)",
-              color: "var(--m-ink)",
-              fontSize: 12,
-              fontWeight: 550,
+              flex: 1,
+              border: "none",
+              background: "#52525B",
+              color: "#FFFFFF",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+              cursor: "pointer",
+              padding: 0,
             }}
           >
-            {thread.pinned ? "取消置顶" : "置顶对话"}
+            {thread.pinned ? <PinOff size={17} strokeWidth={2} /> : <Pin size={17} strokeWidth={2} />}
+            <span style={{ fontSize: 11, fontWeight: 600 }}>{thread.pinned ? "取消置顶" : "置顶"}</span>
           </button>
+
           <button
             type="button"
             onClick={onHide}
-            className="tp-tap"
             style={{
-              height: 30,
-              minHeight: 30,
-              padding: "0 12px",
-              borderRadius: 999,
-              border: "1px solid var(--m-border)",
-              background: "var(--m-surface)",
-              color: "var(--m-ink-2)",
-              fontSize: 12,
-              fontWeight: 500,
+              flex: 1,
+              border: "none",
+              background: "#DC2626",
+              color: "#FFFFFF",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+              cursor: "pointer",
+              padding: 0,
             }}
           >
-            隐藏该对话
+            <EyeOff size={17} strokeWidth={2} />
+            <span style={{ fontSize: 11, fontWeight: 600 }}>不显示</span>
           </button>
         </div>
       )}
+
+      {/* Sliding Foreground Row */}
+      <div
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        onClick={handleRowClick}
+        style={{
+          position: "relative",
+          zIndex: 1,
+          display: "flex",
+          alignItems: "center",
+          padding: "11px 16px",
+          gap: 12,
+          background: "var(--m-canvas)",
+          cursor: "pointer",
+          transform: `translate3d(${-dragOffset}px, 0, 0)`,
+          transition: isDragging ? "none" : "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+          willChange: "transform",
+        }}
+      >
+        <div style={{ flexShrink: 0, display: "inline-flex" }}>{renderAvatar()}</div>
+
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span
+              style={{
+                fontSize: 15,
+                fontWeight: thread.unreadCount > 0 ? 680 : 600,
+                letterSpacing: "-0.012em",
+                color: "var(--m-ink)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {thread.title}
+            </span>
+            {thread.projectName && (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 550,
+                  padding: "1.5px 7px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                }}
+              >
+                {thread.projectName}
+              </span>
+            )}
+            {thread.pinned && <Pin size={11} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+            <span
+              className="tp-tabular"
+              style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}
+            >
+              {formatShortTime(thread.lastMessageAt)}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
+            <span
+              style={{
+                flex: 1,
+                fontSize: 13,
+                color: bot?.busy ? "var(--m-ink)" : "var(--m-ink-3)",
+                fontWeight: bot?.busy ? 500 : 400,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {bot?.busy && bot.currentActivity
+                ? `执行中 · ${bot.currentActivity}`
+                : formatCleanPreview(thread.lastMessagePreview)}
+            </span>
+            {thread.unreadCount > 0 && (
+              <span
+                className="tp-tabular"
+                style={{
+                  minWidth: 19,
+                  height: 19,
+                  padding: "0 5.5px",
+                  borderRadius: 999,
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                {thread.unreadCount}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

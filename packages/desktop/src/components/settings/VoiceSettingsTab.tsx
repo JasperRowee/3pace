@@ -2,7 +2,7 @@ import { Button, SegmentedControl, SelectMenu, Switch } from "@3pace/ui";
 import { Check, RefreshCw, Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { UserSettingsClient, VoiceStatusResponse } from "../../lib/api.ts";
-import { speakText } from "../../lib/tts.ts";
+import { isCantoneseVoice, normalizeVoiceLang, speakText } from "../../lib/tts.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 export function VoiceSettingsTab({
@@ -30,18 +30,50 @@ export function VoiceSettingsTab({
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const load = () => {
       const list = window.speechSynthesis.getVoices();
+      const scoreVoice = (v: SpeechSynthesisVoice): number => {
+        const normLang = normalizeVoiceLang(v.lang);
+        const isMandarinCn =
+          normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
+        if (
+          isMandarinCn &&
+          /ting[- ]?ting|婷婷|xiaoxiao|晓晓|yunjian|yunxi|siri|li-mu|yu-shu/i.test(v.name || "")
+        ) {
+          return 0;
+        }
+        if (isMandarinCn) return 1;
+        if (normLang.startsWith("zh-tw") || normLang.startsWith("zh-sg")) return 2;
+        if (normLang.startsWith("zh")) return 3;
+        return 4;
+      };
+
+      const filtered = list
+        .filter((v) => {
+          const normLang = normalizeVoiceLang(v.lang);
+          return /^(zh|cmn|en)\b/i.test(normLang) && !isCantoneseVoice(v);
+        })
+        .sort((a, b) => scoreVoice(a) - scoreVoice(b) || a.name.localeCompare(b.name))
+        .slice(0, 24);
+
       setVoices([
-        { value: "", label: "系统默认" },
-        ...list
-          .filter((v) => /zh|en/i.test(v.lang))
-          .slice(0, 20)
-          .map((v) => ({ value: v.name, label: `${v.name} (${v.lang})` })),
+        { value: "", label: "系统默认 (普通话优先)" },
+        ...filtered.map((v) => {
+          const normLang = normalizeVoiceLang(v.lang);
+          const displayLang = (v.lang || "").replace(/_/g, "-");
+          const isMandarinCn =
+            normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
+          return {
+            value: v.name,
+            label: isMandarinCn
+              ? `${v.name} · 普通话 (${displayLang})`
+              : `${v.name} (${displayLang})`,
+          };
+        }),
       ]);
     };
     load();
-    window.speechSynthesis.onvoiceschanged = load;
+    window.speechSynthesis.addEventListener?.("voiceschanged", load);
     return () => {
-      window.speechSynthesis.onvoiceschanged = null;
+      window.speechSynthesis.removeEventListener?.("voiceschanged", load);
     };
   }, []);
 

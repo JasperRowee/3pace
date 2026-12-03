@@ -3,6 +3,7 @@ import { loadStoredEngines } from "../ai/engines.ts";
 import { buildSystemContext, runSinglePrompt } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { classifyMessagePushKind, notifyPairedMobiles } from "./push-notify.ts";
 
 function matchCronField(expr: string, value: number): boolean {
   const trimmed = expr.trim();
@@ -103,10 +104,18 @@ export async function executeRoutineNow(
   if (process.env.THREE_PACE_TEST_MODE !== "1" && routine.prompt.trim()) {
     try {
       const sysCtx = buildSystemContext(snap, threadId, bot, Boolean(group), null);
+      const miniAppsContext = (snap.miniApps ?? [])
+        .filter((a) => a.permissions?.allowAgentRead !== false)
+        .map((a) => `- ${a.name} (id=${a.id}, kind=${a.kind}, url=${a.url || "local"}, act=${a.permissions?.allowAgentAct !== false})`)
+        .join("\n");
+      const routineSysCtx = miniAppsContext
+        ? `${sysCtx}\n\n[可访问小程序列表]\n${miniAppsContext}`
+        : sysCtx;
       const aiText = await runSinglePrompt(store, {
         bot,
-        systemContext: sysCtx,
+        systemContext: routineSysCtx,
         userPrompt: `[Scheduled Routine: ${routine.name} (${routine.timezone})]\n${routine.prompt}`,
+        autoApprove: true,
       });
       if (aiText.trim()) summary = aiText.trim();
     } catch (err) {
@@ -137,6 +146,12 @@ export async function executeRoutineNow(
     helpers.emitMessage(msg);
     return { routine: r, message: msg };
   });
+
+  const myName = store.getSnapshot().me.name;
+  void notifyPairedMobiles(
+    { kind: classifyMessagePushKind(saved.message.text, myName), threadId: saved.message.threadId },
+    { baseDir: store.dataDir },
+  ).catch(() => {});
 
   return { ok: true, routine: saved.routine, message: saved.message, telegramSent };
 }

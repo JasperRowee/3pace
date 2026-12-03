@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArtificialAnalysisLeaderboardHtml } from "./ai/aa-sync.ts";
 import { discoverModelsForEngine, formatModelDisplayName } from "./ai/engines.ts";
 import { parseBlindJudgeScores } from "./ai/model-lab-arena.ts";
-import { clearLiveQuotaCache, parseClaudeOauthUsage, parseCodexWhamUsage } from "./ai/quota-live.ts";
+import { clearLiveQuotaCache, parseAgyUsageCommandJson, parseClaudeOauthUsage, parseCodexWhamUsage } from "./ai/quota-live.ts";
 import { ThreePaceStore } from "./db.ts";
 import { startThreePaceServer, type RunningThreePaceServer } from "./index.ts";
 
@@ -567,5 +567,123 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
     snapAfterExcl = srv.store.getSnapshot();
     expect(snapAfterExcl.projects.find((p) => p.id === projB.project.id)?.botIds).toEqual([bGemini.bot.id]);
     expect(snapAfterExcl.projects.find((p) => p.id === projA.project.id)?.botIds).toContain(bClaude.bot.id);
+  });
+
+  it("supports custom account names for default and added engine accounts via PATCH /api/ai/accounts/:accountId and parses Antigravity Gemini/Claude sub-pools", async () => {
+    const initialRes = await fetch(`${srv.baseUrl}/api/engines/status`);
+    expect(initialRes.status).toBe(200);
+    const initialJson = (await initialRes.json()) as { engines: EngineAccountStatus[] };
+    const claudeInit = initialJson.engines.find((e) => e.engine === "claude")!;
+    expect(claudeInit.accountName).toBe("Claude 默认账号");
+    expect(claudeInit.accounts?.[0]?.label).toBe("Claude 默认账号");
+    expect(claudeInit.accounts?.[0]?.active).toBe(true);
+    expect(claudeInit.accounts?.[0]?.isDefault).toBe(true);
+
+    // Rename default Claude account using default:claude syntax
+    const renameDefaultRes = await fetch(`${srv.baseUrl}/api/ai/accounts/${encodeURIComponent("default:claude")}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "个人主号 Claude Max" }),
+    });
+    expect(renameDefaultRes.status).toBe(200);
+    const renameDefaultJson = (await renameDefaultRes.json()) as {
+      ok: boolean;
+      accountId: string;
+      label: string;
+      engines: EngineAccountStatus[];
+    };
+    expect(renameDefaultJson.ok).toBe(true);
+    expect(renameDefaultJson.accountId).toBe("default_claude");
+    expect(renameDefaultJson.label).toBe("个人主号 Claude Max");
+    const claudeAfter = renameDefaultJson.engines.find((e) => e.engine === "claude")!;
+    expect(claudeAfter.accountName).toBe("个人主号 Claude Max");
+    expect(claudeAfter.accounts?.[0]?.label).toBe("个人主号 Claude Max");
+
+    // Rename default Codex account using default_codex syntax
+    const renameCodexRes = await fetch(`${srv.baseUrl}/api/ai/accounts/default_codex`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "团队 Codex Pro" }),
+    });
+    expect(renameCodexRes.status).toBe(200);
+    const renameCodexJson = (await renameCodexRes.json()) as { ok: boolean; engines: EngineAccountStatus[] };
+    expect(renameCodexJson.engines.find((e) => e.engine === "codex")?.accountName).toBe("团队 Codex Pro");
+
+    // Add a custom account and rename it
+    const addRes = await fetch(`${srv.baseUrl}/api/engines/accounts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ engine: "claude", label: "备用号 A", apiKey: "sk-ant-test-123" }),
+    });
+    expect(addRes.status).toBe(200);
+    const addJson = (await addRes.json()) as { ok: boolean; account: { id: string } };
+    const addedId = addJson.account.id;
+
+    const renameAddedRes = await fetch(`${srv.baseUrl}/api/ai/accounts/${encodeURIComponent(addedId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "公司工作号" }),
+    });
+    expect(renameAddedRes.status).toBe(200);
+    const renameAddedJson = (await renameAddedRes.json()) as { ok: boolean; engines: EngineAccountStatus[] };
+    const addedAfter = renameAddedJson.engines
+      .find((e) => e.engine === "claude")
+      ?.accounts?.find((a) => a.id === addedId);
+    expect(addedAfter?.label).toBe("公司工作号");
+
+    // Validation errors: empty label -> 400, unknown account -> 404
+    const emptyRes = await fetch(`${srv.baseUrl}/api/ai/accounts/default:claude`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "   " }),
+    });
+    expect(emptyRes.status).toBe(400);
+
+    const notFoundRes = await fetch(`${srv.baseUrl}/api/ai/accounts/acc_nonexistent`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: "测试" }),
+    });
+    expect(notFoundRes.status).toBe(404);
+
+    // Antigravity agy /usage JSON parses both Gemini and Claude sub-pools
+    const agyParsed = parseAgyUsageCommandJson(
+      JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.94, reset_time: "2026-12-03T07:52:35Z" },
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.74, reset_time: "2026-12-08T06:09:10Z" },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0.88, reset_time: "1970-01-01T00:00:00Z" },
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.65, reset_time: "1970-01-01T00:00:00Z" },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    );
+    expect(agyParsed).toMatchObject({
+      fiveHourAvailable: true,
+      fiveHourLeftPct: 94,
+      sevenDayAvailable: true,
+      sevenDayLeftPct: 74,
+    });
+    expect(agyParsed?.modelQuotas).toEqual([
+      { name: "Gemini (5h)", leftPct: 94, resetsAt: "2026-12-03T07:52:35.000Z" },
+      { name: "Gemini (7天)", leftPct: 74, resetsAt: "2026-12-08T06:09:10.000Z" },
+      { name: "Claude (5h)", leftPct: 88, resetsAt: null },
+      { name: "Claude (7天)", leftPct: 65, resetsAt: null },
+    ]);
   });
 });

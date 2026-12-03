@@ -5,10 +5,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
 import { stopAllAiRuns } from "./ai/runner.ts";
+import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
 import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
+import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
 
 export { ThreePaceStore, resolveDataDir } from "./db.ts";
@@ -32,6 +34,7 @@ export interface RunningThreePaceServer {
   store: ThreePaceStore;
   p2p: IrohP2pEngine;
   scheduler: RoutineScheduler;
+  remoteAccess: RemoteAccessManager;
   host: string;
   port: number;
   baseUrl: string;
@@ -58,7 +61,8 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   };
 
   let activePort = requestedPort;
-  const handler = createRequestHandler(store, () => activePort, p2p);
+  const remoteAccess = new RemoteAccessManager(dataDir, () => activePort, { autoStart: false });
+  const handler = createRequestHandler(store, () => activePort, p2p, remoteAccess);
   const server = http.createServer((req, res) => {
     const remoteIp = req.socket.remoteAddress ?? "";
     const isLoopback = remoteIp === "127.0.0.1" || remoteIp === "::1" || remoteIp === "::ffff:127.0.0.1";
@@ -104,11 +108,14 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       if (addr && typeof addr === "object") {
         activePort = addr.port;
       }
+      process.env.THREEPACE_SERVER_URL = `http://${host}:${activePort}`;
       resolve();
     });
   });
 
   scheduler.start();
+  remoteAccess.syncRuntimeState();
+  recoverInterruptedRunsOnStartup(store);
   void p2p.start();
 
   return {
@@ -116,11 +123,13 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     store,
     p2p,
     scheduler,
+    remoteAccess,
     host,
     port: activePort,
     baseUrl: `http://${host}:${activePort}`,
     close: async () => {
       scheduler.stop();
+      remoteAccess.stop();
       stopAllAiRuns();
       stopAllProcesses();
       await p2p.close();

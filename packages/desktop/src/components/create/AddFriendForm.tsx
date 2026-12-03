@@ -17,6 +17,19 @@ function extractNameFromCard(raw: string): string {
       const params = new URLSearchParams(raw.slice(qIdx + 1));
       const extracted = params.get("name")?.trim();
       if (extracted) return extracted;
+      const cardParam = params.get("card")?.trim();
+      if (cardParam) {
+        const innerQ = cardParam.indexOf("?");
+        if (innerQ >= 0) {
+          const innerName = new URLSearchParams(cardParam.slice(innerQ + 1)).get("name")?.trim();
+          if (innerName) return innerName;
+        }
+      }
+      const nodeParam = params.get("nodeId")?.trim();
+      if (nodeParam) {
+        const cleanParam = nodeParam.replace(/^iroh:\/\//i, "").split("?")[0]?.trim() || "";
+        if (cleanParam) return `节点 ${cleanParam.slice(0, 8)}`;
+      }
     } catch {
       // ignore malformed query string
     }
@@ -60,7 +73,10 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
   const lookupSeqRef = useRef(0);
 
   const trimmedNode = irohNodeId.trim();
-  const hasInvalidPrefix = trimmedNode.length > 0 && !trimmedNode.startsWith("iroh://");
+  const hasInvalidPrefix =
+    trimmedNode.length > 0 &&
+    !trimmedNode.startsWith("iroh://") &&
+    !trimmedNode.toLowerCase().startsWith("threepace://friend");
   const fallbackName = useMemo(() => extractNameFromCard(trimmedNode), [trimmedNode]);
   const resolvedName = peerProfile?.name?.trim() || fallbackName;
   const canSubmit = trimmedNode.length > 0 && !submitting;

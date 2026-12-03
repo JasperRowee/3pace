@@ -7,6 +7,9 @@ export interface MobilePushDevice {
   deviceName: string;
   pushToken: string;
   gatewayUrl: string;
+  platform?: string;
+  bundleId?: string;
+  sandbox?: boolean;
   registeredAt: number;
   lastPushedAt?: number;
 }
@@ -16,11 +19,34 @@ export interface RegisterMobilePushPayload {
   deviceName?: string;
   pushToken: string;
   gatewayUrl: string;
+  platform?: string;
+  bundleId?: string;
+  sandbox?: boolean;
 }
 
 export interface MobilePushEvent {
-  kind: "message" | "approval" | "inbox" | "test";
+  kind: "message" | "mention" | "approval" | "inbox" | "test";
   threadId?: string;
+}
+
+export function mentionsLocalUser(text: string | undefined, myName: string | undefined): boolean {
+  const raw = (text ?? "").trim();
+  if (!raw) return false;
+  if (/(?:^|[\s,，:：([【])@me(?=$|[\s,，.。!！?？:：)\]】])/i.test(raw)) {
+    return true;
+  }
+  const cleanName = (myName ?? "").trim();
+  if (!cleanName) return false;
+  const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nameRe = new RegExp(`(?:^|[\\s,，:：(\\[【])@${escaped}(?=$|[\\s,，.。!！?？:：)\\]】])`, "i");
+  return nameRe.test(raw);
+}
+
+export function classifyMessagePushKind(
+  text: string | undefined,
+  myName: string | undefined,
+): "mention" | "message" {
+  return mentionsLocalUser(text, myName) ? "mention" : "message";
 }
 
 export interface NotifyPairedMobilesResult {
@@ -97,6 +123,13 @@ export function listMobilePushDevices(baseDir = DEFAULT_BASE_DIR): MobilePushDev
               : obj.deviceId.trim(),
           pushToken: obj.pushToken.trim(),
           gatewayUrl: obj.gatewayUrl.trim().replace(/\/+$/, ""),
+          ...(typeof obj.platform === "string" && obj.platform.trim()
+            ? { platform: obj.platform.trim() }
+            : {}),
+          ...(typeof obj.bundleId === "string" && obj.bundleId.trim()
+            ? { bundleId: obj.bundleId.trim() }
+            : {}),
+          ...(typeof obj.sandbox === "boolean" ? { sandbox: obj.sandbox } : {}),
           registeredAt:
             typeof obj.registeredAt === "number" && Number.isFinite(obj.registeredAt)
               ? obj.registeredAt
@@ -131,6 +164,16 @@ export function registerMobilePushDevice(
       ? payload.deviceName.trim()
       : deviceId;
 
+  const platform =
+    typeof payload.platform === "string" && payload.platform.trim()
+      ? payload.platform.trim()
+      : undefined;
+  const bundleId =
+    typeof payload.bundleId === "string" && payload.bundleId.trim()
+      ? payload.bundleId.trim()
+      : undefined;
+  const sandbox = typeof payload.sandbox === "boolean" ? payload.sandbox : undefined;
+
   const devices = listMobilePushDevices(baseDir);
   const now = Date.now();
   const idx = devices.findIndex((d) => d.deviceId === deviceId);
@@ -140,6 +183,21 @@ export function registerMobilePushDevice(
     deviceName,
     pushToken,
     gatewayUrl,
+    ...(platform !== undefined
+      ? { platform }
+      : existing?.platform !== undefined
+        ? { platform: existing.platform }
+        : {}),
+    ...(bundleId !== undefined
+      ? { bundleId }
+      : existing?.bundleId !== undefined
+        ? { bundleId: existing.bundleId }
+        : {}),
+    ...(sandbox !== undefined
+      ? { sandbox }
+      : existing?.sandbox !== undefined
+        ? { sandbox: existing.sandbox }
+        : {}),
     registeredAt: now,
     ...(existing?.lastPushedAt !== undefined ? { lastPushedAt: existing.lastPushedAt } : {}),
   };
@@ -153,17 +211,34 @@ export function registerMobilePushDevice(
   return entry;
 }
 
+export function unregisterMobilePushDevice(
+  target: { deviceId?: string; pushToken?: string },
+  baseDir = DEFAULT_BASE_DIR,
+): { removed: boolean; removedCount: number } {
+  const targetDeviceId = typeof target.deviceId === "string" ? target.deviceId.trim() : "";
+  const targetPushToken = typeof target.pushToken === "string" ? target.pushToken.trim() : "";
+  if (!targetDeviceId && !targetPushToken) {
+    return { removed: false, removedCount: 0 };
+  }
+  const devices = listMobilePushDevices(baseDir);
+  const next = devices.filter((d) => {
+    if (targetDeviceId && d.deviceId === targetDeviceId) return false;
+    if (targetPushToken && d.pushToken === targetPushToken) return false;
+    return true;
+  });
+  const removedCount = devices.length - next.length;
+  if (removedCount === 0) {
+    return { removed: false, removedCount: 0 };
+  }
+  writeDevices(next, baseDir);
+  return { removed: true, removedCount };
+}
+
 export function removeMobilePushDevice(
   deviceId: string,
   baseDir = DEFAULT_BASE_DIR,
 ): boolean {
-  const target = (deviceId || "").trim();
-  if (!target) return false;
-  const devices = listMobilePushDevices(baseDir);
-  const next = devices.filter((d) => d.deviceId !== target);
-  if (next.length === devices.length) return false;
-  writeDevices(next, baseDir);
-  return true;
+  return unregisterMobilePushDevice({ deviceId }, baseDir).removed;
 }
 
 export async function notifyPairedMobiles(

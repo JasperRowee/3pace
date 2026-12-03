@@ -575,54 +575,6 @@ export function ChatComposerBar({
               <Mic size={15} strokeWidth={1.8} />
             </button>
 
-            {/* Compact 讨论 / 派单 Toggle Pill */}
-            <div
-              role="group"
-              aria-label="对话模式"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                padding: 2,
-                borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-surface)",
-                flexShrink: 0,
-                marginLeft: 2,
-              }}
-            >
-              {(
-                [
-                  { id: "chat", label: "讨论" },
-                  { id: "dispatch", label: "派单" },
-                ] as const
-              ).map((opt) => {
-                const active = workMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => setWorkMode(opt.id)}
-                    style={{
-                      height: 20,
-                      padding: "0 8px",
-                      borderRadius: 999,
-                      border: "none",
-                      background: active ? "var(--m-capsule-bg)" : "transparent",
-                      color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                      fontSize: 11,
-                      fontWeight: active ? 620 : 500,
-                      lineHeight: 1,
-                      cursor: disabled ? "default" : "pointer",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
             {voiceActive && (
               <span
                 style={{

@@ -53,22 +53,29 @@ function cutoutFor(faces: readonly Face[], index: number, ring: number): string 
   const front = faces.slice(index + 1);
   if (!own || front.length === 0) return undefined;
   const { left, top, size } = own.box;
+  const strokeWidth = round(Math.max(1.5, ring * 2));
   const mascots = front
     .filter((f) => f.outline !== null)
-    .map((f) => `<svg x="${f.box.left - left}" y="${f.box.top - top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${f.outline}</svg>`);
+    .map((f) => {
+      // Strip fills/strokes from inner paths and apply crisp vector non-scaling-stroke cutout (zero jagged blur edges)
+      const vectorCut = (f.outline ?? "")
+        .replace(/\sfill="[^"]*"/g, "")
+        .replace(/\sstroke="[^"]*"/g, "")
+        .replace(/\sstroke-width="[^"]*"/g, "")
+        .replace(
+          /<path\b/g,
+          `<path fill="#000" stroke="#000" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"`,
+        );
+      return `<svg x="${f.box.left - left}" y="${f.box.top - top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${vectorCut}</svg>`;
+    });
   const photos = front
     .filter((f) => f.outline === null)
     .map(({ slot }) => `<circle cx="${slot.left + slot.size / 2 - left}" cy="${slot.top + slot.size / 2 - top}" r="${slot.size / 2 + ring}" fill="#000"/>`);
-  const grow =
-    `<filter id="grow" x="-50%" y="-50%" width="200%" height="200%">` +
-    `<feGaussianBlur in="SourceAlpha" stdDeviation="${round(ring / 1.2816)}"/>` +
-    `<feComponentTransfer result="grown"><feFuncA type="linear" slope="40" intercept="${-40 * 0.1 + 0.5}"/></feComponentTransfer>` +
-    `<feFlood flood-color="#000"/><feComposite in2="grown" operator="in"/></filter>`;
   const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${size * MASK_SCALE}" height="${size * MASK_SCALE}" viewBox="0 0 ${size} ${size}">` +
-    `<defs>${grow}<mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="${size}" height="${size}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size * MASK_SCALE}" height="${size * MASK_SCALE}" viewBox="0 0 ${size} ${size}" shape-rendering="geometricPrecision">` +
+    `<defs><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="${size}" height="${size}">` +
     `<rect width="${size}" height="${size}" fill="#fff"/>` +
-    (mascots.length ? `<g filter="url(#grow)">${mascots.join("")}</g>` : "") +
+    (mascots.length ? `<g>${mascots.join("")}</g>` : "") +
     photos.join("") +
     `</mask></defs><rect width="${size}" height="${size}" mask="url(#cut)"/></svg>`;
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;

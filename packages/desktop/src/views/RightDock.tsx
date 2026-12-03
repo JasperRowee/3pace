@@ -1,349 +1,1434 @@
-import { ChevronUp, GripHorizontal, ListChecks } from "lucide-react";
+import type { Bot, RoutineItem, SubagentRun, TaskLineItem } from "@3pace/shared";
+import { BotAvatar, cn } from "@3pace/ui";
 import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type PointerEvent as ReactPointerEvent,
-  type RefObject,
-} from "react";
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Clock,
+  FileText,
+  LayoutGrid,
+  ListChecks,
+  Loader2,
+  Monitor,
+  Play,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
-import { DockApprovalsTab, DockTasksTab } from "./messages/DockTaskAndLive.tsx";
+import type { StageTabKind } from "./messages/StageSidebar.tsx";
 
 export type UpperDockTab = "file" | "terminal" | "web";
-export type WorkspaceToolKind = "terminal" | "browser" | "miniapp" | "screen";
+export type WorkspaceToolKind = "terminal" | "browser" | "miniapp" | "screen" | "files";
 export type LowerDockTab = "tasks" | "approvals";
 
-const ANCHOR_TOP = 58;
-const ANCHOR_RIGHT = 16;
-const EDGE_PAD = 12;
+type TaskPanelTab = "active" | "routines" | "done";
 
-export interface FloatingTaskDockProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  focusedBotId?: string | null;
-  onInsertIntoComposer?: (text: string) => void;
-  containerRef?: RefObject<HTMLElement | null>;
+export interface RightMenuCounts {
+  runningTaskCount: number;
+  totalTaskCount: number;
+  pendingApprovalCount: number;
+  runningProcCount: number;
+  pendingDiffCount: number;
 }
 
-export type RightDockProps = FloatingTaskDockProps;
-
-export function FloatingTaskDock({
-  open,
-  onOpenChange,
-  focusedBotId,
-  onInsertIntoComposer,
-  containerRef,
-}: FloatingTaskDockProps) {
+export function useRightMenuCounts(): RightMenuCounts {
   const { snapshot, activeThreadId } = useAppState();
-  const [lowerTab, setLowerTab] = useState<LowerDockTab>("tasks");
-  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [dragging, setDragging] = useState(false);
 
-  const cardRef = useRef<HTMLDivElement | null>(null);
-  const offsetRef = useRef(offset);
-  offsetRef.current = offset;
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-
-  const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
-
-  const { runningTaskCount, totalTaskCount } = useMemo(() => {
+  return useMemo(() => {
+    const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
     const threadScoped = thread
       ? snapshot.taskLines.filter((t) => t.threadId === thread.id)
       : [];
     const pool = threadScoped.length > 0 ? threadScoped : snapshot.taskLines;
-    const running = pool.filter(
+    const runningTaskCount = pool.filter(
       (t) => t.status === "running" || t.status === "waiting_user",
     ).length;
-    return {
-      runningTaskCount: running,
-      totalTaskCount: pool.length,
-    };
-  }, [snapshot.taskLines, thread]);
 
-  const pendingApprovalCount = useMemo(() => {
     const seenCards = new Set<string>();
-    let count = 0;
+    let pendingApprovalCount = 0;
     for (const n of snapshot.needsYou) {
       if (n.actionCardId) seenCards.add(n.actionCardId);
-      count++;
+      pendingApprovalCount += 1;
     }
     if (thread) {
       const msgs = snapshot.messagesByThread[thread.id] ?? [];
       for (const m of msgs) {
         if (m.actionCard && m.actionCard.status === "pending" && !seenCards.has(m.actionCard.id)) {
           seenCards.add(m.actionCard.id);
-          count++;
+          pendingApprovalCount += 1;
         }
       }
     }
-    return count;
-  }, [snapshot.needsYou, snapshot.messagesByThread, thread]);
 
-  const hasThreadApproval = useMemo(() => {
-    if (!thread) return false;
-    if (snapshot.needsYou.some((n) => n.threadId === thread.id)) return true;
-    const msgs = snapshot.messagesByThread[thread.id] ?? [];
-    return msgs.some((m) => m.actionCard?.status === "pending");
-  }, [snapshot.needsYou, snapshot.messagesByThread, thread]);
+    const runningProcCount = snapshot.processes.filter((p) => p.status === "running").length;
+    const directPendingDiffs = thread
+      ? snapshot.reviewDiffs.filter((d) => d.threadId === thread.id && d.status === "pending")
+      : [];
+    const pendingDiffCount =
+      directPendingDiffs.length > 0
+        ? directPendingDiffs.length
+        : snapshot.reviewDiffs.filter((d) => d.status === "pending").length;
 
-  useEffect(() => {
-    if (hasThreadApproval) {
-      setLowerTab("approvals");
-    }
-  }, [hasThreadApproval]);
+    return {
+      runningTaskCount,
+      totalTaskCount: pool.length,
+      pendingApprovalCount,
+      runningProcCount,
+      pendingDiffCount,
+    };
+  }, [
+    snapshot.threads,
+    snapshot.taskLines,
+    snapshot.needsYou,
+    snapshot.messagesByThread,
+    snapshot.processes,
+    snapshot.reviewDiffs,
+    activeThreadId,
+  ]);
+}
 
-  const clampOffset = useCallback(
-    (rawX: number, rawY: number) => {
-      const card = cardRef.current;
-      const container =
-        containerRef?.current ?? (card?.offsetParent as HTMLElement | null) ?? null;
-      if (!card || !container) {
-        return { x: rawX, y: rawY };
-      }
+export interface RightDockProps {
+  /** Whether either right sidebar (Room or Stage) is currently open. */
+  sidebarOpen: boolean;
+  /** In Mode 1 (sidebarOpen=false), whether the frameless floating menu is visible. */
+  floatingVisible?: boolean;
+  /** In Mode 2 (sidebarOpen=true), whether the top-right popover menu is open. */
+  popoverOpen: boolean;
+  onPopoverOpenChange: (open: boolean) => void;
+  /** Trigger button ref in Mode 2 so outside-click handler ignores clicks on the button. */
+  popoverAnchorRef?: RefObject<HTMLElement | null>;
+  /** Controlled or uncontrolled task accordion expansion. */
+  tasksExpanded: boolean;
+  onTasksExpandedChange: (expanded: boolean) => void;
+  /** Currently active stage tab (for subtle active indicator when StageSidebar is open). */
+  activeStageTab?: StageTabKind | null;
+  /** Click handler for the 4 permanent stage tool triggers. */
+  onSelectStageTab: (tab: StageTabKind) => void;
+  focusedBotId?: string | null;
+}
 
-      const containerW = container.clientWidth;
-      const containerH = container.clientHeight;
-      const cardW = card.offsetWidth;
-      const cardH = card.offsetHeight;
+export type FloatingTaskDockProps = RightDockProps;
 
-      const baseLeft = containerW - ANCHOR_RIGHT - cardW;
-      const baseTop = ANCHOR_TOP;
+const MENU_TOOLS: Array<{
+  id: StageTabKind;
+  label: string;
+  icon: typeof Terminal;
+}> = [
+  { id: "terminal", label: "终端", icon: Terminal },
+  { id: "screen", label: "屏幕", icon: Monitor },
+  { id: "files", label: "文件", icon: FileText },
+  { id: "miniapp", label: "小程序", icon: LayoutGrid },
+];
 
-      const minX = EDGE_PAD - baseLeft;
-      const maxX = Math.max(EDGE_PAD, containerW - cardW - EDGE_PAD) - baseLeft;
-      const minY = EDGE_PAD - baseTop;
-      const maxY = Math.max(EDGE_PAD, containerH - cardH - EDGE_PAD) - baseTop;
+function clampPct(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
 
-      const clampedX = minX <= maxX ? Math.min(maxX, Math.max(minX, rawX)) : 0;
-      const clampedY = minY <= maxY ? Math.min(maxY, Math.max(minY, rawY)) : 0;
+function formatRelativeTime(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
-      return { x: Math.round(clampedX), y: Math.round(clampedY) };
-    },
-    [containerRef],
+function TaskBotBadge({
+  bot,
+  status,
+}: {
+  bot?: Bot;
+  status: TaskLineItem["status"];
+}) {
+  const dotColor =
+    status === "running"
+      ? "var(--status-online)"
+      : status === "waiting_user"
+        ? "var(--status-warning)"
+        : status === "done"
+          ? "var(--status-online)"
+          : "var(--status-danger)";
+
+  const title =
+    status === "running"
+      ? "进行中"
+      : status === "waiting_user"
+        ? "等待拍板"
+        : status === "done"
+          ? "已完成"
+          : "已中断";
+
+  return (
+    <span
+      className="relative inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center"
+      title={bot?.name ? `${bot.name} · ${title}` : title}
+    >
+      <BotAvatar bot={bot} size={22} bleed={false} />
+      <span
+        className={cn(
+          "absolute -right-[1px] -bottom-[1px] h-[7px] w-[7px] rounded-full ring-[1.5px] ring-[var(--bg-elevated)]",
+          status === "running" && "animate-pulse",
+        )}
+        style={{ background: dotColor }}
+      />
+    </span>
   );
+}
 
-  // Re-clamp drag position whenever container or card dimensions change
-  useEffect(() => {
-    if (!open) {
-      dragCleanupRef.current?.();
-      return;
+function RoutineStatusDot({ status }: { status?: RoutineItem["lastStatus"] }) {
+  if (status === "ok") {
+    return (
+      <span
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: "var(--status-online)" }}
+        title="上次运行成功"
+      />
+    );
+  }
+  if (status === "blocked_auth") {
+    return (
+      <span
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: "var(--status-warning)" }}
+        title="需要授权确认"
+      />
+    );
+  }
+  if (status === "failed") {
+    return (
+      <span
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: "var(--status-danger)" }}
+        title="上次运行失败"
+      />
+    );
+  }
+  return (
+    <span
+      className="h-1.5 w-1.5 shrink-0 rounded-full"
+      style={{ background: "var(--ink-muted)", opacity: 0.45 }}
+      title="尚未运行"
+    />
+  );
+}
+
+function CompactStepIcon({ status }: { status: TaskLineItem["steps"][number]["status"] }) {
+  if (status === "done") {
+    return (
+      <CheckCircle2
+        size={11}
+        strokeWidth={1.9}
+        className="shrink-0"
+        style={{ color: "var(--status-online)" }}
+      />
+    );
+  }
+  if (status === "running") {
+    return (
+      <Loader2
+        size={11}
+        strokeWidth={2}
+        className="shrink-0 animate-spin"
+        style={{ color: "var(--ink-primary)" }}
+      />
+    );
+  }
+  if (status === "blocked") {
+    return (
+      <AlertCircle
+        size={11}
+        strokeWidth={1.9}
+        className="shrink-0"
+        style={{ color: "var(--status-warning)" }}
+      />
+    );
+  }
+  return (
+    <Circle
+      size={10.5}
+      strokeWidth={1.7}
+      className="shrink-0"
+      style={{ color: "var(--ink-muted)" }}
+    />
+  );
+}
+
+type SubagentRunWithMeta = SubagentRun & {
+  model?: string;
+  engine?: string;
+  workerSessionId?: string;
+  isWorker?: boolean;
+};
+
+function SubagentStatusIcon({ status }: { status: SubagentRun["status"] }) {
+  if (status === "done") {
+    return (
+      <CheckCircle2
+        size={11}
+        strokeWidth={1.9}
+        className="shrink-0"
+        style={{ color: "var(--status-online)" }}
+      />
+    );
+  }
+  if (status === "failed") {
+    return (
+      <AlertCircle
+        size={11}
+        strokeWidth={1.9}
+        className="shrink-0"
+        style={{ color: "var(--status-danger)" }}
+      />
+    );
+  }
+  return (
+    <Loader2
+      size={11}
+      strokeWidth={2}
+      className="shrink-0 animate-spin"
+      style={{ color: "var(--ink-primary)" }}
+    />
+  );
+}
+
+interface UnifiedPendingItem {
+  key: string;
+  threadId: string;
+  actionCardId?: string;
+  botId?: string;
+  botName?: string;
+  summary: string;
+}
+
+interface ScopedRoutineEntry {
+  routine: RoutineItem;
+  isScoped: boolean;
+}
+
+function RightMenuBody({
+  tasksExpanded,
+  onTasksExpandedChange,
+  activeStageTab,
+  onSelectStageTab,
+  focusedBotId,
+  isPopover,
+  onClosePopover,
+}: {
+  tasksExpanded: boolean;
+  onTasksExpandedChange: (expanded: boolean) => void;
+  activeStageTab?: StageTabKind | null;
+  onSelectStageTab: (tab: StageTabKind) => void;
+  focusedBotId?: string | null;
+  isPopover: boolean;
+  onClosePopover?: () => void;
+}) {
+  const {
+    snapshot,
+    activeThreadId,
+    resolveActionCard,
+    openThread,
+    updateRoutine,
+    refreshSnapshot,
+  } = useAppState();
+  const counts = useRightMenuCounts();
+
+  const [activeTab, setActiveTab] = useState<TaskPanelTab>("active");
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
+  const [togglingRoutineIds, setTogglingRoutineIds] = useState<Record<string, boolean>>({});
+  const [runningRoutineIds, setRunningRoutineIds] = useState<Record<string, boolean>>({});
+
+  const prevExpandedRef = useRef<boolean>(false);
+
+  const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
+
+  const botById = useMemo(() => {
+    const map = new Map<string, Bot>();
+    for (const b of snapshot.bots) {
+      map.set(b.id, b);
     }
+    return map;
+  }, [snapshot.bots]);
 
-    const card = cardRef.current;
-    const container =
-      containerRef?.current ?? (card?.offsetParent as HTMLElement | null) ?? null;
-    if (!card || !container || typeof ResizeObserver === "undefined") return;
+  const { activeTasks, completedTasks } = useMemo(() => {
+    const threadScoped = thread
+      ? snapshot.taskLines.filter((t) => t.threadId === thread.id)
+      : [];
+    const pool = threadScoped.length > 0 ? threadScoped : snapshot.taskLines;
 
-    const reclamp = () => {
-      const curr = offsetRef.current;
-      if (curr.x === 0 && curr.y === 0) return;
-      const next = clampOffset(curr.x, curr.y);
-      if (next.x !== curr.x || next.y !== curr.y) {
-        setOffset(next);
+    const sortFocusedAndTime = (a: TaskLineItem, b: TaskLineItem) => {
+      if (focusedBotId) {
+        const af = a.leadBotId === focusedBotId ? 1 : 0;
+        const bf = b.leadBotId === focusedBotId ? 1 : 0;
+        if (af !== bf) return bf - af;
       }
+      const at = a.completedAt ?? a.updatedAt ?? a.createdAt ?? 0;
+      const bt = b.completedAt ?? b.updatedAt ?? b.createdAt ?? 0;
+      return bt - at;
     };
 
-    const observer = new ResizeObserver(reclamp);
-    observer.observe(container);
-    observer.observe(card);
-    return () => observer.disconnect();
-  }, [open, containerRef, clampOffset]);
+    const active = pool
+      .filter((t) => t.status === "running" || t.status === "waiting_user")
+      .sort((a, b) => {
+        if (a.status !== b.status) {
+          return a.status === "running" ? -1 : 1;
+        }
+        return sortFocusedAndTime(a, b);
+      });
 
+    const completed = pool
+      .filter((t) => t.status === "done" || t.status === "failed")
+      .sort(sortFocusedAndTime)
+      .slice(0, 20);
+
+    return { activeTasks: active, completedTasks: completed };
+  }, [snapshot.taskLines, thread, focusedBotId]);
+
+  const activePillBots = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Bot[] = [];
+    for (const task of activeTasks) {
+      if (!task.leadBotId || seen.has(task.leadBotId)) continue;
+      const bot = botById.get(task.leadBotId);
+      if (bot) {
+        seen.add(task.leadBotId);
+        list.push(bot);
+        if (list.length >= 2) break;
+      }
+    }
+    return list;
+  }, [activeTasks, botById]);
+
+  const pendingApprovals = useMemo<UnifiedPendingItem[]>(() => {
+    const seen = new Set<string>();
+    const list: UnifiedPendingItem[] = [];
+    for (const n of snapshot.needsYou) {
+      if (n.actionCardId) seen.add(n.actionCardId);
+      list.push({
+        key: n.id,
+        threadId: n.threadId,
+        actionCardId: n.actionCardId,
+        botId: n.botId,
+        botName: n.botName,
+        summary: n.summary,
+      });
+    }
+    if (thread) {
+      const msgs = snapshot.messagesByThread[thread.id] ?? [];
+      for (const m of msgs) {
+        if (m.actionCard && m.actionCard.status === "pending" && !seen.has(m.actionCard.id)) {
+          seen.add(m.actionCard.id);
+          list.push({
+            key: `card:${m.actionCard.id}`,
+            threadId: thread.id,
+            actionCardId: m.actionCard.id,
+            botId: m.actionCard.botId || m.senderBotId,
+            botName: m.actionCard.botName || m.senderName,
+            summary: m.actionCard.actionSummary || m.actionCard.targetName || "需要你的确认",
+          });
+        }
+      }
+    }
+    return list;
+  }, [snapshot.needsYou, snapshot.messagesByThread, thread]);
+
+  const scopedRoutines = useMemo<ScopedRoutineEntry[]>(() => {
+    const currentGroup =
+      thread?.kind === "group"
+        ? snapshot.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id)
+        : undefined;
+    const currentProjectId = thread?.projectId ?? currentGroup?.projectId ?? null;
+
+    const entries: ScopedRoutineEntry[] = snapshot.routines.map((routine) => {
+      let isScoped = false;
+      if (thread) {
+        if (currentGroup) {
+          if (
+            routine.targetGroupId === currentGroup.id ||
+            (currentProjectId && routine.projectId === currentProjectId) ||
+            currentGroup.memberBotIds.includes(routine.botId)
+          ) {
+            isScoped = true;
+          }
+        } else if (thread.kind === "bot_dm") {
+          if (
+            routine.botId === thread.targetId ||
+            (currentProjectId && routine.projectId === currentProjectId)
+          ) {
+            isScoped = true;
+          }
+        } else if (currentProjectId && routine.projectId === currentProjectId) {
+          isScoped = true;
+        }
+      }
+      return { routine, isScoped };
+    });
+
+    entries.sort((a, b) => {
+      if (a.isScoped !== b.isScoped) return a.isScoped ? -1 : 1;
+      if (a.routine.enabled !== b.routine.enabled) return a.routine.enabled ? -1 : 1;
+      return (b.routine.lastRunAt ?? 0) - (a.routine.lastRunAt ?? 0);
+    });
+
+    return entries;
+  }, [snapshot.routines, snapshot.groups, thread]);
+
+  // Auto-select the most informative tab whenever the task card opens
   useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-    };
-  }, []);
+    const justOpened = tasksExpanded && !prevExpandedRef.current;
+    prevExpandedRef.current = tasksExpanded;
+    if (!justOpened) return;
 
-  const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, textarea, a, [role='button']")) return;
+    if (activeTasks.length > 0 || pendingApprovals.length > 0) {
+      setActiveTab("active");
+    } else if (completedTasks.length > 0) {
+      setActiveTab("done");
+    } else {
+      setActiveTab("active");
+    }
+  }, [tasksExpanded, activeTasks.length, pendingApprovals.length, completedTasks.length]);
 
-    e.preventDefault();
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const origin = offsetRef.current;
-
-    setDragging(true);
-    const prevUserSelect = document.body.style.userSelect;
-    const prevCursor = document.body.style.cursor;
-    document.body.style.userSelect = "none";
-    document.body.style.cursor = "grabbing";
-
-    const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
-      setOffset(clampOffset(origin.x + dx, origin.y + dy));
-    };
-
-    const cleanup = () => {
-      setDragging(false);
-      document.body.style.userSelect = prevUserSelect;
-      document.body.style.cursor = prevCursor;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      dragCleanupRef.current = null;
-    };
-
-    dragCleanupRef.current = cleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
+  const handleResolveCard = async (
+    actionCardId: string,
+    decision: "approved_once" | "denied",
+  ) => {
+    if (resolvingCardId) return;
+    setResolvingCardId(actionCardId);
+    try {
+      await resolveActionCard(actionCardId, decision);
+    } finally {
+      setResolvingCardId(null);
+    }
   };
 
-  if (!thread) return null;
+  const handleToggleRoutine = async (routine: RoutineItem) => {
+    if (togglingRoutineIds[routine.id]) return;
+    setTogglingRoutineIds((prev) => ({ ...prev, [routine.id]: true }));
+    try {
+      await updateRoutine(routine.id, { enabled: !routine.enabled });
+    } finally {
+      setTogglingRoutineIds((prev) => ({ ...prev, [routine.id]: false }));
+    }
+  };
 
-  if (!open) {
+  const handleRunRoutine = async (routine: RoutineItem) => {
+    if (runningRoutineIds[routine.id]) return;
+    setRunningRoutineIds((prev) => ({ ...prev, [routine.id]: true }));
+    try {
+      await desktopApi.runRoutine(routine.id);
+      await refreshSnapshot();
+    } finally {
+      setRunningRoutineIds((prev) => ({ ...prev, [routine.id]: false }));
+    }
+  };
+
+  const activeBadgeCount = activeTasks.length + pendingApprovals.length;
+
+  const toolGrid = (
+    <nav aria-label="工作区工具" className="grid grid-cols-2 gap-1">
+      {MENU_TOOLS.map((tool) => {
+        const Icon = tool.icon;
+        const isActive = activeStageTab === tool.id;
+        const showProcDot = tool.id === "terminal" && counts.runningProcCount > 0;
+        const showDiffDot = tool.id === "files" && counts.pendingDiffCount > 0;
+
+        return (
+          <button
+            key={tool.id}
+            type="button"
+            onClick={() => {
+              onSelectStageTab(tool.id);
+              onClosePopover?.();
+            }}
+            className={cn(
+              "tp-press group flex h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border-0 px-3 text-left outline-none transition-colors focus:outline-none",
+              isActive
+                ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Icon
+                size={15}
+                strokeWidth={1.7}
+                className={cn(
+                  "shrink-0 transition-colors",
+                  isActive
+                    ? "text-[var(--ink-primary)]"
+                    : "text-[var(--ink-tertiary)] group-hover:text-[var(--ink-primary)]",
+                )}
+              />
+              <span className="truncate text-[13px] font-medium leading-none tracking-[-0.01em]">
+                {tool.label}
+              </span>
+            </span>
+            {showProcDot ? (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                style={{ background: "var(--status-online)" }}
+                title={`${counts.runningProcCount} 个运行中进程`}
+              />
+            ) : showDiffDot ? (
+              <span
+                className="tp-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-none"
+                style={{
+                  background: "var(--bg-subtle)",
+                  color: "var(--status-warning)",
+                }}
+                title={`${counts.pendingDiffCount} 项待审变更`}
+              >
+                {counts.pendingDiffCount}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </nav>
+  );
+
+  const renderTaskCard = (task: TaskLineItem, variant: "active" | "done") => {
+    const bot = botById.get(task.leadBotId);
+    const subagents = (task.subagents ?? []) as SubagentRunWithMeta[];
+    const hasSteps = task.steps.length > 0;
+    const hasSubagents = subagents.length > 0;
+    const hasDetails = hasSteps || hasSubagents;
+    const defaultOpen = variant === "active" && (task.status === "running" || task.status === "waiting_user");
+    const isExpanded = expandedTaskIds[task.id] ?? defaultOpen;
+    const totalSteps = task.steps.length;
+    const doneSteps = task.steps.filter((s) => s.status === "done").length;
+    const runningSubagents = subagents.filter((s) => s.status === "running").length;
+    const doneSubagents = subagents.filter((s) => s.status === "done").length;
+    const pct =
+      task.status === "done"
+        ? 100
+        : typeof task.progressPct === "number"
+          ? clampPct(task.progressPct)
+          : totalSteps > 0
+            ? clampPct((doneSteps / totalSteps) * 100)
+            : hasSubagents
+              ? clampPct((doneSubagents / subagents.length) * 100)
+              : task.status === "running"
+                ? 30
+                : 0;
+    const ratioLabel =
+      totalSteps > 0
+        ? `${doneSteps}/${totalSteps}`
+        : hasSubagents
+          ? `${doneSubagents}/${subagents.length}`
+          : task.status === "done"
+            ? "完成"
+            : task.status === "running"
+              ? `${pct}%`
+              : task.status === "waiting_user"
+                ? "待拍板"
+                : "中断";
+    const timeLabel =
+      variant === "done"
+        ? formatRelativeTime(task.completedAt ?? task.updatedAt ?? task.createdAt)
+        : "";
+
     return (
-      <div className="app-no-drag pointer-events-auto absolute top-[58px] right-4 z-20">
+      <div key={task.id} className="flex flex-col">
         <button
           type="button"
           onClick={() => {
-            if (pendingApprovalCount > 0 && hasThreadApproval) {
-              setLowerTab("approvals");
-            }
-            onOpenChange(true);
+            if (!hasDetails) return;
+            setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
           }}
-          aria-label="展开任务悬浮卡片"
-          title="展开任务与拍板列表"
-          className="tp-press inline-flex h-9 cursor-pointer items-center gap-2 rounded-full border border-[#EAEAEA] bg-white/95 px-3.5 text-[12.5px] font-medium text-[#111315] shadow-[0_4px_16px_rgba(0,0,0,0.06)] backdrop-blur-md outline-none transition-all hover:border-[#DCDCE0] hover:bg-white focus:outline-none"
-        >
-          {runningTaskCount > 0 ? (
-            <span
-              className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
-              aria-hidden="true"
-            />
-          ) : (
-            <ListChecks size={13.5} strokeWidth={1.85} className="shrink-0 text-[#6B7280]" />
+          className={cn(
+            "flex w-full items-start gap-2.5 rounded-[11px] border-0 bg-transparent px-2 py-2 text-left outline-none transition-colors focus:outline-none",
+            hasDetails ? "cursor-pointer hover:bg-[var(--bg-subtle)]" : "cursor-default",
           )}
+        >
+          <div className="mt-0.5 shrink-0">
+            <TaskBotBadge bot={bot} status={task.status} />
+          </div>
 
-          <span className="leading-none">任务</span>
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className="flex items-start justify-between gap-2">
+              <span
+                className={cn(
+                  "min-w-0 flex-1 text-[12.5px] leading-[1.38] text-[var(--ink-primary)]",
+                  variant === "done" ? "line-clamp-2" : "line-clamp-2 font-medium",
+                )}
+              >
+                {task.title}
+              </span>
+              <span className="mt-[2px] flex shrink-0 items-center gap-0.5">
+                <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                  {ratioLabel}
+                </span>
+                {hasDetails ? (
+                  isExpanded ? (
+                    <ChevronDown size={11.5} className="text-[var(--ink-muted)]" />
+                  ) : (
+                    <ChevronRight size={11.5} className="text-[var(--ink-muted)]" />
+                  )
+                ) : null}
+              </span>
+            </div>
 
-          <span
-            className="tp-tabular inline-flex h-[18px] items-center rounded-full bg-[#F2F3F5] px-1.5 text-[11px] font-medium leading-none"
-            style={{ color: runningTaskCount > 0 ? "#111315" : "#6B7280" }}
-          >
-            {runningTaskCount > 0 ? `${runningTaskCount}/${totalTaskCount}` : totalTaskCount}
-          </span>
-
-          {pendingApprovalCount > 0 ? (
-            <span
-              title={`${pendingApprovalCount} 项待我拍板`}
-              className="tp-tabular inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#111315] px-1.5 text-[10.5px] font-medium leading-none text-white"
-            >
-              {pendingApprovalCount}
-            </span>
-          ) : null}
+            {variant === "done" ? (
+              <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
+                {bot?.name ? <span className="truncate">{bot.name}</span> : null}
+                {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
+                {hasSubagents ? <span className="shrink-0">{subagents.length} 代理</span> : null}
+                {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
+                {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
+                  {bot?.name ? <span className="truncate">{bot.name}</span> : null}
+                  {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
+                  {hasSubagents ? (
+                    <span className="tp-tabular shrink-0">
+                      {runningSubagents > 0
+                        ? `${runningSubagents}/${subagents.length} 代理执行中`
+                        : `${subagents.length} 代理`}
+                    </span>
+                  ) : null}
+                </div>
+                <div
+                  className="h-[2.5px] w-full overflow-hidden rounded-full"
+                  style={{ background: "var(--bg-subtle)" }}
+                >
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all duration-300",
+                      task.status === "running" && "animate-pulse",
+                    )}
+                    style={{
+                      width: `${Math.max(pct, task.status === "running" ? 14 : 0)}%`,
+                      background:
+                        task.status === "waiting_user"
+                          ? "var(--status-warning)"
+                          : "var(--ink-primary)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
         </button>
+
+        {hasDetails && isExpanded ? (
+          <div
+            className="mx-2 mb-1.5 mt-1 flex flex-col gap-2.5 rounded-[10px] px-2.5 py-2"
+            style={{
+              background: "color-mix(in srgb, var(--bg-subtle) 72%, transparent)",
+            }}
+          >
+            {hasSteps ? (
+              <div className="relative flex flex-col gap-2">
+                {task.steps.length > 1 ? (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-[9px] bottom-[9px] left-[5.5px] w-px"
+                    style={{ background: "var(--edge-hairline)" }}
+                  />
+                ) : null}
+                {task.steps.map((st) => (
+                  <div
+                    key={st.id}
+                    className="relative flex items-start justify-between gap-2 pl-4"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-[3px] left-0 z-10 flex h-[12px] w-[12px] items-center justify-center rounded-full"
+                      style={{ background: "var(--bg-elevated)" }}
+                    >
+                      <CompactStepIcon status={st.status} />
+                    </span>
+                    <span
+                      className={cn(
+                        "min-w-0 flex-1 break-words text-[12px] leading-[1.45]",
+                        st.status === "done"
+                          ? "text-[var(--ink-muted)]"
+                          : st.status === "running"
+                            ? "font-medium text-[var(--ink-primary)]"
+                            : st.status === "blocked"
+                              ? "font-medium text-[var(--ink-primary)]"
+                              : "text-[var(--ink-secondary)]",
+                      )}
+                    >
+                      {st.title}
+                    </span>
+                    {st.assigneeName ? (
+                      <span
+                        className="mt-[1px] shrink-0 rounded-full px-1.5 py-[1px] text-[10px] leading-[1.35] text-[var(--ink-tertiary)]"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {st.assigneeName}
+                      </span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {hasSubagents ? (
+              <div
+                className={cn(
+                  "flex flex-col gap-1.5",
+                  hasSteps && "pt-2",
+                )}
+                style={hasSteps ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+              >
+                <div className="flex items-center justify-between text-[10px] font-medium tracking-[0.01em] text-[var(--ink-muted)]">
+                  <span>临时执行代理</span>
+                  <span className="tp-tabular">
+                    {doneSubagents}/{subagents.length}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {subagents.map((sub) => {
+                    const statusText =
+                      sub.status === "running"
+                        ? "执行中"
+                        : sub.status === "done"
+                          ? "已完成"
+                          : "失败";
+                    return (
+                      <div
+                        key={sub.id}
+                        className="flex flex-col gap-0.5 rounded-[8px] px-2 py-1.5"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <SubagentStatusIcon status={sub.status} />
+                            <span
+                              className={cn(
+                                "truncate text-[11.5px] leading-[1.3]",
+                                sub.status === "running"
+                                  ? "font-medium text-[var(--ink-primary)]"
+                                  : sub.status === "failed"
+                                    ? "font-medium text-[var(--status-danger)]"
+                                    : "text-[var(--ink-secondary)]",
+                              )}
+                            >
+                              {sub.role}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {sub.model ? (
+                              <span
+                                className="max-w-[104px] truncate rounded-full px-1.5 py-[1px] text-[9.5px] leading-[1.3] text-[var(--ink-tertiary)]"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                                title={sub.model}
+                              >
+                                {sub.model}
+                              </span>
+                            ) : null}
+                            <span
+                              className="text-[9.5px] leading-none"
+                              style={{
+                                color:
+                                  sub.status === "done"
+                                    ? "var(--status-online)"
+                                    : sub.status === "failed"
+                                      ? "var(--status-danger)"
+                                      : "var(--ink-muted)",
+                              }}
+                            >
+                              {statusText}
+                            </span>
+                          </div>
+                        </div>
+                        {sub.summary ? (
+                          <p
+                            className="m-0 truncate pl-[17px] text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]"
+                            title={sub.summary}
+                          >
+                            {sub.summary}
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const taskTabsBar = (
+    <div className="px-2.5 pb-2">
+      <div
+        role="tablist"
+        aria-label="任务分类"
+        className="grid grid-cols-3 gap-0.5 rounded-full p-[3px]"
+        style={{ background: "var(--bg-subtle)" }}
+      >
+        {(
+          [
+            { id: "active" as const, label: "进行中", count: activeBadgeCount },
+            { id: "routines" as const, label: "定时", count: scopedRoutines.length },
+            { id: "done" as const, label: "已完成", count: completedTasks.length },
+          ] satisfies Array<{ id: TaskPanelTab; label: string; count: number }>
+        ).map((tab) => {
+          const selected = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              onClick={() => setActiveTab(tab.id)}
+              className={cn(
+                "flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-full border-0 px-2 text-[11.5px] leading-none outline-none transition-all focus:outline-none",
+                selected
+                  ? "font-medium text-[var(--ink-primary)]"
+                  : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)]",
+              )}
+              style={
+                selected
+                  ? {
+                      background: "var(--bg-elevated)",
+                      boxShadow: "var(--shadow-xs)",
+                    }
+                  : undefined
+              }
+            >
+              <span>{tab.label}</span>
+              {tab.count > 0 ? (
+                <span
+                  className="tp-tabular text-[10px]"
+                  style={{
+                    color: selected ? "var(--ink-secondary)" : "var(--ink-muted)",
+                  }}
+                >
+                  {tab.count}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const taskTabBody = (
+    <div
+      className={cn(
+        "flex flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        isPopover ? "max-h-[340px] px-1 pb-1" : "max-h-[46vh] px-1.5 pb-2",
+      )}
+    >
+      {activeTab === "active" ? (
+        <>
+          {/* Pending Approvals (待我拍板) */}
+          {pendingApprovals.length > 0 ? (
+            <div className="flex flex-col gap-1 pb-1">
+              <div className="flex items-center justify-between px-2 pt-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                <span>待我拍板</span>
+                <span className="tp-tabular">{pendingApprovals.length}</span>
+              </div>
+              {pendingApprovals.map((item) => {
+                const approvalBot = item.botId ? botById.get(item.botId) : undefined;
+                return (
+                  <div
+                    key={item.key}
+                    className="flex flex-col gap-1.5 rounded-[11px] px-2 py-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (item.threadId !== activeThreadId) {
+                          openThread(item.threadId);
+                        }
+                        onClosePopover?.();
+                      }}
+                      className="flex w-full cursor-pointer items-start gap-2 border-0 bg-transparent p-0 text-left outline-none focus:outline-none"
+                    >
+                      {approvalBot ? (
+                        <div className="mt-0.5 shrink-0">
+                          <TaskBotBadge bot={approvalBot} status="waiting_user" />
+                        </div>
+                      ) : (
+                        <span
+                          className="mt-[6px] h-2 w-2 shrink-0 rounded-full"
+                          style={{ background: "var(--status-warning)" }}
+                        />
+                      )}
+                      <span className="min-w-0 flex-1 text-[12px] leading-[1.4] text-[var(--ink-primary)] line-clamp-2">
+                        {item.botName ? (
+                          <span className="mr-1 font-medium text-[var(--ink-secondary)]">
+                            {item.botName}
+                          </span>
+                        ) : null}
+                        {item.summary}
+                      </span>
+                    </button>
+                    {item.actionCardId ? (
+                      <div className="flex items-center gap-1.5 pl-8">
+                        <button
+                          type="button"
+                          disabled={resolvingCardId === item.actionCardId}
+                          onClick={() => void handleResolveCard(item.actionCardId!, "approved_once")}
+                          className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[11px] font-medium outline-none transition-opacity hover:opacity-90 disabled:opacity-50"
+                          style={{
+                            background: "var(--accent)",
+                            color: "var(--accent-ink)",
+                          }}
+                        >
+                          <Check size={10.5} strokeWidth={2.2} />
+                          <span>批准</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={resolvingCardId === item.actionCardId}
+                          onClick={() => void handleResolveCard(item.actionCardId!, "denied")}
+                          className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[11px] font-normal text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                          style={{ background: "var(--bg-subtle)" }}
+                        >
+                          <X size={10.5} strokeWidth={2} />
+                          <span>拒绝</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {activeTasks.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              {activeTasks.map((task) => renderTaskCard(task, "active"))}
+            </div>
+          ) : pendingApprovals.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-1 px-3 py-5 text-center">
+              <span className="text-[12px] text-[var(--ink-muted)]">暂无进行中任务</span>
+              {completedTasks.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("done")}
+                  className="cursor-pointer border-0 bg-transparent p-0 text-[11px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink-primary)] hover:underline"
+                >
+                  查看 {completedTasks.length} 条已完成记录
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      ) : activeTab === "routines" ? (
+        scopedRoutines.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-1 px-3 py-5 text-center">
+            <Clock size={14} strokeWidth={1.7} className="text-[var(--ink-muted)]" />
+            <span className="text-[12px] text-[var(--ink-muted)]">暂无定时任务</span>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {scopedRoutines.map(({ routine, isScoped }) => {
+              const bot = botById.get(routine.botId);
+              const isToggling = Boolean(togglingRoutineIds[routine.id]);
+              const isRunning = Boolean(runningRoutineIds[routine.id]);
+
+              return (
+                <div
+                  key={routine.id}
+                  className={cn(
+                    "flex items-center gap-2 rounded-[11px] px-2 py-2 transition-colors hover:bg-[var(--bg-subtle)]",
+                    !routine.enabled && "opacity-65",
+                  )}
+                >
+                  <div className="shrink-0">
+                    <BotAvatar bot={bot} size={22} bleed={false} />
+                  </div>
+
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[12px] font-medium leading-[1.3] text-[var(--ink-primary)]">
+                        {routine.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] leading-tight"
+                        style={{
+                          background: isScoped ? "var(--bg-active)" : "var(--bg-subtle)",
+                          color: isScoped ? "var(--ink-primary)" : "var(--ink-muted)",
+                        }}
+                      >
+                        {isScoped ? "当前" : "全局"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
+                      <RoutineStatusDot status={routine.lastStatus} />
+                      <span className="truncate">{routine.scheduleLabel}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => void handleRunRoutine(routine)}
+                      title="立即运行"
+                      className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                      style={{ background: "var(--bg-subtle)" }}
+                    >
+                      {isRunning ? (
+                        <Loader2 size={10} className="animate-spin" />
+                      ) : (
+                        <Play size={9.5} strokeWidth={2.2} />
+                      )}
+                      <span>运行</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={routine.enabled}
+                      aria-label={`切换定时任务 ${routine.name}`}
+                      disabled={isToggling}
+                      onClick={() => void handleToggleRoutine(routine)}
+                      className="relative inline-flex h-[16px] w-[28px] shrink-0 cursor-pointer items-center rounded-full border-0 p-0 outline-none transition-colors disabled:opacity-50"
+                      style={{
+                        background: routine.enabled ? "var(--accent)" : "var(--bg-raised)",
+                      }}
+                    >
+                      <span
+                        className="block h-[12px] w-[12px] rounded-full transition-transform duration-150"
+                        style={{
+                          background: routine.enabled
+                            ? "var(--accent-ink)"
+                            : "var(--bg-elevated)",
+                          transform: routine.enabled ? "translateX(14px)" : "translateX(2px)",
+                          boxShadow: "0 1px 2px rgba(0,0,0,0.16)",
+                        }}
+                      />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : completedTasks.length === 0 ? (
+        <div className="px-3 py-5 text-center text-[12px] text-[var(--ink-muted)]">
+          暂无已完成任务
+        </div>
+      ) : (
+        <div className="flex flex-col gap-0.5">
+          {completedTasks.map((task) => renderTaskCard(task, "done"))}
+        </div>
+      )}
+    </div>
+  );
+
+  // Expanded header used inside Mode 1 expanded card & Mode 2 popover
+  const expandedTaskHeader = (
+    <button
+      type="button"
+      onClick={() => onTasksExpandedChange(!tasksExpanded)}
+      aria-expanded={tasksExpanded}
+      className={cn(
+        "group flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent text-left outline-none transition-colors focus:outline-none",
+        isPopover
+          ? "h-[36px] rounded-[10px] px-2.5 hover:bg-[var(--bg-subtle)]"
+          : "h-[40px] px-3.5",
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        {counts.runningTaskCount > 0 ? (
+          <span
+            className="h-2 w-2 shrink-0 rounded-full animate-pulse"
+            style={{ background: "var(--status-online)" }}
+            aria-hidden="true"
+          />
+        ) : (
+          <ListChecks
+            size={14.5}
+            strokeWidth={1.7}
+            className="shrink-0 text-[var(--ink-tertiary)] group-hover:text-[var(--ink-primary)]"
+          />
+        )}
+        <span className="truncate text-[13px] font-medium leading-none tracking-[-0.01em] text-[var(--ink-primary)]">
+          任务
+        </span>
+        {counts.totalTaskCount > 0 ? (
+          <span
+            className="tp-tabular shrink-0 rounded-full px-1.5 py-[2px] text-[10.5px] font-medium leading-none"
+            style={{
+              background: "var(--bg-subtle)",
+              color:
+                counts.runningTaskCount > 0 ? "var(--ink-primary)" : "var(--ink-tertiary)",
+            }}
+          >
+            {counts.runningTaskCount > 0
+              ? `${counts.runningTaskCount}/${counts.totalTaskCount}`
+              : counts.totalTaskCount}
+          </span>
+        ) : null}
+      </span>
+
+      <span className="flex shrink-0 items-center gap-1.5">
+        {counts.pendingApprovalCount > 0 ? (
+          <span
+            title={`${counts.pendingApprovalCount} 项待我拍板`}
+            className="tp-tabular inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1 text-[10px] font-medium leading-none"
+            style={{
+              background: "var(--accent)",
+              color: "var(--accent-ink)",
+            }}
+          >
+            {counts.pendingApprovalCount}
+          </span>
+        ) : null}
+        <ChevronDown
+          size={13}
+          strokeWidth={1.8}
+          className={cn(
+            "shrink-0 text-[var(--ink-muted)] transition-transform duration-200",
+            tasksExpanded ? "rotate-0" : "-rotate-90",
+          )}
+        />
+      </span>
+    </button>
+  );
+
+  // Mode 2 (Popover): Unified pure-white card body
+  if (isPopover) {
+    return (
+      <div className="flex flex-col gap-1.5">
+        {toolGrid}
+        <div
+          className="my-0.5 h-[0.5px] w-full shrink-0"
+          style={{ background: "var(--edge-hairline)" }}
+        />
+        <div className="flex flex-col">
+          {expandedTaskHeader}
+          {tasksExpanded ? (
+            <div className="mt-1 flex flex-col">
+              {taskTabsBar}
+              {taskTabBody}
+            </div>
+          ) : null}
+        </div>
       </div>
     );
   }
 
+  // Mode 1 (Floating on Canvas): Unified 296px Pure White 2×2 Tool Card + 296px Task Pill / Expanded 296px Card
   return (
-    <aside
-      ref={cardRef}
-      aria-label="任务悬浮卡片"
-      className="app-no-drag pointer-events-auto absolute top-[58px] right-4 z-25 flex max-h-[68vh] w-[340px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-[16px] border border-[#EAEAEA] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.10)]"
-      style={{
-        background: "#FFFFFF",
-        transform: `translate3d(${offset.x}px, ${offset.y}px, 0)`,
-      }}
-    >
-      {/* Draggable Header: Underline Tabs + Collapse Button */}
+    <div className="flex w-full flex-col gap-2.5">
+      {/* Upper Widget: 296px 2×2 Pure White Floating Tool Card */}
       <div
-        onPointerDown={handleHeaderPointerDown}
-        onDoubleClick={(e) => {
-          const target = e.target as HTMLElement | null;
-          if (target?.closest("button")) return;
-          setOffset({ x: 0, y: 0 });
+        className="pointer-events-auto w-full rounded-[16px] p-1.5"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          boxShadow: "var(--shadow-float)",
         }}
-        title="按住拖动移动卡片，双击恢复默认位置"
-        className={`flex h-[42px] shrink-0 select-none items-center justify-between border-b border-[#EFEFEF] bg-white px-3.5 ${
-          dragging ? "cursor-grabbing" : "cursor-grab active:cursor-grabbing"
-        }`}
       >
-        <div className="flex min-w-0 items-center gap-3.5">
-          <GripHorizontal
-            size={13}
-            strokeWidth={1.75}
-            className="shrink-0 text-[#C9CDD4]"
-            aria-hidden="true"
-          />
+        {toolGrid}
+      </div>
 
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setLowerTab("tasks")}
-              className={`tp-tab flex items-center gap-1.5${
-                lowerTab === "tasks" ? " tp-is-active" : ""
-              }`}
-              style={{ height: 41, fontSize: 12.5 }}
-            >
-              <span>任务列表</span>
-              {totalTaskCount > 0 ? (
-                <span
-                  className="tp-tabular inline-flex items-center gap-1 rounded-full bg-[#F2F3F5] px-1.5 py-0 text-[10.5px]"
-                  style={{
-                    color: runningTaskCount > 0 ? "#111315" : "#86909C",
-                  }}
-                >
-                  {runningTaskCount > 0 ? (
-                    <span
-                      className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                  <span>
-                    {runningTaskCount > 0 ? `${runningTaskCount}/${totalTaskCount}` : totalTaskCount}
-                  </span>
-                </span>
-              ) : null}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setLowerTab("approvals")}
-              className={`tp-tab flex items-center gap-1.5${
-                lowerTab === "approvals" ? " tp-is-active" : ""
-              }`}
-              style={{ height: 41, fontSize: 12.5 }}
-            >
-              <span>待我拍板</span>
-              {pendingApprovalCount > 0 ? (
-                <span className="tp-tabular rounded-full bg-[#111315] px-1.5 py-0 text-[10.5px] text-white">
-                  {pendingApprovalCount}
-                </span>
-              ) : null}
-            </button>
-          </div>
-        </div>
-
+      {/* Lower Widget: 296px Task Pill (Collapsed) ↔ 296px 3-Tab Task Card (Expanded) */}
+      {!tasksExpanded ? (
         <button
           type="button"
-          aria-label="收起任务卡片"
-          title="收起为悬浮胶囊"
-          onClick={() => onOpenChange(false)}
-          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[#6B7280] outline-none transition-colors hover:bg-[#F3F4F6] hover:text-[#111315] focus:outline-none"
+          onClick={() => onTasksExpandedChange(true)}
+          aria-expanded={false}
+          className="tp-press pointer-events-auto group flex h-[42px] w-full cursor-pointer items-center justify-between gap-2 rounded-full px-3.5 text-left outline-none transition-all duration-200 focus:outline-none"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            boxShadow: "var(--shadow-float)",
+          }}
         >
-          <ChevronUp size={15} strokeWidth={1.85} />
-        </button>
-      </div>
+          <span className="flex items-center gap-2">
+            {activePillBots.length > 0 ? (
+              <span className="flex shrink-0 items-center -space-x-1.5">
+                {activePillBots.map((bot) => (
+                  <span
+                    key={bot.id}
+                    className="inline-flex h-[20px] w-[20px] items-center justify-center rounded-full ring-2 ring-[var(--bg-elevated)]"
+                    style={{ background: "var(--bg-subtle)" }}
+                  >
+                    <BotAvatar bot={bot} size={18} bleed={false} />
+                  </span>
+                ))}
+              </span>
+            ) : (
+              <ListChecks
+                size={14.5}
+                strokeWidth={1.7}
+                className="shrink-0 text-[var(--ink-tertiary)] group-hover:text-[var(--ink-primary)]"
+              />
+            )}
 
-      {/* Scrollable Body: Tasks / Approvals Only */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {lowerTab === "tasks" ? (
-          <DockTasksTab threadId={thread.id} focusedBotId={focusedBotId} />
-        ) : null}
-        {lowerTab === "approvals" ? (
-          <DockApprovalsTab threadId={thread.id} onInsertIntoComposer={onInsertIntoComposer} />
-        ) : null}
-      </div>
+            <span className="text-[13px] font-medium leading-none tracking-[-0.01em] text-[var(--ink-primary)]">
+              任务
+            </span>
+
+            {counts.totalTaskCount > 0 ? (
+              <span
+                className="tp-tabular shrink-0 rounded-full px-1.5 py-[2px] text-[10.5px] font-medium leading-none"
+                style={{
+                  background: "var(--bg-subtle)",
+                  color:
+                    counts.runningTaskCount > 0 ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                }}
+              >
+                {counts.runningTaskCount > 0
+                  ? `${counts.runningTaskCount}/${counts.totalTaskCount}`
+                  : counts.totalTaskCount}
+              </span>
+            ) : null}
+          </span>
+
+          <span className="flex shrink-0 items-center gap-1.5">
+            {counts.pendingApprovalCount > 0 ? (
+              <span
+                title={`${counts.pendingApprovalCount} 项待我拍板`}
+                className="tp-tabular inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1 text-[10px] font-medium leading-none"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-ink)",
+                }}
+              >
+                {counts.pendingApprovalCount}
+              </span>
+            ) : null}
+            <ChevronDown
+              size={13}
+              strokeWidth={1.8}
+              className="-rotate-90 shrink-0 text-[var(--ink-muted)] transition-transform duration-200 group-hover:text-[var(--ink-secondary)]"
+            />
+          </span>
+        </button>
+      ) : (
+        <div
+          className="pointer-events-auto w-full overflow-hidden rounded-[18px] transition-all duration-200"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            boxShadow: "var(--shadow-float)",
+          }}
+        >
+          {expandedTaskHeader}
+          {taskTabsBar}
+          <div
+            className="mb-1 h-[0.5px] w-full shrink-0"
+            style={{ background: "var(--edge-hairline)" }}
+          />
+          {taskTabBody}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RightDock({
+  sidebarOpen,
+  floatingVisible = true,
+  popoverOpen,
+  onPopoverOpenChange,
+  popoverAnchorRef,
+  tasksExpanded,
+  onTasksExpandedChange,
+  activeStageTab,
+  onSelectStageTab,
+  focusedBotId,
+}: RightDockProps) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Close Mode 2 popover on outside click or Escape
+  useEffect(() => {
+    if (!sidebarOpen || !popoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (popoverRef.current?.contains(target)) return;
+      if (popoverAnchorRef?.current?.contains(target)) return;
+      onPopoverOpenChange(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onPopoverOpenChange(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sidebarOpen, popoverOpen, popoverAnchorRef, onPopoverOpenChange]);
+
+  // Mode 1: Right-Anchored Floating Stack (Unified 296px 2×2 Tool Card + 296px Task Pill / 296px Task Card)
+  if (!sidebarOpen) {
+    return (
+      <aside
+        aria-label="右侧菜单"
+        aria-hidden={!floatingVisible}
+        className={cn(
+          "app-no-drag absolute top-[62px] right-[20px] z-20 flex w-[296px] flex-col gap-2.5 transition-all duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+          floatingVisible
+            ? "translate-x-0 opacity-100 pointer-events-auto"
+            : "translate-x-[28px] opacity-0 pointer-events-none [&_*]:pointer-events-none",
+        )}
+      >
+        <RightMenuBody
+          tasksExpanded={tasksExpanded}
+          onTasksExpandedChange={onTasksExpandedChange}
+          activeStageTab={null}
+          onSelectStageTab={onSelectStageTab}
+          focusedBotId={focusedBotId}
+          isPopover={false}
+        />
+      </aside>
+    );
+  }
+
+  // Mode 2: Floating Popover triggered by Top-Right「菜单」Button when a sidebar is open
+  if (!popoverOpen) return null;
+
+  return (
+    <aside
+      ref={popoverRef}
+      aria-label="菜单浮层"
+      className="app-no-drag pointer-events-auto absolute top-[54px] right-4 z-40 w-[304px] rounded-[18px] p-2"
+      style={{
+        background: "var(--bg-elevated)",
+        border: "0.5px solid var(--edge-strong)",
+        boxShadow: "var(--shadow-popover)",
+      }}
+    >
+      <RightMenuBody
+        tasksExpanded={tasksExpanded}
+        onTasksExpandedChange={onTasksExpandedChange}
+        activeStageTab={activeStageTab}
+        onSelectStageTab={onSelectStageTab}
+        focusedBotId={focusedBotId}
+        isPopover={true}
+        onClosePopover={() => onPopoverOpenChange(false)}
+      />
     </aside>
   );
 }
 
-export const RightDock = FloatingTaskDock;
+export const FloatingTaskDock = RightDock;

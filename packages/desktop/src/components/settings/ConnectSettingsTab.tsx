@@ -1,7 +1,26 @@
 import { Button, Switch } from "@3pace/ui";
-import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Laptop, RefreshCw, Smartphone } from "lucide-react";
-import { useState } from "react";
-import type { P2pSyncStatusClient, PairingInfoClient, UserSettingsClient } from "../../lib/api.ts";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Laptop,
+  Power,
+  RefreshCw,
+  Smartphone,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  type MobileConnectStatusClient,
+  type P2pSyncStatusClient,
+  type PairingInfoClient,
+  type RemoteControlStatusClient,
+  type TunnelStatusClient,
+  type UserSettingsClient,
+  desktopApi,
+} from "../../lib/api.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 function formatLastSeen(ts: number): string {
@@ -11,6 +30,27 @@ function formatLastSeen(ts: number): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function getTunnelStatusMeta(status: TunnelStatusClient): { label: string; dotColor: string; textColor: string } {
+  switch (status) {
+    case "connected":
+      return { label: "已连接 Tailnet", dotColor: "var(--status-online)", textColor: "var(--ink-secondary)" };
+    case "custom_domain":
+      return { label: "自定义域名", dotColor: "var(--status-online)", textColor: "var(--ink-secondary)" };
+    case "starting":
+      return { label: "启动中", dotColor: "#d97706", textColor: "var(--ink-secondary)" };
+    case "tailscale_stopped":
+      return { label: "Tailscale 未启动", dotColor: "#d97706", textColor: "var(--ink-secondary)" };
+    case "needs_login":
+      return { label: "待授权登录", dotColor: "#d97706", textColor: "var(--ink-secondary)" };
+    case "tailscale_missing":
+      return { label: "未检测到 Tailscale", dotColor: "#dc2626", textColor: "var(--ink-secondary)" };
+    case "error":
+      return { label: "Tailscale 连接异常", dotColor: "#dc2626", textColor: "var(--ink-secondary)" };
+    default:
+      return { label: "未开启", dotColor: "var(--edge-strong)", textColor: "var(--ink-muted)" };
+  }
 }
 
 export function ConnectSettingsTab({
@@ -46,6 +86,67 @@ export function ConnectSettingsTab({
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showTelegram, setShowTelegram] = useState(false);
+  const [mobileConnect, setMobileConnect] = useState<MobileConnectStatusClient | null>(null);
+  const [customDomainDraft, setCustomDomainDraft] = useState("");
+  const [savingRemote, setSavingRemote] = useState(false);
+  const [savingRemoteControl, setSavingRemoteControl] = useState(false);
+  const [remoteControlStatus, setRemoteControlStatus] = useState<RemoteControlStatusClient | null>(null);
+  const [rotatingToken, setRotatingToken] = useState(false);
+  const [tokenRotatedNotice, setTokenRotatedNotice] = useState(false);
+  const [qrMode, setQrMode] = useState<"pair" | "lan">("pair");
+
+  const loadRemoteControlStatus = useCallback(async () => {
+    const res = await desktopApi.fetchRemoteControlStatus();
+    if (res) {
+      setRemoteControlStatus(res);
+    }
+  }, []);
+
+  const loadMobileConnect = useCallback(async (syncDraft = false) => {
+    const res = await desktopApi.fetchMobileConnect();
+    if (res) {
+      setMobileConnect(res);
+      if (syncDraft) {
+        setCustomDomainDraft(res.customDomain);
+      }
+      if (!res.remoteControlEnabled) {
+        setRemoteControlStatus(null);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMobileConnect(true);
+  }, [loadMobileConnect]);
+
+  // Poll while Tailscale is starting, stopped, or waiting for login so status updates automatically
+  useEffect(() => {
+    if (
+      !mobileConnect?.tunnelEnabled ||
+      (mobileConnect.tunnelStatus !== "starting" &&
+        mobileConnect.tunnelStatus !== "tailscale_stopped" &&
+        mobileConnect.tunnelStatus !== "needs_login")
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadMobileConnect(false);
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [mobileConnect?.tunnelEnabled, mobileConnect?.tunnelStatus, loadMobileConnect]);
+
+  // Load and gently refresh remote control live status while enabled
+  useEffect(() => {
+    if (!mobileConnect?.remoteControlEnabled) {
+      setRemoteControlStatus(null);
+      return;
+    }
+    void loadRemoteControlStatus();
+    const timer = window.setInterval(() => {
+      void loadRemoteControlStatus();
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [mobileConnect?.remoteControlEnabled, loadRemoteControlStatus]);
 
   const copyText = async (key: string, text: string) => {
     await navigator.clipboard.writeText(text);
@@ -53,55 +154,519 @@ export function ConnectSettingsTab({
     setTimeout(() => setCopiedKey(null), 1500);
   };
 
+  const handleToggleTunnel = async (enabled: boolean) => {
+    setSavingRemote(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({
+        tunnelEnabled: enabled,
+        customDomain: customDomainDraft.trim(),
+      });
+      if (updated) {
+        setMobileConnect(updated);
+        if (enabled) setQrMode("pair");
+      }
+    } finally {
+      setSavingRemote(false);
+    }
+  };
+
+  const handleSaveCustomDomain = async () => {
+    setSavingRemote(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({
+        customDomain: customDomainDraft.trim(),
+      });
+      if (updated) {
+        setMobileConnect(updated);
+        setCustomDomainDraft(updated.customDomain);
+      }
+    } finally {
+      setSavingRemote(false);
+    }
+  };
+
+  const handleRotateToken = async () => {
+    setRotatingToken(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({ rotateToken: true });
+      if (updated) {
+        setMobileConnect(updated);
+        setTokenRotatedNotice(true);
+        setTimeout(() => setTokenRotatedNotice(false), 2000);
+      }
+    } finally {
+      setRotatingToken(false);
+    }
+  };
+
+  const handleToggleRemoteControl = async (enabled: boolean) => {
+    setSavingRemoteControl(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({
+        remoteControlEnabled: enabled,
+      });
+      if (updated) {
+        setMobileConnect(updated);
+        if (updated.remoteControlEnabled) {
+          void loadRemoteControlStatus();
+        } else {
+          setRemoteControlStatus(null);
+        }
+      }
+    } finally {
+      setSavingRemoteControl(false);
+    }
+  };
+
+  const handleRefreshAll = () => {
+    onRefreshPairing();
+    void loadMobileConnect(false);
+    if (mobileConnect?.remoteControlEnabled) {
+      void loadRemoteControlStatus();
+    }
+  };
+
   const pairedDevices = pairing?.pairedDevices ?? [];
   const syncSummary = p2pSync
     ? `已发 ${p2pSync.deliveredCount} · 已收 ${p2pSync.receivedCount} · 去重 ${p2pSync.deduplicatedCount}`
     : null;
 
+  const tunnelStatus: TunnelStatusClient = mobileConnect?.tunnelStatus ?? "disabled";
+  const statusMeta = getTunnelStatusMeta(tunnelStatus);
+  const effectiveQrSvg =
+    qrMode === "pair" && mobileConnect?.pairQrSvg ? mobileConnect.pairQrSvg : pairing?.qrSvg;
+  const lanLink = mobileConnect?.lanUrl || pairing?.mobileUrl || "http://127.0.0.1:19300";
+  const webMobileUrl = pairing?.mobileUrl || "http://127.0.0.1:19300/?view=mobile";
+  const remoteLink = mobileConnect?.tunnelUrl ?? null;
+  const maskedToken = mobileConnect?.pairToken
+    ? `${mobileConnect.pairToken.slice(0, 8)}····${mobileConnect.pairToken.slice(-6)}`
+    : "加载中…";
+
   return (
     <div className="flex flex-col gap-6">
       <SettingsGroup title="手机 App 扫码直连">
-        <div className="flex items-center gap-5 py-3.5">
-          <div
-            className="flex h-[124px] w-[124px] shrink-0 items-center justify-center overflow-hidden rounded-[12px] p-1.5"
-            style={{ background: "#ffffff", border: "0.5px solid var(--edge-strong)" }}
-          >
-            {pairing?.qrSvg ? (
-              <div className="h-full w-full [&>svg]:h-full [&>svg]:w-full" dangerouslySetInnerHTML={{ __html: pairing.qrSvg }} />
-            ) : (
-              <Smartphone size={24} style={{ color: "var(--ink-muted)" }} />
-            )}
+        <div className="flex flex-col gap-3 py-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div
+              className="inline-flex rounded-[8px] p-0.5"
+              style={{ background: "var(--surface-subtle, rgba(0,0,0,0.04))", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setQrMode("pair")}
+                className="rounded-[6px] px-2.5 py-1 transition-colors"
+                style={{
+                  fontSize: 12,
+                  fontWeight: qrMode === "pair" ? 550 : 450,
+                  background: qrMode === "pair" ? "var(--surface-elevated, #ffffff)" : "transparent",
+                  color: qrMode === "pair" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                  boxShadow: qrMode === "pair" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
+                }}
+              >
+                双链路 App 配对码
+              </button>
+              <button
+                type="button"
+                onClick={() => setQrMode("lan")}
+                className="rounded-[6px] px-2.5 py-1 transition-colors"
+                style={{
+                  fontSize: 12,
+                  fontWeight: qrMode === "lan" ? 550 : 450,
+                  background: qrMode === "lan" ? "var(--surface-elevated, #ffffff)" : "transparent",
+                  color: qrMode === "lan" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                  boxShadow: qrMode === "lan" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
+                }}
+              >
+                局域网网页直连
+              </button>
+            </div>
+            {remoteLink ? (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5"
+                style={{
+                  fontSize: 11,
+                  color: "var(--ink-secondary)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-online)" }} />
+                局域网 + 外网双链路
+              </span>
+            ) : null}
           </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-2">
-            <div style={{ fontSize: 13.5, fontWeight: 550 }}>扫码连回这台电脑</div>
-            <div style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
-              同一 Wi-Fi 下用手机扫码，直接打开 3pace 移动版并与本机实时同步。
+
+          <div className="flex items-start gap-5">
+            <div
+              className="flex h-[128px] w-[128px] shrink-0 items-center justify-center overflow-hidden rounded-[12px] p-1.5"
+              style={{ background: "#ffffff", border: "0.5px solid var(--edge-strong)" }}
+            >
+              {effectiveQrSvg ? (
+                <div
+                  className="h-full w-full [&>svg]:h-full [&>svg]:w-full"
+                  dangerouslySetInnerHTML={{ __html: effectiveQrSvg }}
+                />
+              ) : (
+                <Smartphone size={24} style={{ color: "var(--ink-muted)" }} />
+              )}
             </div>
-            <div className="flex items-center gap-1.5">
-              <code
-                className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
-                style={{ border: "0.5px solid var(--edge-hairline)", fontSize: 11.5, color: "var(--ink-secondary)" }}
-              >
-                {pairing?.mobileUrl || "http://127.0.0.1:19300/?view=mobile"}
-              </code>
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => void copyText("mobileUrl", pairing?.mobileUrl || "http://127.0.0.1:19300/?view=mobile")}
-              >
-                {copiedKey === "mobileUrl" ? <Check size={12} /> : <Copy size={12} />}
-              </Button>
-            </div>
-            <div className="flex items-center gap-2 pt-0.5">
-              <Button size="xs" variant="ghost" onClick={onOpenMobilePreview}>
-                <ExternalLink size={12} /> 在桌面预览手机版
-              </Button>
-              <Button size="xs" variant="ghost" onClick={onRefreshPairing}>
-                <RefreshCw size={12} /> 刷新状态
-              </Button>
+
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <div style={{ fontSize: 13.5, fontWeight: 550 }}>
+                {qrMode === "pair" ? "用 3pace 手机 App 扫码配对" : "用手机浏览器扫码打开移动版"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
+                {qrMode === "pair"
+                  ? remoteLink
+                    ? "配对码包含局域网直连、外网隧道地址与配对令牌，Wi-Fi 与 5G 自动切换。"
+                    : "配对码包含局域网地址与配对令牌；开启下方外网远程访问后可自动升级为双链路。"
+                  : "同一 Wi-Fi 下用手机相机或浏览器扫码，直接打开 3pace 网页移动版。"}
+              </div>
+
+              {qrMode === "pair" ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-10 shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      局域网
+                    </span>
+                    <code
+                      className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
+                      style={{ border: "0.5px solid var(--edge-hairline)", fontSize: 11.5, color: "var(--ink-secondary)" }}
+                    >
+                      {lanLink}
+                    </code>
+                    <Button size="xs" variant="secondary" onClick={() => void copyText("lanLink", lanLink)}>
+                      {copiedKey === "lanLink" ? <Check size={12} /> : <Copy size={12} />}
+                    </Button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-10 shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      外网
+                    </span>
+                    <code
+                      className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
+                      style={{
+                        border: "0.5px solid var(--edge-hairline)",
+                        fontSize: 11.5,
+                        color: remoteLink ? "var(--ink-secondary)" : "var(--ink-muted)",
+                      }}
+                    >
+                      {remoteLink ?? "未开启外网远程访问"}
+                    </code>
+                    {remoteLink ? (
+                      <Button size="xs" variant="secondary" onClick={() => void copyText("remoteLink", remoteLink)}>
+                        {copiedKey === "remoteLink" ? <Check size={12} /> : <Copy size={12} />}
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <code
+                    className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
+                    style={{ border: "0.5px solid var(--edge-hairline)", fontSize: 11.5, color: "var(--ink-secondary)" }}
+                  >
+                    {webMobileUrl}
+                  </code>
+                  <Button size="xs" variant="secondary" onClick={() => void copyText("mobileUrl", webMobileUrl)}>
+                    {copiedKey === "mobileUrl" ? <Check size={12} /> : <Copy size={12} />}
+                  </Button>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-0.5">
+                <Button size="xs" variant="ghost" onClick={onOpenMobilePreview}>
+                  <ExternalLink size={12} /> 在桌面预览手机版
+                </Button>
+                <Button size="xs" variant="ghost" onClick={handleRefreshAll}>
+                  <RefreshCw size={12} /> 刷新状态
+                </Button>
+              </div>
             </div>
           </div>
         </div>
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="内置 Tailscale 远程访问（免安装客户端）"
+        hint={
+          <span className="inline-flex items-center gap-1.5" style={{ color: statusMeta.textColor }}>
+            <span className="h-1.5 w-1.5 rounded-full" style={{ background: statusMeta.dotColor }} />
+            {statusMeta.label}
+          </span>
+        }
+      >
+        <SettingsRow
+          title="开启内置 Tailscale 远程访问"
+          description="无需安装 Tailscale 客户端，直接通过内置加密私网（Tailnet）或自定义域名，在 5G / 非局域网环境下安全连回本机"
+          control={
+            <Switch
+              checked={mobileConnect?.tunnelEnabled ?? false}
+              disabled={savingRemote}
+              onChange={(v) => void handleToggleTunnel(v)}
+            />
+          }
+        />
+
+        {mobileConnect?.tunnelEnabled ? (
+          <div className="py-2.5">
+            {remoteLink ? (
+              <div className="flex items-center gap-2">
+                <span
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5"
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--ink-secondary)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-online)" }} />
+                  {tunnelStatus === "custom_domain" ? "自定义域名" : "已连接 Tailnet"}
+                </span>
+                <code
+                  className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
+                  style={{ border: "0.5px solid var(--edge-hairline)", fontSize: 11.5, color: "var(--ink-secondary)" }}
+                >
+                  {remoteLink}
+                </code>
+                <Button size="xs" variant="secondary" onClick={() => void copyText("tunnelUrl", remoteLink)}>
+                  {copiedKey === "tunnelUrl" ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === "tunnelUrl" ? "已复制" : "复制地址"}
+                </Button>
+              </div>
+            ) : tunnelStatus === "tailscale_missing" ? (
+              <div
+                className="flex items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="min-w-0 flex-1">
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    未检测到 Tailscale
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 2 }}>
+                    在终端运行下方命令安装并登录 Tailscale 后刷新状态，或直接填写下方自定义域名。
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <code
+                    className="font-mono-code rounded-[6px] px-2 py-1"
+                    style={{ border: "0.5px solid var(--edge-hairline)", fontSize: 11.5, color: "var(--ink-secondary)" }}
+                  >
+                    {mobileConnect.installHint || "brew install --cask tailscale"}
+                  </code>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      void copyText("installHint", mobileConnect.installHint || "brew install --cask tailscale")
+                    }
+                  >
+                    {copiedKey === "installHint" ? <Check size={12} /> : <Copy size={12} />}
+                  </Button>
+                </div>
+              </div>
+            ) : tunnelStatus === "needs_login" ? (
+              <div
+                className="flex items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="min-w-0 flex-1">
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    待授权登录
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 2 }}>
+                    请先完成 Tailscale 账号授权登录以加入 Tailnet，完成后状态会自动刷新。
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {mobileConnect.tailscaleAuthUrl ? (
+                    <a
+                      href={mobileConnect.tailscaleAuthUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-[7px] px-2.5 py-1 transition-colors"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "var(--ink-primary)",
+                        border: "0.5px solid var(--edge-strong)",
+                        textDecoration: "none",
+                      }}
+                    >
+                      <ExternalLink size={12} /> 前往 Tailscale 授权登录
+                    </a>
+                  ) : null}
+                  <Button size="xs" variant="ghost" onClick={() => void loadMobileConnect(false)}>
+                    <RefreshCw size={12} /> 刷新
+                  </Button>
+                </div>
+              </div>
+            ) : tunnelStatus === "tailscale_stopped" ? (
+              <div
+                className="flex items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="min-w-0 flex-1">
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    Tailscale 未启动
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 2 }}>
+                    {mobileConnect.lastError || "请先在系统菜单栏打开并连接 Tailscale"}
+                  </div>
+                </div>
+                <Button size="xs" variant="secondary" onClick={() => void loadMobileConnect(false)}>
+                  <RefreshCw size={12} /> 刷新状态
+                </Button>
+              </div>
+            ) : tunnelStatus === "starting" ? (
+              <div className="flex items-center justify-between py-1">
+                <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  内置 Tailscale 启动中，正在连接并获取 Tailnet 地址…
+                </span>
+                <Button size="xs" variant="ghost" onClick={() => void loadMobileConnect(false)}>
+                  <RefreshCw size={12} /> 刷新
+                </Button>
+              </div>
+            ) : tunnelStatus === "error" ? (
+              <div className="flex items-center justify-between py-1">
+                <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  {mobileConnect.lastError || "Tailscale 连接失败，请重试或配置自定义域名"}
+                </span>
+                <Button size="xs" variant="secondary" onClick={() => void handleToggleTunnel(true)} disabled={savingRemote}>
+                  重试
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex flex-col gap-2 py-2.5">
+          <div className="flex items-center justify-between">
+            <span style={{ fontSize: 13.5, fontWeight: 500 }}>自定义域名（可选）</span>
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>留空则自动使用内置 Tailscale 地址</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              value={customDomainDraft}
+              onChange={(e) => setCustomDomainDraft(e.target.value)}
+              placeholder="https://3pace.yourdomain.com"
+              className="tp-input min-w-0 flex-1"
+            />
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={savingRemote || customDomainDraft.trim() === (mobileConnect?.customDomain ?? "")}
+              onClick={() => void handleSaveCustomDomain()}
+            >
+              保存
+            </Button>
+          </div>
+        </div>
+
+        <SettingsRow
+          title="配对令牌（外网鉴权）"
+          description={`当前令牌 ${maskedToken} · 外网及代理请求必须携带此 Bearer Token`}
+          control={
+            <Button size="xs" variant="secondary" disabled={rotatingToken} onClick={() => void handleRotateToken()}>
+              <KeyRound size={12} />
+              {tokenRotatedNotice ? "已重置" : "重置配对令牌"}
+            </Button>
+          }
+        />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="手机远程控制本机"
+        hint={
+          <span
+            className="inline-flex items-center gap-1.5"
+            style={{ color: mobileConnect?.remoteControlEnabled ? "var(--ink-secondary)" : "var(--ink-muted)" }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                background: mobileConnect?.remoteControlEnabled ? "var(--status-online)" : "var(--edge-strong)",
+              }}
+            />
+            {mobileConnect?.remoteControlEnabled ? "已开启" : "已关闭"}
+          </span>
+        }
+      >
+        <SettingsRow
+          title="允许手机远程控制本机"
+          description="开启后，已配对的手机可查看电脑屏幕、发送点击/按键及快捷控制（需本机授予屏幕录制与辅助功能权限）"
+          control={
+            <Switch
+              checked={mobileConnect?.remoteControlEnabled ?? false}
+              disabled={savingRemoteControl}
+              onChange={(v) => void handleToggleRemoteControl(v)}
+            />
+          }
+        />
+
+        {mobileConnect?.remoteControlEnabled ? (
+          <div className="flex flex-col gap-2.5 py-2.5">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2.5"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  style={{ fontSize: 12, color: "var(--ink-secondary)" }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{
+                      background: remoteControlStatus?.caffeinateActive
+                        ? "var(--status-online)"
+                        : "var(--edge-strong)",
+                    }}
+                  />
+                  防休眠：{remoteControlStatus?.caffeinateActive ? "已开启" : "未开启"}
+                </span>
+                <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  最近遥控操作：{remoteControlStatus?.recentActions.length ?? 0} 条
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={savingRemoteControl}
+                onClick={() => void handleToggleRemoteControl(false)}
+              >
+                <Power size={12} /> 一键关闭远程控制
+              </Button>
+            </div>
+
+            {remoteControlStatus && remoteControlStatus.recentActions.length > 0 ? (
+              <div
+                className="flex flex-col divide-y rounded-[10px] px-3 py-1"
+                style={{ border: "0.5px solid var(--edge-hairline)", borderColor: "var(--edge-hairline)" }}
+              >
+                {remoteControlStatus.recentActions.slice(0, 5).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 py-1.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: item.ok ? "var(--status-online)" : "#dc2626" }}
+                      />
+                      <span className="truncate" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                        {item.detail || item.action}
+                      </span>
+                    </div>
+                    <span className="shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      {formatLastSeen(item.at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </SettingsGroup>
 
       <SettingsGroup title="已连接设备" hint={pairedDevices.length > 0 ? `${pairedDevices.length} 台` : undefined}>

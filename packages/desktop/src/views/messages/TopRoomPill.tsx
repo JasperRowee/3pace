@@ -5,15 +5,21 @@ import {
   type EngineAccountStatus,
   type Group,
   type MausState,
+  type ModelFamily,
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, cn } from "@3pace/ui";
-import { AtSign, MonitorPlay, Square } from "lucide-react";
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { AtSign, Check, MonitorPlay, Square } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
-import { ModelFamilyIcon, SimpleModelMenu } from "./ComposerControls.tsx";
+import {
+  buildDedupedFamilyModels,
+  ModelFamilyIcon,
+  resolveConnectedFamilies,
+  SimpleModelMenu,
+} from "./ComposerControls.tsx";
 import { formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
 
 export type BotTurnLifecyclePhase = "idle" | "queued" | "starting" | "thinking";
@@ -59,6 +65,7 @@ export interface TopRoomPillProps {
   modelOptions: QuickModelOption[];
   liveEngines: EngineAccountStatus[];
   stopping: boolean;
+  composerActive?: boolean;
   onMentionBot: (botName: string) => void;
   onStopTurn: () => void;
   onOpenOverview: () => void;
@@ -72,6 +79,8 @@ interface HoveredBotCardState {
   top: number;
 }
 
+const MODEL_FAMILIES: ReadonlyArray<ModelFamily> = ["gpt", "claude", "gemini"];
+
 export function TopRoomPill({
   thread,
   snapshot,
@@ -84,6 +93,7 @@ export function TopRoomPill({
   modelOptions,
   liveEngines,
   stopping,
+  composerActive = false,
   onMentionBot,
   onStopTurn,
   onOpenOverview,
@@ -108,7 +118,7 @@ export function TopRoomPill({
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
       setHoverCard(null);
-    }, 130);
+    }, 180);
   };
 
   useEffect(() => {
@@ -128,7 +138,7 @@ export function TopRoomPill({
   const openHoverCardFor = (bot: Bot, el: HTMLElement) => {
     clearHoverCloseTimer();
     const r = el.getBoundingClientRect();
-    const cardW = 220;
+    const cardW = 248;
     const pad = 10;
     const rawLeft = r.left + r.width / 2 - cardW / 2;
     const clampedLeft =
@@ -138,7 +148,7 @@ export function TopRoomPill({
     setHoverCard({
       botId: bot.id,
       left: clampedLeft,
-      top: r.bottom + 8,
+      top: r.bottom + 6,
     });
   };
 
@@ -146,6 +156,10 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     setHoverCard(null);
+    if (composerActive) {
+      onMentionBot(bot.name);
+      return;
+    }
     onOpenBotScreen(bot);
   };
 
@@ -175,8 +189,15 @@ export function TopRoomPill({
       >
         <button
           type="button"
+          onMouseDown={(e) => {
+            if (composerActive) e.preventDefault();
+          }}
           onClick={(e) => handleBotAvatarClick(e, bot)}
-          aria-label={`${bot.name} (${phaseStatusLabel(phase)}) — 点击查看屏幕`}
+          aria-label={
+            composerActive
+              ? `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
+              : `${bot.name} (${phaseStatusLabel(phase)}) — 点击查看屏幕`
+          }
           className={cn(
             "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer transition-transform hover:scale-105",
             phase === "queued" && "ring-1 ring-[var(--ink-muted)]",
@@ -243,7 +264,7 @@ export function TopRoomPill({
               e.stopPropagation();
               onStopTurn();
             }}
-            className="tp-press absolute -top-1 -right-1 z-10 flex h-4 w-4 items-center justify-center rounded-full border-0 opacity-0 transition-opacity group-hover/bot:opacity-100 cursor-pointer"
+            className="tp-press absolute -top-0.5 -right-0.5 z-10 flex h-4 w-4 items-center justify-center rounded-full border-0 opacity-0 transition-opacity group-hover/bot:opacity-100 cursor-pointer"
             style={{
               background: "var(--ink-primary)",
               color: "var(--bg-canvas)",
@@ -268,12 +289,47 @@ export function TopRoomPill({
       formatModelLabel(hoveredBot.model))
     : "";
 
+  const connectedFamilies = useMemo(() => resolveConnectedFamilies(liveEngines), [liveEngines]);
+
+  const hoverModelOptions = useMemo(() => {
+    if (!hoveredBot) return [];
+    const familiesToShow: ModelFamily[] =
+      connectedFamilies.size > 0
+        ? MODEL_FAMILIES.filter(
+            (fam) =>
+              connectedFamilies.has(fam) ||
+              fam === detectModelFamily(hoveredBot.model, hoveredBot.engine),
+          )
+        : [...MODEL_FAMILIES];
+
+    const seen = new Set<string>();
+    const list: QuickModelOption[] = [];
+
+    for (const fam of familiesToShow) {
+      const famConnected = connectedFamilies.has(fam);
+      const deduped = buildDedupedFamilyModels(fam, modelOptions, liveEngines, {
+        familyConnected: famConnected,
+        preserveBot: hoveredBot,
+      });
+      for (const opt of deduped) {
+        const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
+        if (connectedFamilies.size > 0 && !opt.available && !isCurrent) continue;
+        const key = `${opt.engine}:${opt.model.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push(opt);
+      }
+    }
+
+    return list;
+  }, [hoveredBot, connectedFamilies, modelOptions, liveEngines]);
+
   return (
     <>
-      <div className="app-no-drag pointer-events-auto relative flex min-h-[42px] min-w-0 shrink items-center gap-2.5 overflow-hidden rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1 shadow-[var(--shadow-float)]">
+      <div className="app-no-drag pointer-events-auto relative flex min-h-[42px] min-w-0 shrink items-center gap-2.5 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1 shadow-[var(--shadow-float)]">
         {group && memberBots.length > 0 ? (
           <>
-            <div className="flex min-w-0 shrink items-center gap-1.5 overflow-x-auto px-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <div className="-my-1 flex min-w-0 shrink items-center gap-1.5 overflow-x-auto px-1.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {memberBots.map((bot) => renderBotAvatarUnit(bot, true))}
             </div>
             <span className="h-4 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
@@ -309,14 +365,15 @@ export function TopRoomPill({
         </button>
       </div>
 
-      {/* Portal 220px Hover Card */}
+      {/* Portal 248px Hover Card with Inline Quick Model Switcher */}
       {hoverCard && hoveredBot && typeof document !== "undefined"
         ? createPortal(
             <div
-              role="tooltip"
+              role="dialog"
+              aria-label={`${hoveredBot.name} 快捷卡片`}
               onMouseEnter={clearHoverCloseTimer}
               onMouseLeave={scheduleCloseHoverCard}
-              className="flex w-[220px] flex-col gap-1.5 rounded-[13px] p-2.5"
+              className="flex w-[248px] flex-col gap-1.5 rounded-[14px] p-2 select-none"
               style={{
                 position: "fixed",
                 left: hoverCard.left,
@@ -327,70 +384,132 @@ export function TopRoomPill({
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-                  {hoveredBot.name}
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-secondary)]">
+              {/* Header: Name + Status + Quick @ / Screen Actions */}
+              <div className="flex items-center justify-between gap-1.5 px-1 pt-0.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                    {hoveredBot.name}
+                  </span>
                   <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{
-                      background:
-                        hoveredPhase === "thinking" || hoveredPhase === "starting"
-                          ? "var(--status-online)"
-                          : hoveredPhase === "queued"
-                            ? "var(--status-warning)"
-                            : "var(--ink-muted)",
-                    }}
-                  />
-                  {phaseStatusLabel(hoveredPhase)}
-                </span>
-              </div>
+                    className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]"
+                    title={phaseStatusLabel(hoveredPhase)}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{
+                        background:
+                          hoveredPhase === "thinking" || hoveredPhase === "starting"
+                            ? "var(--status-online)"
+                            : hoveredPhase === "queued"
+                              ? "var(--status-warning)"
+                              : "var(--ink-muted)",
+                      }}
+                    />
+                    <span>{phaseStatusLabel(hoveredPhase)}</span>
+                  </span>
+                </div>
 
-              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-tertiary)]">
-                <ModelFamilyIcon
-                  family={detectModelFamily(hoveredBot.model, hoveredBot.engine)}
-                  size={11.5}
-                />
-                <span className="truncate">{hoveredModelLabel}</span>
-              </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {group ? (
+                    <button
+                      type="button"
+                      title={`提及 @${hoveredBot.name}`}
+                      aria-label={`提及 @${hoveredBot.name}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setHoverCard(null);
+                        onMentionBot(hoveredBot.name);
+                      }}
+                      className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                    >
+                      <AtSign size={12} strokeWidth={1.9} />
+                    </button>
+                  ) : null}
 
-              <div className={cn("mt-1 grid gap-1.5", group ? "grid-cols-2" : "grid-cols-1")}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHoverCard(null);
-                    onOpenBotScreen(hoveredBot);
-                  }}
-                  className="tp-press flex items-center justify-center gap-1 rounded-[8px] border-0 px-2 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:opacity-90"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    color: "var(--ink-primary)",
-                  }}
-                >
-                  <MonitorPlay size={11.5} />
-                  <span>查看屏幕</span>
-                </button>
-
-                {group ? (
                   <button
                     type="button"
-                    onMouseDown={(e) => e.preventDefault()}
+                    title={`查看 ${hoveredBot.name} 屏幕`}
+                    aria-label={`查看 ${hoveredBot.name} 屏幕`}
                     onClick={() => {
                       setHoverCard(null);
-                      onMentionBot(hoveredBot.name);
+                      onOpenBotScreen(hoveredBot);
                     }}
-                    className="tp-press flex items-center justify-center gap-1 rounded-[8px] border-0 px-2 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] font-medium transition-colors hover:opacity-90"
                     style={{
-                      background: "transparent",
-                      border: "0.5px solid var(--edge-hairline)",
-                      color: "var(--ink-secondary)",
+                      background: "var(--bg-subtle)",
+                      color: "var(--ink-primary)",
                     }}
                   >
-                    <AtSign size={11} />
-                    <span>提及 Ta</span>
+                    <MonitorPlay size={11} strokeWidth={1.85} />
+                    <span>屏幕</span>
                   </button>
-                ) : null}
+                </div>
+              </div>
+
+              <div
+                className="h-[0.5px] w-full shrink-0"
+                style={{ background: "var(--edge-hairline)" }}
+              />
+
+              {/* Compact Inline Model Switcher */}
+              <div className="flex flex-col gap-0.5">
+                <div className="flex items-center justify-between px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                  <span>切换模型</span>
+                  <span className="max-w-[136px] truncate text-[var(--ink-tertiary)]">
+                    {hoveredModelLabel}
+                  </span>
+                </div>
+
+                {hoverModelOptions.length > 0 ? (
+                  <div className="flex max-h-[196px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    {hoverModelOptions.map((opt) => {
+                      const isCurrent =
+                        opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
+                      return (
+                        <button
+                          key={`${opt.engine}:${opt.model}`}
+                          type="button"
+                          onMouseDown={(e) => {
+                            if (composerActive) e.preventDefault();
+                          }}
+                          onClick={() => {
+                            if (!isCurrent || opt.engine !== hoveredBot.engine) {
+                              void onUpdateBot(hoveredBot.id, {
+                                engine: opt.engine,
+                                model: opt.model,
+                              });
+                            }
+                          }}
+                          className={cn(
+                            "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px] outline-none transition-colors focus:outline-none",
+                            isCurrent
+                              ? "font-medium text-[var(--ink-primary)]"
+                              : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                          )}
+                          style={
+                            isCurrent
+                              ? { background: "var(--bg-active)" }
+                              : undefined
+                          }
+                        >
+                          <ModelFamilyIcon family={opt.family} size={12} />
+                          <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                          {isCurrent ? (
+                            <Check
+                              size={12}
+                              strokeWidth={2.2}
+                              className="shrink-0 text-[var(--ink-primary)]"
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="px-2 py-2 text-center text-[11.5px] text-[var(--ink-muted)]">
+                    暂无已连接模型
+                  </div>
+                )}
               </div>
             </div>,
             document.body,

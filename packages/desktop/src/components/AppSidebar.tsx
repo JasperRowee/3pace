@@ -217,7 +217,7 @@ export function AppSidebar() {
     <aside
       aria-label="聊天"
       className="flex h-full w-[264px] shrink-0 flex-col select-none"
-      style={{ background: "var(--bg-panel)", borderRight: "0.5px solid var(--edge-hairline)" }}
+      style={{ background: "var(--bg-panel)" }}
     >
       {/* Title bar: three quiet tools on the right */}
       <div className="app-drag-region flex h-[48px] shrink-0 items-center justify-end gap-0.5 pr-3">
@@ -275,7 +275,7 @@ export function AppSidebar() {
         </div>
       ) : null}
 
-      <div className="flex-1 overflow-y-auto px-3 pb-3">
+      <div className="flex-1 overflow-y-auto px-3 pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {/* Top Assistant Hero Card */}
         {assistant && assistantThread ? (
           <div className="flex justify-center pt-1 pb-4">

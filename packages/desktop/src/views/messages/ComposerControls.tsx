@@ -1260,15 +1260,20 @@ export function ComposerControls({
       <div
         className={cn(
           "inline-flex items-center rounded-md transition-colors",
-          selectedRhythm && "bg-[var(--bg-subtle)]",
+          (selectedRhythm || Boolean(group?.requirePlanApproval)) && "bg-[var(--bg-subtle)]",
         )}
       >
         <button
           type="button"
-          title="选择派单与工作流执行节奏"
+          title={
+            group?.requirePlanApproval
+              ? "选择派单与工作流执行节奏（已开启执行前确认方案）"
+              : "选择派单与工作流执行节奏"
+          }
           className={cn(
             BORDERLESS_CONTROL_CLS,
             selectedRhythm && "pr-1 font-medium text-[var(--ink-primary)]",
+            !selectedRhythm && group?.requirePlanApproval && "font-medium text-[var(--ink-primary)]",
           )}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect();
@@ -1277,6 +1282,15 @@ export function ComposerControls({
         >
           <Zap size={12.5} className="shrink-0" />
           <span className="max-w-[110px] truncate">{selectedRhythm ? selectedRhythm.name : "派单"}</span>
+          {group?.requirePlanApproval ? (
+            <span className="inline-flex items-center gap-1 text-[11px] font-normal text-[var(--ink-tertiary)]">
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ background: "var(--status-online)" }}
+              />
+              <span>审批</span>
+            </span>
+          ) : null}
           {!selectedRhythm ? <ChevronDown size={11} className="opacity-65" /> : null}
         </button>
 
@@ -1589,6 +1603,30 @@ export function ComposerControls({
                 );
               })}
             </div>
+
+            {group ? (
+              <>
+                <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
+                <div className="flex items-start justify-between gap-2.5 px-2 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-medium text-[var(--ink-primary)]">
+                      执行前确认方案
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] leading-[1.4] text-[var(--ink-tertiary)]">
+                      开启后先出方案/派单卡，确认后再开工
+                    </div>
+                  </div>
+                  <div className="shrink-0 pt-0.5">
+                    <Switch
+                      checked={Boolean(group.requirePlanApproval)}
+                      onChange={(checked) =>
+                        void onUpdateGroup(group.id, { requirePlanApproval: checked })
+                      }
+                    />
+                  </div>
+                </div>
+              </>
+            ) : null}
           </div>
         )}
       </FloatingPopoverShell>

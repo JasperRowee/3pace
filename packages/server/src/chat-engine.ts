@@ -18,7 +18,13 @@ import {
   compileSkillForModel,
 } from "@3pace/shared";
 import { normalizeModelStem, pickBotByDomainPrefs, pickBotByModuleRouting } from "./ai/aa-sync.ts";
-import { type TurnCompleteInfo, isThreadAiRunActive, startThreadAiRun, stopThreadAiRun } from "./ai/runner.ts";
+import {
+  type TurnCompleteInfo,
+  clearBotCliSessionsForThread,
+  isThreadAiRunActive,
+  startThreadAiRun,
+  stopThreadAiRun,
+} from "./ai/runner.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
   checkBotCallPermission,
@@ -28,7 +34,8 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
-import { notifyPairedMobiles } from "./runtime/push-notify.ts";
+import { notifyAssignmentOutcome, registerAssignmentTurnScheduler } from "./runtime/assignments.ts";
+import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 
@@ -650,12 +657,105 @@ export function stopThreadAndClearQueues(
   botId?: string,
 ): { ok: boolean; stopped: boolean; clearedQueued: number } {
   const clearedQueued = clearBotTurnQueue(store, { threadId, botId });
-  const stoppedRes = stopThreadAiRun(store, threadId);
+  const stoppedRes = stopThreadAiRun(store, threadId, botId);
   return {
     ok: stoppedRes.ok,
     stopped: stoppedRes.stopped || clearedQueued > 0,
     clearedQueued,
   };
+}
+
+/**
+ * Reconcile zombie busy/thinking bots and interrupted in-flight runs left over
+ * from a previous server restart. Recent interrupted turns (within 15 minutes)
+ * are automatically re-woken after a short boot settle delay; older ones are
+ * cleanly finalized so no bot ever remains permanently stuck in "thinking".
+ */
+export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
+  resetBots: number;
+  requeued: Array<{ threadId: string; botId: string; messageId: string }>;
+} {
+  const now = Date.now();
+  const RECENT_WINDOW_MS = 15 * 60 * 1000;
+  let resetBots = 0;
+  const toRewake: Array<{ threadId: string; botId: string; messageId: string }> = [];
+  const seenKeys = new Set<string>();
+
+  store.mutate("startup_reconcile_runs", (snap) => {
+    for (const bot of snap.bots) {
+      if (bot.busy || (bot.turnPhase && bot.turnPhase !== "idle")) {
+        bot.busy = false;
+        bot.turnPhase = "idle";
+        bot.activeSurface = null;
+        bot.currentActivity = null;
+        resetBots += 1;
+      }
+    }
+
+    for (const tl of snap.taskLines) {
+      if (tl.status !== "running") continue;
+      const msgs = snap.messagesByThread[tl.threadId] ?? [];
+      const trailingEmptyIdx = (() => {
+        for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 4); i -= 1) {
+          const m = msgs[i];
+          if (m && m.role === "bot" && m.senderBotId === tl.leadBotId && !m.text.trim()) {
+            return i;
+          }
+        }
+        return -1;
+      })();
+
+      const isRecent = now - (tl.updatedAt || tl.createdAt || 0) <= RECENT_WINDOW_MS;
+      let triggeringUserMsg: Message | undefined;
+      if (isRecent && trailingEmptyIdx >= 0) {
+        for (let i = trailingEmptyIdx - 1; i >= Math.max(0, trailingEmptyIdx - 5); i -= 1) {
+          const cand = msgs[i];
+          if (cand && cand.role === "user" && cand.text.trim()) {
+            triggeringUserMsg = cand;
+            break;
+          }
+        }
+      }
+
+      tl.status = "failed";
+      tl.completedAt = now;
+      tl.updatedAt = now;
+      for (const st of tl.steps) {
+        if (st.status === "running") st.status = "blocked";
+      }
+
+      if (triggeringUserMsg && trailingEmptyIdx >= 0) {
+        // Remove the empty orphaned placeholder so re-wake creates a clean fresh reply
+        msgs.splice(trailingEmptyIdx, 1);
+        const dedupKey = `${tl.threadId}::${tl.leadBotId}::${triggeringUserMsg.id}`;
+        if (!seenKeys.has(dedupKey)) {
+          seenKeys.add(dedupKey);
+          toRewake.push({
+            threadId: tl.threadId,
+            botId: tl.leadBotId,
+            messageId: triggeringUserMsg.id,
+          });
+        }
+      } else if (trailingEmptyIdx >= 0) {
+        msgs[trailingEmptyIdx]!.text = "（服务重启导致本次生成中断）";
+      }
+    }
+  });
+
+  if (toRewake.length > 0 && !process.env.VITEST && process.env.NODE_ENV !== "test") {
+    const timer = setTimeout(() => {
+      for (const item of toRewake) {
+        try {
+          pickMessageForBot(store, item.threadId, item.messageId, item.botId);
+        } catch {
+          // ignore recovery failures
+        }
+      }
+    }, 1500);
+    timer.unref?.();
+  }
+
+  return { resetBots, requeued: toRewake };
 }
 
 function runQueuedBotAiTurn(
@@ -694,6 +794,28 @@ function runQueuedBotAiTurn(
     }
   });
 }
+
+registerAssignmentTurnScheduler((store, params) => {
+  enqueueBotTurn(store, params.bot.id, params.threadId, () =>
+    runQueuedBotAiTurn(store, {
+      threadId: params.threadId,
+      bot: params.bot,
+      userMsg: params.userMsg,
+      promptText: params.promptText,
+      isGroup: params.isGroup,
+      allowConcurrentInThread: true,
+      onTurnComplete: params.onTurnComplete
+        ? (info) =>
+            params.onTurnComplete?.({
+              threadId: info.threadId,
+              bot: info.bot,
+              finalText: info.finalText,
+              aborted: info.aborted,
+            })
+        : undefined,
+    }),
+  );
+});
 
 const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> = {
   auto: "自动选择最匹配的讨论推进方式，给出清晰结论与方案权衡。",
@@ -797,6 +919,324 @@ interface HandoffChainContext {
   customRunner?: PostThreadExecOptions["customRunner"];
 }
 
+type P2pMessagePusher = (threadId: string, message: Message) => Promise<unknown>;
+const p2pMessagePushers = new WeakMap<ThreePaceStore, P2pMessagePusher>();
+
+export function registerP2pMessagePusher(store: ThreePaceStore, pusher: P2pMessagePusher): void {
+  p2pMessagePushers.set(store, pusher);
+}
+
+export interface CrossGroupDirective {
+  kind: "dispatch" | "post_group";
+  target: string;
+  text: string;
+}
+
+export function extractCrossGroupDirectives(replyText: string): CrossGroupDirective[] {
+  if (!replyText || !replyText.includes("[[")) return [];
+  const results: CrossGroupDirective[] = [];
+  const re = /^\s*\[\[\s*(dispatch|post_group)\s*[:：]\s*([^|\]]+?)\s*\|\s*([^\]]+?)\s*\]\]\s*$/gim;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(replyText)) !== null) {
+    const kind = match[1]!.toLowerCase() === "dispatch" ? "dispatch" : "post_group";
+    const target = match[2]!.trim();
+    const text = match[3]!.trim();
+    if (target && text) {
+      results.push({ kind, target, text });
+    }
+  }
+  return results;
+}
+
+export interface DispatchBotToThreadOptions {
+  fromBotId: string;
+  targetThreadId?: string;
+  targetGroupId?: string;
+  targetGroupName?: string;
+  text: string;
+  workMode?: "chat" | "dispatch";
+  dispatchStrategy?: string;
+  reportBackThreadId?: string;
+  hopDepth?: number;
+  customRunner?: PostThreadExecOptions["customRunner"];
+}
+
+export interface DispatchBotToThreadResult {
+  ok: boolean;
+  error?: string;
+  threadId?: string;
+  groupId?: string;
+  groupName?: string;
+  message?: Message;
+  wokenBotIds?: string[];
+  wokenBotNames?: string[];
+}
+
+export function dispatchBotToThread(
+  store: ThreePaceStore,
+  opts: DispatchBotToThreadOptions,
+): DispatchBotToThreadResult {
+  const hopDepth = opts.hopDepth ?? 0;
+  if (hopDepth >= MAX_BOT_HANDOFF_HOPS) {
+    return { ok: false, error: `已达到跨群派单最大跳数上限 (${MAX_BOT_HANDOFF_HOPS})，已停止以防循环` };
+  }
+
+  const cleanText = (opts.text ?? "").trim();
+  if (!cleanText) {
+    return { ok: false, error: "派单消息内容不能为空" };
+  }
+
+  const settings = loadUserSettings(store);
+  const workMode = opts.workMode ?? "dispatch";
+  const rawStrategy = opts.dispatchStrategy;
+  const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] =
+    rawStrategy === "parallel" || rawStrategy === "pool" || rawStrategy === "arena" || rawStrategy === "auto"
+      ? rawStrategy
+      : "parallel";
+
+  const tx = store.mutate("bot_dispatched_to_thread", (snap, helpers) => {
+    const fromBot = snap.bots.find((b) => b.id === opts.fromBotId);
+    if (!fromBot) {
+      return {
+        result: { ok: false, error: `Bot not found: ${opts.fromBotId}` } as DispatchBotToThreadResult,
+        deferred: null,
+        pushP2p: false,
+      };
+    }
+
+    let targetGroup: Group | undefined;
+    if (opts.targetGroupId?.trim()) {
+      targetGroup = snap.groups.find((g) => g.id === opts.targetGroupId!.trim());
+    }
+    if (!targetGroup && opts.targetThreadId?.trim()) {
+      const tid = opts.targetThreadId.trim();
+      const t = snap.threads.find((th) => th.id === tid);
+      if (t?.kind === "group") {
+        targetGroup = snap.groups.find((g) => g.id === t.targetId || g.threadId === t.id);
+      }
+    }
+    if (!targetGroup && opts.targetGroupName?.trim()) {
+      const needle = opts.targetGroupName.trim().toLowerCase();
+      targetGroup =
+        snap.groups.find((g) => g.id.toLowerCase() === needle) ??
+        snap.groups.find((g) => g.threadId.toLowerCase() === needle) ??
+        snap.groups.find((g) => g.name.trim().toLowerCase() === needle);
+    }
+
+    const targetThread = targetGroup
+      ? snap.threads.find((t) => t.id === targetGroup!.threadId || (t.kind === "group" && t.targetId === targetGroup!.id))
+      : opts.targetThreadId?.trim()
+        ? snap.threads.find((t) => t.id === opts.targetThreadId!.trim())
+        : undefined;
+
+    if (!targetThread) {
+      return {
+        result: { ok: false, error: "未找到目标群聊或会话" } as DispatchBotToThreadResult,
+        deferred: null,
+        pushP2p: false,
+      };
+    }
+
+    if (targetGroup?.removedByPeer) {
+      return {
+        result: { ok: false, error: "已被移出该群聊，无法发送消息" } as DispatchBotToThreadResult,
+        deferred: null,
+        pushP2p: false,
+      };
+    }
+
+    const isPrimaryAssistant = Boolean(snap.me.assistantBotId && fromBot.id === snap.me.assistantBotId);
+    if (!isPrimaryAssistant && targetGroup && !targetGroup.memberBotIds.includes(fromBot.id)) {
+      return {
+        result: { ok: false, error: `${fromBot.name} 不是该群成员，无权跨群发消息` } as DispatchBotToThreadResult,
+        deferred: null,
+        pushP2p: false,
+      };
+    }
+
+    const now = Date.now();
+    const dispatchedMsg: Message = {
+      id: makeId("msg"),
+      threadId: targetThread.id,
+      role: "bot",
+      senderBotId: fromBot.id,
+      senderName: fromBot.name,
+      kind: "text",
+      text: cleanText,
+      createdAt: now,
+    };
+    (snap.messagesByThread[targetThread.id] ??= []).push(dispatchedMsg);
+    targetThread.hidden = false;
+    targetThread.lastMessagePreview = cleanText.slice(0, 120);
+    targetThread.lastMessageAt = now;
+    helpers.emitMessage(dispatchedMsg);
+
+    // Resolve target bots to wake up, ALWAYS excluding fromBot.id
+    const isGroup = targetThread.kind === "group" && Boolean(targetGroup);
+    let candidateBots: Bot[] = [];
+    if (isGroup && targetGroup) {
+      const mentionedTargets = extractBotHandoffTargets(snap, targetGroup, fromBot.id, cleanText);
+      if (mentionedTargets.length > 0) {
+        candidateBots = workMode === "dispatch" ? mentionedTargets : [mentionedTargets[0]!];
+      } else {
+        const picked = pickRespondingBot(snap, targetThread.id, cleanText);
+        const groupPeers = snap.bots.filter(
+          (b) => targetGroup!.memberBotIds.includes(b.id) && b.id !== fromBot.id,
+        );
+        const idlePeers = groupPeers.filter((b) => !b.busy);
+        if (picked && picked.id !== fromBot.id && targetGroup.memberBotIds.includes(picked.id)) {
+          candidateBots = [picked];
+        } else if (
+          targetGroup.defaultResponder.kind === "bot" &&
+          targetGroup.defaultResponder.botId !== fromBot.id
+        ) {
+          const defaultBotId = targetGroup.defaultResponder.botId;
+          const defBot = groupPeers.find((b) => b.id === defaultBotId);
+          if (defBot) candidateBots = [defBot];
+        }
+        if (candidateBots.length === 0 && (idlePeers[0] || groupPeers[0])) {
+          candidateBots = [(idlePeers[0] ?? groupPeers[0])!];
+        }
+        if (workMode === "dispatch" && dispatchStrategy === "arena" && groupPeers.length >= 2) {
+          const ordered = [...idlePeers, ...groupPeers.filter((b) => b.busy)];
+          candidateBots = ordered.slice(0, 3);
+        }
+      }
+    } else if (targetThread.kind === "bot_dm") {
+      const dmBot = snap.bots.find((b) => b.id === targetThread.targetId && b.id !== fromBot.id);
+      if (dmBot) candidateBots = [dmBot];
+    }
+
+    const wokenBots: Bot[] = [];
+    for (const candidate of candidateBots) {
+      if (candidate.id === fromBot.id) continue;
+      const perm = checkBotCallPermission({
+        bot: candidate,
+        callerUserId: snap.me.id,
+        projectId: targetThread.projectId,
+        surface: "chat",
+        isMultiPersonGroup: isGroup,
+        shieldPrivateMem: settings.security.shieldPrivateMem,
+      });
+      if (perm.allowed) {
+        wokenBots.push(candidate);
+      }
+    }
+
+    const useRealAsyncRun = process.env.THREE_PACE_TEST_MODE !== "1" || Boolean(opts.customRunner);
+    const wokenBotIds = wokenBots.map((b) => b.id);
+    const wokenBotNames = wokenBots.map((b) => b.name);
+
+    if (!useRealAsyncRun && wokenBots.length > 0) {
+      for (let i = 0; i < wokenBots.length; i += 1) {
+        const wb = wokenBots[i]!;
+        const replyText = `${wb.name} 已收到来自 ${fromBot.name} 的跨群指令：${cleanText.slice(0, 80)}`;
+        const replyMsg: Message = {
+          id: makeId("msg"),
+          threadId: targetThread.id,
+          role: "bot",
+          senderBotId: wb.id,
+          senderName: wb.name,
+          kind: "text",
+          text: replyText,
+          replyToId: dispatchedMsg.id,
+          createdAt: now + i + 1,
+        };
+        (snap.messagesByThread[targetThread.id] ??= []).push(replyMsg);
+        targetThread.lastMessagePreview = replyText.slice(0, 120);
+        targetThread.lastMessageAt = replyMsg.createdAt;
+        helpers.emitMessage(replyMsg);
+      }
+    }
+
+    const taskMap =
+      wokenBots.length >= 2 ? extractPerBotTaskInstructions(cleanText, wokenBots) : null;
+    const isDispatchMode = workMode === "dispatch";
+    const peerBotsInGroup =
+      isGroup && targetGroup
+        ? snap.bots.filter((b) => targetGroup!.memberBotIds.includes(b.id))
+        : [];
+
+    const deferred =
+      useRealAsyncRun && wokenBots.length > 0
+        ? wokenBots.map((wb, idx) => {
+            const subTask = taskMap?.get(wb.id) ?? cleanText;
+            const otherPeers = peerBotsInGroup.filter((p) => p.id !== wb.id && p.id !== fromBot.id);
+            const dispatchHint =
+              isDispatchMode && dispatchStrategy !== "arena" && idx === 0 && wokenBots.length === 1 && otherPeers.length > 0
+                ? `\n\n[可派单群成员与并行委派指令]\n当前群内可协作的成员：${otherPeers.map((p) => `@${p.name}（${p.title}）`).join("、")}\n如任务可拆分，请在回复中按「@成员名 任务说明」逐行指派，系统会自动并行唤醒执行。`
+                : "";
+            const promptText = `[来自 ${fromBot.name} 的跨群${isDispatchMode ? "派单" : "消息"}]${dispatchHint}\n\n[用户消息]\n${subTask}`;
+            return {
+              bot: structuredClone(wb),
+              userMsg: dispatchedMsg,
+              promptText,
+              isGroup,
+              leadBotId: wokenBots[0]!.id,
+              senderUserId: snap.me.id,
+              isDispatchMode,
+              dispatchStrategy,
+              initialVisitedIds: [fromBot.id, ...wokenBotIds],
+            };
+          })
+        : null;
+
+    const pushP2p = Boolean(
+      (targetGroup && targetGroup.memberFriendIds.length > 0) || targetThread.kind === "friend_dm",
+    );
+
+    return {
+      result: {
+        ok: true,
+        threadId: targetThread.id,
+        groupId: targetGroup?.id,
+        groupName: targetGroup?.name ?? targetThread.title,
+        message: dispatchedMsg,
+        wokenBotIds,
+        wokenBotNames,
+      } as DispatchBotToThreadResult,
+      deferred,
+      pushP2p,
+    };
+  });
+
+  if (tx.result.ok && tx.result.threadId && tx.result.message && tx.pushP2p) {
+    const pusher = p2pMessagePushers.get(store);
+    if (pusher) {
+      void pusher(tx.result.threadId, tx.result.message).catch(() => {});
+    }
+  }
+
+  if (tx.deferred && tx.result.threadId) {
+    for (const item of tx.deferred) {
+      scheduleBotTurnWithHandoff(
+        store,
+        tx.result.threadId,
+        item.bot,
+        item.userMsg,
+        {
+          isGroup: item.isGroup,
+          allowConcurrentInThread: true,
+          promptText: item.promptText,
+        },
+        {
+          handoffDepth: hopDepth + 1,
+          visitedBotIds: new Set(item.initialVisitedIds),
+          senderUserId: item.senderUserId,
+          contextCapsule: null,
+          isDispatchMode: item.isDispatchMode,
+          dispatchStrategy: item.dispatchStrategy,
+          leadBotId: item.leadBotId,
+          parentTaskLineId: null,
+          customRunner: opts.customRunner,
+        },
+      );
+    }
+  }
+
+  return tx.result;
+}
+
 function scheduleBotTurnWithHandoff(
   store: ThreePaceStore,
   threadId: string,
@@ -807,6 +1247,7 @@ function scheduleBotTurnWithHandoff(
     allowConcurrentInThread: boolean;
     taskLineId?: string | null;
     taskStepId?: string | null;
+    promptText?: string;
   },
   chain: HandoffChainContext,
 ): Message | null {
@@ -823,6 +1264,7 @@ function scheduleBotTurnWithHandoff(
         threadId,
         bot,
         userMsg,
+        promptText: runOpts.promptText,
         isGroup: runOpts.isGroup,
         contextCapsule: chain.contextCapsule ?? null,
         allowConcurrentInThread: runOpts.allowConcurrentInThread,
@@ -846,8 +1288,54 @@ function handleBotTurnCompleteHandoff(
   info: TurnCompleteInfo,
   chain: HandoffChainContext,
 ): void {
+  notifyAssignmentOutcome(store, {
+    targetThreadId: info.threadId,
+    botId: info.bot.id,
+    status: info.aborted ? "cancelled" : "done",
+    summary: info.finalText.trim().slice(0, 1000),
+  });
+
   if (info.aborted) return;
   if (chain.handoffDepth >= MAX_BOT_HANDOFF_HOPS) return;
+
+  // 1. Parse and execute cross-group [[dispatch: ... | ...]] / [[post_group: ... | ...]] directives (works in DM & group!)
+  const crossGroupDirectives = extractCrossGroupDirectives(info.finalText);
+  if (crossGroupDirectives.length > 0) {
+    for (const dir of crossGroupDirectives) {
+      const dispatchRes = dispatchBotToThread(store, {
+        fromBotId: info.bot.id,
+        targetGroupName: dir.target,
+        text: dir.text,
+        workMode: dir.kind === "dispatch" ? "dispatch" : "chat",
+        reportBackThreadId: info.threadId,
+        hopDepth: chain.handoffDepth + 1,
+        customRunner: chain.customRunner,
+      });
+      const noteText = dispatchRes.ok
+        ? dispatchRes.wokenBotNames && dispatchRes.wokenBotNames.length > 0
+          ? `已由 ${info.bot.name} ${dir.kind === "dispatch" ? "派单" : "发消息"}至「${dispatchRes.groupName || dir.target}」并唤醒 ${dispatchRes.wokenBotNames.join("、")}`
+          : `已由 ${info.bot.name} ${dir.kind === "dispatch" ? "派单" : "发消息"}至「${dispatchRes.groupName || dir.target}」`
+        : `跨群${dir.kind === "dispatch" ? "派单" : "发消息"}失败（${dir.target}）：${dispatchRes.error || "未知错误"}`;
+      store.mutate("cross_group_dispatch_note", (draft, helpers) => {
+        const sysMsg: Message = {
+          id: makeId("msg"),
+          threadId: info.threadId,
+          role: "system",
+          kind: "text",
+          text: noteText,
+          createdAt: Date.now(),
+        };
+        (draft.messagesByThread[info.threadId] ??= []).push(sysMsg);
+        const srcThread = draft.threads.find((t) => t.id === info.threadId);
+        if (srcThread) {
+          srcThread.lastMessagePreview = noteText.slice(0, 120);
+          srcThread.lastMessageAt = sysMsg.createdAt;
+        }
+        helpers.emitMessage(sysMsg);
+      });
+    }
+  }
+
   if (chain.isDispatchMode && chain.dispatchStrategy === "arena") return;
 
   const snap = store.getSnapshot();
@@ -880,7 +1368,7 @@ function handleBotTurnCompleteHandoff(
   const parentTlId = chain.parentTaskLineId ?? info.taskLineId ?? null;
   const isParallelOrPoolLeadDispatch =
     chain.isDispatchMode &&
-    (chain.dispatchStrategy === "parallel" || chain.dispatchStrategy === "pool") &&
+    chain.dispatchStrategy !== "arena" &&
     info.bot.id === chain.leadBotId &&
     eligibleTargets.length >= 2;
 
@@ -1341,21 +1829,31 @@ export function postThreadMessage(
     const isDispatchMode = !isReadOnlyDiscussion && activeRhythm?.workMode === "dispatch";
     const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] = activeRhythm?.dispatchStrategy ?? "auto";
     const isArenaDispatch = isDispatchMode && dispatchStrategy === "arena";
-    const isLeadDispatchMode =
-      isDispatchMode && (dispatchStrategy === "parallel" || dispatchStrategy === "pool");
+    const isLeadDispatchMode = isDispatchMode && !isArenaDispatch;
+    const isNarrowSoloDocEdit = Boolean(
+      body.contextCapsule &&
+        body.text.trim().length <= 48 &&
+        /(改一下|改个错别字|错别字|改一句|居中|润色这句|typo)/i.test(body.text),
+    );
 
     const promptPrefixes: string[] = [];
     if (isReadOnlyDiscussion && effectiveDiscussion) {
       promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion));
     } else if (activeRhythm) {
       promptPrefixes.push(buildCoreRhythmDirective(activeRhythm));
-      if (isLeadDispatchMode && isGroup && group) {
+      if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
         const peerBots = snap.bots.filter(
           (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
         );
         if (peerBots.length > 0) {
           promptPrefixes.push(
-            `[可派单群成员]\n${peerBots.map((p) => `@${p.name}（${p.title}）`).join("、")}\n如需拆分并发子任务，请在回复中按「@成员名：具体子任务」逐项指派，系统会自动并发调度这些成员执行。`,
+            [
+              "[可派单群成员与并行委派指令]",
+              `当前群内可协作的成员：${peerBots.map((p) => `@${p.name}（${p.title}）`).join("、")}`,
+              "如果当前任务可以拆分为适合不同成员的分工子任务，请务必在回复中逐行明确委派，格式为：",
+              "@BotName 任务说明",
+              "系统会自动解析这些「@成员名 任务说明」行并并发唤醒对应成员并行执行。",
+            ].join("\n"),
           );
         }
       }
@@ -1523,23 +2021,27 @@ export function postThreadMessage(
 
   if ("actionCard" in tx.response && tx.response.actionCard) {
     void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+  } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
+    const myName = store.getSnapshot().me.name;
+    void notifyPairedMobiles(
+      { kind: classifyMessagePushKind(lastText, myName), threadId },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
   }
 
   for (const deferred of tx.deferredAiList) {
-    const aiUserMsg: Message =
-      deferred.effectivePrompt !== deferred.userMsg.text
-        ? { ...deferred.userMsg, text: deferred.effectivePrompt }
-        : deferred.userMsg;
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,
       threadId,
       deferred.bot,
-      aiUserMsg,
+      deferred.userMsg,
       {
         isGroup: deferred.isGroup,
         allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
         taskLineId: deferred.taskLineId,
         taskStepId: deferred.taskStepId,
+        promptText: deferred.effectivePrompt,
       },
       {
         handoffDepth: 0,
@@ -1561,7 +2063,7 @@ export function postThreadMessage(
 }
 
 export function resolveActionCard(store: ThreePaceStore, cardId: string, resolution: Exclude<ActionCardPayload["status"], "pending">) {
-  return store.mutate("action_card_resolved", (snap, helpers) => {
+  const tx = store.mutate("action_card_resolved", (snap, helpers) => {
     let targetMsg: Message | undefined;
     for (const msgs of Object.values(snap.messagesByThread)) {
       const found = msgs.find((m) => m.actionCard?.id === cardId);
@@ -1578,6 +2080,76 @@ export function resolveActionCard(store: ThreePaceStore, cardId: string, resolut
 
     const cardThread = snap.threads.find((t) => t.id === targetMsg.threadId);
     const bot = snap.bots.find((b) => b.id === (pendingOp?.botId ?? card.botId));
+
+    // Orthogonal execution_plan ActionCard: silent resume without inserting any fake user message!
+    if (card.kind === "execution_plan") {
+      const isApproved =
+        resolution === "approved_once" ||
+        resolution === "approved_session" ||
+        resolution === "approved_always";
+
+      for (const tl of snap.taskLines) {
+        if (tl.threadId === targetMsg.threadId) {
+          for (const st of tl.steps) {
+            if (st.status === "blocked") {
+              st.status = isApproved ? "running" : "pending";
+            }
+          }
+          if (isApproved) {
+            tl.status = "running";
+          } else if (resolution === "denied") {
+            tl.status = "failed";
+            tl.completedAt = now;
+          }
+          tl.updatedAt = now;
+        }
+      }
+
+      if (cardThread) {
+        cardThread.unreadCount = 0;
+        cardThread.lastMessageAt = now;
+      }
+
+      if (isApproved) {
+        const planStepsNote = card.planSteps?.length
+          ? `\n已确认步骤：\n${card.planSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`
+          : "";
+        const planDispatchNote = card.planDispatches?.length
+          ? `\n已确认派单：\n${card.planDispatches.map((d) => `- ${d.botName}${d.model ? ` (${d.model})` : ""}: ${d.task}`).join("\n")}`
+          : "";
+        const resumeInstruction = `[执行方案已获用户确认开工，请严格按已确认方案立即执行或调用 coordinate_bots 派单，不要再次询问确认]\n方案标题：${card.targetName}\n方案摘要：${card.actionSummary}${planStepsNote}${planDispatchNote}`;
+        const execBot = bot ? structuredClone(bot) : makeFallbackCardBot(snap, card);
+        return {
+          result: {
+            ok: true,
+            actionCard: card,
+            continuationMessage: null as Message | null,
+            reviewDiff: null as ReviewDiffItem | null,
+            silentResumeTriggered: true,
+            resumeInstruction,
+          },
+          silentResume: {
+            threadId: targetMsg.threadId,
+            bot: execBot,
+            userMsg: structuredClone(targetMsg),
+            promptText: resumeInstruction,
+            isGroup: cardThread?.kind === "group",
+          },
+        };
+      }
+
+      return {
+        result: {
+          ok: true,
+          actionCard: card,
+          continuationMessage: null as Message | null,
+          reviewDiff: null as ReviewDiffItem | null,
+          silentResumeTriggered: false,
+        },
+        silentResume: null,
+      };
+    }
+
     const doc = pendingOp?.docId
       ? snap.docs.find((d) => d.id === pendingOp.docId)
       : snap.docs.find((d) => d.title === card.targetName);
@@ -1658,7 +2230,7 @@ export function resolveActionCard(store: ThreePaceStore, cardId: string, resolut
     }
 
     let createdReview: ReviewDiffItem | null = null;
-    if (resolution === "approved_once" || resolution === "approved_always") {
+    if (resolution === "approved_once" || resolution === "approved_always" || resolution === "approved_session") {
       if ((blockedCode === "FILE_ACCESS_REQUIRED" || pendingOp?.kind === "file_share_grant") && doc) {
         const targetKind: "friend" | "project" =
           pendingOp?.targetKind ?? (callerUserId ? "friend" : projectId ? "project" : "friend");
@@ -1725,6 +2297,7 @@ export function resolveActionCard(store: ThreePaceStore, cardId: string, resolut
     const labels: Record<typeof resolution, string> = {
       approved_once: `已获「允许本次」授权，已完成对 ${card.targetName} 的操作并归档回执。${sheetSuffix}`,
       approved_always: `已获「始终允许」授权，已完成 ${card.targetName} 操作并记录信任策略。${sheetSuffix}`,
+      approved_session: `已获「本会话允许」授权，已完成对 ${card.targetName} 的操作并归档回执。${sheetSuffix}`,
       denied: `已收到拒绝指令，已取消对 ${card.targetName} 的操作。`,
       signed_in: `已确认 ${card.targetName} 登录态恢复，正在继续同步数据。`,
     };
@@ -1732,8 +2305,27 @@ export function resolveActionCard(store: ThreePaceStore, cardId: string, resolut
     (snap.messagesByThread[targetMsg.threadId] ??= []).push(contMsg);
     if (cardThread) { cardThread.lastMessagePreview = contMsg.text; cardThread.lastMessageAt = now; cardThread.unreadCount = 0; }
     helpers.emitMessage(contMsg);
-    return { ok: true, actionCard: card, continuationMessage: contMsg, reviewDiff: createdReview };
+    return {
+      result: { ok: true, actionCard: card, continuationMessage: contMsg, reviewDiff: createdReview },
+      silentResume: null,
+    };
   });
+
+  if (tx.silentResume && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+    const { threadId, bot, userMsg, promptText, isGroup } = tx.silentResume;
+    enqueueBotTurn(store, bot.id, threadId, () =>
+      runQueuedBotAiTurn(store, {
+        threadId,
+        bot,
+        userMsg,
+        promptText,
+        isGroup,
+        allowConcurrentInThread: true,
+      }),
+    );
+  }
+
+  return tx.result;
 }
 
 export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, action: "accept" | "revert") {
@@ -1826,6 +2418,7 @@ export function retryOrEditThreadMessage(
 }
 
 export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mode: "clear" | "compact") {
+  clearBotCliSessionsForThread(threadId, store.dataDir);
   return store.mutate(`thread_${mode}`, (snap, helpers) => {
     const thread = snap.threads.find((t) => t.id === threadId);
     if (!thread) throw new Error(`Thread not found: ${threadId}`);
@@ -1975,6 +2568,13 @@ export function pickMessageForBot(
 
   if ("actionCard" in tx.response && tx.response.actionCard) {
     void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+  } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
+    const myName = store.getSnapshot().me.name;
+    void notifyPairedMobiles(
+      { kind: classifyMessagePushKind(lastText, myName), threadId },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
   }
 
   if (tx.deferred) {

@@ -64,14 +64,17 @@ function normalizeResetTimestamp(raw: unknown, resetAfterSec?: unknown): string 
     const numeric = Number(trimmed);
     if (Number.isFinite(numeric) && numeric > 0) {
       const ms = numeric < 1e12 ? numeric * 1000 : numeric;
-      return new Date(ms).toISOString();
+      return ms > 0 ? new Date(ms).toISOString() : null;
     }
     const parsed = Date.parse(trimmed);
-    return Number.isNaN(parsed) ? trimmed : new Date(parsed).toISOString();
+    if (!Number.isNaN(parsed)) {
+      return parsed > 0 ? new Date(parsed).toISOString() : null;
+    }
+    return trimmed;
   }
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     const ms = raw < 1e12 ? raw * 1000 : raw;
-    return new Date(ms).toISOString();
+    return ms > 0 ? new Date(ms).toISOString() : null;
   }
   if (typeof resetAfterSec === "number" && Number.isFinite(resetAfterSec) && resetAfterSec > 0) {
     return new Date(Date.now() + resetAfterSec * 1000).toISOString();
@@ -413,9 +416,18 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
     let sevenDayLeftPct: number | null = null;
     let sevenDayResetsAt: string | null = null;
 
+    const modelQuotas: Array<{ name: string; leftPct: number; resetsAt?: string | null }> = [];
+    const seenPoolKeys = new Set<string>();
+    const addPoolQuota = (name: string, leftPct: number, resetsAt: string | null) => {
+      if (seenPoolKeys.has(name)) return;
+      seenPoolKeys.add(name);
+      modelQuotas.push({ name, leftPct, resetsAt });
+    };
+
     for (const grpRaw of groups) {
       if (!grpRaw || typeof grpRaw !== "object") continue;
       const grp = grpRaw as Record<string, unknown>;
+      const grpName = String(grp.name ?? "").toLowerCase();
       const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
       for (const bRaw of buckets) {
         if (!bRaw || typeof bRaw !== "object") continue;
@@ -428,16 +440,25 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
         const used = clampPct(100 - left);
         const resetIso = normalizeResetTimestamp(b.reset_time);
 
-        if ((idStr === "gemini-5h" || idStr.includes("gemini")) && winStr === "5h") {
+        const isGeminiPool = idStr.includes("gemini") || grpName.includes("gemini");
+        const isClaudePool = idStr.startsWith("3p-") || idStr.includes("claude") || grpName.includes("claude");
+
+        if (isGeminiPool && winStr === "5h") {
           fiveHourAvailable = true;
           fiveHourLeftPct = left;
           fiveHourUsedPct = used;
           fiveHourResetsAt = resetIso;
-        } else if ((idStr === "gemini-weekly" || idStr.includes("gemini")) && winStr === "weekly") {
+          addPoolQuota("Gemini (5h)", left, resetIso);
+        } else if (isGeminiPool && winStr === "weekly") {
           sevenDayAvailable = true;
           sevenDayLeftPct = left;
           weeklyUsedPct = used;
           sevenDayResetsAt = resetIso;
+          addPoolQuota("Gemini (7天)", left, resetIso);
+        } else if (isClaudePool && winStr === "5h") {
+          addPoolQuota("Claude (5h)", left, resetIso);
+        } else if (isClaudePool && winStr === "weekly") {
+          addPoolQuota("Claude (7天)", left, resetIso);
         }
       }
     }
@@ -446,26 +467,36 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
     if (!fiveHourAvailable && !sevenDayAvailable && typeof root.response === "string") {
       for (const line of root.response.split(/\r?\n/)) {
         const cols = line.split("\t");
-        if (cols.length < 3 || !cols[0]!.toLowerCase().includes("gemini")) continue;
+        if (cols.length < 3) continue;
+        const poolCol = cols[0]!.toLowerCase();
         const pctMatch = cols[2]!.match(/(\d+(?:\.\d+)?)%/);
         if (!pctMatch) continue;
         const left = clampPct(Number(pctMatch[1]));
         const resetIso = cols[3] ? normalizeResetTimestamp(cols[3]) : null;
-        if (/five\s*hour|5h/i.test(cols[1]!)) {
-          fiveHourAvailable = true;
-          fiveHourLeftPct = left;
-          fiveHourUsedPct = clampPct(100 - left);
-          fiveHourResetsAt = resetIso;
-        } else if (/weekly|7/i.test(cols[1]!)) {
-          sevenDayAvailable = true;
-          sevenDayLeftPct = left;
-          weeklyUsedPct = clampPct(100 - left);
-          sevenDayResetsAt = resetIso;
+        const isFiveHour = /five\s*hour|5h/i.test(cols[1]!);
+        const isWeekly = /weekly|7/i.test(cols[1]!);
+        if (poolCol.includes("gemini")) {
+          if (isFiveHour) {
+            fiveHourAvailable = true;
+            fiveHourLeftPct = left;
+            fiveHourUsedPct = clampPct(100 - left);
+            fiveHourResetsAt = resetIso;
+            addPoolQuota("Gemini (5h)", left, resetIso);
+          } else if (isWeekly) {
+            sevenDayAvailable = true;
+            sevenDayLeftPct = left;
+            weeklyUsedPct = clampPct(100 - left);
+            sevenDayResetsAt = resetIso;
+            addPoolQuota("Gemini (7天)", left, resetIso);
+          }
+        } else if (poolCol.includes("claude")) {
+          if (isFiveHour) addPoolQuota("Claude (5h)", left, resetIso);
+          else if (isWeekly) addPoolQuota("Claude (7天)", left, resetIso);
         }
       }
     }
 
-    if (!fiveHourAvailable && !sevenDayAvailable) return null;
+    if (!fiveHourAvailable && !sevenDayAvailable && modelQuotas.length === 0) return null;
     return {
       fiveHourAvailable,
       fiveHourUsedPct,
@@ -476,6 +507,7 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
       sevenDayLeftPct,
       sevenDayResetsAt,
       planLabel: "Antigravity · Gemini",
+      ...(modelQuotas.length > 0 ? { modelQuotas } : {}),
       liveCheckedAt: new Date().toISOString(),
     };
   } catch {

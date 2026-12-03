@@ -1248,6 +1248,7 @@ export function ContactsTab({
       {addFriendOpen && (
         <AddFriendSheet
           myIrohNodeId={snapshot.me.irohNodeId}
+          myName={snapshot.me.name}
           onLookupProfile={handleLookupProfile}
           onAdd={(name, nodeId, greeting, meta) =>
             void handleCreateFriend(name, nodeId, greeting, meta)

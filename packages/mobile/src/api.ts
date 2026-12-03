@@ -3,8 +3,10 @@ import type {
   BotCallPolicy,
   ChatAttachment,
   DefaultResponderMode,
+  DiscussionChannelState,
   EngineAccountStatus,
   FileContextCapsule,
+  GroupRecipientRouting,
   LocalFileNode,
   ProjectContentPolicy,
   SheetTab,
@@ -45,6 +47,9 @@ export interface MobileApiClient {
       memberFriendIds?: string[];
       memberBotIds?: string[];
       defaultResponder?: DefaultResponderMode;
+      recipientRouting?: GroupRecipientRouting;
+      activeRhythmId?: string | null;
+      discussionState?: DiscussionChannelState | null;
     },
   ) => Promise<boolean>;
   createGroup: (payload: {
@@ -73,6 +78,7 @@ export interface MobileApiClient {
     },
   ) => Promise<boolean>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
+  updateBotModel: (botId: string, model: string, engine?: string) => Promise<boolean>;
   addFriend: (payload: { name: string; irohNodeId: string; note?: string }) => Promise<boolean>;
   deleteFriend: (friendId: string) => Promise<boolean>;
   pickBotForMessage: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
@@ -94,6 +100,35 @@ export interface MobileApiClient {
   fetchLocalFileContent: (filePath: string, folderId?: string) => Promise<string | null>;
 }
 
+const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
+
+export function getStoredPairToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get("token")?.trim();
+    if (fromQuery) {
+      window.localStorage.setItem(PAIR_TOKEN_STORAGE_KEY, fromQuery);
+      return fromQuery;
+    }
+    return window.localStorage.getItem(PAIR_TOKEN_STORAGE_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = getStoredPairToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function appendAuthTokenToUrl(rawUrl: string): string {
+  const token = getStoredPairToken();
+  if (!token) return rawUrl;
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
 async function requestJson<T = unknown>(
   url: string,
   init?: RequestInit,
@@ -103,6 +138,7 @@ async function requestJson<T = unknown>(
       ...init,
       headers: {
         "Content-Type": "application/json",
+        ...getAuthHeaders(),
         ...(init?.headers ?? {}),
       },
     });
@@ -298,6 +334,15 @@ export function createMobileApi(
       const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
         method: "PATCH",
         body: JSON.stringify({ callPolicy }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async updateBotModel(botId, model, engine) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ model, ...(engine ? { engine } : {}) }),
       });
       await refresh();
       return res.ok;

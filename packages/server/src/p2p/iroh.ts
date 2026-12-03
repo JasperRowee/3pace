@@ -5,6 +5,7 @@ import path from "node:path";
 import type { Message } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 
 const ALPN_STR = "3pace/http/1";
 const ALPN_BYTES = Array.from(Buffer.from(ALPN_STR, "utf8"));
@@ -80,11 +81,88 @@ export interface ParsedPeerCard {
   name: string | null;
 }
 
-export function parsePeerCard(card: string): ParsedPeerCard {
+export interface NormalizedFriendInput extends ParsedPeerCard {
+  isFriendQrUri: boolean;
+  nodeId: string;
+  nodeCard: string;
+}
+
+export function buildFriendQrUri(input: {
+  nodeId: string;
+  name?: string | null;
+  shareCard?: string | null;
+}): string {
+  const rawNodeId = (input.nodeId || "").trim();
+  const normalizedNodeId = rawNodeId
+    ? rawNodeId.startsWith("iroh://")
+      ? rawNodeId
+      : `iroh://${rawNodeId}`
+    : "";
+  const params = new URLSearchParams();
+  if (normalizedNodeId) {
+    params.set("nodeId", normalizedNodeId);
+  }
+  const cleanName = typeof input.name === "string" ? input.name.trim() : "";
+  if (cleanName) {
+    params.set("name", cleanName);
+  }
+  const cleanCard = typeof input.shareCard === "string" ? input.shareCard.trim() : "";
+  if (cleanCard) {
+    params.set("card", cleanCard);
+  }
+  return `threepace://friend?${params.toString()}`;
+}
+
+function parsePeerCardInternal(card: string, depth: number): ParsedPeerCard {
   const trimmed = (card || "").trim();
-  if (!trimmed) {
+  if (!trimmed || depth > 2) {
     return { rawNodeId: "", relayUrl: null, directAddrs: [], name: null };
   }
+
+  // Support threepace://friend?nodeId=...&name=...&card=...
+  if (/^threepace:\/\/friend(?:[/?#]|$)/i.test(trimmed)) {
+    const qIdx = trimmed.indexOf("?");
+    const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : "";
+    if (!query) {
+      return { rawNodeId: "", relayUrl: null, directAddrs: [], name: null };
+    }
+    try {
+      const params = new URLSearchParams(query);
+      const cardParam = params.get("card")?.trim() || "";
+      const nodeIdParam = params.get("nodeId")?.trim() || "";
+      const nameParam = params.get("name")?.trim() || null;
+      const relayParam = params.get("relay")?.trim() || null;
+      const addrsParam = params.get("addrs")?.trim() || "";
+      const extraDirectAddrs = addrsParam
+        ? addrsParam
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      const inner = cardParam
+        ? parsePeerCardInternal(cardParam, depth + 1)
+        : nodeIdParam
+          ? parsePeerCardInternal(nodeIdParam, depth + 1)
+          : { rawNodeId: "", relayUrl: null, directAddrs: [], name: null };
+
+      const fallbackNode = !inner.rawNodeId && nodeIdParam ? parsePeerCardInternal(nodeIdParam, depth + 1) : null;
+      const rawNodeId = inner.rawNodeId || fallbackNode?.rawNodeId || "";
+      const relayUrl = inner.relayUrl || relayParam || fallbackNode?.relayUrl || null;
+      const directAddrs =
+        inner.directAddrs.length > 0
+          ? inner.directAddrs
+          : extraDirectAddrs.length > 0
+            ? extraDirectAddrs
+            : (fallbackNode?.directAddrs ?? []);
+      const name = nameParam || inner.name || fallbackNode?.name || null;
+
+      return { rawNodeId, relayUrl, directAddrs, name };
+    } catch {
+      return { rawNodeId: "", relayUrl: null, directAddrs: [], name: null };
+    }
+  }
+
   const qIdx = trimmed.indexOf("?");
   const head = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
   const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : "";
@@ -115,6 +193,42 @@ export function parsePeerCard(card: string): ParsedPeerCard {
   }
 
   return { rawNodeId, relayUrl, directAddrs, name };
+}
+
+export function parsePeerCard(card: string): ParsedPeerCard {
+  return parsePeerCardInternal(card, 0);
+}
+
+export function normalizeFriendInput(input: string): NormalizedFriendInput {
+  const trimmed = (input || "").trim();
+  const isFriendQrUri = /^threepace:\/\/friend(?:[/?#]|$)/i.test(trimmed);
+  const parsed = parsePeerCard(trimmed);
+  if (!parsed.rawNodeId) {
+    return {
+      isFriendQrUri,
+      rawNodeId: "",
+      nodeId: "",
+      nodeCard: "",
+      relayUrl: null,
+      directAddrs: [],
+      name: parsed.name,
+    };
+  }
+  const nodeId = `iroh://${parsed.rawNodeId}`;
+  const parts: string[] = [];
+  if (parsed.relayUrl) parts.push(`relay=${encodeURIComponent(parsed.relayUrl)}`);
+  if (parsed.directAddrs.length > 0) parts.push(`addrs=${encodeURIComponent(parsed.directAddrs.join(","))}`);
+  if (parsed.name) parts.push(`name=${encodeURIComponent(parsed.name)}`);
+  const nodeCard = parts.length > 0 ? `${nodeId}?${parts.join("&")}` : nodeId;
+  return {
+    isFriendQrUri,
+    rawNodeId: parsed.rawNodeId,
+    nodeId,
+    nodeCard,
+    relayUrl: parsed.relayUrl,
+    directAddrs: parsed.directAddrs,
+    name: parsed.name,
+  };
 }
 
 export interface P2pStatus {
@@ -390,6 +504,13 @@ export class IrohP2pEngine {
         helpers.emitMessage(msg);
         return { ok: true, received: true, message: msg };
       });
+      if (result.ok && result.message) {
+        const myName = this.store.getSnapshot().me.name;
+        void notifyPairedMobiles(
+          { kind: classifyMessagePushKind(result.message.text, myName), threadId: result.message.threadId },
+          { baseDir: this.store.dataDir },
+        ).catch(() => {});
+      }
       return result;
     }
     return { ok: false, error: `Unknown P2P path: ${reqPath}` };

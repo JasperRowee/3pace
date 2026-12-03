@@ -439,7 +439,7 @@ export function ChatsTab({
       <div className="tp-scroll-y tp-tab-content-pad">
         {/* Centered Personal Assistant Spotlight */}
         {showSpotlight && assistantBot && (
-          <div className="tp-hairline-b" style={{ padding: "14px 24px 18px", background: "var(--m-canvas)" }}>
+          <div className="tp-hairline-b" style={{ padding: "10px 16px 14px", background: "var(--m-canvas)" }}>
             <button
               type="button"
               onClick={() => {
@@ -448,19 +448,20 @@ export function ChatsTab({
               className="tp-tap"
               style={{
                 width: "100%",
-                border: "none",
-                background: "transparent",
-                padding: "4px 8px",
+                border: "0.5px solid var(--m-hairline)",
+                borderRadius: 22,
+                background: "var(--m-card-soft)",
+                padding: "16px 18px 14px",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
-                gap: 7,
+                gap: 6,
                 textAlign: "center",
               }}
             >
               <div style={{ position: "relative", display: "inline-flex" }}>
-                <BotAvatar bot={assistantBot} size={54} showBusyDot />
+                <BotAvatar bot={assistantBot} size={52} showBusyDot />
                 {assistantThread && assistantThread.unreadCount > 0 && (
                   <span
                     className="tp-tabular"
@@ -474,7 +475,7 @@ export function ChatsTab({
                       borderRadius: 999,
                       background: "var(--m-capsule-bg)",
                       color: "var(--m-capsule-ink)",
-                      border: "2px solid var(--m-canvas)",
+                      border: "2px solid var(--m-card-soft)",
                       fontSize: 10.5,
                       fontWeight: 700,
                       display: "inline-flex",
@@ -487,32 +488,35 @@ export function ChatsTab({
                 )}
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
                 <span
                   style={{
-                    fontSize: 15,
-                    fontWeight: 650,
+                    fontSize: 15.5,
+                    fontWeight: 680,
                     letterSpacing: "-0.015em",
                     color: "var(--m-ink)",
                   }}
                 >
                   {assistantBot.name}
                 </span>
-                {assistantBot.busy && (
-                  <span
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 999,
-                      background: "#16A34A",
-                    }}
-                  />
-                )}
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    padding: "1.5px 7px",
+                    borderRadius: 999,
+                    background: assistantBot.busy ? "rgba(22, 163, 74, 0.12)" : "var(--m-surface)",
+                    color: assistantBot.busy ? "#16A34A" : "var(--m-ink-3)",
+                    border: "0.5px solid var(--m-hairline)",
+                  }}
+                >
+                  {assistantBot.busy ? "处理中" : "主助理"}
+                </span>
               </div>
 
               <div
                 style={{
-                  maxWidth: "88%",
+                  maxWidth: "90%",
                   fontSize: 12.5,
                   color: assistantBot.busy ? "var(--m-ink-2)" : "var(--m-ink-3)",
                   overflow: "hidden",

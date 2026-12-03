@@ -7,6 +7,7 @@ export interface ThreePaceElectronBridge {
   openExternal: (url: string) => Promise<boolean>;
   setLoginItem: (enabled: boolean) => Promise<boolean>;
   revealInFinder: (absPath: string) => Promise<boolean>;
+  copyFileToClipboard?: (absPath: string) => Promise<boolean>;
   getPathForFile?: (file: File) => string;
 }
 

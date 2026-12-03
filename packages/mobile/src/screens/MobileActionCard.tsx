@@ -19,6 +19,7 @@ const SURFACE_LABEL: Record<ActionCardPayload["surface"], { label: string; Icon:
 
 const RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "pending">, string> = {
   approved_once: "已允许本次执行",
+  approved_session: "已允许本次会话",
   approved_always: "已设为始终允许",
   signed_in: "已完成登录验证",
   denied: "已拒绝本次操作",

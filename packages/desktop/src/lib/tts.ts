@@ -73,17 +73,16 @@ export function stripMarkdownForTts(raw: string): string {
     .trim();
 }
 
-function isCantoneseVoice(v: SpeechSynthesisVoice): boolean {
-  const lang = (v.lang || "").toLowerCase();
-  const name = (v.name || "").toLowerCase();
+export function normalizeVoiceLang(lang?: string): string {
+  return (lang || "").replace(/_/g, "-").toLowerCase();
+}
+
+export function isCantoneseVoice(v: SpeechSynthesisVoice): boolean {
+  const normLang = normalizeVoiceLang(v.lang);
   return (
-    lang.includes("zh-hk") ||
-    lang.includes("yue") ||
-    name.includes("sinji") ||
-    name.includes("sin-ji") ||
-    name.includes("善怡") ||
-    name.includes("粤") ||
-    name.includes("cantonese")
+    normLang.includes("zh-hk") ||
+    normLang.includes("yue") ||
+    /sin[- ]?ji|善怡|粤|cantonese|hong\s*kong|香港/i.test(v.name || "")
   );
 }
 
@@ -97,27 +96,49 @@ function selectVoice(text: string): { lang: string; voice: SpeechSynthesisVoice 
 
   if (preferredVoiceName) {
     const custom = voices.find((v) => v.name === preferredVoiceName);
-    if (custom) return { lang: custom.lang, voice: custom };
+    if (custom && !isCantoneseVoice(custom)) {
+      return { lang: (custom.lang || preferredLang).replace(/_/g, "-"), voice: custom };
+    }
   }
 
   if (isChinese) {
     const nonCantonese = voices.filter((v) => !isCantoneseVoice(v));
+    const isMandarinCn = (v: SpeechSynthesisVoice) => {
+      const normLang = normalizeVoiceLang(v.lang);
+      return normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
+    };
     const mandarinExact =
-      nonCantonese.find((v) => /ting[- ]?ting|婷婷|晓晓|xiaoxiao|siri/i.test(v.name) && /zh[-_]?cn|cmn[-_]?hans/i.test(v.lang)) ??
-      nonCantonese.find((v) => v.lang.toLowerCase() === "zh-cn" || v.lang.toLowerCase() === "cmn-hans-cn") ??
-      nonCantonese.find((v) => v.lang.toLowerCase().startsWith("zh-cn") || v.lang.toLowerCase().startsWith("cmn-hans")) ??
-      nonCantonese.find((v) => v.lang.toLowerCase().startsWith("zh-tw") || v.lang.toLowerCase().startsWith("zh-sg")) ??
-      nonCantonese.find((v) => v.lang.toLowerCase().startsWith("zh")) ??
+      nonCantonese.find(
+        (v) =>
+          isMandarinCn(v) &&
+          /ting[- ]?ting|婷婷|xiaoxiao|晓晓|yunjian|yunxi|siri|li-mu|yu-shu/i.test(v.name || ""),
+      ) ??
+      nonCantonese.find(isMandarinCn) ??
+      nonCantonese.find((v) => {
+        const normLang = normalizeVoiceLang(v.lang);
+        return normLang.startsWith("zh-tw") || normLang.startsWith("zh-sg");
+      }) ??
+      nonCantonese.find((v) => normalizeVoiceLang(v.lang).startsWith("zh")) ??
       null;
-    return { lang: mandarinExact?.lang ?? "zh-CN", voice: mandarinExact };
+    return {
+      lang: mandarinExact ? (mandarinExact.lang || "zh-CN").replace(/_/g, "-") : "zh-CN",
+      voice: mandarinExact,
+    };
   }
 
   const enVoice =
-    voices.find((v) => v.lang.toLowerCase() === "en-us" && /samantha|ava|allison|alex/i.test(v.name)) ??
-    voices.find((v) => v.lang.toLowerCase() === "en-us") ??
-    voices.find((v) => v.lang.toLowerCase().startsWith("en")) ??
+    voices.find(
+      (v) =>
+        normalizeVoiceLang(v.lang) === "en-us" &&
+        /samantha|ava|allison|alex/i.test(v.name || ""),
+    ) ??
+    voices.find((v) => normalizeVoiceLang(v.lang) === "en-us") ??
+    voices.find((v) => normalizeVoiceLang(v.lang).startsWith("en")) ??
     null;
-  return { lang: enVoice?.lang ?? "en-US", voice: enVoice };
+  return {
+    lang: enVoice ? (enVoice.lang || "en-US").replace(/_/g, "-") : "en-US",
+    voice: enVoice,
+  };
 }
 
 export function stopSpeaking(): void {

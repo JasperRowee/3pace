@@ -9,6 +9,7 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
+import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
 import {
   type MiniAppDomCommand,
@@ -117,7 +118,7 @@ function toCardResult(
 }
 
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
-  return store.mutate(`tool:${input.tool}`, (snap, helpers) => {
+  const result = store.mutate<ToolInvokeResult>(`tool:${input.tool}`, (snap, helpers) => {
     const args = input.args ?? {};
     const callerUserId = input.callerUserId || snap.me.id;
     const bot: Bot =
@@ -427,4 +428,10 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
     }
   });
+  if (result.actionCard) {
+    const targetThreadId =
+      (result.needsYou as { threadId?: string } | undefined)?.threadId ?? input.threadId;
+    void notifyPairedMobiles({ kind: "approval", threadId: targetThreadId }, { baseDir: store.dataDir }).catch(() => {});
+  }
+  return result;
 }

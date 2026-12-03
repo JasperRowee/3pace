@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export function SettingsGroup({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
+export function SettingsGroup({ title, hint, children }: { title: string; hint?: ReactNode; children: ReactNode }) {
   return (
     <section className="flex flex-col">
       <div className="mb-2 flex items-baseline justify-between">

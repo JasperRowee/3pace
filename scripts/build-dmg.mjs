@@ -216,6 +216,33 @@ fs.writeFileSync(
   `process.env.THREE_PACE_PROD = "1";\nimport "./packages/desktop/electron/main.mjs";\n`,
 );
 
+// 5b. Bundle embedded Tailscale (tsnet) sidecar into Contents/Resources/bin/3pace-tailnet
+const tailnetDir = path.join(REPO_ROOT, "packages/tailnet");
+const tailnetBinSrc = path.join(tailnetDir, "bin/3pace-tailnet");
+if (!fs.existsSync(tailnetBinSrc) && fs.existsSync(path.join(tailnetDir, "go.mod"))) {
+  console.log(`[build-dmg] Building embedded 3pace-tailnet sidecar for darwin/${TARGET_ARCH}...`);
+  fs.mkdirSync(path.dirname(tailnetBinSrc), { recursive: true });
+  execFileSync(
+    "go",
+    ["build", "-ldflags=-s -w", "-o", tailnetBinSrc, "."],
+    {
+      cwd: tailnetDir,
+      env: { ...process.env, GOOS: "darwin", GOARCH: TARGET_ARCH },
+      stdio: "inherit",
+    },
+  );
+}
+if (fs.existsSync(tailnetBinSrc)) {
+  const tailnetBinDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-tailnet");
+  fs.mkdirSync(path.dirname(tailnetBinDest), { recursive: true });
+  fs.copyFileSync(tailnetBinSrc, tailnetBinDest);
+  fs.chmodSync(tailnetBinDest, 0o755);
+  execFileSync("codesign", ["--force", "--sign", "-", tailnetBinDest], { stdio: "inherit" });
+  console.log(`[build-dmg] Bundled & signed embedded sidecar at ${tailnetBinDest}`);
+} else {
+  console.warn(`[build-dmg] Warning: embedded sidecar not found at ${tailnetBinSrc}; skipping bundle`);
+}
+
 // 6. Ad-hoc sign the app bundle
 execFileSync("codesign", ["--force", "--deep", "--sign", "-", APP_DEST], { stdio: "inherit" });
 

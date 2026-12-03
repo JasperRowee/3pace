@@ -4,6 +4,8 @@ import path from "node:path";
 import type { Bot, Friend, Group, Message } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ThreePaceStore } from "./db.ts";
+import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
+import { buildFriendQrUri, normalizeFriendInput, parsePeerCard } from "./p2p/iroh.ts";
 import { P2pSyncCoordinator, type P2pMessageEnvelope } from "./p2p/sync.ts";
 import {
   listMobilePushDevices,
@@ -803,5 +805,243 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0]!.deviceId).toBe("ios-active");
     expect(typeof remaining[0]!.lastPushedAt).toBe("number");
+  });
+});
+
+describe("Friend QR card & mobile push HTTP endpoints", () => {
+  let tmpDir: string;
+  let srv: RunningThreePaceServer;
+
+  beforeEach(async () => {
+    process.env.THREE_PACE_TEST_MODE = "1";
+    process.env.THREE_PACE_DEMO_SEED = "0";
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-qr-push-http-"));
+    srv = await startThreePaceServer({ port: 0, host: "127.0.0.1", dataDir: tmpDir });
+  });
+
+  afterEach(async () => {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function api<T = Record<string, unknown>>(
+    pathname: string,
+    init?: RequestInit,
+  ): Promise<{ status: number; body: T }> {
+    const res = await fetch(`${srv.baseUrl}${pathname}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:15300",
+        ...(init?.headers ?? {}),
+      },
+    });
+    const body = (await res.json()) as T;
+    return { status: res.status, body };
+  }
+
+  it("parses threepace://friend?... QR URIs cleanly with card or nodeId", () => {
+    const shareCard =
+      "iroh://peer-qr-node-001?relay=https%3A%2F%2Frelay.3pace.dev&addrs=10.0.0.2%3A9900&name=Alice";
+    const uri = buildFriendQrUri({
+      nodeId: "iroh://peer-qr-node-001",
+      name: "Alice",
+      shareCard,
+    });
+    expect(uri.startsWith("threepace://friend?")).toBe(true);
+
+    const parsed = parsePeerCard(uri);
+    expect(parsed.rawNodeId).toBe("peer-qr-node-001");
+    expect(parsed.name).toBe("Alice");
+    expect(parsed.relayUrl).toBe("https://relay.3pace.dev");
+    expect(parsed.directAddrs).toEqual(["10.0.0.2:9900"]);
+
+    const normalized = normalizeFriendInput(uri);
+    expect(normalized.isFriendQrUri).toBe(true);
+    expect(normalized.nodeId).toBe("iroh://peer-qr-node-001");
+    expect(normalized.nodeCard).toContain("iroh://peer-qr-node-001?");
+    expect(normalized.nodeCard).toContain("relay=");
+
+    // nodeId-only URI without card param
+    const minimalUri = "threepace://friend?nodeId=iroh%3A%2F%2Fpeer-min-002&name=Bob";
+    const minNorm = normalizeFriendInput(minimalUri);
+    expect(minNorm.isFriendQrUri).toBe(true);
+    expect(minNorm.rawNodeId).toBe("peer-min-002");
+    expect(minNorm.name).toBe("Bob");
+    expect(minNorm.nodeCard).toBe("iroh://peer-min-002?name=Bob");
+  });
+
+  it("serves GET /api/p2p/my-card & /api/p2p/card with friendQrUri + SVG and handles threepace://friend lookup & request", async () => {
+    const myCard = await api<{
+      ok: boolean;
+      nodeId: string;
+      shareCard: string;
+      friendQrUri: string;
+      friendQrSvg: string;
+    }>("/api/p2p/my-card");
+    expect(myCard.status).toBe(200);
+    expect(myCard.body.ok).toBe(true);
+    expect(myCard.body.nodeId).toMatch(/^iroh:\/\//);
+    expect(myCard.body.friendQrUri).toMatch(/^threepace:\/\/friend\?/);
+    expect(myCard.body.friendQrSvg).toContain("<svg");
+
+    const cardAlias = await api<{ ok: boolean; friendQrUri: string; friendQrSvg: string }>("/api/p2p/card");
+    expect(cardAlias.status).toBe(200);
+    expect(cardAlias.body.ok).toBe(true);
+    expect(cardAlias.body.friendQrUri).toBe(myCard.body.friendQrUri);
+    expect(cardAlias.body.friendQrSvg).toContain("<svg");
+
+    const scannedUri = buildFriendQrUri({
+      nodeId: "iroh://scanned-peer-node-777",
+      name: "Scanned Friend",
+      shareCard: "iroh://scanned-peer-node-777?relay=https%3A%2F%2Frelay.example.com&name=Scanned+Friend",
+    });
+
+    const lookup = await api<{
+      ok: boolean;
+      parsed?: { isFriendQrUri: boolean; nodeId: string; name: string | null; relayUrl: string | null };
+    }>("/api/p2p/friends/lookup", {
+      method: "POST",
+      body: JSON.stringify({ uri: scannedUri, timeoutMs: 200 }),
+    });
+    expect(lookup.status).toBe(200);
+    expect(lookup.body.parsed?.isFriendQrUri).toBe(true);
+    expect(lookup.body.parsed?.nodeId).toBe("iroh://scanned-peer-node-777");
+    expect(lookup.body.parsed?.name).toBe("Scanned Friend");
+    expect(lookup.body.parsed?.relayUrl).toBe("https://relay.example.com");
+
+    const reqAdd = await api<{
+      ok: boolean;
+      friend: Friend;
+      alreadyExists: boolean;
+      parsed: { isFriendQrUri: boolean; nodeId: string };
+    }>("/api/p2p/friends/request", {
+      method: "POST",
+      body: JSON.stringify({ uri: scannedUri, greeting: "扫一扫加个好友" }),
+    });
+    expect(reqAdd.status).toBe(200);
+    expect(reqAdd.body.ok).toBe(true);
+    expect(reqAdd.body.alreadyExists).toBe(false);
+    expect(reqAdd.body.friend.name).toBe("Scanned Friend");
+    expect(reqAdd.body.friend.irohNodeId).toMatch(/^iroh:\/\/scanned-peer-node-777/);
+    expect(reqAdd.body.parsed.isFriendQrUri).toBe(true);
+  });
+
+  it("supports complete mobile push lifecycle: register, status, test, DELETE /register, and POST /unregister", async () => {
+    // Validation error returns 400
+    const badReg = await api<{ ok: boolean; error?: string }>("/api/mobile/push/register", {
+      method: "POST",
+      body: JSON.stringify({
+        deviceId: "ios-bad",
+        pushToken: "tok_bad",
+        gatewayUrl: "http://insecure.example.com",
+      }),
+    });
+    expect(badReg.status).toBe(400);
+    expect(badReg.body.ok).toBe(false);
+
+    // 1. Register two devices (with optional platform, bundleId, sandbox)
+    const reg1 = await api<{
+      ok: boolean;
+      device: {
+        deviceId: string;
+        deviceName: string;
+        pushToken: string;
+        gatewayUrl: string;
+        platform?: string;
+        bundleId?: string;
+        sandbox?: boolean;
+        registeredAt: number;
+      };
+    }>("/api/mobile/push/register", {
+      method: "POST",
+      body: JSON.stringify({
+        deviceId: "ios-dev-1",
+        deviceName: "Sen iPhone 16",
+        pushToken: "apns_secret_token_111111aaaaaa",
+        gatewayUrl: "https://push.3pace.example",
+        platform: "ios",
+        bundleId: "com.3pace.mobile",
+        sandbox: true,
+      }),
+    });
+    expect(reg1.status).toBe(200);
+    expect(reg1.body.ok).toBe(true);
+    expect(reg1.body.device.pushToken).toBe("...aaaaaa");
+    expect(reg1.body.device.platform).toBe("ios");
+    expect(reg1.body.device.bundleId).toBe("com.3pace.mobile");
+    expect(reg1.body.device.sandbox).toBe(true);
+
+    const reg2 = await api<{ ok: boolean }>("/api/mobile/push/register", {
+      method: "POST",
+      body: JSON.stringify({
+        deviceId: "ios-dev-2",
+        deviceName: "Sen iPad",
+        pushToken: "apns_secret_token_222222bbbbbb",
+        gatewayUrl: "https://push.3pace.example",
+        platform: "ios",
+        sandbox: false,
+      }),
+    });
+    expect(reg2.status).toBe(200);
+    expect(reg2.body.ok).toBe(true);
+
+    // 2. GET /api/mobile/push/status
+    const status = await api<{
+      ok: boolean;
+      count: number;
+      registeredCount: number;
+      devices: Array<{ deviceId: string; pushToken: string; registeredAt: number; gatewayUrl: string }>;
+    }>("/api/mobile/push/status");
+    expect(status.status).toBe(200);
+    expect(status.body.ok).toBe(true);
+    expect(status.body.count).toBe(2);
+    expect(status.body.registeredCount).toBe(2);
+    expect(status.body.devices.map((d) => d.pushToken)).toEqual(["...aaaaaa", "...bbbbbb"]);
+
+    // 3. POST /api/mobile/push/test
+    const testPush = await api<{
+      ok: boolean;
+      attempted: number;
+      delivered: number;
+      removedStale: number;
+    }>("/api/mobile/push/test", { method: "POST", body: "{}" });
+    expect(testPush.status).toBe(200);
+    expect(testPush.body.ok).toBe(true);
+    expect(typeof testPush.body.attempted).toBe("number");
+    expect(typeof testPush.body.delivered).toBe("number");
+    expect(typeof testPush.body.removedStale).toBe("number");
+
+    // 4. DELETE /api/mobile/push/register by deviceId
+    const delByDevice = await api<{ ok: boolean; removed: boolean; removedCount: number }>(
+      "/api/mobile/push/register",
+      {
+        method: "DELETE",
+        body: JSON.stringify({ deviceId: "ios-dev-1" }),
+      },
+    );
+    expect(delByDevice.status).toBe(200);
+    expect(delByDevice.body.ok).toBe(true);
+    expect(delByDevice.body.removed).toBe(true);
+    expect(delByDevice.body.removedCount).toBe(1);
+
+    // 5. POST /api/mobile/push/unregister by pushToken
+    const unregByToken = await api<{ ok: boolean; removed: boolean; removedCount: number }>(
+      "/api/mobile/push/unregister",
+      {
+        method: "POST",
+        body: JSON.stringify({ pushToken: "apns_secret_token_222222bbbbbb" }),
+      },
+    );
+    expect(unregByToken.status).toBe(200);
+    expect(unregByToken.body.ok).toBe(true);
+    expect(unregByToken.body.removed).toBe(true);
+    expect(unregByToken.body.removedCount).toBe(1);
+
+    // Confirm 0 devices remain
+    const statusAfter = await api<{ ok: boolean; count: number; devices: unknown[] }>("/api/mobile/push/status");
+    expect(statusAfter.status).toBe(200);
+    expect(statusAfter.body.count).toBe(0);
+    expect(statusAfter.body.devices).toHaveLength(0);
   });
 });

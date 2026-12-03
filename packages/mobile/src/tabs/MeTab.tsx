@@ -13,18 +13,22 @@ import {
   Copy,
   Cpu,
   Laptop,
+  Monitor,
   Moon,
   Pencil,
   RefreshCw,
   Send,
   Server,
+  Settings,
   Smartphone,
   Sun,
+  Wifi,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
+import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 
 export interface MeTabProps {
   snapshot: AppBootstrapSnapshot;
@@ -69,6 +73,42 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresence; label: string; dot: string 
   { value: "focus", label: "专注", dot: "var(--status-warning)" },
   { value: "busy", label: "忙碌", dot: "var(--status-danger)" },
 ];
+
+function EngineBrandIcon({ engine }: { engine: string }) {
+  const e = engine.toLowerCase();
+  // Authentic Anthropic Claude starburst
+  if (e.includes("claude")) {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="#D97757" aria-hidden="true">
+        <path d="M17.304 3.541h-3.672l6.696 16.918H24Zm-10.608 0L0 20.459h3.744l1.369-3.553h7.005l1.369 3.553h3.744L10.536 3.541Zm-.371 10.223L8.616 7.82l2.291 5.945Z" />
+      </svg>
+    );
+  }
+  // Authentic OpenAI / Codex knot
+  if (e.includes("codex") || e.includes("openai")) {
+    return (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365 2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5Z" />
+      </svg>
+    );
+  }
+  // Authentic Google Gemini 4-point sparkle (official Gemini blue-cyan-indigo gradient)
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 1.5C12.8 7.4 16.6 11.2 22.5 12C16.6 12.8 12.8 16.6 12 22.5C11.2 16.6 7.4 12.8 1.5 12C7.4 11.2 11.2 7.4 12 1.5Z"
+        fill="url(#tpGeminiGrad)"
+      />
+      <defs>
+        <linearGradient id="tpGeminiGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#1A73E8" />
+          <stop offset="0.52" stopColor="#4285F4" />
+          <stop offset="1" stopColor="#8AB4F8" />
+        </linearGradient>
+      </defs>
+    </svg>
+  );
+}
 
 function normalizeRatePercent(rate: number): number {
   if (rate <= 1 && rate > 0) return Math.round(rate * 100);
@@ -179,6 +219,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
   const [enginesLoading, setEnginesLoading] = useState(false);
 
   // Native iOS APNs push bridge state
+  const [pushSheetOpen, setPushSheetOpen] = useState(false);
   const [pushStatus, setPushStatus] = useState<NativePushStatus | null>(null);
   const [gatewayUrl, setGatewayUrl] = useState<string>(() => {
     if (typeof window === "undefined") return "";
@@ -213,9 +254,61 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
     }
   }, [api]);
 
+  const [remoteControlOpen, setRemoteControlOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobileConnectInfo, setMobileConnectInfo] = useState<{
+    lanUrl?: string;
+    tailscaleUrl?: string | null;
+    tailscaleIp?: string | null;
+    tailscaleMagicDns?: string | null;
+    tailscaleConnected?: boolean;
+    tunnelEnabled?: boolean;
+    tunnelStatus?: string;
+    tunnelUrl?: string | null;
+    remoteControlEnabled?: boolean;
+  } | null>(null);
+
+  const isTailscaleHost =
+    typeof window !== "undefined" &&
+    (/\.ts\.net$/i.test(window.location.hostname) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(window.location.hostname));
+  const hasTailscaleReady = Boolean(
+    isTailscaleHost ||
+      mobileConnectInfo?.tailscaleConnected ||
+      mobileConnectInfo?.tailscaleUrl ||
+      mobileConnectInfo?.tailscaleIp,
+  );
+  const connectionChannelLabel = isTailscaleHost
+    ? "Tailscale 组网直连中"
+    : hasTailscaleReady
+      ? "局域网 + Tailscale 双通道"
+      : mobileConnectInfo?.tunnelUrl
+        ? "局域网 + 外网通道"
+        : "局域网直连";
+
+  const fetchMobileConnectInfo = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase.replace(/\/+$/, "")}/api/connect/mobile`, {
+        headers: { ...getAuthHeaders() },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        lanUrl?: string;
+        tunnelEnabled?: boolean;
+        tunnelStatus?: string;
+        tunnelUrl?: string | null;
+        remoteControlEnabled?: boolean;
+      };
+      setMobileConnectInfo(data);
+    } catch {
+      // ignore transient error
+    }
+  }, [apiBase]);
+
   useEffect(() => {
     void fetchEngines();
-  }, [fetchEngines]);
+    void fetchMobileConnectInfo();
+  }, [fetchEngines, fetchMobileConnectInfo]);
 
   // Native iOS APNs push bridge lifecycle
   useEffect(() => {
@@ -256,11 +349,61 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
     }
   }, [avatarPreview, snapshot.me.avatarUrl]);
 
-  const connectedEngines = useMemo(
-    () =>
-      engines.filter((e) => Boolean(e.available || e.cliInstalled || e.apiKeyConfigured)),
-    [engines],
-  );
+  const connectedEngines = useMemo(() => {
+    const raw = engines.filter((e) => Boolean(e.available || e.cliInstalled || e.apiKeyConfigured));
+    // Collapse Gemini / Antigravity into a single clean Gemini quota entry so there are no duplicate/noisy rows
+    let seenGemini = false;
+    return raw.filter((e) => {
+      const id = e.engine.toLowerCase();
+      if (id.includes("gemini") || id.includes("antigravity")) {
+        if (seenGemini) return false;
+        seenGemini = true;
+      }
+      return true;
+    });
+  }, [engines]);
+
+  const engineAccountRows = useMemo(() => {
+    const rows: Array<{
+      key: string;
+      engine: string;
+      accountName: string;
+      connBadge: string;
+      isGeminiFamily: boolean;
+      quota: EngineAccountStatus["quota"];
+      fallbackLabel: string;
+    }> = [];
+    for (const eng of connectedEngines) {
+      const id = eng.engine.toLowerCase();
+      const isGeminiFamily = id.includes("gemini") || id.includes("antigravity");
+      const connBadge = eng.cliInstalled ? "CLI" : eng.apiKeyConfigured ? "API" : "已连接";
+      const accounts = (eng.accounts ?? []).filter((a) => a.authenticated !== false);
+      if (accounts.length > 0) {
+        for (const acc of accounts) {
+          rows.push({
+            key: `${eng.engine}-${acc.id}`,
+            engine: eng.engine,
+            accountName: acc.label || eng.label,
+            connBadge: acc.apiKeyConfigured && !eng.cliInstalled ? "API" : connBadge,
+            isGeminiFamily,
+            quota: acc.quota ?? eng.quota,
+            fallbackLabel: acc.defaultModel || eng.defaultModelLabel || eng.defaultModel || "已连接",
+          });
+        }
+      } else {
+        rows.push({
+          key: eng.engine,
+          engine: eng.engine,
+          accountName: eng.label,
+          connBadge,
+          isGeminiFamily,
+          quota: eng.quota,
+          fallbackLabel: eng.defaultModelLabel || eng.defaultModel || "已连接",
+        });
+      }
+    }
+    return rows;
+  }, [connectedEngines]);
 
   const rankedModels = useMemo(() => {
     const list = [...snapshot.models];
@@ -441,7 +584,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         flexDirection: "column",
         flex: 1,
         minHeight: 0,
-        background: "var(--m-canvas)",
+        background: "var(--m-card-soft)",
       }}
     >
       <MobileRootHeader
@@ -449,39 +592,72 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         rightAction={
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void handleRefresh()}
-            className="tp-filter-capsule"
-          >
-            <RefreshCw size={12.5} />
-            <span>{refreshing ? "同步中…" : "同步"}</span>
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => {
+                void handleRefresh();
+                void fetchMobileConnectInfo();
+              }}
+              aria-label="同步数据"
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 34,
+                minHeight: 34,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <RefreshCw size={16.5} strokeWidth={1.9} className={refreshing ? "animate-spin" : undefined} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="设置"
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 34,
+                minHeight: 34,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <Settings size={17.5} strokeWidth={1.9} />
+            </button>
+          </div>
         }
       />
 
       <div
         className="tp-scroll-y tp-tab-content-pad"
         style={{
-          padding: "8px 16px 0",
+          background: "var(--m-card-soft)",
+          padding: "12px 16px 0",
           paddingBottom: TAB_SCROLL_PAD,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
         }}
       >
-        {/* 1. 个人主页 Card (Clean pure-white / dark-surface card with 1px hairline border) */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        {/* 1. Elevated Profile Hero Card */}
         <div
           style={{
-            borderRadius: 16,
-            border: "1px solid var(--m-border)",
+            borderRadius: 22,
+            border: "0.5px solid var(--m-hairline)",
             background: "var(--m-surface)",
+            boxShadow: "0 2px 12px rgba(0, 0, 0, 0.035)",
             color: "var(--m-ink)",
             overflow: "hidden",
           }}
         >
-          <div style={{ padding: "15px 15px 13px", display: "flex", alignItems: "flex-start", gap: 13 }}>
+          <div style={{ padding: "18px 16px 16px", display: "flex", alignItems: "center", gap: 14 }}>
             <input
               ref={avatarInputRef}
               type="file"
@@ -506,7 +682,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
               <PersonAvatar
                 name={snapshot.me.name}
                 avatarUrl={effectiveAvatarUrl}
-                size={56}
+                size={60}
                 online={snapshot.me.p2pOnline}
               />
               <span
@@ -514,18 +690,19 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                   position: "absolute",
                   right: -2,
                   bottom: -2,
-                  width: 20,
-                  height: 20,
+                  width: 22,
+                  height: 22,
                   borderRadius: 999,
                   background: "var(--m-surface)",
-                  border: "1px solid var(--m-border-strong)",
+                  border: "1px solid var(--m-border)",
+                  boxShadow: "0 2px 6px rgba(0, 0, 0, 0.08)",
                   color: "var(--m-ink)",
                   display: "inline-flex",
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
-                <Camera size={10.5} />
+                <Camera size={11} />
               </span>
             </button>
 
@@ -534,9 +711,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                 <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                   <span
                     style={{
-                      fontSize: 18,
-                      fontWeight: 700,
-                      letterSpacing: "-0.02em",
+                      fontSize: 19,
+                      fontWeight: 720,
+                      letterSpacing: "-0.025em",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
@@ -551,7 +728,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                       gap: 4,
                       fontSize: 11,
                       fontWeight: 600,
-                      padding: "2px 7px",
+                      padding: "2px 8px",
                       borderRadius: 999,
                       background: "var(--m-subtle)",
                       color: "var(--m-ink-2)",
@@ -574,39 +751,37 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                   <button
                     type="button"
                     onClick={openProfileEditor}
+                    aria-label="编辑个人资料"
                     className="tp-tap"
                     style={{
-                      height: 28,
-                      minHeight: 28,
-                      padding: "0 10px",
+                      width: 30,
+                      minWidth: 30,
+                      height: 30,
+                      minHeight: 30,
                       borderRadius: 999,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-canvas)",
+                      border: "none",
+                      background: "var(--m-subtle)",
                       color: "var(--m-ink-2)",
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      gap: 4,
                       flexShrink: 0,
                     }}
                   >
-                    <Pencil size={11} />
-                    <span>编辑</span>
+                    <Pencil size={13} />
                   </button>
                 )}
               </div>
 
               <div
                 style={{
-                  fontSize: 12.5,
+                  fontSize: 13,
                   color: snapshot.me.bio ? "var(--m-ink-2)" : "var(--m-ink-3)",
                   marginTop: 4,
-                  lineHeight: 1.4,
+                  lineHeight: 1.35,
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
                 }}
               >
-                {snapshot.me.bio || "未填写个人简介"}
+                {snapshot.me.bio || "点击右上角编辑个人简介"}
               </div>
 
               <div
@@ -619,102 +794,167 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                   whiteSpace: "nowrap",
                 }}
               >
-                {snapshot.me.deviceName} · {macOnline ? `已直连 ${macHostName}` : `等待连接 ${macHostName}`}
+                {macOnline ? `已直连 ${macHostName}` : `等待连接 ${macHostName}`}
               </div>
             </div>
           </div>
 
-          {/* Permanent Iroh P2P Node Card copy row directly inside card via hairline */}
+          {/* Compact P2P Node Copy Strip */}
           <div
             className="tp-hairline-t"
             style={{
-              padding: "10px 15px",
+              padding: "10px 16px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 10,
+              background: "color-mix(in srgb, var(--m-subtle) 45%, transparent)",
             }}
           >
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--m-ink-3)" }}>
-                Iroh P2P 节点名片
-              </div>
-              <div
+            <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 6 }}>
+              <span style={{ fontSize: 11, fontWeight: 620, color: "var(--m-ink-3)", flexShrink: 0 }}>P2P</span>
+              <span
                 style={{
                   fontSize: 11.5,
                   fontFamily: "var(--font-mono)",
-                  color: "var(--m-ink)",
-                  marginTop: 2,
+                  color: "var(--m-ink-2)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
                 }}
               >
                 {irohUri}
-              </div>
+              </span>
             </div>
             <button
               type="button"
               onClick={() => void handleCopyIroh()}
               className="tp-tap"
               style={{
-                height: 28,
-                minHeight: 28,
-                padding: "0 11px",
+                height: 26,
+                minHeight: 26,
+                padding: "0 10px",
                 borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-canvas)",
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
                 color: "var(--m-ink)",
-                fontSize: 11.5,
-                fontWeight: 600,
+                fontSize: 11,
+                fontWeight: 620,
                 gap: 4,
                 flexShrink: 0,
               }}
             >
-              {copied ? <Check size={11.5} /> : <Copy size={11.5} />}
+              {copied ? <Check size={11} /> : <Copy size={11} />}
               <span>{copied ? "已复制" : "复制"}</span>
             </button>
           </div>
         </div>
 
-        {/* 2. 模型实验室 Entry Row (READ-ONLY RANKINGS ONLY) */}
-        <button
-          type="button"
-          onClick={() => setModelLabOpen(true)}
-          className="tp-tap"
-          style={{
-            width: "100%",
-            minHeight: 52,
-            padding: "12px 15px",
-            borderRadius: 16,
-            border: "1px solid var(--m-border)",
-            background: "var(--m-surface)",
-            color: "var(--m-ink)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            textAlign: "left",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <Cpu size={16} strokeWidth={1.8} style={{ color: "var(--m-ink)", flexShrink: 0 }} />
-            <span style={{ fontSize: 14, fontWeight: 650 }}>模型实验室</span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
-              能力榜单 · 共 {snapshot.models.length} 个模型
-            </span>
-            <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
-          </div>
-        </button>
+        {/* 2. Quick Bento Row: Model Lab + Appearance */}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <button
+            type="button"
+            onClick={() => setModelLabOpen(true)}
+            className="tp-tap"
+            style={{
+              padding: "14px 14px 13px",
+              borderRadius: 20,
+              border: "0.5px solid var(--m-hairline)",
+              background: "var(--m-surface)",
+              boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+              color: "var(--m-ink)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 10,
+              textAlign: "left",
+            }}
+          >
+            <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Cpu size={16} strokeWidth={1.85} />
+              </span>
+              <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
+            </div>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 660, letterSpacing: "-0.015em" }}>模型实验室</div>
+              <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                能力榜单 · {snapshot.models.length} 个模型
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="tp-tap"
+            style={{
+              padding: "14px 14px 13px",
+              borderRadius: 20,
+              border: "0.5px solid var(--m-hairline)",
+              background: "var(--m-surface)",
+              boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+              color: "var(--m-ink)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 10,
+              textAlign: "left",
+            }}
+          >
+            <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                {theme === "dark" ? <Moon size={16} strokeWidth={1.85} /> : <Sun size={16} strokeWidth={1.85} />}
+              </span>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                切换
+              </span>
+            </div>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 660, letterSpacing: "-0.015em" }}>外观模式</div>
+              <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                当前：{theme === "dark" ? "深色模式" : "浅色模式"}
+              </div>
+            </div>
+          </button>
+        </div>
 
         {/* 3. 已连接引擎与配额 (Dynamic Connected-Only) */}
         <div
           style={{
-            borderRadius: 16,
-            border: "1px solid var(--m-border)",
+            borderRadius: 20,
+            border: "0.5px solid var(--m-hairline)",
             background: "var(--m-surface)",
+            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
             overflow: "hidden",
           }}
         >
@@ -728,16 +968,16 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
             }}
           >
             <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>
-              已连接引擎与配额
+              已连接账号与配额
             </span>
             <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
-              {enginesLoading && connectedEngines.length === 0
+              {enginesLoading && engineAccountRows.length === 0
                 ? "检测中…"
-                : `${connectedEngines.length} 个已连接`}
+                : `${engineAccountRows.length} 个账号`}
             </span>
           </div>
 
-          {connectedEngines.length === 0 ? (
+          {engineAccountRows.length === 0 ? (
             <div
               className="tp-hairline-t"
               style={{
@@ -751,148 +991,233 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                 : "宿主机暂未检测到已连接的本地 CLI 或 API 引擎"}
             </div>
           ) : (
-            connectedEngines.map((eng) => {
-              const quota = eng.quota;
-              const activeModel = eng.defaultModelLabel || eng.defaultModel;
-              const connBadge = eng.cliInstalled ? "CLI" : eng.apiKeyConfigured ? "API" : "已连接";
+            engineAccountRows.map((row) => {
+              const quota = row.quota;
+              const fiveHourAvail = Boolean(
+                quota &&
+                  (quota.fiveHourAvailable === true ||
+                    (quota.fiveHourAvailable !== false &&
+                      (typeof quota.fiveHourLeftPct === "number" || (quota.fiveHourUsedPct ?? 0) > 0))),
+              );
+              const sevenDayAvail = Boolean(
+                quota &&
+                  (quota.sevenDayAvailable === true ||
+                    (quota.sevenDayAvailable !== false &&
+                      (typeof quota.sevenDayLeftPct === "number" || (quota.weeklyUsedPct ?? 0) > 0))),
+              );
 
-              let quotaBarPct: number | null = null;
-              let quotaPrimaryLabel = "";
-              if (quota) {
-                if (typeof quota.fiveHourLeftPct === "number") {
-                  quotaBarPct = Math.max(0, Math.min(100, 100 - quota.fiveHourLeftPct));
-                  quotaPrimaryLabel = `5h 剩余 ${Math.round(quota.fiveHourLeftPct)}%`;
-                } else if (typeof quota.fiveHourUsedPct === "number") {
-                  quotaBarPct = Math.max(0, Math.min(100, quota.fiveHourUsedPct));
-                  quotaPrimaryLabel = `5h 已用 ${Math.round(quota.fiveHourUsedPct)}%`;
+              const fiveHourLeft =
+                quota && fiveHourAvail
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          typeof quota.fiveHourLeftPct === "number"
+                            ? quota.fiveHourLeftPct
+                            : 100 - (quota.fiveHourUsedPct ?? 0),
+                        ),
+                      ),
+                    )
+                  : null;
+              const sevenDayLeft =
+                quota && sevenDayAvail
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          typeof quota.sevenDayLeftPct === "number"
+                            ? quota.sevenDayLeftPct
+                            : 100 - (quota.weeklyUsedPct ?? 0),
+                        ),
+                      ),
+                    )
+                  : null;
+
+              const modelQuotas = quota?.modelQuotas ?? [];
+              const modelAvgLeft =
+                modelQuotas.length > 0
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          modelQuotas.reduce((sum, item) => sum + item.leftPct, 0) /
+                            modelQuotas.length,
+                        ),
+                      ),
+                    )
+                  : null;
+
+              const quotaLines: Array<{ label: string; leftPct: number; secondary?: boolean }> = [];
+              if (row.isGeminiFamily) {
+                const singleLeft = fiveHourLeft ?? modelAvgLeft ?? sevenDayLeft;
+                if (singleLeft !== null) {
+                  quotaLines.push({ label: "额度", leftPct: singleLeft });
+                }
+              } else {
+                if (fiveHourLeft !== null) quotaLines.push({ label: "5h", leftPct: fiveHourLeft });
+                if (sevenDayLeft !== null) quotaLines.push({ label: "7d", leftPct: sevenDayLeft, secondary: true });
+                if (quotaLines.length === 0 && modelAvgLeft !== null) {
+                  quotaLines.push({ label: "额度", leftPct: modelAvgLeft });
                 }
               }
 
-              const barColor =
-                quota?.status === "rerouted"
-                  ? "var(--status-danger)"
-                  : quota?.status === "warning"
-                    ? "var(--status-warning)"
-                    : "var(--m-ink)";
+              const resetText = quota?.resetLabel || (quota?.turnsToday ? `今日 ${quota.turnsToday} 轮` : "");
 
               return (
                 <div
-                  key={eng.engine}
+                  key={row.key}
                   className="tp-hairline-t"
                   style={{
-                    padding: "11px 15px",
+                    padding: "10px 15px",
                     display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
                   }}
                 >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <span
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: 999,
-                          background: "var(--status-online)",
-                          flexShrink: 0,
-                        }}
-                      />
-                      <span
-                        style={{
-                          fontSize: 13.5,
-                          fontWeight: 600,
-                          color: "var(--m-ink)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {eng.label}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          padding: "1px 6px",
-                          borderRadius: 6,
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-3)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {connBadge}
-                      </span>
-                    </div>
+                  {/* Left: Authentic Brand Logo + Account Name + CLI/API Tag + Reset Time */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                     <span
                       style={{
-                        fontSize: 11.5,
-                        color: "var(--m-ink-2)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        maxWidth: "46%",
-                        textAlign: "right",
+                        width: 30,
+                        height: 30,
+                        borderRadius: 9,
+                        background: "var(--m-subtle)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        color: "var(--m-ink)",
+                        flexShrink: 0,
                       }}
                     >
-                      {activeModel}
+                      <EngineBrandIcon engine={row.engine} />
                     </span>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                        <span
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: 620,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {row.accountName}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 620,
+                            padding: "1px 5px",
+                            borderRadius: 5,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {row.connBadge}
+                        </span>
+                      </div>
+                      {resetText && (
+                        <div
+                          className="tp-tabular"
+                          style={{
+                            fontSize: 10.5,
+                            color: "var(--m-ink-3)",
+                            marginTop: 2,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {resetText}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  {quota && quotaBarPct !== null && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div
-                        style={{
-                          width: "100%",
-                          height: 4,
-                          borderRadius: 999,
-                          background: "var(--m-subtle)",
-                          overflow: "hidden",
-                        }}
-                      >
-                        <div
-                          style={{
-                            width: `${quotaBarPct}%`,
-                            height: "100%",
-                            borderRadius: 999,
-                            background: barColor,
-                          }}
-                        />
-                      </div>
-                      <div
-                        className="tp-tabular"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          fontSize: 11,
-                          color: "var(--m-ink-3)",
-                        }}
-                      >
-                        <span>
-                          {quotaPrimaryLabel}
-                          {typeof quota.sevenDayLeftPct === "number"
-                            ? ` · 7d 剩余 ${Math.round(quota.sevenDayLeftPct)}%`
-                            : quota.weeklyUsedPct > 0
-                              ? ` · 7d 已用 ${Math.round(quota.weeklyUsedPct)}%`
-                              : ""}
-                        </span>
-                        <span>
-                          {quota.resetLabel
-                            ? quota.resetLabel
-                            : quota.turnsToday > 0
-                              ? `今日 ${quota.turnsToday} 轮`
-                              : quota.planLabel ?? ""}
-                        </span>
-                      </div>
+                  {/* Right: Compact 1-Line (Gemini) or 2-Line (5h + 7d) Progress Bars */}
+                  {quotaLines.length > 0 ? (
+                    <div
+                      style={{
+                        width: 148,
+                        flexShrink: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                      }}
+                    >
+                      {quotaLines.map((line) => {
+                        const lineColor =
+                          quota?.status === "rerouted"
+                            ? "var(--status-danger)"
+                            : line.leftPct <= 20 || quota?.status === "warning"
+                              ? "var(--status-warning)"
+                              : line.secondary
+                                ? "var(--m-ink-2)"
+                                : "var(--m-ink)";
+                        return (
+                          <div
+                            key={line.label}
+                            style={{ display: "flex", alignItems: "center", gap: 5 }}
+                          >
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                width: 22,
+                                fontSize: 10,
+                                fontWeight: 580,
+                                color: "var(--m-ink-3)",
+                                textAlign: "right",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {line.label}
+                            </span>
+                            <div
+                              style={{
+                                flex: 1,
+                                height: 3.5,
+                                borderRadius: 999,
+                                background: "var(--m-subtle)",
+                                overflow: "hidden",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${line.leftPct}%`,
+                                  height: "100%",
+                                  borderRadius: 999,
+                                  background: lineColor,
+                                }}
+                              />
+                            </div>
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                width: 28,
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                color: "var(--m-ink-2)",
+                                textAlign: "right",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {line.leftPct}%
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
+                  ) : (
+                    <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                      {row.fallbackLabel}
+                    </span>
                   )}
                 </div>
               );
@@ -900,315 +1225,610 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
           )}
         </div>
 
-        {/* 4. 推送通知 (APNs) & 宿主机连接 (Native iOS Bridge ONLY) */}
-        {hasNativeIosBridge && (
-          <div
-            style={{
-              borderRadius: 16,
-              border: "1px solid var(--m-border)",
-              background: "var(--m-surface)",
-              overflow: "hidden",
-            }}
-          >
-            <div
-              style={{
-                padding: "12px 15px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <Bell size={15.5} strokeWidth={1.8} />
-                <span style={{ fontSize: 13.5, fontWeight: 650 }}>消息推送通知</span>
-              </div>
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  color: synced ? "var(--status-online)" : "var(--m-ink-3)",
-                }}
-              >
-                <span
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 999,
-                    background: synced ? "var(--status-online)" : "var(--m-ink-muted)",
-                  }}
-                />
-                {synced ? "已同步" : "未同步"}
-              </span>
-            </div>
-
-            <div
-              className="tp-hairline-t"
-              style={{
-                padding: "10px 15px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                fontSize: 12.5,
-              }}
-            >
-              <span style={{ color: "var(--m-ink-3)" }}>通知权限</span>
-              <span style={{ fontWeight: 600, color: "var(--m-ink)" }}>
-                {formatPermissionLabel(pushStatus)}
-              </span>
-            </div>
-
-            <div
-              className="tp-hairline-t"
-              style={{
-                padding: "11px 15px 13px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 9,
-              }}
-            >
-              <label style={{ fontSize: 11.5, fontWeight: 600, color: "var(--m-ink-3)" }}>
-                APNs Push Gateway URL
-              </label>
-              <input
-                value={gatewayUrl}
-                onChange={(e) => setGatewayUrl(e.target.value)}
-                placeholder="https://push.3pace.app"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                style={{
-                  height: 38,
-                  borderRadius: 10,
-                  padding: "0 11px",
-                  border: "1px solid var(--m-border)",
-                  background: "var(--m-canvas)",
-                  color: "var(--m-ink)",
-                  fontFamily: "var(--font-mono)",
-                  fontSize: 12,
-                  outline: "none",
-                }}
-              />
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <button
-                  type="button"
-                  onClick={handleEnablePush}
-                  className="tp-tap"
-                  style={{
-                    height: 36,
-                    minHeight: 36,
-                    borderRadius: 10,
-                    border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    gap: 5,
-                  }}
-                >
-                  <Bell size={13} />
-                  <span>开启推送通知</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSendTestPush}
-                  className="tp-tap"
-                  style={{
-                    height: 36,
-                    minHeight: 36,
-                    borderRadius: 10,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-canvas)",
-                    color: "var(--m-ink)",
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    gap: 5,
-                  }}
-                >
-                  <Send size={12.5} />
-                  <span>发送测试推送</span>
-                </button>
-              </div>
-
-              {(pushNotice || pushStatus?.error) && (
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    color: pushStatus?.error ? "var(--status-danger)" : "var(--m-ink-3)",
-                  }}
-                >
-                  {pushStatus?.error ?? pushNotice}
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => postNativeBridge({ action: "openHostSetup" })}
-              className="tp-hairline-t tp-tap"
-              style={{
-                width: "100%",
-                minHeight: 44,
-                padding: "10px 15px",
-                borderLeft: "none",
-                borderRight: "none",
-                borderBottom: "none",
-                background: "transparent",
-                color: "var(--m-ink)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                fontSize: 13,
-                fontWeight: 600,
-              }}
-            >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                <Server size={14} />
-                <span>切换电脑宿主机地址</span>
-              </span>
-              <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
-            </button>
-          </div>
-        )}
-
-        {/* 5a. 外观模式 (浅色 / 深色) */}
+        {/* 4. 远程能力与连接（远程控制 Mac + 宿主机连接） */}
         <div
           style={{
-            borderRadius: 16,
-            border: "1px solid var(--m-border)",
+            borderRadius: 20,
+            border: "0.5px solid var(--m-hairline)",
             background: "var(--m-surface)",
-            padding: "12px 15px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-            {theme === "dark" ? <Moon size={16} /> : <Sun size={16} />}
-            <span style={{ fontSize: 14, fontWeight: 650 }}>外观模式</span>
-          </div>
-
-          <div className="tp-capsule-strip">
-            <button
-              type="button"
-              onClick={() => {
-                if (theme !== "light") onToggleTheme();
-              }}
-              className={`tp-capsule-pill ${theme === "light" ? "is-active" : ""}`}
-            >
-              浅色
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (theme !== "dark") onToggleTheme();
-              }}
-              className={`tp-capsule-pill ${theme === "dark" ? "is-active" : ""}`}
-            >
-              深色
-            </button>
-          </div>
-        </div>
-
-        {/* 5b. 已配对设备 */}
-        <div
-          style={{
-            borderRadius: 16,
-            border: "1px solid var(--m-border)",
-            background: "var(--m-surface)",
+            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
             overflow: "hidden",
           }}
         >
-          <div style={{ padding: "12px 15px 10px", fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>
-            已配对设备
-          </div>
-          {snapshot.me.pairedDevices.map((dev) => (
-            <div
-              key={dev.id}
-              className="tp-hairline-t"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                padding: "10px 15px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                <span
-                  style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: 9,
-                    background: "var(--m-subtle)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
-                  {dev.platform === "mac" ? <Laptop size={15} /> : <Smartphone size={15} />}
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: 600,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {dev.name}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
-                    最近活跃 · {formatShortTime(dev.lastSeenAt)}
-                  </div>
-                </div>
-              </div>
+          <button
+            type="button"
+            onClick={() => setRemoteControlOpen(true)}
+            className="tp-tap"
+            style={{
+              width: "100%",
+              minHeight: 54,
+              padding: "12px 16px",
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <span
                 style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
                   display: "inline-flex",
                   alignItems: "center",
-                  gap: 5,
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  color: dev.online ? "var(--status-online)" : "var(--m-ink-3)",
+                  justifyContent: "center",
                   flexShrink: 0,
+                  color: "var(--m-ink)",
                 }}
               >
-                <span
-                  style={{
-                    width: 5.5,
-                    height: 5.5,
-                    borderRadius: 999,
-                    background: dev.online ? "var(--status-online)" : "var(--m-ink-muted)",
-                  }}
-                />
-                {dev.online ? "直连中" : "休眠"}
+                <Monitor size={16} strokeWidth={1.9} />
               </span>
-            </div>
-          ))}
+              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1 }}>
+                <span style={{ fontSize: 14, fontWeight: 620 }}>远程控制 Mac</span>
+                <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                  屏幕画面 · 点击输入 · 防休眠与系统控制
+                </span>
+              </span>
+            </span>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                fontWeight: 600,
+                color: mobileConnectInfo?.remoteControlEnabled ? "var(--status-online)" : "var(--m-ink-3)",
+                flexShrink: 0,
+              }}
+            >
+              <span>{mobileConnectInfo?.remoteControlEnabled ? "已开启" : "去开启"}</span>
+              <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (hasNativeIosBridge) {
+                postNativeBridge({ action: "openHostSetup" });
+              } else {
+                setSettingsOpen(true);
+              }
+            }}
+            className="tp-hairline-t tp-tap"
+            style={{
+              width: "100%",
+              minHeight: 52,
+              padding: "12px 16px",
+              borderLeft: "none",
+              borderRight: "none",
+              borderBottom: "none",
+              background: "transparent",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <Wifi size={15.5} strokeWidth={1.9} />
+              </span>
+              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1 }}>
+                <span style={{ fontSize: 14, fontWeight: 600 }}>远程连接与 Tailscale</span>
+                <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                  {macHostName} · {connectionChannelLabel}
+                </span>
+              </span>
+            </span>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                fontWeight: 600,
+                color: macOnline ? "var(--status-online)" : "var(--m-ink-3)",
+                flexShrink: 0,
+              }}
+            >
+              <span>{macOnline ? "在线" : "未连接"}</span>
+              <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+            </span>
+          </button>
+        </div>
+
+        {/* 5. 设置入口 */}
+        <div
+          style={{
+            borderRadius: 20,
+            border: "0.5px solid var(--m-hairline)",
+            background: "var(--m-surface)",
+            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+            overflow: "hidden",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="tp-tap"
+            style={{
+              width: "100%",
+              minHeight: 52,
+              padding: "12px 16px",
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 600 }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <Settings size={15.5} strokeWidth={1.9} />
+              </span>
+              <span>设置</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
+              <span>通知 · 外观 · 已配对设备</span>
+              <ChevronRight size={15} />
+            </span>
+          </button>
         </div>
 
         {/* 5c. 版本 footer */}
         <div
           className="tp-tabular"
           style={{
-            padding: "6px 0 8px",
+            padding: "4px 0 8px",
             textAlign: "center",
             fontSize: 11.5,
             color: "var(--m-ink-3)",
           }}
         >
-          3pace Mobile · v0.1.7
+          3pace Mobile · v0.1.7 · 本地优先
+        </div>
         </div>
       </div>
+
+      {/* Mac Remote Control Full-Screen Sheet */}
+      {remoteControlOpen && (
+        <RemoteControlSheet
+          apiBase={apiBase}
+          onClose={() => {
+            setRemoteControlOpen(false);
+            void fetchMobileConnectInfo();
+          }}
+        />
+      )}
+
+      {/* Unified Settings Full-Screen Sheet */}
+      {settingsOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 75,
+            background: "var(--m-card-soft)",
+            display: "flex",
+            flexDirection: "column",
+            animation: "tpPushIn 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+        >
+          <div
+            className="tp-safe-top tp-hairline-b"
+            style={{
+              background: "var(--m-surface)",
+              paddingLeft: 16,
+              paddingRight: 16,
+              paddingBottom: 10,
+            }}
+          >
+            <div style={{ height: 48, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span style={{ fontSize: 17, fontWeight: 700, color: "var(--m-ink)" }}>设置</span>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="关闭设置"
+                className="tp-tap"
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="tp-scroll-y"
+            style={{
+              flex: 1,
+              minHeight: 0,
+              padding: "14px 16px calc(28px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {/* Group 1: Notifications & Appearance */}
+              <div
+                style={{
+                  borderRadius: 20,
+                  border: "0.5px solid var(--m-hairline)",
+                  background: "var(--m-surface)",
+                  overflow: "hidden",
+                }}
+              >
+                {hasNativeIosBridge && (
+                  <button
+                    type="button"
+                    onClick={() => setPushSheetOpen(true)}
+                    className="tp-tap"
+                    style={{
+                      width: "100%",
+                      minHeight: 50,
+                      padding: "12px 16px",
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 580 }}>
+                      <Bell size={16} strokeWidth={1.85} style={{ color: "var(--m-ink-2)" }} />
+                      <span>消息推送通知</span>
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: synced ? "var(--status-online)" : "var(--m-ink-3)" }}>
+                      <span>{synced ? "已同步" : formatPermissionLabel(pushStatus)}</span>
+                      <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className={hasNativeIosBridge ? "tp-hairline-t tp-tap" : "tp-tap"}
+                  style={{
+                    width: "100%",
+                    minHeight: 50,
+                    padding: "12px 16px",
+                    borderLeft: "none",
+                    borderRight: "none",
+                    borderBottom: "none",
+                    borderTop: hasNativeIosBridge ? undefined : "none",
+                    background: "transparent",
+                    color: "var(--m-ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 580 }}>
+                    {theme === "dark" ? (
+                      <Moon size={16} strokeWidth={1.85} style={{ color: "var(--m-ink-2)" }} />
+                    ) : (
+                      <Sun size={16} strokeWidth={1.85} style={{ color: "var(--m-ink-2)" }} />
+                    )}
+                    <span>外观主题</span>
+                  </span>
+                  <span style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>
+                    {theme === "dark" ? "深色" : "浅色"}
+                  </span>
+                </button>
+              </div>
+
+              {/* Group 2: Host Connection & Pairing */}
+              <div
+                style={{
+                  borderRadius: 20,
+                  border: "0.5px solid var(--m-hairline)",
+                  background: "var(--m-surface)",
+                  overflow: "hidden",
+                }}
+              >
+                <div style={{ padding: "12px 16px 8px", fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)" }}>
+                  宿主机连接与配对
+                </div>
+
+                {hasNativeIosBridge && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      postNativeBridge({ action: "openHostSetup" });
+                    }}
+                    className="tp-hairline-t tp-tap"
+                    style={{
+                      width: "100%",
+                      minHeight: 50,
+                      padding: "12px 16px",
+                      borderLeft: "none",
+                      borderRight: "none",
+                      borderBottom: "none",
+                      background: "transparent",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 580 }}>
+                      <Server size={16} strokeWidth={1.85} style={{ color: "var(--m-ink-2)" }} />
+                      <span>扫码重新配对 / 切换宿主机</span>
+                    </span>
+                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+                  </button>
+                )}
+
+                <div
+                  className="tp-hairline-t"
+                  style={{
+                    padding: "11px 16px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    fontSize: 13,
+                  }}
+                >
+                  <span style={{ color: "var(--m-ink-2)" }}>当前通道</span>
+                  <span style={{ color: "var(--m-ink-3)", fontSize: 12 }}>
+                    {connectionChannelLabel}
+                  </span>
+                </div>
+                {(mobileConnectInfo?.tailscaleUrl || mobileConnectInfo?.tailscaleIp) && (
+                  <div
+                    className="tp-hairline-t"
+                    style={{
+                      padding: "11px 16px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      fontSize: 13,
+                    }}
+                  >
+                    <span style={{ color: "var(--m-ink-2)" }}>Tailscale 地址</span>
+                    <span className="tp-tabular" style={{ color: "var(--m-ink-3)", fontSize: 12 }}>
+                      {mobileConnectInfo.tailscaleMagicDns || mobileConnectInfo.tailscaleIp || mobileConnectInfo.tailscaleUrl}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Group 3: Paired Devices */}
+              <div
+                style={{
+                  borderRadius: 20,
+                  border: "0.5px solid var(--m-hairline)",
+                  background: "var(--m-surface)",
+                  overflow: "hidden",
+                }}
+              >
+                <div style={{ padding: "12px 16px 10px", fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)" }}>
+                  已配对设备
+                </div>
+                {snapshot.me.pairedDevices.length === 0 ? (
+                  <div className="tp-hairline-t" style={{ padding: "12px 16px", fontSize: 12.5, color: "var(--m-ink-3)" }}>
+                    暂无其他已配对设备
+                  </div>
+                ) : (
+                  snapshot.me.pairedDevices.map((dev) => (
+                    <div
+                      key={dev.id}
+                      className="tp-hairline-t"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "10px 16px",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <span
+                          style={{
+                            width: 30,
+                            height: 30,
+                            borderRadius: 9,
+                            background: "var(--m-subtle)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {dev.platform === "mac" ? <Laptop size={14} /> : <Smartphone size={14} />}
+                        </span>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {dev.name}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            最近活跃 · {formatShortTime(dev.lastSeenAt)}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: dev.online ? "var(--status-online)" : "var(--m-ink-3)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 5.5,
+                            height: 5.5,
+                            borderRadius: 999,
+                            background: dev.online ? "var(--status-online)" : "var(--m-ink-muted)",
+                          }}
+                        />
+                        {dev.online ? "直连中" : "休眠"}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div style={{ textAlign: "center", fontSize: 11.5, color: "var(--m-ink-3)", paddingTop: 4 }}>
+                3pace Mobile · v0.1.7
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Push Notification Settings Sheet */}
+      {pushSheetOpen && (
+        <div className="tp-sheet-backdrop" style={{ zIndex: 90 }} onClick={() => setPushSheetOpen(false)}>
+          <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="tp-hairline-b"
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 16px 12px" }}
+            >
+              <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>消息推送通知</span>
+              <button
+                type="button"
+                className="tp-tap"
+                onClick={() => setPushSheetOpen(false)}
+                style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+              <div
+                style={{
+                  padding: "11px 13px",
+                  borderRadius: 13,
+                  background: "var(--m-card-soft)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  fontSize: 13,
+                }}
+              >
+                <span style={{ color: "var(--m-ink-3)" }}>系统通知权限</span>
+                <span style={{ fontWeight: 620, color: "var(--m-ink)" }}>
+                  {formatPermissionLabel(pushStatus)} · {synced ? "已同步" : "未同步"}
+                </span>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-3)" }}>
+                  APNs Push Gateway URL
+                </label>
+                <input
+                  value={gatewayUrl}
+                  onChange={(e) => setGatewayUrl(e.target.value)}
+                  placeholder="https://push.3pace.app"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  style={{
+                    height: 42,
+                    borderRadius: 12,
+                    padding: "0 13px",
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-card-soft)",
+                    color: "var(--m-ink)",
+                    fontFamily: "var(--font-mono)",
+                    fontSize: 12.5,
+                    outline: "none",
+                  }}
+                />
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 2 }}>
+                <button
+                  type="button"
+                  onClick={handleEnablePush}
+                  className="tp-tap"
+                  style={{
+                    height: 42,
+                    borderRadius: 12,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 13.5,
+                    fontWeight: 650,
+                    gap: 6,
+                  }}
+                >
+                  <Bell size={14} />
+                  <span>开启推送</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendTestPush}
+                  className="tp-tap"
+                  style={{
+                    height: 42,
+                    borderRadius: 12,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 13.5,
+                    fontWeight: 650,
+                    gap: 6,
+                  }}
+                >
+                  <Send size={13.5} />
+                  <span>发送测试</span>
+                </button>
+              </div>
+
+              {(pushNotice || pushStatus?.error) && (
+                <div style={{ fontSize: 12, color: pushStatus?.error ? "var(--status-danger)" : "var(--m-ink-3)" }}>
+                  {pushStatus?.error ?? pushNotice}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Inline Profile Edit Sheet (name, bio, presence) */}
       {editSheetOpen && (

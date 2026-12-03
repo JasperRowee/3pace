@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, systemPreferences } from "electron";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -231,6 +231,35 @@ function registerIpcHandlers() {
     if (typeof absPath !== "string" || !absPath.trim()) return false;
     shell.showItemInFolder(absPath);
     return true;
+  });
+
+  ipcMain.handle("threePace:copyFileToClipboard", async (_event, absPath) => {
+    if (typeof absPath !== "string" || !absPath.trim()) return false;
+    const resolvedPath = path.resolve(absPath.trim());
+    if (!fs.existsSync(resolvedPath)) return false;
+    try {
+      if (process.platform === "darwin") {
+        execFileSync(
+          "osascript",
+          [
+            "-e",
+            "on run argv",
+            "-e",
+            "set the clipboard to (POSIX file (item 1 of argv))",
+            "-e",
+            "end run",
+            "--",
+            resolvedPath,
+          ],
+          { timeout: 3000, stdio: "ignore" },
+        );
+        return true;
+      }
+      clipboard.writeText(resolvedPath);
+      return true;
+    } catch {
+      return false;
+    }
   });
 
   const MAC_PRIVACY_URLS = {

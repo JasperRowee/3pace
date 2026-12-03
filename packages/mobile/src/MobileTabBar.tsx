@@ -45,8 +45,26 @@ export function MobileTabBar({
   ] as const;
 
   return (
-    <nav
-      aria-label="底部导航"
+    <>
+      {/* Soft bottom fade scrim so scrolling list rows never awkwardly peek beneath the floating pill */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: "calc(96px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))",
+          zIndex: 20,
+          pointerEvents: "none",
+          background:
+            "linear-gradient(to top, var(--m-canvas) 0%, var(--m-canvas) 44%, color-mix(in srgb, var(--m-canvas) 80%, transparent) 72%, transparent 100%)",
+          opacity: hidden ? 0 : 1,
+          transition: "opacity 180ms ease",
+        }}
+      />
+      <nav
+        aria-label="底部导航"
       aria-hidden={hidden || undefined}
       className="tp-floating-tabbar"
       style={{
@@ -149,6 +167,7 @@ export function MobileTabBar({
           </button>
         );
       })}
-    </nav>
+      </nav>
+    </>
   );
 }

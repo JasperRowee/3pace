@@ -401,6 +401,11 @@ export const desktopApi = {
     return { ok: false, online: false, error: res.status ? `查询失败 (HTTP ${res.status})` : "无法连接本机服务" };
   },
 
+  async getMyFriendCard(): Promise<MyFriendCardClient | null> {
+    const res = await reqJson<MyFriendCardClient>("/api/p2p/my-card");
+    return res.ok && res.data?.ok ? res.data : null;
+  },
+
   async updateMyProfile(payload: UpdateMyProfilePayload): Promise<{ ok: boolean; error?: string }> {
     const res = await reqJson<{ ok?: boolean; error?: string }>("/api/me", {
       method: "PATCH",
@@ -681,6 +686,29 @@ export const desktopApi = {
   deleteEngineAccount: (accountId: string) =>
     reqJson(`/api/engines/accounts/${encodeURIComponent(accountId)}`, { method: "DELETE" }).then((r) => r.ok),
 
+  async renameEngineAccount(
+    accountId: string,
+    label: string,
+  ): Promise<{ ok: boolean; accountId?: string; label?: string; engines?: EngineAccountStatus[]; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      accountId?: string;
+      label?: string;
+      engines?: EngineAccountStatus[];
+      error?: string;
+    }>(`/api/ai/accounts/${encodeURIComponent(accountId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ label }),
+    });
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      accountId: res.data?.accountId,
+      label: res.data?.label,
+      engines: res.data?.engines,
+      error: res.data?.error ?? (!res.ok ? `重命名账号失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async launchEngineAccountLogin(accountId: string): Promise<{ ok: boolean; command?: string; message?: string; error?: string }> {
     const res = await reqJson<{ ok: boolean; command?: string; message?: string; error?: string }>(
       `/api/engines/accounts/${encodeURIComponent(accountId)}/login`,
@@ -849,6 +877,30 @@ export const desktopApi = {
     return res.ok ? res.data : null;
   },
 
+  async fetchMobileConnect(): Promise<MobileConnectStatusClient | null> {
+    const res = await reqJson<MobileConnectStatusClient>("/api/connect/mobile");
+    return res.ok ? res.data : null;
+  },
+
+  async updateMobileConnectConfig(patch: {
+    tunnelEnabled?: boolean;
+    customDomain?: string;
+    rotateToken?: boolean;
+    requireLanAuth?: boolean;
+    remoteControlEnabled?: boolean;
+  }): Promise<MobileConnectStatusClient | null> {
+    const res = await reqJson<MobileConnectStatusClient>("/api/connect/mobile/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    });
+    return res.ok ? res.data : null;
+  },
+
+  async fetchRemoteControlStatus(): Promise<RemoteControlStatusClient | null> {
+    const res = await reqJson<RemoteControlStatusClient>("/api/remote-control/status");
+    return res.ok ? res.data : null;
+  },
+
   async fetchP2pSyncStatus(): Promise<P2pSyncStatusClient | null> {
     const res = await reqJson<P2pSyncStatusClient>("/api/p2p/sync/status");
     return res.ok ? res.data : null;
@@ -968,6 +1020,69 @@ export interface PairingInfoClient {
   pairedDevices: Array<{ id: string; name: string; platform: string; online: boolean; lastSeenAt: number }>;
 }
 
+export type TailscaleStateClient = "running" | "stopped" | "needs_login" | "missing";
+
+export type TunnelStatusClient =
+  | "disabled"
+  | "starting"
+  | "connected"
+  | "custom_domain"
+  | "tailscale_missing"
+  | "tailscale_stopped"
+  | "needs_login"
+  | "error";
+
+export interface MobileConnectStatusClient {
+  ok: boolean;
+  lanUrl: string;
+  tunnelEnabled: boolean;
+  tunnelStatus: TunnelStatusClient;
+  tunnelUrl: string | null;
+  customDomain: string;
+  pairToken: string;
+  pairUri: string;
+  pairQrSvg: string;
+  requireLanAuth: boolean;
+  remoteControlEnabled: boolean;
+  tailscaleInstalled: boolean;
+  tailscaleState: TailscaleStateClient;
+  tailscaleIp: string | null;
+  tailscaleDnsName: string | null;
+  tailscaleAuthUrl: string | null;
+  deviceName: string;
+  installHint?: string;
+  lastError?: string | null;
+}
+
+export interface RemoteControlActionLogClient {
+  id: string;
+  action: string;
+  detail: string;
+  at: number;
+  ok: boolean;
+}
+
+export interface RemoteControlStatusClient {
+  ok: boolean;
+  enabled: boolean;
+  platform: string;
+  hostname: string;
+  uptimeSec: number;
+  cpuLoad: [number, number, number];
+  memory: {
+    totalBytes: number;
+    usedBytes: number;
+    usedPct: number;
+  };
+  battery: {
+    pct: number;
+    charging: boolean;
+  } | null;
+  frontmostApp: string | null;
+  caffeinateActive: boolean;
+  recentActions: RemoteControlActionLogClient[];
+}
+
 export interface P2pSyncStatusClient {
   ok: boolean;
   nodeId: string;
@@ -997,6 +1112,19 @@ export interface PeerProfileLookupResult {
   reachable?: boolean;
   profile?: PeerProfileData | null;
   error?: string;
+}
+
+export interface MyFriendCardClient {
+  ok: boolean;
+  online?: boolean;
+  nodeId: string;
+  shareCard: string;
+  name?: string;
+  bio?: string;
+  avatarUrl?: string | null;
+  presence?: UserPresence;
+  friendQrUri: string;
+  friendQrSvg: string;
 }
 
 export interface UpdateMyProfilePayload {

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type AiEngineId,
   type AppBootstrapSnapshot,
@@ -8,11 +9,13 @@ import {
   type FileContextCapsule,
   type Group,
   type Message,
+  SERVER_PORT,
   type TaskLineItem,
   compileSkillForModel,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
 import { isCadencePreviewEnabled, runCadencePreview } from "./cadence-preview.ts";
 import {
@@ -61,6 +64,66 @@ interface ActiveRun extends StreamRunHandle {
 
 const MAX_RECORDED_TOOL_CALLS = 50;
 const MAX_TASK_LINES = 60;
+const COLLAB_MCP_SERVER_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "collab-mcp-server.mjs",
+);
+
+export interface CollabMcpBridgeConfig {
+  serverUrl: string;
+  env: Record<string, string>;
+  claudeMcpConfigPath?: string;
+  codexConfigOverrides: string[];
+}
+
+export function prepareCollabMcpBridge(
+  dataDir: string,
+  threadId: string | undefined,
+  botId: string,
+): CollabMcpBridgeConfig {
+  const serverUrl = (
+    process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
+  ).replace(/\/+$/, "");
+  const env: Record<string, string> = {
+    THREEPACE_SERVER_URL: serverUrl,
+    THREEPACE_THREAD_ID: threadId || "",
+    THREEPACE_BOT_ID: botId,
+  };
+
+  if (!fs.existsSync(COLLAB_MCP_SERVER_PATH)) {
+    return { serverUrl, env, codexConfigOverrides: [] };
+  }
+
+  let claudeMcpConfigPath: string | undefined;
+  try {
+    const cfgDir = path.join(path.resolve(dataDir), "mcp-configs");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const safeKey = `${botId}_${threadId || "global"}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+    claudeMcpConfigPath = path.join(cfgDir, `collab-${safeKey}.json`);
+    const payload = {
+      mcpServers: {
+        threepace_collab: {
+          command: process.execPath,
+          args: [COLLAB_MCP_SERVER_PATH],
+          env,
+        },
+      },
+    };
+    fs.writeFileSync(claudeMcpConfigPath, JSON.stringify(payload, null, 2), "utf8");
+  } catch {
+    claudeMcpConfigPath = undefined;
+  }
+
+  const codexConfigOverrides = [
+    `mcp_servers.threepace_collab.command=${JSON.stringify(process.execPath)}`,
+    `mcp_servers.threepace_collab.args=${JSON.stringify([COLLAB_MCP_SERVER_PATH])}`,
+    `mcp_servers.threepace_collab.env.THREEPACE_SERVER_URL=${JSON.stringify(env.THREEPACE_SERVER_URL)}`,
+    `mcp_servers.threepace_collab.env.THREEPACE_THREAD_ID=${JSON.stringify(env.THREEPACE_THREAD_ID)}`,
+    `mcp_servers.threepace_collab.env.THREEPACE_BOT_ID=${JSON.stringify(env.THREEPACE_BOT_ID)}`,
+  ];
+
+  return { serverUrl, env, claudeMcpConfigPath, codexConfigOverrides };
+}
 
 export function resolveThreadExecutionWorkspace(
   snap: AppBootstrapSnapshot,
@@ -279,95 +342,228 @@ const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 const MAX_RUN_DURATION_MS = 15 * 60_000;
 const STATUS_THROTTLE_MS = 250;
 const MAX_PERSISTED_CLI_SESSIONS = 500;
-const CLI_SESSIONS_FILE = path.join(os.homedir(), ".3pace", "cli-sessions.json");
+const CLI_SESSIONS_FILENAME = "cli-sessions.json";
 
-const cliSessions = new Map<string, string>();
-let cliSessionsLoaded = false;
-
-function isTestMode(): boolean {
-  return Boolean(
-    process.env.VITEST ||
-    process.env.NODE_ENV === "test" ||
-    process.env.THREEPACE_TEST === "1",
-  );
+export interface CliSessionSlot {
+  sessionId: string;
+  lastSeenMessageId?: string;
+  updatedAt: number;
 }
+
+const cliSessionsByDataDir = new Map<string, Map<string, CliSessionSlot>>();
 
 function supportsCliSessionResume(engine: CliEngineId): boolean {
   return engine === "claude" || engine === "codex" || engine === "antigravity-acp" || engine === "antigravity";
 }
 
 function cliSessionKey(threadId: string, botId: string, engine: CliEngineId): string {
-  return `${threadId}:${botId}:${engine}`;
+  return `${threadId}::${botId}::${engine}`;
 }
 
-function ensureCliSessionsLoaded(): void {
-  if (cliSessionsLoaded) return;
-  cliSessionsLoaded = true;
-  if (isTestMode()) return;
+function getCliSessionsFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), CLI_SESSIONS_FILENAME);
+}
+
+function getCliSessionMap(dataDir: string): Map<string, CliSessionSlot> {
+  const dirKey = path.resolve(dataDir);
+  const cached = cliSessionsByDataDir.get(dirKey);
+  if (cached) return cached;
+
+  const map = new Map<string, CliSessionSlot>();
+  cliSessionsByDataDir.set(dirKey, map);
+
   try {
-    if (!fs.existsSync(CLI_SESSIONS_FILE)) return;
-    const raw = fs.readFileSync(CLI_SESSIONS_FILE, "utf8");
+    const filePath = getCliSessionsFilePath(dirKey);
+    if (!fs.existsSync(filePath)) return map;
+    const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const now = Date.now();
       for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
         if (typeof val === "string" && val.trim()) {
-          cliSessions.set(key, val.trim());
+          map.set(key, { sessionId: val.trim(), updatedAt: now });
+        } else if (val && typeof val === "object" && !Array.isArray(val)) {
+          const rec = val as Record<string, unknown>;
+          if (typeof rec.sessionId === "string" && rec.sessionId.trim()) {
+            map.set(key, {
+              sessionId: rec.sessionId.trim(),
+              ...(typeof rec.lastSeenMessageId === "string" && rec.lastSeenMessageId.trim()
+                ? { lastSeenMessageId: rec.lastSeenMessageId.trim() }
+                : {}),
+              updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now,
+            });
+          }
         }
       }
     }
   } catch {
     // ignore corrupt or unreadable session cache
   }
+  return map;
 }
 
-function persistCliSessions(): void {
-  if (isTestMode()) return;
+function persistCliSessions(dataDir: string, map: Map<string, CliSessionSlot>): void {
+  const dirKey = path.resolve(dataDir);
+  const filePath = getCliSessionsFilePath(dirKey);
+  const tmpPath = path.join(dirKey, `.${CLI_SESSIONS_FILENAME}.${process.pid}.${Date.now()}.tmp`);
   try {
-    while (cliSessions.size > MAX_PERSISTED_CLI_SESSIONS) {
-      const oldestKey = cliSessions.keys().next().value;
-      if (oldestKey === undefined) break;
-      cliSessions.delete(oldestKey);
+    if (map.size > MAX_PERSISTED_CLI_SESSIONS) {
+      const sortedKeys = Array.from(map.entries())
+        .sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+        .map(([k]) => k);
+      const excess = map.size - MAX_PERSISTED_CLI_SESSIONS;
+      for (let i = 0; i < excess; i += 1) {
+        map.delete(sortedKeys[i]!);
+      }
     }
-    fs.mkdirSync(path.dirname(CLI_SESSIONS_FILE), { recursive: true });
-    fs.writeFileSync(CLI_SESSIONS_FILE, JSON.stringify(Object.fromEntries(cliSessions), null, 2), "utf8");
+    fs.mkdirSync(dirKey, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(map), null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
   } catch {
-    // ignore persistence failures
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
   }
 }
 
-function getCliSession(threadId: string, botId: string, engine: CliEngineId): string | undefined {
-  ensureCliSessionsLoaded();
-  return cliSessions.get(cliSessionKey(threadId, botId, engine));
+export function getCliSessionSlot(
+  dataDir: string,
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+): CliSessionSlot | undefined {
+  const map = getCliSessionMap(dataDir);
+  return map.get(cliSessionKey(threadId, botId, engine));
 }
 
-function setCliSession(threadId: string, botId: string, engine: CliEngineId, sessionId: string): void {
+export function setCliSessionSlot(
+  dataDir: string,
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+  sessionId: string,
+  lastSeenMessageId?: string,
+): void {
   const cleanId = sessionId.trim();
   if (!cleanId) return;
-  ensureCliSessionsLoaded();
+  const map = getCliSessionMap(dataDir);
   const key = cliSessionKey(threadId, botId, engine);
-  if (cliSessions.get(key) === cleanId) return;
-  cliSessions.delete(key);
-  cliSessions.set(key, cleanId);
-  persistCliSessions();
+  const prev = map.get(key);
+  const nextLastSeen = lastSeenMessageId?.trim() || prev?.lastSeenMessageId;
+  const slot: CliSessionSlot = {
+    sessionId: cleanId,
+    ...(nextLastSeen ? { lastSeenMessageId: nextLastSeen } : {}),
+    updatedAt: Date.now(),
+  };
+  map.delete(key);
+  map.set(key, slot);
+  persistCliSessions(dataDir, map);
 }
 
-function deleteCliSession(threadId: string, botId: string, engine: CliEngineId): void {
-  ensureCliSessionsLoaded();
+function updateCliSessionLastSeen(
+  dataDir: string,
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+  lastSeenMessageId: string,
+): void {
+  const cleanMsgId = lastSeenMessageId.trim();
+  if (!cleanMsgId) return;
+  const map = getCliSessionMap(dataDir);
   const key = cliSessionKey(threadId, botId, engine);
-  if (cliSessions.delete(key)) {
-    persistCliSessions();
+  const prev = map.get(key);
+  if (!prev) return;
+  prev.lastSeenMessageId = cleanMsgId;
+  prev.updatedAt = Date.now();
+  persistCliSessions(dataDir, map);
+}
+
+function deleteCliSessionSlot(dataDir: string, threadId: string, botId: string, engine: CliEngineId): void {
+  const map = getCliSessionMap(dataDir);
+  const key = cliSessionKey(threadId, botId, engine);
+  if (map.delete(key)) {
+    persistCliSessions(dataDir, map);
   }
 }
 
-function buildResumeTurnPrompt(userPrompt: string, attachments?: Message["attachments"]): string {
-  const usableAttachments = (attachments ?? []).filter((att) => att.localPath || att.textPreview);
-  if (usableAttachments.length === 0) return userPrompt;
-  const attLines = usableAttachments.map((att) => {
-    const pathNote = att.localPath ? ` (Local file path: ${att.localPath})` : "";
-    const previewNote = att.textPreview ? `\nContent preview:\n${att.textPreview.slice(0, 4000)}` : "";
-    return `- [${att.kind.toUpperCase()}] ${att.name}${pathNote}${previewNote}`;
+export function clearBotCliSessionsForThread(threadId: string, dataDir?: string): number {
+  let cleared = 0;
+  const prefixNew = `${threadId}::`;
+  const prefixLegacy = `${threadId}:`;
+
+  const clearInDir = (dirKey: string, map: Map<string, CliSessionSlot>) => {
+    let dirChanged = false;
+    for (const key of Array.from(map.keys())) {
+      if (key.startsWith(prefixNew) || key.startsWith(prefixLegacy)) {
+        map.delete(key);
+        cleared += 1;
+        dirChanged = true;
+      }
+    }
+    if (dirChanged) {
+      persistCliSessions(dirKey, map);
+    }
+  };
+
+  if (dataDir) {
+    const dirKey = path.resolve(dataDir);
+    clearInDir(dirKey, getCliSessionMap(dirKey));
+  } else {
+    for (const [dirKey, map] of cliSessionsByDataDir.entries()) {
+      clearInDir(dirKey, map);
+    }
+  }
+  return cleared;
+}
+
+export function buildCrossEngineIncrementalSyncBlock(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  lastSeenMessageId?: string,
+  excludeMessageIds?: Set<string>,
+): string {
+  if (!lastSeenMessageId) return "";
+  const messages = snap.messagesByThread[threadId] ?? [];
+  const lastIdx = messages.findIndex((m) => m.id === lastSeenMessageId);
+  if (lastIdx < 0) return "";
+  const missed = messages
+    .slice(lastIdx + 1)
+    .filter((m) => {
+      if (excludeMessageIds?.has(m.id)) return false;
+      return Boolean(m.text && m.text.trim());
+    })
+    .slice(-8);
+  if (missed.length === 0) return "";
+  const lines = missed.map((m) => {
+    const speaker = m.senderName || (m.role === "user" ? "User" : m.role === "bot" ? "Bot" : "System");
+    const compact = m.text.replace(/\s+/g, " ").trim().slice(0, 180);
+    return `- ${speaker}: ${compact}`;
   });
-  return `[Attached Files & Images]\n${attLines.join("\n\n")}\n\n${userPrompt}`;
+  return `[跨引擎增量同步：在你上次活跃后新增的对话]\n${lines.join("\n")}`;
+}
+
+function buildResumeTurnPrompt(
+  userPrompt: string,
+  attachments?: Message["attachments"],
+  incrementalSyncBlock?: string,
+): string {
+  const sections: string[] = [];
+  if (incrementalSyncBlock && incrementalSyncBlock.trim()) {
+    sections.push(incrementalSyncBlock.trim());
+  }
+  const usableAttachments = (attachments ?? []).filter((att) => att.localPath || att.textPreview);
+  if (usableAttachments.length > 0) {
+    const attLines = usableAttachments.map((att) => {
+      const pathNote = att.localPath ? ` (Local file path: ${att.localPath})` : "";
+      const previewNote = att.textPreview ? `\nContent preview:\n${att.textPreview.slice(0, 4000)}` : "";
+      return `- [${att.kind.toUpperCase()}] ${att.name}${pathNote}${previewNote}`;
+    });
+    sections.push(`[Attached Files & Images]\n${attLines.join("\n\n")}`);
+  }
+  sections.push(userPrompt);
+  return sections.join("\n\n");
 }
 
 export function isThreadAiRunActive(threadId?: string | null, botId?: string | null): boolean {
@@ -429,6 +625,98 @@ export function buildSystemContext(
   const group = snap.groups.find(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
+
+  const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+  const collabServerUrl = (
+    process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
+  ).replace(/\/+$/, "");
+
+  const otherTeammates = (snap.bots ?? []).filter((b) => b.id !== bot.id);
+  if ((isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+    const teammateSummary = otherTeammates
+      .slice(0, 12)
+      .map((b) => `- ${b.name} (id=${b.id}, role=${b.title}, model=${b.model}${b.busy ? ", busy" : ""})`)
+      .join("\n");
+    parts.push(
+      [
+        "[3pace Teammate Collaboration & Ephemeral Worker Protocol — MCP Tools]",
+        "You are an always-available conversation & coordination layer for the user.",
+        "Available fixed teammates:",
+        teammateSummary,
+        "How to execute and collaborate:",
+        "- For heavy coding, research, or parallel multi-part execution, DEFAULT to `spawn_workers({ workers: [{ role, engine?, model?, task, resumeSessionId? }] })` (freely choose worker count and models) so you and fixed teammates stay responsive to chat, inspect, and dispatch. Temporary workers inherit Project Memory automatically, run concurrently without polluting the contacts/groups list, and return their outputs to resume you automatically. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
+        "- Call `list_bots` / `list_rooms` to inspect fixed teammates and rooms.",
+        "- Call `coordinate_bots({ botIds, message, groupId? })` when you specifically need to delegate to another real fixed teammate asynchronously. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
+        "- Call `assignment_status` to check delegated work or worker status, or `post_to_room` to post into another room.",
+        `- If MCP tools are unavailable in your runtime, you may call the local bridge at ${collabServerUrl}/api/internal/collab/* (env THREEPACE_SERVER_URL, THREEPACE_THREAD_ID, THREEPACE_BOT_ID) or output a fallback line: [[dispatch: <群名或groupId> | <指令>]].`,
+      ].join("\n"),
+    );
+  }
+
+  const activeRhythm = group?.activeRhythmId
+    ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId)
+    : undefined;
+  const activeWorkflow = group?.activeWorkflowId
+    ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId)
+    : undefined;
+  const requirePlanApproval = Boolean(
+    group?.requirePlanApproval ||
+      activeRhythm?.requirePlanApproval ||
+      activeWorkflow?.requirePlanApproval ||
+      activeRhythm?.execution === "confirm_first",
+  );
+  if (requirePlanApproval) {
+    parts.push(
+      [
+        "[Plan Approval Gate — Mandatory Before Execution]",
+        "This room/workflow has `requirePlanApproval: true`.",
+        "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` and end your turn to wait for the user to click 「确认开工」.",
+        "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
+      ].join("\n"),
+    );
+  }
+
+  if (isPrimaryAssistant) {
+    const localGroups = (snap.groups ?? []).filter((g) => g.removedByPeer !== true);
+    if (localGroups.length > 0) {
+      const groupLines = localGroups.map((g) => {
+        const memberNames = g.memberBotIds
+          .map((id) => snap.bots.find((b) => b.id === id)?.name)
+          .filter((name): name is string => Boolean(name));
+        return `- ${g.name} (${g.id}) — 成员: ${memberNames.length > 0 ? memberNames.join(", ") : "暂无 Bot 成员"}`;
+      });
+      parts.push(
+        [
+          "[全局群聊目录与跨群派单能力]",
+          "你是用户的总管主助手，拥有向任意本地群聊派单或发消息的全局权限。可用群聊：",
+          ...groupLines,
+          "当用户要求你向某个群聊派单、发消息、通知或协调群内成员时，请在回复中另起一行输出指令：",
+          "[[dispatch: <群名或groupId> | <要发进群里的完整指令，可 @具体成员>]]",
+          "系统会自动把该指令发入目标群聊并唤醒对应成员执行。",
+        ].join("\n"),
+      );
+    }
+  } else {
+    const otherGroups = (snap.groups ?? []).filter(
+      (g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id) && g.id !== group?.id,
+    );
+    if (otherGroups.length > 0) {
+      const otherGroupLines = otherGroups.map((g) => {
+        const memberNames = g.memberBotIds
+          .map((id) => snap.bots.find((b) => b.id === id)?.name)
+          .filter((name): name is string => Boolean(name));
+        return `- ${g.name} (${g.id}) — 成员: ${memberNames.join(", ")}`;
+      });
+      parts.push(
+        [
+          "[你所在的其他群聊]",
+          ...otherGroupLines,
+          "如需向你所在的上述其他群聊同步信息或协作，请在回复中另起一行输出指令：",
+          "[[post_group: <群名或groupId> | <消息内容>]]",
+        ].join("\n"),
+      );
+    }
+  }
 
   const rawPresetId =
     group && group.thinkingPresetId !== undefined
@@ -572,11 +860,16 @@ export async function runSinglePrompt(
     systemContext: string;
     userPrompt: string;
     threadId?: string;
+    userMessageId?: string;
+    assistantMessageId?: string;
     cwd?: string;
     addDirs?: string[];
     autoApprove?: boolean;
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
+    disableCollabMcp?: boolean;
+    resumeSessionId?: string;
+    onSessionId?: (sessionId: string) => void;
     run?: StreamRunHandle;
     onDelta?: (d: string) => void;
     onStatus?: (statusText: string) => void;
@@ -626,6 +919,9 @@ export async function runSinglePrompt(
     opts.bot.engine,
     opts.bot.accountProfileId,
   );
+  const collabBridge = opts.disableCollabMcp
+    ? null
+    : prepareCollabMcpBridge(store.dataDir, opts.threadId, opts.bot.id);
 
   const errors: string[] = [];
   if (opts.bot.engine === "openai") {
@@ -669,19 +965,48 @@ export async function runSinglePrompt(
       : resolveCliBinary(eng);
     if (!bin) continue;
 
-    const cliEnv =
+    const baseCliEnv =
       idx === 0
         ? primaryAccountCtx.env
         : resolveAccountExecutionContext(store.dataDir, eng, undefined).env;
+    const cliEnv = collabBridge ? { ...baseCliEnv, ...collabBridge.env } : { ...baseCliEnv };
     const primaryModelForEng = idx === 0 ? opts.bot.model : (fallbackSpec.model ?? opts.bot.model);
     const canResume = Boolean(opts.threadId && supportsCliSessionResume(eng));
-    const onSessionId = canResume
-      ? (sessionId: string) => setCliSession(opts.threadId!, opts.bot.id, eng, sessionId)
-      : undefined;
+    const onSessionId =
+      canResume || opts.onSessionId
+        ? (sessionId: string) => {
+            if (canResume) {
+              setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId);
+            }
+            opts.onSessionId?.(sessionId);
+          }
+        : undefined;
+    const markTurnLastSeen = () => {
+      if (canResume && opts.assistantMessageId) {
+        updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId);
+      }
+    };
 
-    const existingSessionId = canResume ? getCliSession(opts.threadId!, opts.bot.id, eng) : undefined;
-    if (existingSessionId && !run.controller.signal.aborted) {
-      const concisePrompt = buildResumeTurnPrompt(opts.userPrompt, opts.turnAttachments);
+    const explicitResumeId =
+      idx === 0 && typeof opts.resumeSessionId === "string" && opts.resumeSessionId.trim() && supportsCliSessionResume(eng)
+        ? opts.resumeSessionId.trim()
+        : undefined;
+    const existingSlot = !explicitResumeId && canResume ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng) : undefined;
+    const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
+    if (resumeTargetSessionId && !run.controller.signal.aborted) {
+      const excludeIds = new Set<string>(
+        [opts.userMessageId, opts.assistantMessageId].filter((id): id is string => Boolean(id)),
+      );
+      const syncBlock =
+        !explicitResumeId && opts.threadId
+          ? buildCrossEngineIncrementalSyncBlock(
+              snapNow,
+              opts.threadId,
+              existingSlot?.lastSeenMessageId,
+              excludeIds,
+            )
+          : "";
+      const concisePrompt = buildResumeTurnPrompt(opts.userPrompt, opts.turnAttachments, syncBlock);
       try {
         const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
           model: primaryModelForEng,
@@ -690,17 +1015,30 @@ export async function runSinglePrompt(
           addDirs: effectiveAddDirs,
           autoApprove: effectiveAutoApprove,
           imagePaths: opts.imagePaths,
-          resumeSessionId: existingSessionId,
+          resumeSessionId: resumeTargetSessionId,
+          ...(collabBridge
+            ? {
+                claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+                codexConfigOverrides: collabBridge.codexConfigOverrides,
+              }
+            : {}),
           onStatus: opts.onStatus,
           onSessionId,
           onActivity: opts.onActivity,
         });
-        if (resumedText) return resumedText;
+        if (resumedText) {
+          markTurnLastSeen();
+          return resumedText;
+        }
         if (run.controller.signal.aborted) return "";
-        deleteCliSession(opts.threadId!, opts.bot.id, eng);
+        if (!explicitResumeId && opts.threadId) {
+          deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+        }
       } catch {
         if (run.controller.signal.aborted) return "";
-        deleteCliSession(opts.threadId!, opts.bot.id, eng);
+        if (!explicitResumeId && opts.threadId) {
+          deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+        }
       }
     }
 
@@ -713,11 +1051,20 @@ export async function runSinglePrompt(
         addDirs: effectiveAddDirs,
         autoApprove: effectiveAutoApprove,
         imagePaths: opts.imagePaths,
+        ...(collabBridge
+          ? {
+              claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+              codexConfigOverrides: collabBridge.codexConfigOverrides,
+            }
+          : {}),
         onStatus: opts.onStatus,
         onSessionId,
         onActivity: opts.onActivity,
       });
-      if (text) return text;
+      if (text) {
+        markTurnLastSeen();
+        return text;
+      }
     } catch (err) {
       errors.push(`${eng}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -736,11 +1083,20 @@ export async function runSinglePrompt(
           cwd: effectiveCwd,
           addDirs: effectiveAddDirs,
           autoApprove: effectiveAutoApprove,
+          ...(collabBridge
+            ? {
+                claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+                codexConfigOverrides: collabBridge.codexConfigOverrides,
+              }
+            : {}),
           onStatus: opts.onStatus,
           onSessionId,
           onActivity: opts.onActivity,
         });
-        if (fbText) return fbText;
+        if (fbText) {
+          markTurnLastSeen();
+          return fbText;
+        }
       } catch (fbErr) {
         errors.push(`${eng} (${fallbackSpec.model}): ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
       }
@@ -770,16 +1126,24 @@ export async function runSinglePrompt(
   return `当前未能连接到 ${opts.bot.engine} 引擎${errors.length ? `（${errors[0]}）` : ""}。请前往「设置 → AI 引擎账号」检查本地 CLI（agy / codex / claude / gemini）登录状态或配置 API Key。`;
 }
 
-export function stopThreadAiRun(store: ThreePaceStore, threadId: string): { ok: boolean; stopped: boolean } {
+export function stopThreadAiRun(
+  store: ThreePaceStore,
+  threadId: string,
+  targetBotId?: string,
+): { ok: boolean; stopped: boolean } {
   const matchingEntries: Array<[string, ActiveRun]> = [];
   for (const [key, run] of activeRuns.entries()) {
     if (key === threadId || key.startsWith(`${threadId}::`)) {
-      matchingEntries.push([key, run]);
+      if (!targetBotId || run.botId === targetBotId) {
+        matchingEntries.push([key, run]);
+      }
     }
   }
-  if (matchingEntries.length === 0) return { ok: true, stopped: false };
+
+  let stoppedAny = false;
 
   for (const [key, existing] of matchingEntries) {
+    stoppedAny = true;
     activeRuns.delete(key);
     terminateRunGracefully(existing);
 
@@ -816,7 +1180,82 @@ export function stopThreadAiRun(store: ThreePaceStore, threadId: string): { ok: 
       taskLineId: existing.taskLineId ?? null,
     });
   }
-  return { ok: true, stopped: true };
+
+  // Always sweep stale/orphaned busy bots, running taskLines, and empty bot placeholders
+  // in this thread even if the underlying in-memory run already exited or was lost on restart.
+  const now = Date.now();
+  const staleBroadcasts: Array<{ messageId: string; botId: string; text: string }> = [];
+  store.mutate("ai_run_stop_reconcile", (snap) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    const candidateBotIds = new Set<string>();
+    if (targetBotId) {
+      candidateBotIds.add(targetBotId);
+    } else {
+      if (thread?.kind === "bot_dm" && thread.targetId) {
+        candidateBotIds.add(thread.targetId);
+      } else if (thread?.kind === "group" && thread.targetId) {
+        const grp = snap.groups.find((g) => g.id === thread.targetId);
+        for (const id of grp?.memberBotIds ?? []) candidateBotIds.add(id);
+      }
+      for (const tl of snap.taskLines) {
+        if (tl.threadId === threadId && (tl.status === "running" || tl.status === "waiting_user")) {
+          if (tl.leadBotId) candidateBotIds.add(tl.leadBotId);
+        }
+      }
+    }
+
+    for (const bot of snap.bots) {
+      if (!candidateBotIds.has(bot.id)) continue;
+      if (bot.busy || (bot.turnPhase && bot.turnPhase !== "idle")) {
+        bot.busy = false;
+        bot.turnPhase = "idle";
+        bot.activeSurface = null;
+        bot.currentActivity = null;
+        stoppedAny = true;
+      }
+    }
+
+    for (const tl of snap.taskLines) {
+      if (tl.threadId !== threadId) continue;
+      if (targetBotId && tl.leadBotId !== targetBotId) continue;
+      if (tl.status === "running" || tl.status === "waiting_user") {
+        tl.status = "failed";
+        tl.completedAt = now;
+        tl.updatedAt = now;
+        for (const st of tl.steps) {
+          if (st.status === "running") st.status = "blocked";
+        }
+        stoppedAny = true;
+      }
+    }
+
+    const msgs = snap.messagesByThread[threadId] ?? [];
+    for (let i = Math.max(0, msgs.length - 6); i < msgs.length; i += 1) {
+      const m = msgs[i];
+      if (!m || m.role !== "bot") continue;
+      if (targetBotId && m.senderBotId !== targetBotId) continue;
+      if (!m.text.trim() && !(m.attachments && m.attachments.length > 0)) {
+        m.text = "（已手动停止生成）";
+        if (m.senderBotId) {
+          staleBroadcasts.push({ messageId: m.id, botId: m.senderBotId, text: m.text });
+        }
+        stoppedAny = true;
+      }
+    }
+  });
+
+  for (const item of staleBroadcasts) {
+    store.broadcast({
+      type: "stream_done",
+      threadId,
+      messageId: item.messageId,
+      botId: item.botId,
+      text: item.text,
+      at: now,
+    });
+  }
+
+  return { ok: true, stopped: stoppedAny };
 }
 
 function terminateRunGracefully(run: ActiveRun): void {
@@ -894,6 +1333,7 @@ export interface StartThreadAiRunParams {
   threadId: string;
   bot: Bot;
   userMsg: Message;
+  promptText?: string;
   isGroup: boolean;
   contextCapsule?: FileContextCapsule | null;
   timeoutMs?: number;
@@ -910,17 +1350,31 @@ export interface StartThreadAiRunParams {
   onTurnComplete?: (info: TurnCompleteInfo) => void;
 }
 
+function deriveCleanTaskTitle(rawText: string, fallback: string): string {
+  const userMarkerMatch = rawText.match(/\[(?:用户消息|用户请求|User Request)\]\s*\n([\s\S]*)$/);
+  const base = userMarkerMatch?.[1] ?? rawText;
+  const cleaned = base
+    .replace(/^\[[^\]]+\][^\n]*\n*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
 export function startThreadAiRun(
   store: ThreePaceStore,
   params: StartThreadAiRunParams,
 ): Message {
+  const rawPrompt = params.promptText ?? params.userMsg.text;
   const steer = params.allowConcurrentInThread
-    ? { steered: false, mergedPrompt: params.userMsg.text, previousPartial: "" }
-    : steerThreadAiRun(store, params.threadId, params.userMsg.text);
+    ? { steered: false, mergedPrompt: rawPrompt, previousPartial: "" }
+    : steerThreadAiRun(store, params.threadId, rawPrompt);
   const effectivePrompt = steer.mergedPrompt;
   const runKey = params.allowConcurrentInThread
     ? `${params.threadId}::${params.bot.id}`
     : params.threadId;
+
+  const cleanUserTitle = deriveCleanTaskTitle(params.userMsg.text, `${params.bot.name} 处理请求`);
 
   const startedAt = Date.now();
   const placeholder: Message = {
@@ -938,8 +1392,8 @@ export function startThreadAiRun(
       bot.busy = true;
       bot.turnPhase = "starting";
       bot.currentActivity = steer.steered
-        ? `正在调整方向：${params.userMsg.text.slice(0, 24)}`
-        : `正在响应：${params.userMsg.text.slice(0, 28)}`;
+        ? `正在调整方向：${cleanUserTitle.slice(0, 24)}`
+        : `正在响应：${cleanUserTitle.slice(0, 28)}`;
     }
     if (params.trackTaskLine !== false) {
       snap.taskLines ??= [];
@@ -965,12 +1419,7 @@ export function startThreadAiRun(
         existingTl.progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
         resolvedTaskLineId = existingTl.id;
       } else {
-        const cleanTitle = params.userMsg.text
-          .replace(/^\[[^\]]+\][^\n]*\n*/gm, "")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 44);
-        const taskTitle = cleanTitle || `${params.bot.name} 处理请求`;
+        const taskTitle = cleanUserTitle;
         const newTlId = params.taskLineId || makeId("tl");
         const newStepId = params.taskStepId || makeId("st");
         const liveTaskLine: TaskLineItem = {
@@ -982,7 +1431,7 @@ export function startThreadAiRun(
           steps: [
             {
               id: newStepId,
-              title: `${params.bot.name} · ${taskTitle.slice(0, 32)}`,
+              title: `${params.bot.name} · ${taskTitle.slice(0, 36)}`,
               status: "running",
               assigneeName: params.bot.name,
             },
@@ -1202,6 +1651,8 @@ export function startThreadAiRun(
               systemContext,
               userPrompt: effectivePrompt,
               threadId: params.threadId,
+              userMessageId: params.userMsg.id,
+              assistantMessageId: placeholder.id,
               imagePaths: (params.userMsg.attachments ?? [])
                 .filter((a) => a.kind === "image" && a.localPath && fs.existsSync(a.localPath))
                 .map((a) => a.localPath!),
@@ -1289,6 +1740,13 @@ export function startThreadAiRun(
           text: resolvedText,
           at: finishedAt,
         });
+        if (!isFailure && !run.controller.signal.aborted) {
+          const myName = store.getSnapshot().me.name;
+          void notifyPairedMobiles(
+            { kind: classifyMessagePushKind(resolvedText, myName), threadId: params.threadId },
+            { baseDir: store.dataDir },
+          ).catch(() => {});
+        }
         emitTurnCompleteOnce(run, {
           threadId: params.threadId,
           bot: params.bot,

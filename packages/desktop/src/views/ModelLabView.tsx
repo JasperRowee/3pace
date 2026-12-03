@@ -13,6 +13,10 @@ import {
   ArrowUp,
   ArrowUpRight,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
   Eye,
   GripVertical,
   KeyRound,
@@ -24,6 +28,7 @@ import {
   Search,
   ThumbsDown,
   ThumbsUp,
+  Trash2,
   X,
 } from "lucide-react";
 import { type DragEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -37,7 +42,7 @@ import {
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BrandLogo } from "./studio/BrandLogo.tsx";
 
-type ModelLabTab = "domain_scoreboard" | "blind_arena";
+type ModelLabTab = "domain_scoreboard" | "blind_arena" | "history";
 type AaFilterMode = "all" | "local";
 type ArenaCategoryId = "frontend" | "backend" | "mobile" | "debug" | "architecture" | "docs";
 
@@ -70,18 +75,65 @@ const ARENA_CATEGORIES: ReadonlyArray<{
   { id: "docs", label: "文档与台账", scoreboardDomain: "docs", scoreboardLabel: "文档写作" },
 ];
 
+type QuestionDifficulty = "基础" | "进阶" | "实战";
+
 interface CuratedQuestionItem {
   id: string;
   category: ArenaCategoryId;
   title: string;
   prompt: string;
+  difficulty?: QuestionDifficulty;
+  isCustom?: boolean;
+}
+
+const CUSTOM_QUESTIONS_STORAGE_KEY = "3pace:model-lab-custom-questions";
+
+function loadCustomQuestionsFromStorage(): CuratedQuestionItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_QUESTIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const validCategories = new Set<ArenaCategoryId>(ARENA_CATEGORIES.map((c) => c.id));
+    return parsed
+      .filter(
+        (item): item is CuratedQuestionItem =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as CuratedQuestionItem).id === "string" &&
+          typeof (item as CuratedQuestionItem).title === "string" &&
+          typeof (item as CuratedQuestionItem).prompt === "string" &&
+          validCategories.has((item as CuratedQuestionItem).category),
+      )
+      .map((item) => ({
+        id: item.id,
+        category: item.category,
+        title: item.title.trim(),
+        prompt: item.prompt.trim(),
+        isCustom: true,
+      }))
+      .filter((item) => item.title.length > 0 && item.prompt.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomQuestionsToStorage(items: readonly CuratedQuestionItem[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CUSTOM_QUESTIONS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
 }
 
 const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
-  // 前端 (3)
+  // 前端 (10)
   {
     id: "fe_virtual_scroll",
     category: "frontend",
+    difficulty: "实战",
     title: "虚拟列表高度跳动",
     prompt:
       "动态高度聊天消息流（包含可折叠代码块与异步加载图片）在向上滚动加载历史消息时出现视口跳动。请给出基于 ResizeObserver 与锚点偏移补偿的无感稳态方案及关键 React/TS 实现。",
@@ -89,6 +141,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "fe_stream_batching",
     category: "frontend",
+    difficulty: "实战",
     title: "多路流式渲染防掉帧",
     prompt:
       "单屏并排渲染 6 个模型的实时 Token 流式输出与 Markdown 代码块高亮时，主线程出现超过 45ms 的长任务导致滚动卡顿。请设计帧级合并调度与增量解析方案。",
@@ -96,14 +149,73 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "fe_drag_reorder_a11y",
     category: "frontend",
+    difficulty: "进阶",
     title: "细边框表格拖拽重排",
     prompt:
       "在克制细边框数据表中实现行级拖拽顺位调整，要求同时支持 HTML5 拖拽放置指示线、键盘上下微调、乐观状态落盘且零布局抖动。请给出核心状态结构与事件处理代码。",
   },
-  // 后端 (3)
+  {
+    id: "fe_ime_enter_submit",
+    category: "frontend",
+    difficulty: "基础",
+    title: "中文输入法回车误提交",
+    prompt:
+      "在 macOS Safari 与 Chrome 的聊天输入框中，用户使用中文拼音输入法按回车确认候选词时偶发直接发送消息（compositionend 与 keydown 时序不一致）。请给出跨浏览器零误触的 React Hook 实现。",
+  },
+  {
+    id: "fe_popover_viewport_clamp",
+    category: "frontend",
+    difficulty: "基础",
+    title: "浮层边界碰撞自适应",
+    prompt:
+      "不引入第三方定位库，为一个通过 Portal 渲染的上下文菜单实现视口边界碰撞检测：在靠近屏幕右侧或底部时自动翻转方向，并在窗口缩放与滚动时保持锚定不闪烁。",
+  },
+  {
+    id: "fe_diff_viewer_perf",
+    category: "frontend",
+    difficulty: "进阶",
+    title: "万行代码 Diff 视图性能",
+    prompt:
+      "桌面端评审面板需要渲染包含 12,000 行改动的 Unified / Split 双模式代码 Diff，并支持行内评论锚点与折叠未改动区块。请设计数据结构与虚拟化渲染方案。",
+  },
+  {
+    id: "fe_theme_zero_flash",
+    category: "frontend",
+    difficulty: "基础",
+    title: "浅暗主题切换零闪屏",
+    prompt:
+      "基于 CSS Custom Properties 的轻暗双色系统在 Electron 启动或系统主题跟随切换时，首帧偶发白屏闪烁且图表配色滞后。请给出完整首屏注入与媒体查询同步方案。",
+  },
+  {
+    id: "fe_command_palette_fuzzy",
+    category: "frontend",
+    difficulty: "进阶",
+    title: "命令面板模糊检索与快捷键",
+    prompt:
+      "实现一个 Cmd+K 全局命令面板，支持中文拼音首字母与英文子序列混合模糊匹配、匹配字符高亮、分组键盘循环导航以及最近使用权重加权排序。",
+  },
+  {
+    id: "fe_optimistic_rollback",
+    category: "frontend",
+    difficulty: "进阶",
+    title: "乐观更新与乱序回滚",
+    prompt:
+      "在一个支持拖拽排序、勾选完成与批量改标签的任务列表中，用户在弱网下 2 秒内连续触发 4 次写操作，其中第 2 次服务端失败。如何设计基于版本号队列的乐观更新与精确局部回滚？",
+  },
+  {
+    id: "fe_canvas_export_retina",
+    category: "frontend",
+    difficulty: "实战",
+    title: "高清长图与矢量卡片导出",
+    prompt:
+      "用户需要将包含自定义字体、SVG 品牌图标与代码块的盲测对比卡片一键导出为 2x Retina PNG。请比较 SVG foreignObject 与 Canvas 分层绘制方案的坑点，并给出稳定无跨域污染的实现。",
+  },
+
+  // 后端 (10)
   {
     id: "be_sqlite_wal_race",
     category: "backend",
+    difficulty: "实战",
     title: "SQLite WAL 与流式时序竞态",
     prompt:
       "在 SQLite WAL + 多路 SSE 流式推送场景下，偶发最后一条 stream_done 被滞后的旧 snapshot_updated 覆盖导致前端文本回退。请给出单调水位线推导与最小侵入式修复方案。",
@@ -111,6 +223,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "be_idempotent_webhook",
     category: "backend",
+    difficulty: "实战",
     title: "无外部缓存幂等回调入账",
     prompt:
       "设计跨境清算 Webhook 回调入账服务，要求在无 Redis 依赖的单机 SQLite 架构下同时满足严格幂等去重、乱序状态机收敛（pending/settled/reversed）与重放攻击防护。",
@@ -118,14 +231,73 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "be_cli_pool_isolation",
     category: "backend",
+    difficulty: "实战",
     title: "多引擎子进程池与配额熔断",
     prompt:
       "桌面端后台需并发调度 Claude、Codex、Gemini 等多个本地 CLI 子进程。请设计一套包含 60s 硬超时回收、进程树优雅清理及单账号额度耗尽自动切换的调度器。",
   },
-  // 移动端 (3)
+  {
+    id: "be_sse_backpressure",
+    category: "backend",
+    difficulty: "进阶",
+    title: "SSE 断线重连与事件补发",
+    prompt:
+      "设计一个支持 Last-Event-ID 断线续传的 Node HTTP SSE 推送中心，要求处理慢客户端背压、环形缓冲区内存上限控制与心跳保活，并给出核心 TypeScript 代码。",
+  },
+  {
+    id: "be_token_bucket_fair",
+    category: "backend",
+    difficulty: "基础",
+    title: "多租户令牌桶公平限流",
+    prompt:
+      "一个聚合网关同时服务多个内部 Bot，需对上游模型 API 实施全局 RPM/TPM 限流，同时避免单个高频定时任务饿死交互式对话请求。请设计带优先级的令牌桶限流器。",
+  },
+  {
+    id: "be_sqlite_fts5_zh",
+    category: "backend",
+    difficulty: "进阶",
+    title: "SQLite FTS5 中英混合检索",
+    prompt:
+      "本地消息与文档库存在 30 万条中英文夹杂记录（含代码标识符与文件路径）。如何在不引入外部搜索引擎的前提下，基于 SQLite FTS5 设计高精度分词、BM25 排序与增量索引触发器？",
+  },
+  {
+    id: "be_schema_migration_safe",
+    category: "backend",
+    difficulty: "基础",
+    title: "桌面端零停机表结构迁移",
+    prompt:
+      "客户端从旧版升级到新版时需要为 SQLite 多张核心表新增非空列并重建复合索引。如何保证升级中断或磁盘满时自动回滚，避免损坏用户本地数据库？",
+  },
+  {
+    id: "be_attachment_dedup_gc",
+    category: "backend",
+    difficulty: "进阶",
+    title: "内容寻址附件去重与清理",
+    prompt:
+      "设计本地附件存储服务：基于 SHA-256 去重落盘，支持消息引用计数与孤儿文件定期 GC，并解决并发上传同一大文件时的临时文件竞争与半写损坏问题。",
+  },
+  {
+    id: "be_double_entry_ledger",
+    category: "backend",
+    difficulty: "实战",
+    title: "复式记账引擎与并发锁",
+    prompt:
+      "为一个多币种资金清算模块设计复式记账表结构与事务入账接口，要求强制借贷平衡约束、支持冲正与部分退款，并在高并发扣款下杜绝负余额与死锁。",
+  },
+  {
+    id: "be_structured_json_repair",
+    category: "backend",
+    difficulty: "进阶",
+    title: "流式模型输出结构化校验",
+    prompt:
+      "后端调用多个异构 LLM 要求返回严格 JSON Schema（如评委打分与工具参数），但部分模型会输出截断 JSON、尾逗号或 Markdown 包裹。请设计分层解析、自动修复与最小代价重试策略。",
+  },
+
+  // 移动端 (10)
   {
     id: "mb_ios_keyboard_safearea",
     category: "mobile",
+    difficulty: "实战",
     title: "iOS 键盘与底部安全区抖动",
     prompt:
       "iOS 端聊天页在「系统软键盘弹起」与「自定义语音面板展开」之间连续切换时，底部 Safe Area 偶发出现双倍留白或输入框跳帧。请分析视口高度变化时序并给出平滑过渡方案。",
@@ -133,6 +305,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "mb_gesture_conflict",
     category: "mobile",
+    difficulty: "进阶",
     title: "边缘返回与横向表格手势共存",
     prompt:
       "移动端详情页内嵌可横向滚动的宽表格与代码差异视图，用户右滑浏览表格左缘时极易误触系统边缘返回手势。请给出精准手势边界仲裁策略。",
@@ -140,14 +313,73 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "mb_offline_queue_sync",
     category: "mobile",
+    difficulty: "实战",
     title: "弱网离线发送队列与去重",
     prompt:
       "iPhone 端在电梯/地铁弱网下连续发出 5 条带本地图片的指令，恢复 P2P 直连后如何保证严格保序投递、附件断点续传与服务端幂等去重？",
   },
-  // 排查调试 (3)
+  {
+    id: "mb_apns_deep_link",
+    category: "mobile",
+    difficulty: "进阶",
+    title: "APNs 静默唤醒与深链直达",
+    prompt:
+      "当 iOS App 处于冷启动或后台挂起态时，用户点击一条「待审批 ActionCard」推送通知。如何设计 Notification Service Extension 解密、冷启动路由队列与目标会话精准定位？",
+  },
+  {
+    id: "mb_webview_bridge_security",
+    category: "mobile",
+    difficulty: "进阶",
+    title: "WKWebView 双向桥接协议",
+    prompt:
+      "在 Swift + WKWebView 混合架构中设计一套类型安全的异步 JSBridge，支持 Promise 超时回收、原生事件多播订阅，并防止不受信任的第三方内嵌页调用敏感原生能力。",
+  },
+  {
+    id: "mb_bg_audio_record",
+    category: "mobile",
+    difficulty: "实战",
+    title: "语音输入与来电中断恢复",
+    prompt:
+      "用户在移动端长按录制 45 秒语音指令期间，突然切后台、来电或蓝牙耳机断开切换音频路由。请设计 AVAudioSession 中断处理与分段音频无损保留方案。",
+  },
+  {
+    id: "mb_image_compress_exif",
+    category: "mobile",
+    difficulty: "基础",
+    title: "拍照上传方向矫正与压缩",
+    prompt:
+      "iOS 拍摄的 HEIC / JPEG 照片直接上传常出现 90° 旋转错位与单张 8MB 流量浪费。请设计客户端渐进压缩、EXIF 方向归正与隐私元数据剥离流程。",
+  },
+  {
+    id: "mb_pull_to_refresh_inertia",
+    category: "mobile",
+    difficulty: "基础",
+    title: "惯性滚动与下拉刷新防误触",
+    prompt:
+      "在自定义 Web 移动端消息列表中实现带阻尼回弹与触觉反馈（Haptic）的下拉刷新，同时避免快速上滑回弹至顶部时误触发刷新请求。",
+  },
+  {
+    id: "mb_bottom_sheet_scroll",
+    category: "mobile",
+    difficulty: "进阶",
+    title: "可拖拽半屏面板嵌套滚动",
+    prompt:
+      "设计一个支持三档停靠点（40% / 85% / 关闭）的移动端 Bottom Sheet，内部包含长列表滚动。请处理「列表未到顶时滚动内容，到顶后无缝接管为向下拖拽面板」的连续手势状态机。",
+  },
+  {
+    id: "mb_battery_p2p_heartbeat",
+    category: "mobile",
+    difficulty: "实战",
+    title: "移动端 P2P 保活与省电平衡",
+    prompt:
+      "iPhone 端通过 P2P 直连 Mac 宿主机，但在蜂窝网络切换 Wi-Fi 或锁屏后长连接易静默假死。请设计自适应退避心跳、网络路径变更监听与低电量模式降频策略。",
+  },
+
+  // 排查调试 (10)
   {
     id: "dbg_stream_memleak",
     category: "debug",
+    difficulty: "实战",
     title: "长连接句柄内存泄漏定位",
     prompt:
       "本地 Node 守护服务连续运行 36 小时后内存从 160MB 涨至 1.8GB，怀疑客户端重连或中途取消生成时未彻底释放事件监听与 AbortController。请列出精准定位步骤与修复范式。",
@@ -155,6 +387,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "dbg_permission_deadlock",
     category: "debug",
+    difficulty: "实战",
     title: "并发审批卡挂起死锁",
     prompt:
       "两个并发子代理先后申请写同一份共享表格并各自触发待审批 ActionCard，当用户依次点击批准后，第二个子代理偶发永久停留在等待态。请推导锁竞争根因并给出修复。",
@@ -162,14 +395,73 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "dbg_cron_sleep_drift",
     category: "debug",
+    difficulty: "进阶",
     title: "休眠唤醒后定时任务漏跑",
     prompt:
       "macOS 合盖休眠数小时再唤醒后，原本设在 08:30 的每日例行汇总任务有时被跳过、有时连跑两次。请诊断计时器漂移原因并给出基于持久化时间窗的稳健实现。",
   },
-  // 架构规划 (3)
+  {
+    id: "dbg_react_stale_closure",
+    category: "debug",
+    difficulty: "基础",
+    title: "流式回调闭包陈旧状态",
+    prompt:
+      "React 页面订阅 WebSocket 增量分片事件，用户在流式输出途中切换了当前会话，结果旧会话的尾包写进了新会话草稿里。请定位闭包捕获根因并给出干净的取消与隔离模式。",
+  },
+  {
+    id: "dbg_sqlite_busy_lock",
+    category: "debug",
+    difficulty: "进阶",
+    title: "SQLITE_BUSY 间歇性写入失败",
+    prompt:
+      "桌面端高并发刷新额度与写入消息时偶发 SQLITE_BUSY: database is locked，尽管已开启 WAL 模式。请分析事务升级（DEFERRED vs IMMEDIATE）、busy_timeout 与长读事务阻塞的排查路径。",
+  },
+  {
+    id: "dbg_electron_white_screen",
+    category: "debug",
+    difficulty: "进阶",
+    title: "打包后 Electron 白屏排查",
+    prompt:
+      "开发环境完全正常，但打出的 macOS dmg 安装包在部分用户机器上启动白屏，控制台无明显业务报错。请按优先级梳理 file:// 路径解析、ASAR 打包、原生模块 ABI 与签名权限排查清单。",
+  },
+  {
+    id: "dbg_zombie_child_process",
+    category: "debug",
+    difficulty: "基础",
+    title: "取消任务后孤儿子进程残留",
+    prompt:
+      "用户在 UI 点击「停止生成」后，后端对 spawn 出的 shell 进程调用了 kill('SIGTERM')，但活动监视器里底层的 python/node 子进程仍在满载吃 CPU。请解释进程组原理并给出跨平台彻底清理方案。",
+  },
+  {
+    id: "dbg_cors_preflight_cookie",
+    category: "debug",
+    difficulty: "基础",
+    title: "局域网配对跨域与凭据拦截",
+    prompt:
+      "iPhone 浏览器通过局域网 IP 访问宿主机 API 时，GET 请求正常但带自定义鉴权头的 POST 请求被预检拦截并报 CORS 错误。请分析预检触发条件与最小权限服务端响应头配置。",
+  },
+  {
+    id: "dbg_cpu_spike_regex",
+    category: "debug",
+    difficulty: "进阶",
+    title: "Markdown 渲染正则回溯卡死",
+    prompt:
+      "当模型输出一段包含大量未闭合星号与嵌套链接的 40KB 文本时，渲染器瞬间卡死 15 秒。请演示如何快速定位灾难性回溯（ReDoS）正则表达式并改写为线性时间解析。",
+  },
+  {
+    id: "dbg_clock_skew_jwt",
+    category: "debug",
+    difficulty: "实战",
+    title: "多端时钟偏移引发鉴权抖动",
+    prompt:
+      "部分跨时区出差用户的手机端与宿主机存在 90 秒系统时钟偏差，导致短期签名 Token 与增量同步游标频繁报「已过期」或漏拉最新消息。请给出排查证据链与容偏设计。",
+  },
+
+  // 架构规划 (10)
   {
     id: "arch_three_layer_perm",
     category: "architecture",
+    difficulty: "实战",
     title: "三层权限边界与审批升级",
     prompt:
       "设计一套三层权限校验（BotCallPolicy · ProjectContentPolicy · FileAccessGrant），要求越权写操作绝不静默返回 403，而是挂起执行链并生成可审批 ActionCard。给出核心类型与主流程。",
@@ -177,6 +469,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "arch_iroh_p2p_sync",
     category: "architecture",
+    difficulty: "实战",
     title: "无中心 P2P 多端增量同步",
     prompt:
       "基于 Iroh 点对点网络在 Mac 与配对 iPhone 之间同步会话、共享文档与模型领域顺位偏好，如何在无中心协调服的前提下解决双端离线并发修改冲突？",
@@ -184,14 +477,73 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "arch_sandbox_boundary",
     category: "architecture",
+    difficulty: "实战",
     title: "本地代理沙箱与凭据隔离",
     prompt:
       "允许工作区内的 AI 代理读写挂载代码仓并调用受控浏览器，同时严禁其读取宿主未授权目录或外泄本地 API 密钥。请设计清晰可验证的执行边界架构。",
   },
-  // 文档与台账 (3)
+  {
+    id: "arch_multi_agent_bus",
+    category: "architecture",
+    difficulty: "进阶",
+    title: "群聊多 Bot 协同与防循环",
+    prompt:
+      "一个项目群里有前端、后端、审计 3 个专业 Bot，允许它们互相 @ 协作推进任务。如何设计消息路由总线、上下文裁剪策略与防无限互 @ 死循环的预算熔断机制？",
+  },
+  {
+    id: "arch_model_router_fallback",
+    category: "architecture",
+    difficulty: "进阶",
+    title: "按领域顺位派单与自动降级",
+    prompt:
+      "设计一套模型调度引擎：根据任务所属领域读取用户自定义顺位，综合实时 5h/7d 剩余额度、最近错误率与成本阈值自动选路，并在主模型限流时无感切换至备选模型。",
+  },
+  {
+    id: "arch_plugin_skill_loader",
+    category: "architecture",
+    difficulty: "基础",
+    title: "可扩展技能包与热加载架构",
+    prompt:
+      "为桌面端 AI 助手设计一套「技能与连接器」扩展机制，支持声明式权限清单、按需加载提示词上下文、版本兼容性校验以及无需重启主进程的热更新。",
+  },
+  {
+    id: "arch_local_first_encryption",
+    category: "architecture",
+    difficulty: "进阶",
+    title: "本地优先密钥托管与备份",
+    prompt:
+      "桌面端需安全保存多账号 API Key、OAuth Refresh Token 与 P2P 节点私钥，同时支持用户换机时一键加密迁移。请设计基于 macOS Keychain 与口令派生密钥的托管方案。",
+  },
+  {
+    id: "arch_eval_flywheel",
+    category: "architecture",
+    difficulty: "基础",
+    title: "盲测数据反哺路由闭环",
+    prompt:
+      "如何将日常真实对话中的用户赞踩、模型实验室盲测评分与外部公开基准（如 AA Index）融合成稳定的领域能力分，既避免单次噪声剧烈抖动，又能及时反映新模型上线优势？",
+  },
+  {
+    id: "arch_audit_trail_replay",
+    category: "architecture",
+    difficulty: "进阶",
+    title: "代理工具调用审计与回放",
+    prompt:
+      "当 AI 代理在本地执行了文件修改、终端命令与外部 API 请求后，用户希望随时追溯「哪一步改了什么、能否安全撤销」。请设计轻量化操作日志、快照与回放架构。",
+  },
+  {
+    id: "arch_hybrid_rag_memory",
+    category: "architecture",
+    difficulty: "实战",
+    title: "分层长期记忆与遗忘衰减",
+    prompt:
+      "为一个长期陪伴的个人工作台设计三层记忆架构（短期工作上下文 / 项目知识图谱 / 个人偏好记忆），重点解决旧决策被新决策覆盖时的冲突消解与低成本检索。",
+  },
+
+  // 文档与台账 (10)
   {
     id: "doc_va_reconciliation",
     category: "docs",
+    difficulty: "实战",
     title: "多币种 VA 日终结算核差",
     prompt:
       "新加坡 SGD FAST 与印尼 IDR 虚拟账户（VA）日终净结算比内部台账少 $412.80，涉及跨日锁汇点差与阶梯通道手续费。请按排查优先级列出 5 个核查点并给出精炼对账汇报模板。",
@@ -199,6 +551,7 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "doc_adr_domain_routing",
     category: "docs",
+    difficulty: "进阶",
     title: "派单机制演进 ADR 撰写",
     prompt:
       "将产品决策「移除固定六宫格路由下拉框，改为按领域顺位自动优先派单并支持盲测均分反哺能力值」整理为一页背景清晰、取舍明确、验收可量化的 ADR 文档。",
@@ -206,9 +559,66 @@ const CURATED_QUESTION_BANK: ReadonlyArray<CuratedQuestionItem> = [
   {
     id: "doc_release_runbook",
     category: "docs",
+    difficulty: "基础",
     title: "发版变更说明与回滚预案",
     prompt:
       "面向内部研发与财务运营团队撰写桌面端新版本升级说明，包含数据库迁移备份检查项、核心交互变更摘要以及 3 分钟无损回滚操作清单，要求行文克制准确。",
+  },
+  {
+    id: "doc_prd_approval_flow",
+    category: "docs",
+    difficulty: "进阶",
+    title: "敏感操作审批卡 PRD 规格",
+    prompt:
+      "撰写一份「AI 代理高风险操作审批卡」产品需求文档（PRD），涵盖触发分级标准、桌面/移动端状态同步、超时策略、拒绝后上下文回传以及核心验收用例矩阵。",
+  },
+  {
+    id: "doc_postmortem_incident",
+    category: "docs",
+    difficulty: "实战",
+    title: "线上清算延迟故障复盘报告",
+    prompt:
+      "周二 14:10–14:42 跨境代付通道回调积压导致 128 笔订单状态延迟更新（无资金损失）。请撰写一份无责文化（Blameless）的故障复盘报告，含时间线、5-Why 根因与分阶段改进项。",
+  },
+  {
+    id: "doc_vendor_comparison",
+    category: "docs",
+    difficulty: "进阶",
+    title: "模型供应商成本与 SLA 研报",
+    prompt:
+      "公司计划为 40 人研发与运营团队采购统一 AI 引擎预算。请起草一份结构化选型对比简报，从吞吐稳定性、长上下文表现、数据合规条款与月度成本模型四个维度给出采购建议。",
+  },
+  {
+    id: "doc_weekly_exec_brief",
+    category: "docs",
+    difficulty: "基础",
+    title: "管理层一页纸业务周报",
+    prompt:
+      "将以下零散进展提炼为一页克制干练的高管周报：完成 3 个新通道联调、iOS 推送到达率从 81% 升至 98%、模型实验室上线 60 题盲测库、下周重点攻克多账号限流切换与大客户试点。",
+  },
+  {
+    id: "doc_ops_sop_onboarding",
+    category: "docs",
+    difficulty: "基础",
+    title: "新商户结算开通运营 SOP",
+    prompt:
+      "编写一份面向跨境支付运营同事的「新商户多币种收款账户开通 SOP」，覆盖 KYC 材料核验、费率阶梯配置、小额试打款验证、台账初始化与异常升级联系人。",
+  },
+  {
+    id: "doc_monthly_cost_ledger",
+    category: "docs",
+    difficulty: "进阶",
+    title: "研发 AI 算力月度成本台账",
+    prompt:
+      "设计一份按团队、项目与模型引擎三个维度归集的月度 AI 算力消费台账模板，并给出「单任务成本异常环比飙升 >35%」时的分析口径与优化建议书写规范。",
+  },
+  {
+    id: "doc_compliance_dpia",
+    category: "docs",
+    difficulty: "实战",
+    title: "端侧 AI 数据合规评估摘要",
+    prompt:
+      "客户安全团队询问「本地桌面 AI 助手在读取项目文档与发送外部模型请求时如何保障商业机密」。请撰写一页专业、可落地的安全与隐私合规说明（含数据流向、脱敏策略与审计留痕）。",
   },
 ];
 
@@ -783,11 +1193,56 @@ interface ScoreboardComputedRow {
   globalDomainRank: number;
 }
 
+interface ArenaResultWithMetrics extends ModelLabCandidateResult {
+  slot?: string;
+  skillIds?: string[];
+  skillNames?: string[];
+  rhythmId?: string | null;
+  rhythmName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
+  metricsEstimated?: boolean;
+}
+
+interface ModelLabArenaRunRecord {
+  id: string;
+  createdAt: number;
+  prompt: string;
+  domain?: ScoreboardDomainId;
+  results: ArenaResultWithMetrics[];
+  judgeResults?: ModelLabJudgeResult[];
+  bestScore?: number | null;
+}
+
+interface ContenderSlotConfig {
+  slotId: string;
+  modelOptionId: string;
+  skillIds: string[];
+  rhythmId: string | null;
+}
+
 interface BlindPlanSlot {
   planLetter: string;
   slotLabel: string;
-  result: ModelLabCandidateResult;
+  result: ArenaResultWithMetrics;
   vendor?: string | null;
+}
+
+function formatRunTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+function formatEstimatedCostUsd(usd?: number): string {
+  if (typeof usd !== "number" || !Number.isFinite(usd)) return "$0.0000";
+  if (usd < 0.0001 && usd > 0) return "<$0.0001";
+  return `$${usd.toFixed(4)}`;
 }
 
 const SCOREBOARD_GRID_TEMPLATE =
@@ -902,10 +1357,22 @@ export function ModelLabView() {
   // Tab 2: Blind Arena State
   const [arenaCategory, setArenaCategory] = useState<ArenaCategoryId>("backend");
   const [showAllBankQuestions, setShowAllBankQuestions] = useState(false);
-  const [contenderIds, setContenderIds] = useState<string[]>([]);
+  const [customQuestions, setCustomQuestions] = useState<CuratedQuestionItem[]>(() =>
+    loadCustomQuestionsFromStorage(),
+  );
+  const [addingCustomQuestion, setAddingCustomQuestion] = useState(false);
+  const [customQTitle, setCustomQTitle] = useState("");
+  const [customQCategory, setCustomQCategory] = useState<ArenaCategoryId>("backend");
+  const [customQPrompt, setCustomQPrompt] = useState("");
+  const [contenderSlots, setContenderSlots] = useState<ContenderSlotConfig[]>([]);
+  const [openSkillPickerSlotId, setOpenSkillPickerSlotId] = useState<string | null>(null);
   const [contenderPickerOpen, setContenderPickerOpen] = useState(false);
   const [contenderSearch, setContenderSearch] = useState("");
   const contenderPickerRef = useRef<HTMLDivElement | null>(null);
+  const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
+  const [savedRuns, setSavedRuns] = useState<ModelLabArenaRunRecord[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(false);
+  const [activeHistoryRunId, setActiveHistoryRunId] = useState<string | null>(null);
 
   const [userScoresEnabled, setUserScoresEnabled] = useState(true);
   const [judgeIds, setJudgeIds] = useState<string[]>([]);
@@ -1183,17 +1650,62 @@ export function ModelLabView() {
     });
   }, [engineStatuses, unifiedScoreboardEntries]);
 
-  // Default initial contenders (2 ready models)
+  // Default initial contenders (2-3 ready models)
   useEffect(() => {
     if (selectableModels.length === 0) return;
-    setContenderIds((prev) => {
-      const validPrev = prev.filter((id) => selectableModels.some((m) => m.id === id));
+    setContenderSlots((prev) => {
+      const validPrev = prev.filter((slot) => selectableModels.some((m) => m.id === slot.modelOptionId));
       if (validPrev.length >= 2) return validPrev;
       const ready = selectableModels.filter((m) => m.available);
       const pool = ready.length >= 2 ? ready : selectableModels;
-      return pool.slice(0, Math.min(3, Math.max(2, pool.length))).map((m) => m.id);
+      return pool.slice(0, Math.min(3, Math.max(2, pool.length))).map((m, i) => ({
+        slotId: `slot_init_${i}_${m.id}`,
+        modelOptionId: m.id,
+        skillIds: [],
+        rhythmId: null,
+      }));
     });
   }, [selectableModels]);
+
+  const fetchSavedRuns = useCallback(async () => {
+    setLoadingRuns(true);
+    try {
+      const res = await fetch("/api/model-lab/runs");
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; runs?: ModelLabArenaRunRecord[] };
+      if (data.ok && Array.isArray(data.runs)) {
+        setSavedRuns(data.runs);
+      }
+    } catch {
+      // ignore fetch error
+    } finally {
+      setLoadingRuns(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchSavedRuns();
+  }, [fetchSavedRuns]);
+
+  const handleDeleteSavedRun = useCallback(
+    async (runId: string) => {
+      try {
+        const res = await fetch(`/api/model-lab/runs/${encodeURIComponent(runId)}`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          setSavedRuns((prev) => prev.filter((r) => r.id !== runId));
+          if (activeHistoryRunId === runId) {
+            setActiveHistoryRunId(null);
+          }
+          showToast("已删除该实验记录");
+        }
+      } catch {
+        // ignore delete error
+      }
+    },
+    [activeHistoryRunId, showToast],
+  );
 
   // Compute ordered rows for activeDomain
   const globalOrderedDomainRows = useMemo<ScoreboardComputedRow[]>(() => {
@@ -1452,20 +1964,74 @@ export function ModelLabView() {
     [arenaCategory],
   );
 
+  const allBankQuestions = useMemo<CuratedQuestionItem[]>(() => {
+    const ordered: CuratedQuestionItem[] = [];
+    for (const cat of ARENA_CATEGORIES) {
+      for (const q of customQuestions) {
+        if (q.category === cat.id) ordered.push(q);
+      }
+      for (const q of CURATED_QUESTION_BANK) {
+        if (q.category === cat.id) ordered.push(q);
+      }
+    }
+    return ordered;
+  }, [customQuestions]);
+
   const visibleQuestionChips = useMemo(
     () =>
       showAllBankQuestions
-        ? CURATED_QUESTION_BANK
-        : CURATED_QUESTION_BANK.filter((q) => q.category === arenaCategory),
-    [arenaCategory, showAllBankQuestions],
+        ? allBankQuestions
+        : allBankQuestions.filter((q) => q.category === arenaCategory),
+    [allBankQuestions, arenaCategory, showAllBankQuestions],
   );
+
+  const handleSaveCustomQuestion = () => {
+    const title = customQTitle.trim();
+    const prompt = customQPrompt.trim();
+    if (!title || !prompt) return;
+    const item: CuratedQuestionItem = {
+      id: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      category: customQCategory,
+      title,
+      prompt,
+      isCustom: true,
+    };
+    const next = [item, ...customQuestions];
+    setCustomQuestions(next);
+    saveCustomQuestionsToStorage(next);
+    setArenaCategory(customQCategory);
+    setBlindPrompt(prompt);
+    setCustomQTitle("");
+    setCustomQPrompt("");
+    setAddingCustomQuestion(false);
+    showToast(`已保存自定义题「${title}」`);
+  };
+
+  const handleDeleteCustomQuestion = (id: string) => {
+    const next = customQuestions.filter((q) => q.id !== id);
+    setCustomQuestions(next);
+    saveCustomQuestionsToStorage(next);
+  };
+
+  const availableSkills = useMemo(() => snapshot.skills ?? [], [snapshot.skills]);
+  const availableRhythms = useMemo(() => snapshot.coreWorkflows ?? [], [snapshot.coreWorkflows]);
 
   const selectedContenders = useMemo(
     () =>
-      contenderIds
-        .map((id) => selectableModels.find((m) => m.id === id))
-        .filter((m): m is SelectableModelOption => Boolean(m)),
-    [contenderIds, selectableModels],
+      contenderSlots
+        .map((slot) => {
+          const opt = selectableModels.find((m) => m.id === slot.modelOptionId);
+          if (!opt) return null;
+          return {
+            ...opt,
+            slotId: slot.slotId,
+            modelOptionId: slot.modelOptionId,
+            skillIds: slot.skillIds,
+            rhythmId: slot.rhythmId,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+    [contenderSlots, selectableModels],
   );
 
   const selectedJudges = useMemo(
@@ -1503,18 +2069,86 @@ export function ModelLabView() {
     );
   }, [selectableModels, judgeSearch]);
 
-  const toggleContenderId = (id: string) => {
-    setContenderIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const addContenderSlot = (modelOptionId: string, skillIds: string[] = [], rhythmId: string | null = null) => {
+    setContenderSlots((prev) => {
+      if (prev.length >= 12) return prev;
+      return [
+        ...prev,
+        {
+          slotId: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          modelOptionId,
+          skillIds: [...skillIds],
+          rhythmId,
+        },
+      ];
+    });
+  };
+
+  const removeContenderSlot = (slotId: string) => {
+    setContenderSlots((prev) => prev.filter((s) => s.slotId !== slotId));
+    setOpenSkillPickerSlotId((prev) => (prev === slotId ? null : prev));
+  };
+
+  const toggleSlotSkill = (slotId: string, skillId: string) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => {
+        if (s.slotId !== slotId) return s;
+        const exists = s.skillIds.includes(skillId);
+        return {
+          ...s,
+          skillIds: exists ? s.skillIds.filter((x) => x !== skillId) : [...s.skillIds, skillId],
+        };
+      }),
+    );
+  };
+
+  const setSlotRhythm = (slotId: string, rhythmId: string | null) => {
+    setContenderSlots((prev) =>
+      prev.map((s) => (s.slotId === slotId ? { ...s, rhythmId } : s)),
+    );
   };
 
   const toggleJudgeId = (id: string) => {
     setJudgeIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const handleLoadSavedRun = useCallback(
+    (run: ModelLabArenaRunRecord) => {
+      setBlindPrompt(run.prompt);
+      if (run.domain) {
+        const matchedCat = ARENA_CATEGORIES.find((c) => c.scoreboardDomain === run.domain);
+        if (matchedCat) setArenaCategory(matchedCat.id);
+      }
+      const slots: BlindPlanSlot[] = (run.results ?? []).map((r, idx) => {
+        const letter = r.slot || indexToPlanLetter(idx);
+        const matchedOpt = selectableModels.find((m) => m.id === r.id || m.model === r.model);
+        return {
+          planLetter: letter,
+          slotLabel: `方案 ${letter}`,
+          result: {
+            ...r,
+            label: formatCleanModelLabel(r.model, r.label),
+          },
+          vendor: matchedOpt?.vendor ?? null,
+        };
+      });
+      setBlindSlots(slots);
+      setJudgeResults(run.judgeResults ?? []);
+      setMySlotScores({});
+      setExpandedOutputIds({});
+      setAdoptedAppliedToast(null);
+      setBlindError(null);
+      setRevealed(true);
+      setActiveHistoryRunId(run.id);
+      setTab("blind_arena");
+    },
+    [selectableModels],
+  );
+
   const handleSelectArenaCategory = (catId: ArenaCategoryId) => {
     setArenaCategory(catId);
-    const matching = CURATED_QUESTION_BANK.filter((q) => q.category === catId);
-    const isUsingPresetPrompt = CURATED_QUESTION_BANK.some((q) => q.prompt === blindPrompt);
+    const matching = allBankQuestions.filter((q) => q.category === catId);
+    const isUsingPresetPrompt = allBankQuestions.some((q) => q.prompt === blindPrompt);
     if (isUsingPresetPrompt && matching[0]) {
       setBlindPrompt(matching[0].prompt);
     }
@@ -1536,16 +2170,20 @@ export function ModelLabView() {
     setBlindSlots([]);
     setJudgeResults([]);
     setMySlotScores({});
+    setExpandedOutputIds({});
     setAdoptedAppliedToast(null);
+    setActiveHistoryRunId(null);
     setRevealed(false);
 
     try {
-      const candidatePayload: ModelLabCandidateInput[] = selectedContenders.map((c) => ({
-        id: c.id,
+      const candidatePayload = selectedContenders.map((c) => ({
+        id: c.slotId,
         engine: c.engine,
         model: c.model,
         label: c.label,
         accountProfileId: c.accountProfileId ?? null,
+        skillIds: c.skillIds,
+        rhythmId: c.rhythmId ?? null,
       }));
 
       const judgePayload: ModelLabCandidateInput[] = selectedJudges.map((j) => ({
@@ -1556,12 +2194,23 @@ export function ModelLabView() {
         accountProfileId: j.accountProfileId ?? null,
       }));
 
-      const res = await desktopApi.runModelLabArena({
-        prompt,
-        domain: activeArenaCategoryMeta.scoreboardDomain,
-        candidates: candidatePayload,
-        judges: judgePayload.length > 0 ? judgePayload : undefined,
+      const arenaHttpRes = await fetch("/api/model-lab/arena", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          domain: activeArenaCategoryMeta.scoreboardDomain,
+          candidates: candidatePayload,
+          judges: judgePayload.length > 0 ? judgePayload : undefined,
+        }),
       });
+      const res = (await arenaHttpRes.json()) as {
+        ok: boolean;
+        runId?: string;
+        results?: ArenaResultWithMetrics[];
+        judgeResults?: ModelLabJudgeResult[];
+        error?: string;
+      };
 
       if (!res.ok && (!res.results || res.results.length === 0)) {
         setBlindError(res.error ?? "盲测未返回结果，请检查本机模型连接状态");
@@ -1654,6 +2303,8 @@ export function ModelLabView() {
       if (!userScoresEnabled && hasAiScores) {
         setRevealed(true);
       }
+
+      void fetchSavedRuns();
     } finally {
       setRunningBlind(false);
     }
@@ -1887,15 +2538,32 @@ export function ModelLabView() {
               [
                 ["domain_scoreboard", "能力榜与领域顺位"],
                 ["blind_arena", "多模型盲测"],
+                ["history", "实验记录"],
               ] as const
             ).map(([val, label]) => (
               <button
                 key={val}
                 type="button"
-                onClick={() => setTab(val)}
+                onClick={() => {
+                  setTab(val);
+                  if (val === "history") void fetchSavedRuns();
+                }}
                 className={`tp-tab${tab === val ? " tp-is-active" : ""}`}
               >
-                {label}
+                <span>{label}</span>
+                {val === "history" && savedRuns.length > 0 ? (
+                  <span
+                    className="tp-tabular ml-1.5 inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1"
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 600,
+                      background: "var(--bg-subtle)",
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    {savedRuns.length}
+                  </span>
+                ) : null}
               </button>
             ))}
           </div>
@@ -2460,9 +3128,44 @@ export function ModelLabView() {
                 </div>
               </div>
             </section>
-          ) : (
-            /* Tab 2 — 多模型盲测 (Unlimited Contenders + Rich Domain Question Bank + Flexible Multi-Judge) */
+          ) : tab === "blind_arena" ? (
+            /* Tab 2 — 多模型盲测 (Unlimited Contenders + Per-Candidate Skills/Workflows + Metrics + Multi-Judge) */
             <div className="flex flex-col gap-5">
+              {activeHistoryRunId ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-3.5 py-2"
+                  style={{
+                    background: "var(--bg-card)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    fontSize: 12,
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  <div className="flex items-center gap-2">
+                    <Clock size={13} style={{ color: "var(--ink-muted)" }} />
+                    <span>当前正在回看历史实验记录（可直接查看并排输出、指标与评分）</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTab("history")}
+                      className="tp-press rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{ fontSize: 11.5, color: "var(--ink-primary)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      返回实验记录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveHistoryRunId(null)}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--ink-muted)" }}
+                      aria-label="关闭历史回看提示"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <section
                 className="flex flex-col gap-4 rounded-[15px] p-5"
                 style={{
@@ -2499,18 +3202,18 @@ export function ModelLabView() {
                   </div>
                 </div>
 
-                {/* 2. Unlimited Contenders (参赛模型) */}
+                {/* 2. Unlimited Contenders (参赛配置：模型 + 多选技能 + 工作流) */}
                 <div
-                  className="flex flex-col gap-2 pt-3"
+                  className="flex flex-col gap-2.5 pt-3"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-secondary)" }}>
-                        参赛模型
+                        参赛槽位
                       </span>
                       <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                        已选 {selectedContenders.length} 个（不限数量，将随机打乱为方案 A / B / C…）
+                        已配置 {selectedContenders.length} 个（支持同模型配不同技能或工作流 A/B 对比，将随机打乱为方案 A / B / C…）
                       </span>
                     </div>
 
@@ -2518,7 +3221,16 @@ export function ModelLabView() {
                       {availableContenderShortcutIds.length >= 2 ? (
                         <button
                           type="button"
-                          onClick={() => setContenderIds(availableContenderShortcutIds)}
+                          onClick={() =>
+                            setContenderSlots(
+                              availableContenderShortcutIds.slice(0, 12).map((id, i) => ({
+                                slotId: `slot_all_${i}_${id}`,
+                                modelOptionId: id,
+                                skillIds: [],
+                                rhythmId: null,
+                              })),
+                            )
+                          }
                           className="tp-press inline-flex h-[24px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
                           style={{
                             fontSize: 11,
@@ -2534,7 +3246,7 @@ export function ModelLabView() {
                       {selectedContenders.length > 2 ? (
                         <button
                           type="button"
-                          onClick={() => setContenderIds(selectedContenders.slice(0, 2).map((m) => m.id))}
+                          onClick={() => setContenderSlots((prev) => prev.slice(0, 2))}
                           className="tp-press inline-flex h-[24px] items-center rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
                           style={{ fontSize: 11, color: "var(--ink-tertiary)" }}
                         >
@@ -2544,39 +3256,179 @@ export function ModelLabView() {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {selectedContenders.map((m) => (
-                      <span
-                        key={m.id}
-                        className="inline-flex h-[30px] items-center gap-1.5 rounded-full pr-2 pl-1.5"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          fontSize: 12,
-                          color: "var(--ink-primary)",
-                        }}
-                      >
-                        <ModelBrandLogo model={m.model} vendor={m.vendor} engine={m.engine} size="sm" />
-                        <span style={{ fontWeight: 540 }}>{m.label}</span>
-                        {m.available ? (
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ background: "var(--status-online)" }}
-                            title="本机可用"
-                          />
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() => toggleContenderId(m.id)}
-                          aria-label={`移除参赛模型 ${m.label}`}
-                          className="inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{ color: "var(--ink-muted)" }}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {selectedContenders.map((m, slotIdx) => {
+                      const isSkillPickerOpen = openSkillPickerSlotId === m.slotId;
+                      return (
+                        <div
+                          key={m.slotId}
+                          className="flex flex-col gap-2 rounded-[12px] p-2.5"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
                         >
-                          <X size={11.5} />
-                        </button>
-                      </span>
-                    ))}
+                          {/* Slot Header: Model + Duplicate + Remove */}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className="tp-tabular inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] px-1"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  color: "var(--ink-muted)",
+                                }}
+                              >
+                                #{slotIdx + 1}
+                              </span>
+                              <ModelBrandLogo model={m.model} vendor={m.vendor} engine={m.engine} size="sm" />
+                              <span
+                                className="truncate"
+                                style={{ fontSize: 12, fontWeight: 560, color: "var(--ink-primary)" }}
+                              >
+                                {m.label}
+                              </span>
+                              {m.available ? (
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{ background: "var(--status-online)" }}
+                                  title="本机可用"
+                                />
+                              ) : null}
+                            </div>
 
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => addContenderSlot(m.modelOptionId, m.skillIds, m.rhythmId)}
+                                title="复制此模型新增对比槽位（用于同模型不同技能/工作流 A/B 测试）"
+                                className="inline-flex h-5 items-center gap-1 rounded-full px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}
+                              >
+                                <Copy size={10.5} />
+                                <span>复制</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeContenderSlot(m.slotId)}
+                                aria-label={`移除参赛槽位 ${m.label}`}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                <X size={11.5} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Slot Controls: Workflow/Rhythm Dropdown + Multi-select Skills */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <select
+                              value={m.rhythmId ?? ""}
+                              onChange={(e) => setSlotRhythm(m.slotId, e.target.value ? e.target.value : null)}
+                              aria-label={`${m.label} 工作流`}
+                              className="tp-input"
+                              style={{
+                                height: 24,
+                                fontSize: 11,
+                                padding: "0 20px 0 7px",
+                                maxWidth: 165,
+                                background: "var(--bg-card)",
+                              }}
+                            >
+                              <option value="">工作流：默认无</option>
+                              {availableRhythms.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  工作流：{r.name}
+                                </option>
+                              ))}
+                            </select>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenSkillPickerSlotId((prev) => (prev === m.slotId ? null : m.slotId))
+                              }
+                              className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
+                              style={{
+                                fontSize: 11,
+                                color: m.skillIds.length > 0 ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                                background: m.skillIds.length > 0 ? "var(--bg-subtle)" : "var(--bg-card)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              <Plus size={10.5} />
+                              <span>
+                                技能{m.skillIds.length > 0 ? ` (${m.skillIds.length})` : ""}
+                              </span>
+                            </button>
+
+                            {m.skillIds.map((sid) => {
+                              const sk = availableSkills.find((s) => s.id === sid);
+                              if (!sk) return null;
+                              return (
+                                <span
+                                  key={sid}
+                                  className="inline-flex h-[22px] items-center gap-1 rounded-full px-2"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    fontSize: 10.5,
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  <span className="max-w-[96px] truncate">{sk.name}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSlotSkill(m.slotId, sid)}
+                                    aria-label={`移除技能 ${sk.name}`}
+                                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-inherit opacity-70 hover:opacity-100 cursor-pointer"
+                                  >
+                                    <X size={9.5} />
+                                  </button>
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          {/* Compact Multi-Select Skills Pill Drawer */}
+                          {isSkillPickerOpen ? (
+                            <div
+                              className="flex flex-wrap gap-1 rounded-[9px] p-2"
+                              style={{
+                                background: "var(--bg-card)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              {availableSkills.length === 0 ? (
+                                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                  当前工作区暂无可用技能
+                                </span>
+                              ) : (
+                                availableSkills.map((sk) => {
+                                  const selected = m.skillIds.includes(sk.id);
+                                  return (
+                                    <button
+                                      key={sk.id}
+                                      type="button"
+                                      onClick={() => toggleSlotSkill(m.slotId, sk.id)}
+                                      className={`tp-chip${selected ? " tp-is-active" : ""}`}
+                                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                                    >
+                                      {selected ? <Check size={10} className="mr-1 inline" /> : null}
+                                      <span>{sk.name}</span>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <div className="relative" ref={contenderPickerRef}>
                       <Button
                         size="xs"
@@ -2587,7 +3439,7 @@ export function ModelLabView() {
                         }}
                       >
                         <Plus size={12} />
-                        <span>添加参赛模型</span>
+                        <span>添加参赛槽位</span>
                       </Button>
 
                       {contenderPickerOpen ? (
@@ -2618,15 +3470,15 @@ export function ModelLabView() {
 
                           <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto pr-0.5">
                             {filteredContenderOptions.map((opt) => {
-                              const checked = contenderIds.includes(opt.id);
+                              const count = contenderSlots.filter((s) => s.modelOptionId === opt.id).length;
                               return (
                                 <button
                                   key={opt.id}
                                   type="button"
-                                  onClick={() => toggleContenderId(opt.id)}
+                                  onClick={() => addContenderSlot(opt.id)}
                                   className="flex items-center justify-between gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
                                   style={{
-                                    background: checked ? "var(--bg-subtle)" : "transparent",
+                                    background: count > 0 ? "var(--bg-subtle)" : "transparent",
                                   }}
                                 >
                                   <div className="flex min-w-0 items-center gap-2">
@@ -2650,9 +3502,21 @@ export function ModelLabView() {
                                     </div>
                                   </div>
 
-                                  {checked ? (
-                                    <Check size={13} style={{ color: "var(--ink-primary)", flexShrink: 0 }} />
-                                  ) : null}
+                                  {count > 0 ? (
+                                    <span
+                                      className="tp-tabular shrink-0 rounded-full px-1.5 py-0.5"
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: 600,
+                                        background: "var(--bg-card)",
+                                        color: "var(--ink-secondary)",
+                                      }}
+                                    >
+                                      x{count}
+                                    </span>
+                                  ) : (
+                                    <Plus size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                                  )}
                                 </button>
                               );
                             })}
@@ -2811,9 +3675,9 @@ export function ModelLabView() {
                   </div>
                 </div>
 
-                {/* 4. Curated Question Bank + Prompt Box */}
+                {/* 4. Curated Question Bank + Custom Questions + Prompt Box */}
                 <div
-                  className="flex flex-col gap-2 pt-3"
+                  className="flex flex-col gap-2.5 pt-3"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2826,37 +3690,178 @@ export function ModelLabView() {
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setShowAllBankQuestions((v) => !v)}
-                      className="tp-press"
-                      style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
-                    >
-                      {showAllBankQuestions
-                        ? `仅看「${activeArenaCategoryMeta.label}」题目`
-                        : `展开全部 ${CURATED_QUESTION_BANK.length} 道跨领域题目`}
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddingCustomQuestion((v) => {
+                            const next = !v;
+                            if (next) {
+                              setCustomQCategory(arenaCategory);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 540,
+                          color: "var(--ink-secondary)",
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>添加自定义题</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowAllBankQuestions((v) => !v)}
+                        className="tp-press"
+                        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                      >
+                        {showAllBankQuestions
+                          ? `仅看「${activeArenaCategoryMeta.label}」题目`
+                          : `展开全部 ${allBankQuestions.length} 道跨领域题目`}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  {addingCustomQuestion ? (
+                    <div
+                      className="flex flex-col gap-2.5 rounded-[12px] p-3"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_180px]">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={customQTitle}
+                          onChange={(e) => setCustomQTitle(e.target.value)}
+                          placeholder="题目名称（例如：账单导出并发限流）"
+                          className="tp-input"
+                          style={{ height: 30, fontSize: 12 }}
+                        />
+                        <select
+                          value={customQCategory}
+                          onChange={(e) => setCustomQCategory(e.target.value as ArenaCategoryId)}
+                          aria-label="所属领域"
+                          className="tp-input"
+                          style={{ height: 30, fontSize: 12, paddingRight: 24 }}
+                        >
+                          {ARENA_CATEGORIES.map((cat) => (
+                            <option key={cat.id} value={cat.id}>
+                              {cat.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <textarea
+                        rows={2}
+                        value={customQPrompt}
+                        onChange={(e) => setCustomQPrompt(e.target.value)}
+                        placeholder="输入完整评测题目内容…"
+                        className="tp-textarea"
+                        style={{ fontSize: 12, background: "var(--bg-card)" }}
+                      />
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          保存后将置顶显示在所选领域题库中，仅保存在本机
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => {
+                              setAddingCustomQuestion(false);
+                              setCustomQTitle("");
+                              setCustomQPrompt("");
+                            }}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={!customQTitle.trim() || !customQPrompt.trim()}
+                            onClick={handleSaveCustomQuestion}
+                          >
+                            保存题目
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="flex max-h-[144px] flex-wrap items-center gap-1.5 overflow-y-auto pr-0.5">
                     {visibleQuestionChips.map((q) => {
                       const active = blindPrompt === q.prompt;
                       const catLabel = ARENA_CATEGORIES.find((c) => c.id === q.category)?.label;
+                      const chipLabel =
+                        showAllBankQuestions && catLabel ? `${catLabel} · ${q.title}` : q.title;
+                      const pillText = q.isCustom ? "自定义" : q.difficulty;
+
                       return (
-                        <button
+                        <div
                           key={q.id}
-                          type="button"
-                          onClick={() => {
-                            setBlindPrompt(q.prompt);
-                            if (q.category !== arenaCategory) {
-                              setArenaCategory(q.category);
-                            }
+                          className={`tp-chip inline-flex items-center gap-1${active ? " tp-is-active" : ""}`}
+                          style={{
+                            height: 25,
+                            fontSize: 11.5,
+                            padding: q.isCustom ? "0 5px 0 9px" : "0 8.5px",
                           }}
-                          className={`tp-chip${active ? " tp-is-active" : ""}`}
-                          style={{ height: 25, fontSize: 11.5, padding: "0 9.5px" }}
                         >
-                          {showAllBankQuestions && catLabel ? `${catLabel} · ${q.title}` : q.title}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBlindPrompt(q.prompt);
+                              if (q.category !== arenaCategory) {
+                                setArenaCategory(q.category);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-inherit cursor-pointer outline-none"
+                          >
+                            <span>{chipLabel}</span>
+                            {pillText ? (
+                              <span
+                                className="inline-flex h-[15px] items-center rounded-full px-1.5"
+                                style={{
+                                  fontSize: 9.5,
+                                  fontWeight: 560,
+                                  lineHeight: 1,
+                                  background: active
+                                    ? "color-mix(in srgb, currentColor 14%, transparent)"
+                                    : "var(--bg-subtle)",
+                                  color: active ? "inherit" : "var(--ink-muted)",
+                                  opacity: active ? 0.9 : 1,
+                                }}
+                              >
+                                {pillText}
+                              </span>
+                            ) : null}
+                          </button>
+
+                          {q.isCustom ? (
+                            <button
+                              type="button"
+                              aria-label={`删除自定义题 ${q.title}`}
+                              title="删除此自定义题"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteCustomQuestion(q.id);
+                              }}
+                              className="inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 text-inherit opacity-65 transition-opacity hover:opacity-100 cursor-pointer outline-none"
+                            >
+                              <X size={10.5} />
+                            </button>
+                          ) : null}
+                        </div>
                       );
                     })}
                   </div>
@@ -3148,7 +4153,7 @@ export function ModelLabView() {
                     const label = `方案 ${indexToPlanLetter(idx)}`;
                     return (
                       <div
-                        key={c.id}
+                        key={c.slotId}
                         className="flex min-h-[210px] flex-col items-center justify-center gap-2.5 rounded-[15px] p-6"
                         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
                       >
@@ -3167,6 +4172,12 @@ export function ModelLabView() {
                     const summaryItem = arenaScoreSummary.bySlotId.get(result.id);
                     const myScoreVal = mySlotScores[result.id];
                     const quickScores = [60, 75, 85, 95] as const;
+                    const isOutputExpanded = Boolean(expandedOutputIds[result.id]);
+                    const skillTags = result.skillNames ?? [];
+                    const workflowTag = result.rhythmName ?? null;
+                    const hasTokens =
+                      typeof result.inputTokens === "number" || typeof result.outputTokens === "number";
+                    const hasCost = typeof result.estimatedCostUsd === "number";
 
                     return (
                       <article
@@ -3177,7 +4188,7 @@ export function ModelLabView() {
                           border: "0.5px solid var(--edge-hairline)",
                         }}
                       >
-                        <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-2.5">
                           {/* Card Header */}
                           <div
                             className="flex items-center justify-between gap-2 pb-2.5"
@@ -3215,8 +4226,8 @@ export function ModelLabView() {
                                 </div>
                                 <div className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                                   {revealed
-                                    ? `${slotLabel} · ${(result.durationMs / 1000).toFixed(1)}s · ${result.charCount} 字`
-                                    : `耗时 ${(result.durationMs / 1000).toFixed(1)}s · ${result.charCount} 字`}
+                                    ? `${slotLabel} · ${result.charCount} 字`
+                                    : `${result.charCount} 字`}
                                 </div>
                               </div>
                             </div>
@@ -3228,16 +4239,117 @@ export function ModelLabView() {
                             ) : null}
                           </div>
 
-                          {/* Output Text */}
+                          {/* Crisp Metrics Strip: Latency · Input/Output Tokens · Estimated Cost USD · Skill & Workflow Tags */}
                           <div
-                            className="max-h-[340px] overflow-y-auto whitespace-pre-wrap break-words"
+                            className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[9px] px-2.5 py-1.5"
                             style={{
-                              fontSize: 13,
-                              lineHeight: 1.62,
-                              color: result.ok ? "var(--ink-primary)" : "var(--status-danger)",
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 11,
+                              color: "var(--ink-secondary)",
                             }}
                           >
-                            {result.ok ? result.output : result.error || "调用失败"}
+                            <span className="tp-tabular font-medium text-[var(--ink-primary)]">
+                              耗时 {(result.durationMs / 1000).toFixed(1)}s
+                            </span>
+                            {hasTokens ? (
+                              <>
+                                <span style={{ color: "var(--ink-muted)" }}>·</span>
+                                <span className="tp-tabular">
+                                  输入 {result.inputTokens ?? 0} / 输出 {result.outputTokens ?? 0} tok
+                                </span>
+                              </>
+                            ) : null}
+                            {hasCost ? (
+                              <>
+                                <span style={{ color: "var(--ink-muted)" }}>·</span>
+                                <span
+                                  className="tp-tabular"
+                                  title={
+                                    result.metricsEstimated
+                                      ? "基于模型参考单价与 Token 估算的费用"
+                                      : "模型接口返回费用"
+                                  }
+                                >
+                                  {result.metricsEstimated ? "预估 " : ""}
+                                  {formatEstimatedCostUsd(result.estimatedCostUsd)}
+                                </span>
+                              </>
+                            ) : null}
+                            {workflowTag ? (
+                              <span
+                                className="inline-flex h-[18px] items-center rounded-full px-2"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10,
+                                  fontWeight: 540,
+                                  color: "var(--ink-primary)",
+                                }}
+                              >
+                                工作流：{workflowTag}
+                              </span>
+                            ) : null}
+                            {skillTags.map((skName) => (
+                              <span
+                                key={skName}
+                                className="inline-flex h-[18px] items-center rounded-full px-2"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                技能：{skName}
+                              </span>
+                            ))}
+                          </div>
+
+                          {/* Output Text (Expandable) */}
+                          <div className="flex flex-col gap-1.5">
+                            <div
+                              className={
+                                isOutputExpanded
+                                  ? "whitespace-pre-wrap break-words"
+                                  : "max-h-[340px] overflow-y-auto whitespace-pre-wrap break-words"
+                              }
+                              style={{
+                                fontSize: 13,
+                                lineHeight: 1.62,
+                                color: result.ok ? "var(--ink-primary)" : "var(--status-danger)",
+                              }}
+                            >
+                              {result.ok ? result.output : result.error || "调用失败"}
+                            </div>
+
+                            {result.ok && result.output.length > 260 ? (
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedOutputIds((prev) => ({
+                                      ...prev,
+                                      [result.id]: !isOutputExpanded,
+                                    }))
+                                  }
+                                  className="tp-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{ fontSize: 11, color: "var(--ink-tertiary)" }}
+                                >
+                                  {isOutputExpanded ? (
+                                    <>
+                                      <ChevronUp size={12} />
+                                      <span>收起输出</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ChevronDown size={12} />
+                                      <span>展开全文</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            ) : null}
                           </div>
                         </div>
 
@@ -3343,6 +4455,183 @@ export function ModelLabView() {
                 </div>
               ) : null}
             </div>
+          ) : (
+            /* Tab 3 — 实验记录 (Persistent Arena History) */
+            <section className="flex flex-col gap-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 style={{ fontSize: 15, fontWeight: 600, color: "var(--ink-primary)", margin: 0 }}>
+                    实验记录
+                  </h2>
+                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-tertiary)" }}>
+                    自动保存最近 100 次盲测结果（含提示词、技能/工作流配置、耗时、Token 与费用估算），点击任意记录即可立即加载完整并排输出。
+                  </p>
+                </div>
+
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={loadingRuns}
+                  onClick={() => void fetchSavedRuns()}
+                >
+                  <RefreshCw size={12} className={loadingRuns ? "animate-spin" : ""} />
+                  <span>刷新记录</span>
+                </Button>
+              </div>
+
+              {loadingRuns && savedRuns.length === 0 ? (
+                <div
+                  className="flex min-h-[180px] flex-col items-center justify-center gap-2 rounded-[15px] p-6"
+                  style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <Loader2 size={18} className="animate-spin" style={{ color: "var(--ink-tertiary)" }} />
+                  <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>正在加载实验记录…</span>
+                </div>
+              ) : savedRuns.length === 0 ? (
+                <div
+                  className="flex min-h-[180px] flex-col items-center justify-center gap-2.5 rounded-[15px] p-8 text-center"
+                  style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <Clock size={20} style={{ color: "var(--ink-muted)" }} />
+                  <div style={{ fontSize: 13.5, fontWeight: 560, color: "var(--ink-secondary)" }}>
+                    暂无实验记录
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
+                    在「多模型盲测」中完成一次运行后，系统会自动归档至本机实验记录。
+                  </p>
+                  <Button size="xs" variant="primary" onClick={() => setTab("blind_arena")}>
+                    前往多模型盲测
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {savedRuns.map((run) => {
+                    const domainLabel =
+                      SCOREBOARD_DOMAINS.find((d) => d.id === run.domain)?.label ?? null;
+                    const contestantCount = run.results?.length ?? 0;
+                    const totalCost = (run.results ?? []).reduce(
+                      (acc, r) => acc + (typeof r.estimatedCostUsd === "number" ? r.estimatedCostUsd : 0),
+                      0,
+                    );
+                    const modelPreview = (run.results ?? [])
+                      .slice(0, 4)
+                      .map((r) => formatCleanModelLabel(r.model, r.label))
+                      .join(" · ");
+
+                    return (
+                      <div
+                        key={run.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => handleLoadSavedRun(run)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleLoadSavedRun(run);
+                          }
+                        }}
+                        className="group flex cursor-pointer items-start justify-between gap-4 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                        style={{
+                          background:
+                            activeHistoryRunId === run.id ? "var(--bg-subtle)" : "var(--bg-card)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="tp-tabular"
+                              style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                            >
+                              {formatRunTimestamp(run.createdAt)}
+                            </span>
+                            {domainLabel ? (
+                              <span
+                                className="inline-flex h-[18px] items-center rounded-full px-2"
+                                style={{
+                                  background: "var(--bg-elevated)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10.5,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                {domainLabel}
+                              </span>
+                            ) : null}
+                            <span
+                              className="tp-tabular"
+                              style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
+                            >
+                              {contestantCount} 个候选
+                            </span>
+                            {typeof run.bestScore === "number" ? (
+                              <Badge tone="online">最高均分 {run.bestScore.toFixed(1)}</Badge>
+                            ) : null}
+                            {totalCost > 0 ? (
+                              <span
+                                className="tp-tabular"
+                                style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                              >
+                                预估总费 {formatEstimatedCostUsd(totalCost)}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div
+                            className="line-clamp-2"
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 540,
+                              lineHeight: 1.45,
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {run.prompt}
+                          </div>
+
+                          {modelPreview ? (
+                            <div
+                              className="truncate"
+                              style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                            >
+                              {modelPreview}
+                              {contestantCount > 4 ? ` 等 ${contestantCount} 项` : ""}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                          <span
+                            className="inline-flex h-[26px] items-center rounded-full px-2.5"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 11.5,
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            查看结果
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="删除此实验记录"
+                            title="删除此实验记录"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteSavedRun(run.id);
+                            }}
+                            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           )}
         </div>
       </div>

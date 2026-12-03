@@ -1,6 +1,7 @@
 import type { Bot } from "@3pace/shared";
 import { BotAvatar, Button, cn } from "@3pace/ui";
 import {
+  ArrowUpRight,
   Bell,
   CalendarClock,
   Check,
@@ -16,11 +17,13 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
+import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
   PRIORITY_META,
   REPEAT_LABEL,
   WEEKDAY_LABELS,
   addDays,
+  buildCalendarBillingEvents,
   doesPlanMatchDate,
   formatDueAt,
   formatRemindBefore,
@@ -30,11 +33,13 @@ import {
   timeAgo,
   toDateKey,
   type PlanItem,
+  type QuotaResetCardRow,
 } from "./types.ts";
 
 interface WeekPlansTabProps {
   plans: PlanItem[];
   plansLoading: boolean;
+  quotaCards: QuotaResetCardRow[];
   nowMs: number;
   bots: Bot[];
   defaultBotId: string;
@@ -45,11 +50,13 @@ interface WeekPlansTabProps {
   onTogglePlan: (plan: PlanItem) => Promise<void>;
   onDeletePlan: (planId: string) => Promise<void>;
   onDispatchPlan: (plan: PlanItem) => Promise<void>;
+  onOpenBillingTab: () => void;
 }
 
 export function WeekPlansTab({
   plans,
   plansLoading,
+  quotaCards,
   nowMs,
   bots,
   defaultBotName,
@@ -59,6 +66,7 @@ export function WeekPlansTab({
   onTogglePlan,
   onDeletePlan,
   onDispatchPlan,
+  onOpenBillingTab,
 }: WeekPlansTabProps) {
   const today = useMemo(() => startOfDay(new Date(nowMs)), [Math.floor(nowMs / 60_000)]);
   const todayKey = useMemo(() => toDateKey(today), [today]);
@@ -68,6 +76,11 @@ export function WeekPlansTab({
   const [doneExpanded, setDoneExpanded] = useState(false);
 
   const weekDays = useMemo(() => getWeekDays(weekAnchor), [weekAnchor]);
+
+  const billingEventsByDate = useMemo(
+    () => buildCalendarBillingEvents(quotaCards, weekDays, nowMs),
+    [quotaCards, weekDays, nowMs],
+  );
 
   const headerDate = useMemo(() => {
     if (selectedDateKey) return fromDateKey(selectedDateKey);
@@ -114,6 +127,11 @@ export function WeekPlansTab({
     return donePlans.filter((p) => doesPlanMatchDate(p, selectedDateKey));
   }, [donePlans, selectedDateKey]);
 
+  const selectedDayBillingEvents = useMemo(() => {
+    if (!selectedDateKey) return [];
+    return billingEventsByDate.get(selectedDateKey) ?? [];
+  }, [selectedDateKey, billingEventsByDate]);
+
   const selectedDayLabel = useMemo(() => {
     if (!selectedDateKey) return null;
     if (selectedDateKey === todayKey) return "今天";
@@ -138,61 +156,89 @@ export function WeekPlansTab({
     <div className="flex flex-col gap-5">
       {/* Ultra-Clean Centered Header + 7-Day Week Calendar Strip */}
       <section
-        className="flex flex-col gap-3.5 rounded-[18px] p-4"
+        className="flex flex-col gap-3.5 rounded-[18px] px-5 py-4"
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
         {/* Centered Header: < · Selected Date Label (click jumps to today) · > */}
-        <div className="flex items-center justify-center gap-3">
-          <button
-            type="button"
-            aria-label="上一周"
-            onClick={() => shiftWeek(-7)}
-            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--ink-secondary)" }}
-          >
-            <ChevronLeft size={15} strokeWidth={1.8} />
-          </button>
+        <div className="flex items-center justify-between gap-3">
+          <div className="w-[72px]" aria-hidden="true" />
 
-          <button
-            type="button"
-            title="点击回到今天"
-            onClick={jumpToToday}
-            className="tp-tabular rounded-full border-0 bg-transparent px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-            style={{
-              fontSize: 14.5,
-              fontWeight: 500,
-              color: "var(--ink-primary)",
-              letterSpacing: "-0.01em",
-            }}
-          >
-            {headerDateLabel}
-          </button>
+          <div className="flex items-center justify-center gap-2.5">
+            <button
+              type="button"
+              aria-label="上一周"
+              onClick={() => shiftWeek(-7)}
+              className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <ChevronLeft size={15} strokeWidth={1.7} />
+            </button>
 
-          <button
-            type="button"
-            aria-label="下一周"
-            onClick={() => shiftWeek(7)}
-            className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--ink-secondary)" }}
-          >
-            <ChevronRight size={15} strokeWidth={1.8} />
-          </button>
+            <button
+              type="button"
+              title="点击回到今天"
+              onClick={jumpToToday}
+              className="tp-tabular rounded-full border-0 bg-transparent px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                fontSize: 14.5,
+                fontWeight: 500,
+                color: "var(--ink-primary)",
+                letterSpacing: "-0.01em",
+              }}
+            >
+              {headerDateLabel}
+            </button>
+
+            <button
+              type="button"
+              aria-label="下一周"
+              onClick={() => shiftWeek(7)}
+              className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <ChevronRight size={15} strokeWidth={1.7} />
+            </button>
+          </div>
+
+          {/* Quiet monochrome legend */}
+          <div className="flex w-[72px] items-center justify-end gap-2">
+            <span
+              className="inline-flex items-center gap-1"
+              title="实心圆点：待办事项；空心圆环：订阅续费或额度重置"
+              style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}
+            >
+              <span
+                className="h-[6px] w-[6px] rounded-full"
+                style={{ border: "1.3px solid var(--ink-tertiary)" }}
+              />
+              续费/重置
+            </span>
+          </div>
         </div>
 
-        {/* 7-Day Horizontal Strip (Pending Todo Dots Only) */}
+        {/* 7-Day Horizontal Strip (Pending Todo Dots + Monochrome Renewal/Reset Ring) */}
         <div className="grid grid-cols-7 gap-1.5">
           {weekDays.map((day, idx) => {
             const key = toDateKey(day);
             const isToday = key === todayKey;
             const isSelected = key === selectedDateKey;
             const dayPlans = allTodoPlans.filter((p) => doesPlanMatchDate(p, key));
+            const dayBilling = billingEventsByDate.get(key) ?? [];
             const hasHighPriority = dayPlans.some((p) => p.priority === "high");
+            const hasRenewal = dayBilling.some((ev) => ev.kind === "renewal");
+            const hasReset = dayBilling.some((ev) => ev.kind === "quota_reset");
+
+            const tooltipParts: string[] = [];
+            if (dayPlans.length > 0) tooltipParts.push(`${dayPlans.length} 项待办`);
+            for (const ev of dayBilling) {
+              tooltipParts.push(ev.amountLabel ? `${ev.title} (${ev.amountLabel})` : ev.title);
+            }
 
             return (
               <button
                 key={key}
                 type="button"
-                title={dayPlans.length > 0 ? `${dayPlans.length} 项待办` : undefined}
+                title={tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined}
                 onClick={() => setSelectedDateKey((prev) => (prev === key ? null : key))}
                 className={cn(
                   "flex flex-col items-center justify-between rounded-[13px] py-2.5 px-1 cursor-pointer transition-all duration-150 outline-none",
@@ -234,7 +280,7 @@ export function WeekPlansTab({
                   {day.getDate()}
                 </span>
 
-                {/* Pending todo dots only */}
+                {/* Todo dots + Renewal/Reset crisp monochrome ring */}
                 <div className="mt-1.5 flex h-2 items-center justify-center gap-1">
                   {dayPlans.length > 0 ? (
                     <span
@@ -253,18 +299,28 @@ export function WeekPlansTab({
                       className="h-1 w-1 rounded-full"
                       style={{
                         background: isSelected ? "var(--accent-ink)" : "var(--ink-muted)",
-                        opacity: isSelected ? 0.75 : 0.75,
+                        opacity: 0.72,
                       }}
                     />
                   ) : null}
-                  {dayPlans.length > 2 ? (
+                  {hasRenewal || hasReset ? (
                     <span
-                      className="h-1 w-1 rounded-full"
+                      className="flex h-[7px] w-[7px] items-center justify-center rounded-full"
                       style={{
-                        background: isSelected ? "var(--accent-ink)" : "var(--ink-muted)",
-                        opacity: isSelected ? 0.55 : 0.5,
+                        border: isSelected
+                          ? "1.4px solid var(--accent-ink)"
+                          : hasRenewal
+                            ? "1.4px solid var(--ink-primary)"
+                            : "1.3px solid var(--ink-tertiary)",
                       }}
-                    />
+                    >
+                      {hasRenewal ? (
+                        <span
+                          className="h-[2.5px] w-[2.5px] rounded-full"
+                          style={{ background: isSelected ? "var(--accent-ink)" : "var(--ink-primary)" }}
+                        />
+                      ) : null}
+                    </span>
                   ) : null}
                 </div>
               </button>
@@ -272,6 +328,77 @@ export function WeekPlansTab({
           })}
         </div>
       </section>
+
+      {/* Selected Day's Subscription Renewals & Quota Resets */}
+      {selectedDateKey && selectedDayBillingEvents.length > 0 ? (
+        <section
+          className="tp-rise flex flex-col gap-2 rounded-[16px] px-4 py-3.5"
+          style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+              {selectedDayLabel} · 订阅与额度节点 ({selectedDayBillingEvents.length})
+            </span>
+            <button
+              type="button"
+              onClick={onOpenBillingTab}
+              className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 cursor-pointer hover:underline"
+              style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+            >
+              管理订阅
+              <ArrowUpRight size={11.5} />
+            </button>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            {selectedDayBillingEvents.map((ev) => (
+              <div
+                key={ev.id}
+                className="flex items-center justify-between gap-3 rounded-[12px] px-3 py-2"
+                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BrandLogo slug={ev.brandSlug} name={ev.engineTag} />
+                  <div className="min-w-0">
+                    <div
+                      className="truncate"
+                      style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                    >
+                      {ev.title}
+                    </div>
+                    <div
+                      className="tp-tabular truncate"
+                      style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                    >
+                      {ev.subtitle}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="tp-tabular shrink-0 text-right">
+                  {ev.amountLabel ? (
+                    <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      {ev.amountLabel}
+                    </span>
+                  ) : ev.timeLabel ? (
+                    <span
+                      className="rounded-full px-2 py-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        fontSize: 11.5,
+                        fontWeight: 400,
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {ev.timeLabel}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Recorded Todo & Reminder Items */}
       {plansLoading ? (
@@ -291,11 +418,11 @@ export function WeekPlansTab({
         />
       ) : (
         <>
-          <section className="flex flex-col gap-2">
+          <section className="flex flex-col gap-2.5">
             {selectedDayLabel ? (
               <div className="flex items-center justify-between px-1">
                 <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                  {selectedDayLabel} · {visibleTodos.length}
+                  {selectedDayLabel} · {visibleTodos.length} 项待办
                 </span>
                 <button
                   type="button"
@@ -380,7 +507,12 @@ export function WeekPlansTab({
                           {plan.priority !== "normal" ? (
                             <span
                               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                              style={{ fontSize: 11, fontWeight: 400, background: "var(--bg-elevated)", color: pri.textColor }}
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 400,
+                                background: "var(--bg-elevated)",
+                                color: pri.textColor,
+                              }}
                             >
                               <span className="h-1.5 w-1.5 rounded-full" style={{ background: pri.dotColor }} />
                               {pri.label}

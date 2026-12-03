@@ -25,6 +25,7 @@ export interface Friend {
   avatarUrl?: string | null;
   irohNodeId: string;
   status: "online" | "offline" | "pending_in" | "pending_out";
+  lastSeenAt?: number | null;
   dmThreadId: string;
   addedAt: number;
 }
@@ -71,9 +72,58 @@ export interface Project {
   updatedAt: number;
 }
 
-export type AiEngineId = "codex" | "claude" | "antigravity" | "antigravity-acp" | "gemini" | "openai";
+export type AiEngineId =
+  | "codex"
+  | "claude"
+  | "antigravity"
+  | "antigravity-acp"
+  | "gemini"
+  | "openai"
+  | "grok"
+  | "deepseek"
+  | "kimi"
+  | "qwen"
+  | "glm";
+
+export type ModelPlatformId =
+  | "chatgpt"
+  | "claude"
+  | "gemini"
+  | "grok"
+  | "deepseek"
+  | "kimi"
+  | "qwen"
+  | "glm";
 
 export type ModelFamily = "claude" | "gpt" | "gemini";
+
+export function detectModelPlatform(model?: string | null, engine?: AiEngineId | string | null, vendor?: string | null): ModelPlatformId {
+  const m = (model ?? "").toLowerCase();
+  const e = (engine ?? "").toLowerCase();
+  const v = (vendor ?? "").toLowerCase();
+  if (m.includes("claude") || m.includes("fable") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku") || e === "claude" || v.includes("anthropic")) {
+    return "claude";
+  }
+  if (m.includes("gemini") || e === "gemini" || e === "antigravity" || e === "antigravity-acp" || v.includes("google")) {
+    return "gemini";
+  }
+  if (m.includes("grok") || e === "grok" || v.includes("xai")) {
+    return "grok";
+  }
+  if (m.includes("deepseek") || e === "deepseek" || v.includes("deepseek")) {
+    return "deepseek";
+  }
+  if (m.includes("kimi") || e === "kimi" || v.includes("moonshot")) {
+    return "kimi";
+  }
+  if (m.includes("qwen") || e === "qwen" || v.includes("alibaba") || v.includes("qwen")) {
+    return "qwen";
+  }
+  if (m.includes("glm") || e === "glm" || v.includes("zhipu") || v.includes("glm")) {
+    return "glm";
+  }
+  return "chatgpt";
+}
 
 export function detectModelFamily(model?: string | null, engine?: AiEngineId | string | null): ModelFamily {
   const m = (model ?? "").toLowerCase();
@@ -869,6 +919,8 @@ export interface ModelBenchmarkEntry {
   aaSlug?: string | null;
   /** Reasoning effort tier on AA leaderboard (e.g. "Max", "Xhigh", "High", "Medium", "Low", "Minimal") */
   effortTier?: string | null;
+  /** Base tier derived from API blended price ($/1M tokens) or anchor model mapping */
+  priceTier?: ModelTierId | null;
   localTasksCount: number;
   localApprovalRate: number;
   avgDurationSec: number;
@@ -926,6 +978,70 @@ export interface EngineAccountProfile {
   active?: boolean;
   authenticated?: boolean;
   quota?: EngineQuotaReading;
+  /** Subscription billing metadata for Plans & Account overview */
+  renewalDay?: number | null;
+  monthlyCostUsd?: number | null;
+  currency?: string | null;
+  billingCycle?: "monthly" | "yearly" | "payg" | null;
+  createdAt: number;
+}
+
+export interface UsageHeatmapDay {
+  date: string; // YYYY-MM-DD
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  turns: number;
+  estimatedUsd: number;
+  level: 0 | 1 | 2 | 3 | 4;
+}
+
+export interface UsageHeatmapProviderSummary {
+  provider: string;
+  totalTokens: number;
+  turns: number;
+  estimatedUsd: number;
+}
+
+export interface UsageHeatmapResponse {
+  ok: true;
+  scope: "all" | "3pace";
+  days: number;
+  generatedAt: number;
+  series: UsageHeatmapDay[];
+  summary: {
+    totalTokens: number;
+    last7dTokens: number;
+    last30dTokens: number;
+    totalTurns: number;
+    cacheHitRate: number;
+    estimatedTotalUsd: number;
+    activeDays: number;
+    currentStreak: number;
+    longestStreak: number;
+    topModels: Array<{ model: string; tokens: number; turns: number }>;
+    byProvider: UsageHeatmapProviderSummary[];
+  };
+}
+
+export interface TtsVoiceOption {
+  id: string;
+  name: string;
+  lang: string;
+  gender: "female" | "male" | "neutral";
+  provider: "edge" | "macos_say";
+  description: string;
+}
+
+export interface SandboxSessionItem {
+  id: string;
+  mode: "worktree_ephemeral" | "isolated_container";
+  runtime?: string | null;
+  workDir: string;
+  repoDir?: string | null;
+  port?: number | null;
+  status: "running" | "stopped" | "cleaned";
   createdAt: number;
 }
 

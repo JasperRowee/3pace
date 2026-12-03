@@ -22,6 +22,7 @@ import {
   Pencil,
   Plus,
   Radio,
+  RefreshCw,
   Save,
   Search,
   ShieldAlert,
@@ -31,9 +32,9 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, type P2pSyncStatusClient } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { applyBotExclusiveAffiliation } from "./botAffiliation.ts";
 
@@ -501,7 +502,22 @@ export function ProjectInspector({
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {visibleProjectFriends.map((fr) => {
-                const status = fr.status ?? "online";
+                const status = fr.status ?? "offline";
+                const isOnline = status === "online";
+                const isOffline = status === "offline";
+                const lastSeen = isOffline ? formatFriendLastSeen(fr.lastSeenAt) : null;
+                const statusText = isOnline
+                  ? "在线"
+                  : isOffline
+                    ? lastSeen
+                      ? `离线 · 最后在线 ${lastSeen}`
+                      : "离线"
+                    : "等待验证";
+                const dotColor = isOnline
+                  ? "var(--status-online)"
+                  : isOffline
+                    ? "var(--ink-muted)"
+                    : "var(--status-warning)";
                 return (
                   <div
                     key={fr.id}
@@ -513,20 +529,35 @@ export function ProjectInspector({
                     }}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={status === "online"} />
+                      <span className="relative inline-flex shrink-0">
+                        <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={false} />
+                        <span
+                          style={{
+                            position: "absolute",
+                            right: -1,
+                            bottom: -1,
+                            width: 8,
+                            height: 8,
+                            borderRadius: "50%",
+                            background: dotColor,
+                            border: "1.5px solid var(--bg-elevated)",
+                          }}
+                        />
+                      </span>
                       <div className="min-w-0">
                         <div
                           className="truncate"
                           style={{
                             fontSize: 13,
-                            fontWeight: 600,
+                            fontWeight: 500,
                             color: "var(--ink-primary)",
                           }}
                         >
                           {fr.name}
                         </div>
-                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                          {fr.note || (status === "online" ? "在线" : "离线")}
+                        <div className="tp-tabular truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {statusText}
+                          {fr.note ? ` · ${fr.note}` : ""}
                         </div>
                       </div>
                     </div>
@@ -1054,7 +1085,22 @@ export function ProjectInspector({
           <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
             {nonMemberFriends.map((fr) => {
               const checked = selectedInviteIds.includes(fr.id);
-              const status = fr.status ?? "online";
+              const status = fr.status ?? "offline";
+              const isOnline = status === "online";
+              const isOffline = status === "offline";
+              const lastSeen = isOffline ? formatFriendLastSeen(fr.lastSeenAt) : null;
+              const statusText = isOnline
+                ? "在线"
+                : isOffline
+                  ? lastSeen
+                    ? `离线 · 最后在线 ${lastSeen}`
+                    : "离线"
+                  : "等待验证";
+              const dotColor = isOnline
+                ? "var(--status-online)"
+                : isOffline
+                  ? "var(--ink-muted)"
+                  : "var(--status-warning)";
               return (
                 <button
                   key={fr.id}
@@ -1071,13 +1117,28 @@ export function ProjectInspector({
                   }}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={status === "online"} />
+                    <span className="relative inline-flex shrink-0">
+                      <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} online={false} />
+                      <span
+                        style={{
+                          position: "absolute",
+                          right: -1,
+                          bottom: -1,
+                          width: 8,
+                          height: 8,
+                          borderRadius: "50%",
+                          background: dotColor,
+                          border: "1.5px solid var(--bg-elevated)",
+                        }}
+                      />
+                    </span>
                     <div className="min-w-0">
-                      <div className="truncate" style={{ fontSize: 13, fontWeight: 560, color: "var(--ink-primary)" }}>
+                      <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
                         {fr.name}
                       </div>
-                      <div className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                        {fr.note || (status === "online" ? "在线" : "离线")}
+                      <div className="tp-tabular truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        {statusText}
+                        {fr.note ? ` · ${fr.note}` : ""}
                       </div>
                     </div>
                   </div>
@@ -1131,12 +1192,46 @@ export function ProjectInspector({
   );
 }
 
-const FRIEND_STATUS_META: Record<Friend["status"], { label: string; tone: "online" | "neutral" | "warning" }> = {
-  online: { label: "P2P 直连在线", tone: "online" },
-  offline: { label: "当前离线", tone: "neutral" },
-  pending_in: { label: "待你确认好友请求", tone: "warning" },
-  pending_out: { label: "等待对方通过验证", tone: "warning" },
+interface P2pPeerSyncInfo {
+  peerNodeId?: string;
+  friendId?: string | null;
+  status?: Friend["status"];
+  online?: boolean;
+  lastSeenAt?: number | null;
+  lastSyncAt?: number | null;
+  lastPullAt?: number | null;
+  lastProbeAt?: number | null;
+  consecutiveFailures?: number;
+  outboxCount?: number;
+}
+
+type P2pSyncStatusExtended = P2pSyncStatusClient & {
+  peers?: P2pPeerSyncInfo[];
+  outboxCount?: number;
 };
+
+function formatFriendLastSeen(ts?: number | null): string | null {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return null;
+  const now = new Date();
+  const diffMs = Math.max(0, now.getTime() - ts);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}分钟前`;
+  const d = new Date(ts);
+  const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return hhmm;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate();
+  if (isYesterday) return `昨天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
 
 export function FriendInspector({
   friend,
@@ -1153,6 +1248,8 @@ export function FriendInspector({
   const [copiedIroh, setCopiedIroh] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<P2pSyncStatusExtended | null>(null);
+  const [probingSync, setProbingSync] = useState(false);
 
   const joinedGroups = useMemo(
     () => snapshot.groups.filter((g) => (g.memberFriendIds ?? []).includes(friend.id)),
@@ -1163,12 +1260,30 @@ export function FriendInspector({
     [snapshot.groups, friend.id],
   );
 
+  const loadSyncStatus = useCallback(async () => {
+    setProbingSync(true);
+    try {
+      const res = await desktopApi.fetchP2pSyncStatus();
+      if (res) setSyncStatus(res as P2pSyncStatusExtended);
+    } finally {
+      setProbingSync(false);
+    }
+  }, []);
+
   useEffect(() => {
     setTargetGroupId(availableGroups[0]?.id ?? "");
     setPullFeedback(null);
     setConfirmDelete(false);
     setDeleting(false);
   }, [friend.id, availableGroups.length]);
+
+  useEffect(() => {
+    void loadSyncStatus();
+  }, [friend.id, loadSyncStatus]);
+
+  const handleRefreshPresence = async () => {
+    await Promise.all([loadSyncStatus(), refreshSnapshot()]);
+  };
 
   const handlePullIntoGroup = async () => {
     const group = availableGroups.find((g) => g.id === targetGroupId) ?? availableGroups[0];
@@ -1205,11 +1320,56 @@ export function FriendInspector({
     }
   };
 
-  const statusMeta = FRIEND_STATUS_META[friend.status ?? "online"] ?? FRIEND_STATUS_META.online;
+  const peerSync = useMemo(() => {
+    const peers = syncStatus?.peers;
+    if (!Array.isArray(peers) || peers.length === 0) return null;
+    const targetNode = (friend.irohNodeId ?? "").trim();
+    return (
+      peers.find((p) => p.friendId === friend.id) ??
+      (targetNode
+        ? peers.find((p) => {
+            const candidate = (p.peerNodeId ?? "").trim();
+            return Boolean(candidate) && (candidate === targetNode || targetNode.includes(candidate) || candidate.includes(targetNode));
+          })
+        : null) ??
+      null
+    );
+  }, [syncStatus, friend.id, friend.irohNodeId]);
+
   const friendExt = friend as Friend & { bio?: string | null; removedByPeer?: boolean };
   const isRemovedByPeer = Boolean(friendExt.removedByPeer);
   const friendBio = friendExt.bio?.trim() || "";
-  const isOnline = !isRemovedByPeer && (friend.status ?? "online") === "online";
+  const effectiveStatus: Friend["status"] = friend.status ?? peerSync?.status ?? "offline";
+  const isOnline = !isRemovedByPeer && effectiveStatus === "online";
+  const isOffline = !isRemovedByPeer && effectiveStatus === "offline";
+
+  const effectiveLastSeenAt = friend.lastSeenAt ?? peerSync?.lastSeenAt ?? null;
+  const lastSeenText = formatFriendLastSeen(effectiveLastSeenAt);
+  const effectiveLastSyncAt =
+    (peerSync?.lastSyncAt && peerSync.lastSyncAt > 0 ? peerSync.lastSyncAt : null) ??
+    (peerSync?.lastPullAt && peerSync.lastPullAt > 0 ? peerSync.lastPullAt : null) ??
+    (syncStatus?.lastPullAt && syncStatus.lastPullAt > 0 ? syncStatus.lastPullAt : null);
+  const lastSyncText = formatFriendLastSeen(effectiveLastSyncAt);
+
+  const presenceDotColor = isRemovedByPeer
+    ? "var(--status-danger)"
+    : isOnline
+      ? "var(--status-online)"
+      : isOffline
+        ? "var(--ink-muted)"
+        : "var(--status-warning)";
+
+  const presenceLabel = isRemovedByPeer
+    ? "已解除好友"
+    : isOnline
+      ? "在线"
+      : isOffline
+        ? lastSeenText
+          ? `离线 · 最后在线 ${lastSeenText}`
+          : "离线"
+        : effectiveStatus === "pending_in"
+          ? "待你确认好友请求"
+          : "等待对方通过验证";
 
   return (
     <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
@@ -1219,22 +1379,51 @@ export function FriendInspector({
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex items-center gap-4">
-          <PersonAvatar name={friend.name || "好友"} avatarUrl={friend.avatarUrl} size={52} online={isOnline} />
+          <span className="relative inline-flex shrink-0">
+            <PersonAvatar name={friend.name || "好友"} avatarUrl={friend.avatarUrl} size={52} online={false} />
+            <span
+              title={presenceLabel}
+              style={{
+                position: "absolute",
+                right: -1,
+                bottom: -1,
+                width: 12,
+                height: 12,
+                borderRadius: "50%",
+                background: presenceDotColor,
+                border: "2.5px solid var(--bg-card)",
+              }}
+            />
+          </span>
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <span style={{ fontSize: 18.5, fontWeight: 650 }}>{friend.name || "未命名好友"}</span>
-              {isRemovedByPeer ? (
-                <Badge tone="danger">已解除好友</Badge>
-              ) : (
-                <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
-              )}
+              <span style={{ fontSize: 18.5, fontWeight: 500, letterSpacing: "-0.015em" }}>
+                {friend.name || "未命名好友"}
+              </span>
+              <span
+                className="tp-tabular inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  fontSize: 11.5,
+                  fontWeight: 400,
+                  color: isRemovedByPeer
+                    ? "var(--status-danger)"
+                    : isOnline
+                      ? "var(--ink-primary)"
+                      : "var(--ink-secondary)",
+                }}
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: presenceDotColor }} />
+                <span>{presenceLabel}</span>
+              </span>
             </div>
             {friendBio ? (
-              <div className="mt-1" style={{ fontSize: 13, color: "var(--ink-secondary)" }}>
+              <div className="mt-1" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-secondary)" }}>
                 {friendBio}
               </div>
             ) : null}
-            <div className={friendBio ? "mt-0.5" : "mt-1"} style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+            <div className={friendBio ? "mt-0.5" : "mt-1"} style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
               {friend.note || "端到端加密直连联系人 · 无中心服务器留存记录"}
             </div>
           </div>
@@ -1272,18 +1461,89 @@ export function FriendInspector({
           className="flex flex-col justify-between gap-4 rounded-[16px] p-5"
           style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
         >
-          <div>
+          <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Radio size={14.5} style={{ color: isOnline ? "var(--status-online)" : "var(--ink-tertiary)" }} />
-                <span style={{ fontSize: 14, fontWeight: 600 }}>Iroh P2P 端到端节点</span>
+                <Radio size={14.5} style={{ color: isOnline ? "var(--status-online)" : "var(--ink-muted)" }} />
+                <span style={{ fontSize: 14, fontWeight: 500 }}>Iroh P2P 端到端节点</span>
               </div>
-              <Button size="xs" variant="secondary" onClick={() => void handleCopyNodeId()}>
-                {copiedIroh ? <Check size={12} /> : <Copy size={12} />}
-                {copiedIroh ? "已复制名片" : "复制名片"}
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={probingSync}
+                  onClick={() => void handleRefreshPresence()}
+                  title="刷新在线状态与 P2P 同步状态"
+                >
+                  <RefreshCw size={11.5} className={probingSync ? "animate-spin" : ""} />
+                  检测在线
+                </Button>
+                <Button size="xs" variant="secondary" onClick={() => void handleCopyNodeId()}>
+                  {copiedIroh ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedIroh ? "已复制名片" : "复制名片"}
+                </Button>
+              </div>
             </div>
-            <p className="mt-1.5" style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.55, margin: 0 }}>
+
+            {/* Crisp P2P Presence & Sync Status Strip */}
+            <div
+              className="grid grid-cols-3 overflow-hidden rounded-[12px]"
+              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div
+                className="flex flex-col gap-0.5 px-3 py-2.5"
+                style={{ borderRight: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>在线检测</span>
+                <span
+                  className="inline-flex items-center gap-1.5 truncate"
+                  style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ background: presenceDotColor }}
+                  />
+                  <span>{isOnline ? "在线" : isOffline ? "离线" : "待验证"}</span>
+                </span>
+              </div>
+
+              <div
+                className="flex flex-col gap-0.5 px-3 py-2.5"
+                style={{ borderRight: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>最后在线</span>
+                <span
+                  className="tp-tabular truncate"
+                  style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                >
+                  {isOnline ? "当前活跃" : lastSeenText ?? "尚未连线"}
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-0.5 px-3 py-2.5">
+                <span style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>最后同步</span>
+                <span
+                  className="tp-tabular truncate"
+                  style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                >
+                  {lastSyncText ?? (syncStatus?.backgroundPullRunning ? "后台监听中" : "等待同步")}
+                </span>
+              </div>
+            </div>
+
+            {peerSync && ((peerSync.outboxCount ?? 0) > 0 || (peerSync.consecutiveFailures ?? 0) > 0) ? (
+              <div className="tp-tabular flex flex-wrap items-center gap-2" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                {(peerSync.outboxCount ?? 0) > 0 ? (
+                  <span>待对方上线投递 {peerSync.outboxCount} 条消息</span>
+                ) : null}
+                {(peerSync.outboxCount ?? 0) > 0 && (peerSync.consecutiveFailures ?? 0) > 0 ? <span>·</span> : null}
+                {(peerSync.consecutiveFailures ?? 0) > 0 ? (
+                  <span>最近探测未响应 {peerSync.consecutiveFailures} 次</span>
+                ) : null}
+              </div>
+            ) : null}
+
+            <p style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.55, margin: 0 }}>
               点对点 QUIC 通道直连。当你将自己的 Bot 拉入与 {friend.name} 的共同群聊时，Bot 仍运行在你的 Mac 上并受权限护栏保护。
             </p>
           </div>

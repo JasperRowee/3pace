@@ -1,0 +1,470 @@
+import type { UsageHeatmapDay, UsageHeatmapResponse } from "@3pace/shared";
+import { useEffect, useMemo, useState } from "react";
+import { desktopApi } from "../lib/api.ts";
+import { BrandLogo } from "../views/studio/BrandLogo.tsx";
+
+export interface UsageHeatmapCardProps {
+  defaultScope?: "all" | "3pace";
+  days?: number;
+  title?: string;
+  compact?: boolean;
+}
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 1 : 2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+  return String(Math.round(n));
+}
+
+function formatProviderMeta(raw: string): { label: string; slug: string } {
+  const key = raw.trim().toLowerCase();
+  if (key === "codex" || key === "chatgpt" || key === "openai") {
+    return { label: "ChatGPT / OpenAI", slug: "chatgpt" };
+  }
+  if (key === "claude" || key === "anthropic") {
+    return { label: "Claude", slug: "claude" };
+  }
+  if (key === "gemini" || key === "antigravity" || key === "antigravity-acp" || key === "google") {
+    return { label: "Gemini", slug: "gemini" };
+  }
+  if (key === "grok" || key === "xai") {
+    return { label: "Grok", slug: "grok" };
+  }
+  if (key === "deepseek") {
+    return { label: "DeepSeek", slug: "deepseek" };
+  }
+  if (key === "kimi" || key === "moonshot") {
+    return { label: "Kimi", slug: "kimi" };
+  }
+  if (key === "qwen" || key === "alibaba") {
+    return { label: "Qwen", slug: "qwen" };
+  }
+  if (key === "glm" || key === "zhipu") {
+    return { label: "GLM", slug: "glm" };
+  }
+  return { label: raw || "Other", slug: key || "openai" };
+}
+
+function getLevelBackground(level: 0 | 1 | 2 | 3 | 4): string {
+  switch (level) {
+    case 0:
+      return "var(--bg-subtle)";
+    case 1:
+      return "color-mix(in srgb, var(--ink-primary) 18%, var(--bg-subtle))";
+    case 2:
+      return "color-mix(in srgb, var(--ink-primary) 38%, var(--bg-subtle))";
+    case 3:
+      return "color-mix(in srgb, var(--ink-primary) 64%, var(--bg-subtle))";
+    case 4:
+      return "var(--ink-primary)";
+  }
+}
+
+interface MatrixColumn {
+  cells: Array<UsageHeatmapDay | null>;
+  monthLabel: string | null;
+}
+
+function buildHeatmapColumns(series: UsageHeatmapDay[], targetDays: number): MatrixColumn[] {
+  const byDate = new Map<string, UsageHeatmapDay>();
+  for (const item of series) {
+    byDate.set(item.date, item);
+  }
+
+  // Always span exactly `targetDays` ending today (or series last date)
+  const endDate =
+    series.length > 0
+      ? new Date(`${series[series.length - 1]!.date}T00:00:00`)
+      : new Date();
+  endDate.setHours(0, 0, 0, 0);
+
+  const totalDays = Math.max(7, targetDays);
+  const startDate = new Date(endDate);
+  startDate.setDate(endDate.getDate() - (totalDays - 1));
+
+  // Align start back to Sunday so every column has 7 rows (Sun..Sat)
+  const alignedStart = new Date(startDate);
+  alignedStart.setDate(startDate.getDate() - startDate.getDay());
+
+  const columns: MatrixColumn[] = [];
+  const cursor = new Date(alignedStart);
+  let lastLabeledMonth = -1;
+  let lastLabelCol = -10;
+
+  while (cursor <= endDate) {
+    const colIdx = columns.length;
+    const cells: Array<UsageHeatmapDay | null> = [];
+    let monthLabel: string | null = null;
+
+    for (let row = 0; row < 7; row++) {
+      const cellDate = new Date(cursor);
+      cellDate.setDate(cursor.getDate() + row);
+
+      if (cellDate < startDate || cellDate > endDate) {
+        cells.push(null);
+      } else {
+        const y = cellDate.getFullYear();
+        const m = String(cellDate.getMonth() + 1).padStart(2, "0");
+        const d = String(cellDate.getDate()).padStart(2, "0");
+        const iso = `${y}-${m}-${d}`;
+        const existing = byDate.get(iso);
+        cells.push(
+          existing ?? {
+            date: iso,
+            totalTokens: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            turns: 0,
+            estimatedUsd: 0,
+            level: 0,
+          },
+        );
+
+        const monthNum = cellDate.getMonth() + 1;
+        if (
+          monthLabel === null &&
+          monthNum !== lastLabeledMonth &&
+          (cellDate.getDate() <= 7 || colIdx === 0) &&
+          colIdx - lastLabelCol >= 3
+        ) {
+          monthLabel = `${monthNum}月`;
+          lastLabeledMonth = monthNum;
+          lastLabelCol = colIdx;
+        }
+      }
+    }
+
+    columns.push({ cells, monthLabel });
+    cursor.setDate(cursor.getDate() + 7);
+  }
+
+  return columns;
+}
+
+export function UsageHeatmapCard({
+  defaultScope = "all",
+  days = 182,
+  title = "用量热力图",
+  compact = false,
+}: UsageHeatmapCardProps) {
+  const [scope, setScope] = useState<"all" | "3pace">(defaultScope);
+  const [data, setData] = useState<UsageHeatmapResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [hoveredDay, setHoveredDay] = useState<UsageHeatmapDay | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setHoveredDay(null);
+    void desktopApi
+      .fetchUsageHeatmap({ scope, days })
+      .then((res) => {
+        if (!cancelled) {
+          setData(res);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scope, days]);
+
+  const columns = useMemo(
+    () => buildHeatmapColumns(data?.series ?? [], days),
+    [data?.series, days],
+  );
+
+  const summary = data?.summary;
+  const topModels = (summary?.topModels ?? []).slice(0, compact ? 3 : 4);
+  const maxModelTokens = topModels.length > 0 ? Math.max(1, topModels[0]!.tokens) : 1;
+  const providers = (summary?.byProvider ?? []).filter((p) => p.totalTokens > 0 || p.turns > 0);
+
+  return (
+    <div
+      className="flex flex-col gap-3.5 rounded-[13px] p-4"
+      style={{
+        background: "var(--bg-panel)",
+        border: "0.5px solid var(--edge-hairline)",
+      }}
+    >
+      {/* Header + Scope Segmented Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2">
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            {title}
+          </span>
+          <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+            {loading && !data
+              ? "读取本机日志…"
+              : `近 26 周 · 活跃 ${summary?.activeDays ?? 0} 天`}
+          </span>
+        </div>
+
+        <div
+          className="inline-flex items-center rounded-[8px] p-0.5"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {(
+            [
+              { id: "all", label: "本机全部" },
+              { id: "3pace", label: "仅 3pace" },
+            ] as const
+          ).map((opt) => {
+            const active = scope === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setScope(opt.id)}
+                className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer transition-colors outline-none"
+                style={{
+                  fontSize: 11,
+                  fontWeight: active ? 500 : 400,
+                  background: active ? "var(--bg-elevated)" : "transparent",
+                  color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                  boxShadow: active ? "0 1px 2px rgba(13, 13, 13, 0.06)" : "none",
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Codex / GitHub-style 7x26 Daily Square Matrix */}
+      <div className="flex flex-col gap-1.5">
+        <div className="overflow-x-auto pb-0.5">
+          <div className="inline-flex flex-col gap-1" style={{ minWidth: "max-content" }}>
+            {/* Month Labels Row */}
+            <div className="flex items-end" style={{ gap: 2.5, height: 14 }}>
+              {columns.map((col, idx) => (
+                <div
+                  key={idx}
+                  className="relative"
+                  style={{ width: 9, height: 12 }}
+                >
+                  {col.monthLabel ? (
+                    <span
+                      className="tp-tabular absolute left-0 top-0 whitespace-nowrap"
+                      style={{
+                        fontSize: 10,
+                        lineHeight: "12px",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      {col.monthLabel}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+
+            {/* 7 Rows x 26 Weeks Grid */}
+            <div className="flex" style={{ gap: 2.5 }}>
+              {columns.map((col, colIdx) => (
+                <div key={colIdx} className="flex flex-col" style={{ gap: 2.5 }}>
+                  {col.cells.map((cell, rowIdx) => {
+                    if (!cell) {
+                      return (
+                        <span
+                          key={rowIdx}
+                          style={{ width: 9, height: 9, display: "block" }}
+                        />
+                      );
+                    }
+                    const isHovered = hoveredDay?.date === cell.date;
+                    const tooltipText = `${cell.date} · ${formatCompactTokens(cell.totalTokens)} tokens · ${cell.turns} 轮 · 约 $${cell.estimatedUsd.toFixed(2)}`;
+                    return (
+                      <button
+                        key={cell.date}
+                        type="button"
+                        title={tooltipText}
+                        aria-label={tooltipText}
+                        onMouseEnter={() => setHoveredDay(cell)}
+                        onMouseLeave={() => setHoveredDay((cur) => (cur?.date === cell.date ? null : cur))}
+                        onFocus={() => setHoveredDay(cell)}
+                        onBlur={() => setHoveredDay((cur) => (cur?.date === cell.date ? null : cur))}
+                        className="block border-0 p-0 cursor-pointer outline-none transition-transform"
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: 2,
+                          background: getLevelBackground(cell.level),
+                          boxShadow: isHovered
+                            ? "0 0 0 1px var(--ink-primary)"
+                            : cell.level === 0
+                              ? "inset 0 0 0 0.5px var(--edge-hairline)"
+                              : "none",
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Hover Readout + Monochrome Scale Legend */}
+        <div className="tp-tabular flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <span
+            className="truncate"
+            style={{
+              fontSize: 11,
+              color: hoveredDay ? "var(--ink-primary)" : "var(--ink-muted)",
+              fontWeight: hoveredDay ? 500 : 400,
+            }}
+          >
+            {hoveredDay
+              ? `${hoveredDay.date} · ${formatCompactTokens(hoveredDay.totalTokens)} tokens · ${hoveredDay.turns} 轮 · 约 $${hoveredDay.estimatedUsd.toFixed(2)}`
+              : summary && summary.totalTokens > 0
+                ? `累计 ${formatCompactTokens(summary.totalTokens)} tokens · 约 $${summary.estimatedTotalUsd.toFixed(2)}`
+                : "悬停任意日期方块查看单日用量"}
+          </span>
+
+          <div className="flex shrink-0 items-center gap-1" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+            <span>少</span>
+            {([0, 1, 2, 3, 4] as const).map((lvl) => (
+              <span
+                key={lvl}
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 2,
+                  display: "inline-block",
+                  background: getLevelBackground(lvl),
+                  boxShadow: lvl === 0 ? "inset 0 0 0 0.5px var(--edge-hairline)" : "none",
+                }}
+              />
+            ))}
+            <span>多</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 4-Column Metric Strip */}
+      <div
+        className="grid grid-cols-2 gap-2.5 pt-3 sm:grid-cols-4"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex flex-col gap-0.5">
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>近 7 天 Token</span>
+          <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            {formatCompactTokens(summary?.last7dTokens ?? 0)}
+          </span>
+        </div>
+        <div className="flex flex-col gap-0.5">
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>近 30 天 Token</span>
+          <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            {formatCompactTokens(summary?.last30dTokens ?? 0)}
+          </span>
+        </div>
+        <div className="flex flex-col gap-0.5">
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>缓存命中率</span>
+          <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            {summary ? `${summary.cacheHitRate.toFixed(1)}%` : "0.0%"}
+          </span>
+        </div>
+        <div className="flex flex-col gap-0.5">
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>连续活跃 / 轮次</span>
+          <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            {summary?.currentStreak ?? 0} 天 · {summary?.totalTurns ?? 0} 轮
+          </span>
+        </div>
+      </div>
+
+      {/* Top Models Horizontal Breakdown */}
+      {topModels.length > 0 ? (
+        <div
+          className="flex flex-col gap-2 pt-3"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+            主力模型分布
+          </span>
+          <div className="flex flex-col gap-1.5">
+            {topModels.map((item) => {
+              const pct = Math.max(4, Math.min(100, Math.round((item.tokens / maxModelTokens) * 100)));
+              return (
+                <div key={item.model} className="flex items-center gap-2.5">
+                  <span
+                    className="font-mono-code w-[124px] shrink-0 truncate"
+                    style={{ fontSize: 11, color: "var(--ink-secondary)" }}
+                    title={item.model}
+                  >
+                    {item.model}
+                  </span>
+                  <div
+                    className="h-[4px] flex-1 overflow-hidden rounded-full"
+                    style={{ background: "var(--bg-subtle)" }}
+                  >
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${pct}%`,
+                        background: "var(--ink-primary)",
+                        opacity: 0.78,
+                      }}
+                    />
+                  </div>
+                  <span
+                    className="font-mono-code tp-tabular shrink-0 text-right"
+                    style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 82 }}
+                  >
+                    {formatCompactTokens(item.tokens)} · {item.turns}轮
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Per-Provider Summary */}
+      {providers.length > 0 ? (
+        <div
+          className="flex flex-col gap-2 pt-3"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+            按平台汇总
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {providers.map((prov) => {
+              const meta = formatProviderMeta(prov.provider);
+              return (
+                <div
+                  key={prov.provider}
+                  className="tp-tabular inline-flex items-center gap-1.5 rounded-[8px] px-2 py-1"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    fontSize: 11,
+                  }}
+                >
+                  <BrandLogo slug={meta.slug} name={meta.label} size={16} iconSize={10.5} />
+                  <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>{meta.label}</span>
+                  <span className="font-mono-code" style={{ color: "var(--ink-tertiary)" }}>
+                    {formatCompactTokens(prov.totalTokens)}
+                  </span>
+                  <span className="font-mono-code" style={{ color: "var(--ink-muted)" }}>
+                    · ${prov.estimatedUsd.toFixed(2)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

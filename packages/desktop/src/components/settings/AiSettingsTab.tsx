@@ -3,14 +3,13 @@ import type {
   EngineAccountProfile,
   EngineAccountStatus,
   EngineQuotaReading,
-  ModelFamily,
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
-import { Box, Check, ChevronDown, ChevronRight, Laptop, MonitorPlay, Plus, RefreshCw } from "lucide-react";
+import { Box, Check, ChevronDown, ChevronRight, KeyRound, Laptop, MonitorPlay, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
-import { ModelFamilyIcon } from "../../views/messages/ComposerControls.tsx";
+import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
   clampQuotaPct,
@@ -33,11 +32,77 @@ interface PlatformAccountItem {
 interface PlatformSection {
   id: "chatgpt" | "claude" | "gemini" | "openai";
   name: string;
-  family: ModelFamily;
+  logoSlug: string;
   addEngineId: AiEngineId;
   ready: boolean;
   statusText: string;
   accounts: PlatformAccountItem[];
+}
+
+interface OfficialApiPlatformSpec {
+  engine: "grok" | "deepseek" | "kimi" | "qwen" | "glm";
+  name: string;
+  logoSlug: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  keyPlaceholder: string;
+}
+
+const OFFICIAL_API_PLATFORMS: ReadonlyArray<OfficialApiPlatformSpec> = [
+  {
+    engine: "grok",
+    name: "Grok (xAI)",
+    logoSlug: "grok",
+    defaultBaseUrl: "https://api.x.ai/v1",
+    defaultModel: "grok-4-7",
+    keyPlaceholder: "xai-...",
+  },
+  {
+    engine: "deepseek",
+    name: "DeepSeek",
+    logoSlug: "deepseek",
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-v4-pro",
+    keyPlaceholder: "sk-...",
+  },
+  {
+    engine: "kimi",
+    name: "Kimi (Moonshot)",
+    logoSlug: "kimi",
+    defaultBaseUrl: "https://api.moonshot.cn/v1",
+    defaultModel: "kimi-k3-1-pro",
+    keyPlaceholder: "sk-...",
+  },
+  {
+    engine: "qwen",
+    name: "Qwen (通义千问)",
+    logoSlug: "qwen",
+    defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    defaultModel: "qwen4-max",
+    keyPlaceholder: "sk-...",
+  },
+  {
+    engine: "glm",
+    name: "GLM (智谱)",
+    logoSlug: "glm",
+    defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    defaultModel: "glm-5-3",
+    keyPlaceholder: "输入智谱 API Key",
+  },
+];
+
+function formatBillingBadge(account: EngineAccountProfile): string | null {
+  const parts: string[] = [];
+  if (typeof account.monthlyCostUsd === "number" && Number.isFinite(account.monthlyCostUsd) && account.monthlyCostUsd > 0) {
+    const sym = account.currency?.toUpperCase() === "CNY" ? "¥" : "$";
+    const unit = account.billingCycle === "yearly" ? "/年" : account.billingCycle === "payg" ? "/月预估" : "/月";
+    const amt = Number.isInteger(account.monthlyCostUsd) ? String(account.monthlyCostUsd) : account.monthlyCostUsd.toFixed(2);
+    parts.push(`${sym}${amt}${unit}`);
+  }
+  if (typeof account.renewalDay === "number" && Number.isFinite(account.renewalDay) && account.renewalDay >= 1 && account.renewalDay <= 31) {
+    parts.push(`每月 ${account.renewalDay} 日续费`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 function normalizeEngineAccounts(eng: EngineAccountStatus): EngineAccountProfile[] {
@@ -207,6 +272,14 @@ export function AiSettingsTab({
   const [creatingAcc, setCreatingAcc] = useState(false);
   const [platformFeedback, setPlatformFeedback] = useState<{ platformId: PlatformSection["id"]; text: string } | null>(null);
 
+  // Official OpenAI-compatible API platform inline key config state
+  const [editingApiEngine, setEditingApiEngine] = useState<OfficialApiPlatformSpec["engine"] | null>(null);
+  const [apiDraftKey, setApiDraftKey] = useState("");
+  const [apiDraftBaseUrl, setApiDraftBaseUrl] = useState("");
+  const [apiDraftModel, setApiDraftModel] = useState("");
+  const [savingApiEngine, setSavingApiEngine] = useState(false);
+  const [apiFeedback, setApiFeedback] = useState<{ engine: OfficialApiPlatformSpec["engine"]; tone: "ok" | "err"; text: string } | null>(null);
+
   // Shared AccountDetailModal selection
   const [detailTarget, setDetailTarget] = useState<{ engineId: AiEngineId; accountId: string } | null>(null);
 
@@ -275,31 +348,31 @@ export function AiSettingsTab({
 
     const sections: PlatformSection[] = [];
 
-    // 1. ChatGPT (codex)
-    const codexEng = byEngine.get("codex") ?? makeFallbackEngine("codex", "ChatGPT");
+    // 1. ChatGPT (OpenAI / codex)
+    const codexEng = byEngine.get("codex") ?? makeFallbackEngine("codex", "ChatGPT (OpenAI)");
     sections.push({
       id: "chatgpt",
-      name: "ChatGPT",
-      family: "gpt",
+      name: "ChatGPT (OpenAI)",
+      logoSlug: "chatgpt",
       addEngineId: "codex",
       ready: codexEng.available,
       statusText: codexEng.available ? (codexEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
       accounts: buildSingleEngineAccounts(codexEng),
     });
 
-    // 2. Claude (claude)
-    const claudeEng = byEngine.get("claude") ?? makeFallbackEngine("claude", "Claude");
+    // 2. Claude (Anthropic)
+    const claudeEng = byEngine.get("claude") ?? makeFallbackEngine("claude", "Claude (Anthropic)");
     sections.push({
       id: "claude",
-      name: "Claude",
-      family: "claude",
+      name: "Claude (Anthropic)",
+      logoSlug: "claude",
       addEngineId: "claude",
       ready: claudeEng.available,
       statusText: claudeEng.available ? (claudeEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
       accounts: buildSingleEngineAccounts(claudeEng),
     });
 
-    // 3. Gemini (unified antigravity / gemini / antigravity-acp — single platform section, never duplicated)
+    // 3. Gemini (Google — unified antigravity / gemini / antigravity-acp, never duplicated)
     const agEng = byEngine.get("antigravity");
     const geminiCliEng = byEngine.get("gemini");
     const agAcpEng = byEngine.get("antigravity-acp");
@@ -312,7 +385,7 @@ export function AiSettingsTab({
       agEng ??
       geminiCliEng ??
       agAcpEng ??
-      makeFallbackEngine("gemini", "Gemini");
+      makeFallbackEngine("gemini", "Gemini (Google)");
 
     const unifiedGeminiQuota =
       geminiCandidates.find((e) => hasLiveQuotaSignal(e.quota))?.quota ?? primaryGemini.quota;
@@ -367,8 +440,8 @@ export function AiSettingsTab({
 
     sections.push({
       id: "gemini",
-      name: "Gemini",
-      family: "gemini",
+      name: "Gemini (Google)",
+      logoSlug: "gemini",
       addEngineId: primaryGemini.engine === "antigravity-acp" ? "antigravity" : primaryGemini.engine,
       ready: anyGeminiAvailable,
       statusText: anyGeminiAvailable ? (anyGeminiCliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
@@ -386,7 +459,7 @@ export function AiSettingsTab({
       sections.push({
         id: "openai",
         name: "OpenAI API",
-        family: "gpt",
+        logoSlug: "openai",
         addEngineId: "openai",
         ready: openaiEng.available,
         statusText: openaiEng.available ? "API 已连" : "已配置",
@@ -395,6 +468,38 @@ export function AiSettingsTab({
     }
 
     return sections;
+  }, [engines]);
+
+  // Build the 5 official OpenAI-compatible API platforms (Grok, DeepSeek, Kimi, Qwen, GLM)
+  const officialApiItems = useMemo(() => {
+    const byEngine = new Map<AiEngineId, EngineAccountStatus>();
+    for (const eng of engines) {
+      byEngine.set(eng.engine, eng);
+    }
+
+    return OFFICIAL_API_PLATFORMS.map((spec) => {
+      const eng = byEngine.get(spec.engine) ?? {
+        ...makeFallbackEngine(spec.engine, spec.name),
+        baseUrl: spec.defaultBaseUrl,
+        defaultModel: spec.defaultModel,
+      };
+      const normalized = normalizeEngineAccounts(eng);
+      const primaryAccount =
+        normalized.find((a) => eng.activeAccountId && a.id === eng.activeAccountId) ??
+        normalized.find((a) => a.isDefault) ??
+        normalized[0]!;
+      const connected = Boolean(
+        eng.available || eng.apiKeyConfigured || primaryAccount.apiKeyConfigured || primaryAccount.authenticated,
+      );
+      return {
+        spec,
+        engine: eng,
+        account: primaryAccount,
+        connected,
+        effectiveBaseUrl: eng.baseUrl || primaryAccount.baseUrl || spec.defaultBaseUrl,
+        effectiveModel: eng.defaultModel || primaryAccount.defaultModel || spec.defaultModel,
+      };
+    });
   }, [engines]);
 
   const activeDetailSelection = useMemo(() => {
@@ -407,10 +512,15 @@ export function AiSettingsTab({
         return { engine: found.engine, account: found.account };
       }
     }
+    for (const item of officialApiItems) {
+      if (item.engine.engine === detailTarget.engineId && item.account.id === detailTarget.accountId) {
+        return { engine: item.engine, account: item.account };
+      }
+    }
     const eng = engines.find((e) => e.engine === detailTarget.engineId) ?? null;
     const acc = eng?.accounts?.find((a) => a.id === detailTarget.accountId) ?? null;
     return { engine: eng, account: acc };
-  }, [detailTarget, platformSections, engines]);
+  }, [detailTarget, platformSections, officialApiItems, engines]);
 
   const saveFallback = async () => {
     const trimmed = fallbackModel.trim();
@@ -452,6 +562,60 @@ export function AiSettingsTab({
     }
   };
 
+  const handleOpenApiEditor = (item: (typeof officialApiItems)[number]) => {
+    if (editingApiEngine === item.spec.engine) {
+      setEditingApiEngine(null);
+      return;
+    }
+    setEditingApiEngine(item.spec.engine);
+    setApiDraftKey("");
+    setApiDraftBaseUrl(item.effectiveBaseUrl);
+    setApiDraftModel(item.effectiveModel);
+    setApiFeedback(null);
+  };
+
+  const handleSaveOfficialApi = async (item: (typeof officialApiItems)[number]) => {
+    if (savingApiEngine) return;
+    const trimmedKey = apiDraftKey.trim();
+    const trimmedUrl = apiDraftBaseUrl.trim() || item.spec.defaultBaseUrl;
+    const trimmedModel = apiDraftModel.trim() || item.spec.defaultModel;
+
+    if (!trimmedKey && !item.connected) {
+      setApiFeedback({ engine: item.spec.engine, tone: "err", text: "请先填写 API Key" });
+      return;
+    }
+
+    setSavingApiEngine(true);
+    setApiFeedback(null);
+    try {
+      const res = await desktopApi.saveEngineConfig({
+        engine: item.spec.engine,
+        apiKey: trimmedKey || undefined,
+        baseUrl: trimmedUrl,
+        defaultModel: trimmedModel,
+      });
+      if (res.ok) {
+        setApiDraftKey("");
+        setEditingApiEngine(null);
+        setApiFeedback({
+          engine: item.spec.engine,
+          tone: "ok",
+          text: trimmedKey ? `已保存 ${item.spec.name} API Key` : `已更新 ${item.spec.name} 配置`,
+        });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReload();
+      } else {
+        setApiFeedback({
+          engine: item.spec.engine,
+          tone: "err",
+          text: res.error ?? "保存失败，请检查本机服务连接",
+        });
+      }
+    } finally {
+      setSavingApiEngine(false);
+    }
+  };
+
   const timeoutKey = String(
     [30, 90, 180].reduce((best, cur) =>
       Math.abs(cur - settings.ai.groupTimeoutSec) < Math.abs(best - settings.ai.groupTimeoutSec) ? cur : best,
@@ -481,8 +645,17 @@ export function AiSettingsTab({
         </Button>
       </div>
 
-      {/* Official Platform Account Groups (Single-Layer Rows) */}
+      {/* Section 1: Subscription & Local Engines (CLI + API) */}
       <div className="flex flex-col gap-4">
+        <div className="flex items-baseline justify-between px-0.5">
+          <h3 className="m-0 font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>
+            订阅与本地引擎（CLI + API）
+          </h3>
+          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+            支持多账号隔离与实时额度监控
+          </span>
+        </div>
+
         {platformSections.map((section) => {
           const isAddingHere = addingForPlatform === section.id;
           const msg = platformFeedback?.platformId === section.id ? platformFeedback.text : null;
@@ -492,18 +665,10 @@ export function AiSettingsTab({
               key={section.id}
               className="flex flex-col gap-2"
             >
-              {/* Platform Header: Logo + Platform Name + Subtle Status + Add Account (NO duplicate progress bar) */}
+              {/* Platform Header: Official BrandLogo + Name + Status + Add Account */}
               <div className="flex items-center justify-between gap-2 px-0.5">
                 <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px]"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <ModelFamilyIcon family={section.family} size={13.5} />
-                  </span>
+                  <BrandLogo slug={section.logoSlug} name={section.name} size={24} iconSize={14} />
                   <span className="font-medium" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                     {section.name}
                   </span>
@@ -540,6 +705,7 @@ export function AiSettingsTab({
               >
                 {section.accounts.map((item) => {
                   const summary = buildCompactQuotaSummary(item.engine.engine, item.quota, item.isConnected);
+                  const billingBadge = formatBillingBadge(item.account);
 
                   return (
                     <button
@@ -596,6 +762,19 @@ export function AiSettingsTab({
                             }}
                           >
                             {item.quota.planLabel}
+                          </span>
+                        ) : null}
+                        {billingBadge ? (
+                          <span
+                            className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-tertiary)",
+                              fontSize: 10.5,
+                              fontWeight: 400,
+                            }}
+                          >
+                            {billingBadge}
                           </span>
                         ) : null}
                       </div>
@@ -714,6 +893,220 @@ export function AiSettingsTab({
           );
         })}
 
+        {/* Section 2: Official OpenAI-Compatible API Platforms (5 platforms) */}
+        <section className="flex flex-col gap-2 pt-1">
+          <div className="flex items-baseline justify-between px-0.5">
+            <h3 className="m-0 font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>
+              官方 API 平台（OpenAI 兼容）
+            </h3>
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              填入官方 API Key 即刻接入，点击行可查看账单与热力图
+            </span>
+          </div>
+
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-panel)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {officialApiItems.map((item) => {
+              const isEditing = editingApiEngine === item.spec.engine;
+              const billingBadge = formatBillingBadge(item.account);
+              const rowFeedback = apiFeedback?.engine === item.spec.engine ? apiFeedback : null;
+
+              return (
+                <div
+                  key={item.spec.engine}
+                  className="flex flex-col"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDetailTarget({
+                          engineId: item.engine.engine,
+                          accountId: item.account.id,
+                        })
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer outline-none focus:outline-none"
+                    >
+                      <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={28} iconSize={16} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="truncate font-medium"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {item.spec.name}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              background: item.connected
+                                ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                                : "var(--bg-subtle)",
+                              color: item.connected ? "var(--status-online)" : "var(--ink-muted)",
+                            }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ background: item.connected ? "var(--status-online)" : "var(--edge-strong)" }}
+                            />
+                            {item.connected ? "已连接" : "未配置"}
+                          </span>
+                          {billingBadge ? (
+                            <span
+                              className="tp-tabular rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-tertiary)",
+                              }}
+                            >
+                              {billingBadge}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div
+                          className="font-mono-code mt-0.5 truncate"
+                          style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                          title={item.effectiveBaseUrl}
+                        >
+                          {item.effectiveBaseUrl}
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant={isEditing ? "secondary" : item.connected ? "ghost" : "secondary"}
+                        onClick={() => handleOpenApiEditor(item)}
+                      >
+                        <KeyRound size={11.5} />
+                        {isEditing ? "收起" : item.connected ? "更新 Key" : "配置 Key"}
+                      </Button>
+                      <button
+                        type="button"
+                        aria-label={`查看 ${item.spec.name} 账号详情`}
+                        onClick={() =>
+                          setDetailTarget({
+                            engineId: item.engine.engine,
+                            accountId: item.account.id,
+                          })
+                        }
+                        className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                        style={{ color: "var(--ink-muted)" }}
+                      >
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isEditing ? (
+                    <div
+                      className="flex flex-col gap-2.5 px-3.5 py-3"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        borderTop: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <label className="flex flex-col gap-1 sm:col-span-1">
+                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                            API Key
+                          </span>
+                          <input
+                            autoFocus
+                            type="password"
+                            value={apiDraftKey}
+                            onChange={(e) => setApiDraftKey(e.target.value)}
+                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                            placeholder={item.connected ? "留空保持现有 Key" : item.spec.keyPlaceholder}
+                            className="tp-input font-mono-code"
+                            style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 sm:col-span-1">
+                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                            Base URL
+                          </span>
+                          <input
+                            type="text"
+                            value={apiDraftBaseUrl}
+                            onChange={(e) => setApiDraftBaseUrl(e.target.value)}
+                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                            placeholder={item.spec.defaultBaseUrl}
+                            className="tp-input font-mono-code"
+                            style={{ height: 30, fontSize: 11.5, background: "var(--bg-elevated)" }}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1 sm:col-span-1">
+                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                            默认模型
+                          </span>
+                          <input
+                            type="text"
+                            value={apiDraftModel}
+                            onChange={(e) => setApiDraftModel(e.target.value)}
+                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                            placeholder={item.spec.defaultModel}
+                            className="tp-input font-mono-code"
+                            style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                          />
+                        </label>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          密钥仅加密保存在本机，支持任意兼容代理 Base URL
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={savingApiEngine}
+                            onClick={() => setEditingApiEngine(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={savingApiEngine}
+                            onClick={() => void handleSaveOfficialApi(item)}
+                          >
+                            {savingApiEngine ? "保存中…" : "保存配置"}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {rowFeedback ? (
+                    <div
+                      className="px-3.5 py-1.5"
+                      style={{
+                        fontSize: 11.5,
+                        background: "var(--bg-subtle)",
+                        borderTop: "0.5px solid var(--edge-hairline)",
+                        color: rowFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+                      }}
+                    >
+                      {rowFeedback.text}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
         {/* Quiet Collapsed Custom API / OpenAI API Disclosure */}
         <div className="pt-0.5">
           <button
@@ -745,6 +1138,11 @@ export function AiSettingsTab({
                       { value: "gemini", label: "Gemini" },
                       { value: "openai", label: "OpenAI API" },
                       { value: "antigravity", label: "Gemini (Antigravity)" },
+                      { value: "grok", label: "Grok (xAI)" },
+                      { value: "deepseek", label: "DeepSeek" },
+                      { value: "kimi", label: "Kimi (Moonshot)" },
+                      { value: "qwen", label: "Qwen (通义千问)" },
+                      { value: "glm", label: "GLM (智谱)" },
                     ]}
                   />
                 </label>

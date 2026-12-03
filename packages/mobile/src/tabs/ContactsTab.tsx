@@ -19,8 +19,10 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { formatShortTime } from "../format.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
+import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { AddFriendSheet, type LookedUpPeerProfile } from "./AddFriendSheet.tsx";
 import { ContactsBotsSection } from "./ContactsBotsSection.tsx";
 
@@ -65,6 +67,7 @@ function truncateNodeId(raw: string): string {
 
 function getFriendStatusMeta(friend: Friend): {
   label: string;
+  lastSeenLabel?: string;
   dotColor: string;
   textColor: string;
   isOnline: boolean;
@@ -95,6 +98,7 @@ function getFriendStatusMeta(friend: Friend): {
   }
   return {
     label: "离线",
+    lastSeenLabel: friend.lastSeenAt ? `最后在线 ${formatShortTime(friend.lastSeenAt)}` : undefined,
     dotColor: "var(--m-ink-muted)",
     textColor: "var(--m-ink-3)",
     isOnline: false,
@@ -235,7 +239,7 @@ export function ContactsTab({
     try {
       const res = await fetch(`${api.baseUrl}/api/p2p/profile/lookup`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ nodeCard: nodeId, nodeId, irohNodeId: nodeId }),
       });
       if (!res.ok) return null;
@@ -279,7 +283,7 @@ export function ContactsTab({
       irohNodeId,
       avatarUrl: meta?.avatarUrl ?? null,
       bio: meta?.bio,
-      status: "online",
+      status: "offline",
       dmThreadId: snapshot.threads.find((t) => t.kind === "friend_dm")?.id ?? "thread-new",
       addedAt: Date.now(),
     };
@@ -287,7 +291,7 @@ export function ContactsTab({
     try {
       await fetch(`${api.baseUrl}/api/friends`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           name,
           irohNodeId,
@@ -494,34 +498,50 @@ export function ContactsTab({
                         flex: 1,
                         minWidth: 0,
                         display: "flex",
-                        alignItems: "baseline",
-                        gap: 6,
+                        flexDirection: "column",
+                        gap: 2,
                       }}
                     >
-                      <span
-                        style={{
-                          fontSize: 14.5,
-                          fontWeight: 600,
-                          letterSpacing: "-0.01em",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {f.name}
-                      </span>
-                      {shortNote && (
+                      <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0 }}>
                         <span
                           style={{
-                            fontSize: 12,
+                            fontSize: 14.5,
+                            fontWeight: 500,
+                            letterSpacing: "-0.01em",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {f.name}
+                        </span>
+                        {shortNote && (
+                          <span
+                            style={{
+                              fontSize: 12,
+                              color: "var(--m-ink-3)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              flexShrink: 1,
+                            }}
+                          >
+                            {shortNote}
+                          </span>
+                        )}
+                      </div>
+                      {statusMeta.lastSeenLabel && (
+                        <span
+                          className="tp-tabular"
+                          style={{
+                            fontSize: 11,
                             color: "var(--m-ink-3)",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
-                            flexShrink: 1,
                           }}
                         >
-                          {shortNote}
+                          {statusMeta.lastSeenLabel}
                         </span>
                       )}
                     </div>
@@ -531,15 +551,15 @@ export function ContactsTab({
                         alignItems: "center",
                         gap: 5,
                         fontSize: 11.5,
-                        fontWeight: 550,
+                        fontWeight: 500,
                         color: statusMeta.textColor,
                         flexShrink: 0,
                       }}
                     >
                       <span
                         style={{
-                          width: 5.5,
-                          height: 5.5,
+                          width: 6,
+                          height: 6,
                           borderRadius: 999,
                           background: statusMeta.dotColor,
                         }}
@@ -653,272 +673,20 @@ export function ContactsTab({
         )}
       </div>
 
-      {/* Friend Profile Sheet */}
+      {/* Friend Homepage (SwipeBackScreen) */}
       {selectedFriend && (
-        <div className="tp-sheet-backdrop" onClick={() => setSelectedFriendId(null)}>
-          <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
-            <div
-              className="tp-hairline-b"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "14px 16px 12px",
-              }}
-            >
-              <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
-                好友名片
-              </span>
-              <button
-                type="button"
-                className="tp-tap"
-                onClick={() => setSelectedFriendId(null)}
-                aria-label="关闭"
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--m-ink-3)",
-                  minWidth: 32,
-                  minHeight: 32,
-                }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            {(() => {
-              const statusMeta = getFriendStatusMeta(selectedFriend);
-              const isConfirming = confirmRemoveFriendId === selectedFriend.id;
-              return (
-                <div
-                  className="tp-scroll-y"
-                  style={{ padding: "18px 16px 22px", display: "flex", flexDirection: "column", gap: 14 }}
-                >
-                  {/* Avatar + Identity */}
-                  <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                    <PersonAvatar
-                      name={selectedFriend.name}
-                      avatarUrl={resolveMediaUrl(selectedFriend.avatarUrl, api.baseUrl)}
-                      size={56}
-                      online={statusMeta.isOnline}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span
-                          style={{
-                            fontSize: 18,
-                            fontWeight: 700,
-                            letterSpacing: "-0.02em",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {selectedFriend.name}
-                        </span>
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 5,
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            padding: "2px 8px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: statusMeta.textColor,
-                          }}
-                        >
-                          <span
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: 999,
-                              background: statusMeta.dotColor,
-                            }}
-                          />
-                          {statusMeta.label}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 13,
-                          color:
-                            selectedFriend.bio || selectedFriend.note
-                              ? "var(--m-ink-2)"
-                              : "var(--m-ink-3)",
-                          marginTop: 4,
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        {selectedFriend.bio || selectedFriend.note || "对方暂未填写个人简介"}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Truncated Iroh Node ID with Copy button */}
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: 12,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--m-ink-3)" }}>
-                        Iroh P2P 节点 ID
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 12,
-                          fontFamily: "var(--font-mono)",
-                          color: "var(--m-ink)",
-                          marginTop: 2,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {truncateNodeId(selectedFriend.irohNodeId)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyFriendNode(selectedFriend.irohNodeId)}
-                      className="tp-tap"
-                      style={{
-                        height: 30,
-                        minHeight: 30,
-                        padding: "0 11px",
-                        borderRadius: 999,
-                        border: "1px solid var(--m-border)",
-                        background: "var(--m-canvas)",
-                        color: "var(--m-ink)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        gap: 4,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {copiedNodeId ? <Check size={12} /> : <Copy size={12} />}
-                      <span>{copiedNodeId ? "已复制" : "复制"}</span>
-                    </button>
-                  </div>
-
-                  {/* Primary CTA: 发消息 */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const tid = selectedFriend.dmThreadId;
-                      setSelectedFriendId(null);
-                      onOpenThread(tid);
-                    }}
-                    className="tp-tap"
-                    style={{
-                      width: "100%",
-                      height: 44,
-                      borderRadius: 12,
-                      border: "none",
-                      background: "var(--m-capsule-bg)",
-                      color: "var(--m-capsule-ink)",
-                      fontSize: 14.5,
-                      fontWeight: 650,
-                      gap: 6,
-                    }}
-                  >
-                    <MessageSquare size={15} />
-                    <span>发消息</span>
-                  </button>
-
-                  {/* Secondary CTA: 删除好友 with inline confirmation */}
-                  {!isConfirming ? (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRemoveFriendId(selectedFriend.id)}
-                      className="tp-tap"
-                      style={{
-                        width: "100%",
-                        height: 40,
-                        borderRadius: 12,
-                        border: "1px solid var(--m-border)",
-                        background: "transparent",
-                        color: "var(--status-danger)",
-                        fontSize: 13.5,
-                        fontWeight: 600,
-                        gap: 6,
-                      }}
-                    >
-                      <Trash2 size={14} />
-                      <span>删除好友</span>
-                    </button>
-                  ) : (
-                    <div
-                      style={{
-                        padding: "11px 12px",
-                        borderRadius: 12,
-                        border: "1px solid color-mix(in srgb, var(--status-danger) 35%, transparent)",
-                        background: "var(--m-surface)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ fontSize: 12.5, color: "var(--m-ink)", lineHeight: 1.45 }}>
-                        确认删除好友「{selectedFriend.name}」？删除后将解除 P2P 好友关系并清理本地私聊会话。
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <button
-                          type="button"
-                          disabled={removingFriend}
-                          onClick={() => setConfirmRemoveFriendId(null)}
-                          className="tp-tap"
-                          style={{
-                            flex: 1,
-                            height: 36,
-                            minHeight: 36,
-                            borderRadius: 10,
-                            border: "1px solid var(--m-border)",
-                            background: "var(--m-canvas)",
-                            color: "var(--m-ink-2)",
-                            fontSize: 13,
-                            fontWeight: 600,
-                          }}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={removingFriend}
-                          onClick={() => void handleDeleteFriend(selectedFriend)}
-                          className="tp-tap"
-                          style={{
-                            flex: 1,
-                            height: 36,
-                            minHeight: 36,
-                            borderRadius: 10,
-                            border: "none",
-                            background: "var(--status-danger)",
-                            color: "#FFFFFF",
-                            fontSize: 13,
-                            fontWeight: 650,
-                            opacity: removingFriend ? 0.6 : 1,
-                          }}
-                        >
-                          {removingFriend ? "删除中…" : "确认删除"}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
-        </div>
+        <ProfileHomeScreen
+          mode="friend"
+          friend={selectedFriend}
+          snapshot={snapshot}
+          api={api}
+          onOpenThread={onOpenThread}
+          onFriendRemoved={(friendId) => {
+            setDeletedFriendIds((prev) => ({ ...prev, [friendId]: true }));
+            setSelectedFriendId(null);
+          }}
+          onBack={() => setSelectedFriendId(null)}
+        />
       )}
 
       {/* Project Detail Sheet */}

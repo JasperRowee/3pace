@@ -327,7 +327,11 @@ export function createRequestHandler(
       if (method === "GET") {
         const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname);
         if (extGet.handled) return sendJson(res, extGet.status ?? 200, extGet.payload);
-        const voiceUpdGet = handleVoiceAndUpdaterGetRoute(pathname, { store, updaterBaseDir: store.dataDir });
+        const voiceUpdGet = await handleVoiceAndUpdaterGetRoute(pathname, {
+          store,
+          updaterBaseDir: store.dataDir,
+          searchParams: url.searchParams,
+        });
         if (voiceUpdGet.handled) return sendJson(res, voiceUpdGet.status ?? 200, voiceUpdGet.payload);
         const settingsGet = await handleSettingsGetRoute(store, getPort, pathname);
         if (settingsGet.handled) return sendJson(res, settingsGet.status ?? 200, settingsGet.payload);

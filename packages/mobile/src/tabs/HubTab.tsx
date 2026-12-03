@@ -21,6 +21,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderGit2,
+  GitBranch,
   Globe,
   Layers,
   Play,
@@ -422,7 +423,7 @@ export function HubTab({
           </div>
         )}
 
-        {/* Top 2-Column Compact Quick-Entry Row: 定时任务 · 插件与技能 */}
+        {/* Top 2-Column Compact Quick-Entry Row: 工作流 · 插件与技能 */}
         <div
           style={{
             display: "grid",
@@ -457,12 +458,12 @@ export function HubTab({
                 justifyContent: "space-between",
               }}
             >
-              <Clock size={16} strokeWidth={1.8} style={{ color: "var(--m-ink)" }} />
+              <GitBranch size={16} strokeWidth={1.8} style={{ color: "var(--m-ink)" }} />
               <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
             </div>
             <div style={{ width: "100%", minWidth: 0 }}>
               <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>
-                定时任务
+                工作流
               </div>
               <div
                 className="tp-tabular"
@@ -475,7 +476,7 @@ export function HubTab({
                   whiteSpace: "nowrap",
                 }}
               >
-                {enabledRoutinesCount} 个启用 / 共 {scopedRoutines.length} 个
+                {(snapshot.coreWorkflows ?? []).length} 个工作流 · {(snapshot.thinkingPresets ?? []).length} 个方案
               </div>
             </div>
           </button>
@@ -1174,10 +1175,10 @@ export function HubTab({
             >
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
-                  定时任务
+                  工作流与方案
                 </span>
                 <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
-                  {enabledRoutinesCount}/{scopedRoutines.length} 启用
+                  {(snapshot.coreWorkflows ?? []).length} 个工作流
                 </span>
               </div>
               <button
@@ -1197,120 +1198,131 @@ export function HubTab({
               </button>
             </div>
 
-            <div className="tp-scroll-y">
-              {scopedRoutines.length === 0 ? (
+            <div className="tp-scroll-y" style={{ paddingBottom: 16 }}>
+              {(snapshot.coreWorkflows ?? []).length === 0 ? (
                 <div
                   style={{
-                    padding: "40px 20px",
+                    padding: "32px 20px",
                     textAlign: "center",
                     fontSize: 13.5,
                     color: "var(--m-ink-3)",
                   }}
                 >
-                  当前范围暂无定时任务
+                  暂无已配置的工作流
                 </div>
               ) : (
-                scopedRoutines.map((rt) => {
-                  const bot = botMap.get(rt.botId);
-                  const enabled = routineEnabledOverrides[rt.id] ?? rt.enabled;
-                  const lastRun = routineLastRunOverrides[rt.id] ?? rt.lastRunAt;
-                  const isRunning = runningRoutineId === rt.id;
-                  return (
-                    <div
-                      key={rt.id}
-                      className="tp-hairline-b"
-                      style={{
-                        padding: "12px 16px",
-                        background: "var(--m-canvas)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
+                (snapshot.coreWorkflows ?? []).map((wf) => (
+                  <div
+                    key={wf.id}
+                    className="tp-hairline-b"
+                    style={{
+                      padding: "13px 16px",
+                      background: "var(--m-canvas)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <GitBranch size={14} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                        <span
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 650,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {wf.name}
+                        </span>
+                      </div>
+                    </div>
+                    {wf.description && (
+                      <div style={{ fontSize: 12, color: "var(--m-ink-3)", lineHeight: 1.45, paddingLeft: 22 }}>
+                        {wf.description}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+
+              {(snapshot.thinkingPresets ?? []).length > 0 && (
+                <>
+                  <div
+                    style={{
+                      padding: "12px 16px 6px",
+                      fontSize: 12,
+                      fontWeight: 650,
+                      color: "var(--m-ink-3)",
+                    }}
+                  >
+                    思考方案
+                  </div>
+                  {(snapshot.thinkingPresets ?? []).map((preset) => {
+                    const activeId =
+                      activePresetOverride ??
+                      (snapshot as unknown as { activeThinkingPresetId?: string }).activeThinkingPresetId ??
+                      snapshot.thinkingPresets?.[0]?.id ??
+                      null;
+                    const isActive = preset.id === activeId;
+                    return (
                       <div
+                        key={preset.id}
+                        className="tp-hairline-b"
                         style={{
+                          padding: "12px 16px",
+                          background: "var(--m-canvas)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 10,
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                          <BotAvatar bot={bot} size={32} />
-                          <div style={{ minWidth: 0 }}>
-                            <div
-                              style={{
-                                fontSize: 14,
-                                fontWeight: 650,
-                                color: "var(--m-ink)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {rt.name}
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 14, fontWeight: 620, color: "var(--m-ink)" }}>{preset.name}</div>
+                          {preset.description && (
+                            <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 2 }}>
+                              {preset.description}
                             </div>
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 5,
-                                fontSize: 11.5,
-                                color: "var(--m-ink-3)",
-                                marginTop: 2,
-                              }}
-                            >
-                              <Clock size={11} />
-                              <span>{rt.scheduleLabel}</span>
-                              {lastRun ? <span>· 上次 {formatShortTime(lastRun)}</span> : null}
-                            </div>
-                          </div>
+                          )}
                         </div>
-
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            disabled={isRunning}
-                            onClick={() => void handleRunRoutine(rt.id)}
-                            className="tp-tap"
-                            style={{
-                              height: 30,
-                              minHeight: 30,
-                              padding: "0 10px",
-                              borderRadius: 999,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              color: "var(--m-ink)",
-                              fontSize: 11.5,
-                              fontWeight: 600,
-                              gap: 4,
-                            }}
-                          >
-                            <Play size={10.5} />
-                            <span>{isRunning ? "运行中" : "立即运行"}</span>
-                          </button>
-                          <Switch
-                            checked={enabled}
-                            onChange={(next) => void handleToggleRoutine(rt.id, next)}
-                            label={rt.name}
-                          />
-                        </div>
-                      </div>
-                      {rt.lastSummary && (
-                        <div
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setActivePresetOverride(preset.id);
+                            try {
+                              await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/thinking-presets`, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+                                body: JSON.stringify({ activeThinkingPresetId: preset.id }),
+                              });
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="tp-tap"
                           style={{
-                            fontSize: 12,
-                            color: "var(--m-ink-2)",
-                            paddingLeft: 42,
-                            lineHeight: 1.45,
+                            height: 28,
+                            minHeight: 28,
+                            padding: "0 11px",
+                            borderRadius: 999,
+                            border: isActive ? "1px solid var(--m-border)" : "none",
+                            background: isActive ? "var(--m-surface)" : "var(--m-capsule-bg)",
+                            color: isActive ? "var(--status-online)" : "var(--m-capsule-ink)",
+                            fontSize: 11.5,
+                            fontWeight: 620,
+                            flexShrink: 0,
                           }}
                         >
-                          {rt.lastSummary}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
+                          {isActive ? "使用中" : "启用"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </>
               )}
             </div>
           </div>

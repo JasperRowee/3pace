@@ -1,15 +1,23 @@
 import {
   inferMiniAppKind,
   normalizeMiniAppPermissions,
+  type ChatAttachment,
+  type DocItem,
   type Friend,
   type Message,
   type MiniAppAutomation,
   type MiniAppIconMode,
   type MiniAppItem,
   type MiniAppKind,
+  type SkillItem,
+  type SkillModelRule,
+  type SkillSharePayload,
 } from "@3pace/shared";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import QRCode from "qrcode";
+import { saveUploadedAttachment } from "./attachments.ts";
 import { postThreadMessage } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
@@ -23,7 +31,7 @@ import {
   type P2pSyncCoordinator,
   getP2pSyncCoordinator,
 } from "./p2p/sync.ts";
-import type { ExtRouteResult } from "./routes-ext.ts";
+import { type ExtRouteResult, buildFilePreviewMeta } from "./routes-ext.ts";
 import {
   createPlan,
   deletePlan,
@@ -98,6 +106,100 @@ const FAVICON_TIMEOUT_MS = 3500;
 const FAVICON_MAX_BYTES = 200 * 1024;
 const FAVICON_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+interface ExtendedSkillSharePayload extends SkillSharePayload {
+  category?: string | null;
+  contentMd?: string;
+  modelRules?: SkillModelRule[];
+  authorName?: string;
+}
+
+function sanitizeSkillModelRules(raw: unknown): SkillModelRule[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SkillModelRule[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const targetType = item.targetType === "model" ? "model" : "family";
+    const targetValue = typeof item.targetValue === "string" ? item.targetValue.trim() : "";
+    const action =
+      item.action === "replace" || item.action === "omit" || item.action === "append"
+        ? item.action
+        : "append";
+    if (!targetValue) continue;
+    out.push({
+      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : makeShortId("smr"),
+      targetType,
+      targetValue,
+      action,
+      ...(typeof item.anchorText === "string" ? { anchorText: item.anchorText } : {}),
+      ...(typeof item.replacementMd === "string" ? { replacementMd: item.replacementMd } : {}),
+    });
+  }
+  return out;
+}
+
+function serializeDocForForward(doc: DocItem): { filename: string; content: string; mimeType: string } {
+  const safeBase = (doc.title || doc.id || "document").replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_").slice(0, 72) || "document";
+  if (doc.kind === "sheet" && Array.isArray(doc.sheets) && doc.sheets.length > 0) {
+    const csvLines: string[] = [];
+    for (const tab of doc.sheets) {
+      if (doc.sheets.length > 1) csvLines.push(`# ${tab.title}`);
+      for (const row of tab.rows ?? []) {
+        csvLines.push(
+          row
+            .map((cell) => {
+              const v = String(cell?.raw ?? "");
+              return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+            })
+            .join(","),
+        );
+      }
+    }
+    const filename = safeBase.toLowerCase().endsWith(".csv") ? safeBase : `${safeBase}.csv`;
+    return { filename, content: csvLines.join("\n"), mimeType: "text/csv; charset=utf-8" };
+  }
+  if (doc.kind === "slide" && Array.isArray(doc.slides) && doc.slides.length > 0) {
+    const md = doc.slides
+      .map((s, idx) => {
+        const bullets = (s.bullets ?? []).map((b) => `- ${b}`).join("\n");
+        return `## Slide ${idx + 1}: ${s.title}${s.subtitle ? `\n_${s.subtitle}_` : ""}\n\n${bullets}${s.notes ? `\n\n> ${s.notes}` : ""}`;
+      })
+      .join("\n\n---\n\n");
+    const filename = safeBase.toLowerCase().endsWith(".md") ? safeBase : `${safeBase}.md`;
+    return { filename, content: md, mimeType: "text/markdown; charset=utf-8" };
+  }
+  if (doc.kind === "board" && Array.isArray(doc.boardNodes) && doc.boardNodes.length > 0) {
+    const filename = safeBase.toLowerCase().endsWith(".json") ? safeBase : `${safeBase}.json`;
+    return {
+      filename,
+      content: JSON.stringify({ title: doc.title, nodes: doc.boardNodes }, null, 2),
+      mimeType: "application/json; charset=utf-8",
+    };
+  }
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(safeBase);
+  const filename = hasExt ? safeBase : `${safeBase}.md`;
+  return {
+    filename,
+    content: doc.content || `# ${doc.title}\n`,
+    mimeType: filename.endsWith(".md") ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8",
+  };
+}
+
+function isThreadRemovedByPeerCheck(store: ThreePaceStore, threadId: string): boolean {
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return false;
+  if (thread.kind === "friend_dm") {
+    const friend = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === threadId);
+    return friend?.removedByPeer === true;
+  }
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    return group?.removedByPeer === true;
+  }
+  return false;
+}
 
 function normalizeDomAction(raw: unknown): MiniAppDomAction {
   const str = String(raw ?? "read_page").replace(/^mini_app\./, "") as MiniAppDomAction;
@@ -632,6 +734,9 @@ export function registerP2pAndMiniAppRoutes(
       return { ok: true, miniApp: appItem };
     });
 
+    const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+    void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
+
     return { handled: true, status: 200, payload: result };
   };
 
@@ -709,6 +814,11 @@ export function registerP2pAndMiniAppRoutes(
       target.updatedAt = Date.now();
       return { ok: true, miniApp: target };
     });
+
+    if (result.ok && result.miniApp) {
+      const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+      void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
+    }
 
     return { handled: true, status: result.ok ? 200 : 404, payload: result };
   };
@@ -1037,11 +1147,477 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: 200, payload: { ok: true, deletedId: routineId } };
   };
 
+  const onAttachmentBlobGet = async (searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
+    const attachmentId = searchParams?.get("attachmentId")?.trim() ?? "";
+    const fromNodeId = searchParams?.get("fromNodeId")?.trim() ?? "";
+    const out = sync.handleIncomingAttachmentBlobRequest({ attachmentId, fromNodeId });
+    const status = out.ok ? 200 : out.error?.toLowerCase().includes("unauthorized") ? 403 : out.error?.includes("not found") ? 404 : 400;
+    return { handled: true, status, payload: out };
+  };
+
+  const onAttachmentBlobPost = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const out = sync.handleIncomingAttachmentBlobRequest(body);
+    const status = out.ok ? 200 : out.error?.toLowerCase().includes("unauthorized") ? 403 : out.error?.includes("not found") ? 404 : 400;
+    return { handled: true, status, payload: out };
+  };
+
+  const onAttachmentSync = async (attId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const peerNodeId = typeof body.peerNodeId === "string" && body.peerNodeId.trim() ? body.peerNodeId.trim() : undefined;
+    const peerUrl = typeof body.peerUrl === "string" && body.peerUrl.trim() ? body.peerUrl.trim() : undefined;
+    const timeoutMs = typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
+    const out = await sync.syncAttachmentById(attId, { peerNodeId, peerUrl, timeoutMs });
+    return { handled: true, status: out.ok ? 200 : 404, payload: out };
+  };
+
+  const onSyncMiniApp = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const out = sync.handleIncomingMiniAppSync(body);
+    const status = out.ok ? 200 : out.error?.includes("Rejected") ? 403 : 400;
+    return { handled: true, status, payload: out };
+  };
+
+  const onShareSkillToThread = async (
+    skillId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const skill = snap.skills.find((s) => s.id === skillId || s.slug === skillId);
+    if (!skill) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Skill not found: ${skillId}` } };
+    }
+
+    const requestedThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const targetThread = requestedThreadId
+      ? snap.threads.find((t) => t.id === requestedThreadId)
+      : snap.threads[0];
+    if (!targetThread) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Thread not found: ${requestedThreadId || "(default)"}` },
+      };
+    }
+
+    if (isThreadRemovedByPeerCheck(ctx.store, targetThread.id)) {
+      return {
+        handled: true,
+        status: 403,
+        payload: { ok: false, error: "你已被移出该会话，无法继续分享技能" },
+      };
+    }
+
+    const senderUserId =
+      typeof body.senderUserId === "string" && body.senderUserId.trim()
+        ? body.senderUserId.trim()
+        : snap.me.id;
+    const authorName = skill.author?.trim() || snap.me.name || "3Pace User";
+    const note = typeof body.note === "string" ? body.note.trim() : "";
+
+    const skillShare: ExtendedSkillSharePayload = {
+      skillId: skill.id,
+      name: skill.name,
+      slug: skill.slug || skill.id,
+      description: skill.description ?? "",
+      version: skill.version || "1.0.0",
+      author: authorName,
+      authorName,
+      category: skill.category ?? null,
+      contentMd: skill.contentMd ?? "",
+      ...(Array.isArray(skill.modelRules) && skill.modelRules.length > 0
+        ? { modelRules: structuredClone(skill.modelRules) }
+        : {}),
+    };
+
+    const created = ctx.store.mutate("skill_shared_to_thread", (draft, helpers) => {
+      const now = Date.now();
+      const threadObj = draft.threads.find((t) => t.id === targetThread.id);
+      const text = note ? `分享技能：${skill.name}\n${note}` : `分享技能：${skill.name}`;
+      const msg: Message = {
+        id: makeShortId("msg"),
+        threadId: targetThread.id,
+        role: "user",
+        senderUserId,
+        senderName: senderUserId === draft.me.id ? draft.me.name : senderUserId,
+        kind: "skill_share",
+        text,
+        skillShare,
+        createdAt: now,
+      };
+      (draft.messagesByThread[targetThread.id] ??= []).push(msg);
+      if (threadObj) {
+        threadObj.hidden = false;
+        threadObj.lastMessagePreview = `分享技能：${skill.name}`;
+        threadObj.lastMessageAt = now;
+      }
+      helpers.emitMessage(msg);
+      return msg;
+    });
+
+    let p2pDelivery: Awaited<ReturnType<typeof sync.pushMessageToPeers>> | undefined;
+    if (targetThread.kind === "friend_dm" || targetThread.kind === "group") {
+      p2pDelivery = await sync
+        .pushMessageToPeers(targetThread.id, created, { timeoutMs: 3_000 })
+        .catch((err) => ({
+          ok: false,
+          envelopeId: "",
+          attempted: 0,
+          delivered: 0,
+          results: [{ peerNodeId: "", transport: "none" as const, ok: false, error: String(err) }],
+        }));
+    }
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        message: created,
+        skill,
+        ...(p2pDelivery ? { p2pDelivery } : {}),
+      },
+    };
+  };
+
+  const onImportSharedSkill = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    let rawShare: Record<string, unknown> | null =
+      body.skillShare && typeof body.skillShare === "object"
+        ? (body.skillShare as Record<string, unknown>)
+        : null;
+
+    if (!rawShare && typeof body.messageId === "string" && body.messageId.trim()) {
+      const targetMsgId = body.messageId.trim();
+      const targetThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+      const searchLists = targetThreadId
+        ? [snap.messagesByThread[targetThreadId] ?? []]
+        : Object.values(snap.messagesByThread);
+      for (const list of searchLists) {
+        const found = list.find((m) => m.id === targetMsgId);
+        if (found?.skillShare && typeof found.skillShare === "object") {
+          rawShare = found.skillShare as unknown as Record<string, unknown>;
+          break;
+        }
+      }
+    }
+
+    if (!rawShare) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "Missing skillShare payload or messageId with skillShare" },
+      };
+    }
+
+    const incomingId =
+      typeof rawShare.skillId === "string" && rawShare.skillId.trim()
+        ? rawShare.skillId.trim()
+        : typeof rawShare.id === "string" && rawShare.id.trim()
+          ? rawShare.id.trim()
+          : "";
+    const incomingName = typeof rawShare.name === "string" ? rawShare.name.trim() : "";
+    if (!incomingName && !incomingId) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "Invalid skillShare: missing name or skillId" },
+      };
+    }
+
+    const resolvedName = incomingName || incomingId;
+    const rawSlug = typeof rawShare.slug === "string" && rawShare.slug.trim() ? rawShare.slug.trim() : "";
+    const resolvedSlug =
+      rawSlug ||
+      resolvedName
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
+        .replace(/^-|-$/g, "") ||
+      incomingId ||
+      makeShortId("sk");
+    const resolvedAuthor =
+      typeof rawShare.authorName === "string" && rawShare.authorName.trim()
+        ? rawShare.authorName.trim()
+        : typeof rawShare.author === "string" && rawShare.author.trim()
+          ? rawShare.author.trim()
+          : "P2P 好友";
+    const resolvedDesc = typeof rawShare.description === "string" ? rawShare.description : "";
+    const resolvedVersion =
+      typeof rawShare.version === "string" && rawShare.version.trim() ? rawShare.version.trim() : "1.0.0";
+    const resolvedContentMd = typeof rawShare.contentMd === "string" ? rawShare.contentMd : "";
+    const hasCategory = "category" in rawShare;
+    const resolvedCategory =
+      typeof rawShare.category === "string" && rawShare.category.trim() ? rawShare.category.trim() : null;
+    const hasModelRules = Array.isArray(rawShare.modelRules);
+    const resolvedModelRules = hasModelRules ? sanitizeSkillModelRules(rawShare.modelRules) : undefined;
+
+    const imported = ctx.store.mutate("skill_shared_imported", (draft) => {
+      const now = Date.now();
+      const existing = draft.skills.find(
+        (s) => (incomingId && s.id === incomingId) || (resolvedSlug && s.slug === resolvedSlug),
+      );
+      if (existing) {
+        existing.name = resolvedName;
+        existing.description = resolvedDesc || existing.description;
+        existing.version = resolvedVersion;
+        existing.author = resolvedAuthor;
+        existing.installed = true;
+        if (resolvedContentMd || !existing.contentMd) {
+          existing.contentMd = resolvedContentMd;
+        }
+        if (hasCategory) {
+          existing.category = resolvedCategory;
+        }
+        if (resolvedModelRules !== undefined) {
+          existing.modelRules = resolvedModelRules;
+        }
+        existing.updatedAt = now;
+        return { skill: structuredClone(existing), updated: true };
+      }
+
+      const createdSkill: SkillItem = {
+        id: incomingId || makeShortId("sk"),
+        name: resolvedName,
+        slug: resolvedSlug,
+        description: resolvedDesc,
+        version: resolvedVersion,
+        author: resolvedAuthor,
+        installed: true,
+        contentMd: resolvedContentMd,
+        ...(hasCategory ? { category: resolvedCategory } : {}),
+        ...(resolvedModelRules && resolvedModelRules.length > 0 ? { modelRules: resolvedModelRules } : {}),
+        updatedAt: now,
+      };
+      draft.skills.push(createdSkill);
+      return { skill: structuredClone(createdSkill), updated: false };
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        skill: imported.skill,
+        updated: imported.updated,
+      },
+    };
+  };
+
+  const onForwardMessage = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const targetThreadId = typeof body.targetThreadId === "string" ? body.targetThreadId.trim() : "";
+    if (!targetThreadId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "targetThreadId is required" } };
+    }
+
+    const snap = ctx.store.getSnapshot();
+    const targetThread = snap.threads.find((t) => t.id === targetThreadId);
+    if (!targetThread) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Target thread not found: ${targetThreadId}` } };
+    }
+
+    if (isThreadRemovedByPeerCheck(ctx.store, targetThreadId)) {
+      return {
+        handled: true,
+        status: 403,
+        payload: { ok: false, error: "你已被移出该会话，无法转发消息" },
+      };
+    }
+
+    const sourceMessageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    const sourceThreadId = typeof body.sourceThreadId === "string" ? body.sourceThreadId.trim() : "";
+    const artifactId = typeof body.artifactId === "string" ? body.artifactId.trim() : "";
+    const customText = typeof body.text === "string" ? body.text.trim() : "";
+
+    let sourceMsg: Message | undefined;
+    if (sourceMessageId) {
+      const lists = sourceThreadId
+        ? [snap.messagesByThread[sourceThreadId] ?? []]
+        : Object.values(snap.messagesByThread);
+      for (const list of lists) {
+        const hit = list.find((m) => m.id === sourceMessageId);
+        if (hit) {
+          sourceMsg = hit;
+          break;
+        }
+      }
+      if (!sourceMsg && !artifactId && !customText && !Array.isArray(body.attachments)) {
+        return {
+          handled: true,
+          status: 404,
+          payload: { ok: false, error: `Source message not found: ${sourceMessageId}` },
+        };
+      }
+    }
+
+    const forwardedAttachments: ChatAttachment[] = [];
+    const seenAttIds = new Set<string>();
+    const addAttachment = (att: ChatAttachment) => {
+      if (!att || !att.id || seenAttIds.has(att.id)) return;
+      seenAttIds.add(att.id);
+      forwardedAttachments.push(structuredClone(att));
+    };
+
+    // 1. Copy attachments from source message
+    if (sourceMsg?.attachments?.length) {
+      for (const att of sourceMsg.attachments) {
+        addAttachment(att);
+      }
+    }
+
+    // 2. Materialize artifact into a real ChatAttachment in <dataDir>/attachments/ so it's previewable, downloadable & P2P-synced
+    let artifactTitle: string | undefined;
+    if (artifactId) {
+      const artifact = snap.artifacts.find((a) => a.id === artifactId);
+      if (!artifact) {
+        return { handled: true, status: 404, payload: { ok: false, error: `Artifact not found: ${artifactId}` } };
+      }
+      artifactTitle = artifact.title;
+
+      let savedAttachment: ChatAttachment | null = null;
+      if (artifact.localFilePath && fs.existsSync(artifact.localFilePath) && fs.statSync(artifact.localFilePath).isFile()) {
+        const uploaded = saveUploadedAttachment(ctx.store, {
+          name: path.basename(artifact.localFilePath) || artifact.title || "artifact",
+          sourcePath: artifact.localFilePath,
+        });
+        savedAttachment = uploaded.attachment;
+      } else if (artifact.docId) {
+        const doc = snap.docs.find((d) => d.id === artifact.docId);
+        if (doc) {
+          const serialized = serializeDocForForward(doc);
+          const uploaded = saveUploadedAttachment(ctx.store, {
+            name: serialized.filename,
+            mimeType: serialized.mimeType,
+            dataBase64: Buffer.from(serialized.content, "utf8").toString("base64"),
+          });
+          savedAttachment = uploaded.attachment;
+        }
+      }
+
+      if (!savedAttachment) {
+        const fallbackMd = `# ${artifact.title}\n\n- Type: ${artifact.kind}\n- Created by: ${artifact.createdByName}\n`;
+        const safeName = `${(artifact.title || artifact.id).replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_").slice(0, 64)}.md`;
+        const uploaded = saveUploadedAttachment(ctx.store, {
+          name: safeName,
+          mimeType: "text/markdown; charset=utf-8",
+          dataBase64: Buffer.from(fallbackMd, "utf8").toString("base64"),
+        });
+        savedAttachment = uploaded.attachment;
+      }
+      addAttachment(savedAttachment);
+    }
+
+    // 3. Copy explicit attachments passed in request body
+    if (Array.isArray(body.attachments)) {
+      for (const raw of body.attachments) {
+        if (!raw || typeof raw !== "object") continue;
+        const att = raw as Partial<ChatAttachment>;
+        if (typeof att.id === "string" && att.id.trim() && typeof att.name === "string") {
+          addAttachment({
+            id: att.id.trim(),
+            name: att.name,
+            mimeType: typeof att.mimeType === "string" ? att.mimeType : "application/octet-stream",
+            sizeBytes: typeof att.sizeBytes === "number" ? att.sizeBytes : 0,
+            kind: att.kind === "image" ? "image" : "file",
+            url:
+              typeof att.url === "string" && att.url.trim()
+                ? att.url.trim()
+                : `/api/attachments/${encodeURIComponent(att.id.trim())}/${encodeURIComponent(att.name)}`,
+            ...(typeof att.localPath === "string" ? { localPath: att.localPath } : {}),
+            ...(typeof att.textPreview === "string" ? { textPreview: att.textPreview } : {}),
+          });
+        }
+      }
+    }
+
+    const forwardedSkillShare = sourceMsg?.kind === "skill_share" && sourceMsg.skillShare ? structuredClone(sourceMsg.skillShare) : null;
+
+    let finalText = "";
+    if (customText && sourceMsg?.text && customText !== sourceMsg.text.trim()) {
+      finalText = `${customText}\n\n${sourceMsg.text}`;
+    } else if (customText) {
+      finalText = customText;
+    } else if (sourceMsg?.text) {
+      finalText = sourceMsg.text;
+    } else if (artifactTitle) {
+      finalText = `转发文件：${artifactTitle}`;
+    } else if (forwardedAttachments.length > 0) {
+      finalText = `转发附件：${forwardedAttachments.map((a) => a.name).join("、")}`;
+    }
+
+    if (!finalText && forwardedAttachments.length === 0 && !forwardedSkillShare) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "Nothing to forward (provide messageId, artifactId, text, or attachments)" },
+      };
+    }
+
+    const forwardedMsg = ctx.store.mutate("message_forwarded", (draft, helpers) => {
+      const now = Date.now();
+      const threadObj = draft.threads.find((t) => t.id === targetThreadId);
+      const msg: Message = {
+        id: makeShortId("msg"),
+        threadId: targetThreadId,
+        role: "user",
+        senderUserId: draft.me.id,
+        senderName: draft.me.name,
+        kind: forwardedSkillShare ? "skill_share" : "text",
+        text: finalText,
+        ...(forwardedAttachments.length > 0 ? { attachments: forwardedAttachments } : {}),
+        ...(forwardedSkillShare ? { skillShare: forwardedSkillShare } : {}),
+        createdAt: now,
+      };
+      (draft.messagesByThread[targetThreadId] ??= []).push(msg);
+      if (threadObj) {
+        threadObj.hidden = false;
+        threadObj.lastMessagePreview =
+          finalText.slice(0, 120) ||
+          (forwardedAttachments[0] ? `[附件] ${forwardedAttachments[0].name}` : threadObj.lastMessagePreview);
+        threadObj.lastMessageAt = now;
+      }
+      helpers.emitMessage(msg);
+      return msg;
+    });
+
+    let p2pDelivery: Awaited<ReturnType<typeof sync.pushMessageToPeers>> | undefined;
+    if (targetThread.kind === "friend_dm" || targetThread.kind === "group") {
+      p2pDelivery = await sync
+        .pushMessageToPeers(targetThreadId, forwardedMsg, { timeoutMs: 3_000 })
+        .catch((err) => ({
+          ok: false,
+          envelopeId: "",
+          attempted: 0,
+          delivered: 0,
+          results: [{ peerNodeId: "", transport: "none" as const, ok: false, error: String(err) }],
+        }));
+    }
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        message: forwardedMsg,
+        ...(p2pDelivery ? { p2pDelivery } : {}),
+      },
+    };
+  };
+
+  const onFilePreviewMeta = async (searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
+    const id = searchParams?.get("id")?.trim() || undefined;
+    const artifactId = searchParams?.get("artifactId")?.trim() || undefined;
+    const attachmentId = searchParams?.get("attachmentId")?.trim() || undefined;
+    const reqPath = searchParams?.get("path")?.trim() || undefined;
+    if (!id && !artifactId && !attachmentId && !reqPath) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Missing id, artifactId, attachmentId, or path" } };
+    }
+    return buildFilePreviewMeta(ctx.store, { id, artifactId, attachmentId, reqPath });
+  };
+
   // Optional router registration when mounted onto a registrar-style app object
   if (app?.get) {
     app.get("/api/p2p/sync/status", () => onSyncStatus());
     app.get("/api/p2p/my-card", () => onMyCard());
     app.get("/api/p2p/card", () => onMyCard());
+    app.get("/api/p2p/attachment-blob", (req) => onAttachmentBlobGet(req.searchParams));
+    app.get("/api/files/preview-meta", (req) => onFilePreviewMeta(req.searchParams));
     app.get("/api/p2p/avatar/:botId", (req) => onAvatarGet(req.params?.botId ?? "", req.searchParams));
     app.get("/api/mini-apps/:id/favicon", (req) => onGetMiniAppFavicon(req.params?.id ?? "", req.searchParams));
     app.get("/api/plans", () => onListPlans());
@@ -1050,8 +1626,16 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/sync/pull", (req) => onSyncPull(req.body ?? {}));
     app.post("/api/p2p/sync/envelope", (req) => onSyncEnvelope(req.body ?? {}));
     app.post("/api/p2p/sync/reconcile", (req) => onSyncReconcile(req.body ?? {}));
+    app.post("/api/p2p/sync/miniapp", (req) => onSyncMiniApp(req.body ?? {}));
+    app.post("/api/p2p/attachment-blob", (req) => onAttachmentBlobPost(req.body ?? {}));
+    app.post("/api/p2p/attachments/:attId/sync", (req) => onAttachmentSync(req.params?.attId ?? "", req.body ?? {}));
     app.post("/api/p2p/friends/lookup", (req) => onFriendsLookup(req.body ?? {}));
     app.post("/api/p2p/friends/request", (req) => onFriendsRequest(req.body ?? {}));
+    app.post("/api/skills/import-shared", (req) => onImportSharedSkill(req.body ?? {}));
+    app.post("/api/skills/:skillId/share-to-thread", (req) => onShareSkillToThread(req.params?.skillId ?? "", req.body ?? {}));
+    app.post("/api/skills/:skillId/send", (req) => onShareSkillToThread(req.params?.skillId ?? "", req.body ?? {}));
+    app.post("/api/skills/:skillId/share", (req) => onShareSkillToThread(req.params?.skillId ?? "", req.body ?? {}));
+    app.post("/api/messages/forward", (req) => onForwardMessage(req.body ?? {}));
     app.post("/api/mini-apps", (req) => onCreateMiniApp(req.body ?? {}));
     app.post("/api/mini-apps/resolve-favicon", (req) => onResolveMiniAppFavicon(req.body ?? {}));
     app.post("/api/mini-apps/:id/automations/:autoId/run", (req) =>
@@ -1075,6 +1659,8 @@ export function registerP2pAndMiniAppRoutes(
   const handleGet = async (pathname: string, searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
     if (pathname === "/api/p2p/sync/status") return onSyncStatus();
     if (pathname === "/api/p2p/my-card" || pathname === "/api/p2p/card") return onMyCard();
+    if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobGet(searchParams);
+    if (pathname === "/api/files/preview-meta") return onFilePreviewMeta(searchParams);
     if (pathname === "/api/plans") return onListPlans();
     const avatarParams = defaultMatchPath(pathname, "/api/p2p/avatar/:botId");
     if (avatarParams?.botId) return onAvatarGet(avatarParams.botId, searchParams);
@@ -1114,11 +1700,24 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/sync/pull") return onSyncPull(body);
     if (pathname === "/api/p2p/sync/envelope") return onSyncEnvelope(body);
     if (pathname === "/api/p2p/sync/reconcile") return onSyncReconcile(body);
+    if (pathname === "/api/p2p/sync/miniapp") return onSyncMiniApp(body);
+    if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobPost(body);
     if (pathname === "/api/p2p/friends/lookup") return onFriendsLookup(body);
     if (pathname === "/api/p2p/friends/request") return onFriendsRequest(body);
+    if (pathname === "/api/skills/import-shared") return onImportSharedSkill(body);
+    if (pathname === "/api/messages/forward") return onForwardMessage(body);
     if (pathname === "/api/mini-apps") return onCreateMiniApp(body);
     if (pathname === "/api/mini-apps/resolve-favicon") return onResolveMiniAppFavicon(body);
     if (pathname === "/api/plans") return onCreatePlan(body);
+
+    const attSyncParams = matchPathFn(pathname, "/api/p2p/attachments/:attId/sync");
+    if (attSyncParams?.attId) return onAttachmentSync(attSyncParams.attId, body);
+
+    const shareSkillParams =
+      matchPathFn(pathname, "/api/skills/:skillId/share-to-thread") ??
+      matchPathFn(pathname, "/api/skills/:skillId/send") ??
+      matchPathFn(pathname, "/api/skills/:skillId/share");
+    if (shareSkillParams?.skillId) return onShareSkillToThread(shareSkillParams.skillId, body);
 
     const dispatchPlanParams = matchPathFn(pathname, "/api/plans/:id/dispatch");
     if (dispatchPlanParams?.id) return onDispatchPlan(dispatchPlanParams.id, body);

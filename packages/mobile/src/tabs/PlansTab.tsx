@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import type { AppBootstrapSnapshot } from "@3pace/shared";
-import { CalendarClock, ListChecks, Plus } from "lucide-react";
+import type { AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
+import { CalendarClock, CreditCard, ListChecks, Plus } from "lucide-react";
 import type { MobileApiClient, MobilePlanItem, MobilePlanStatus } from "../api.ts";
 import { MobileRootHeader } from "../MobileHeader.tsx";
+import { MobileBillingSummaryCard, MobileBillingTab } from "./plans/MobileBillingTab.tsx";
 import { MobileMonthRoutinesTab } from "./plans/MobileMonthRoutinesTab.tsx";
 import { MobilePlanEditorSheet } from "./plans/MobilePlanEditorSheet.tsx";
 import { MobileWeekPlansTab } from "./plans/MobileWeekPlansTab.tsx";
 import {
+  buildCalendarBillingMarkers,
+  buildConnectedQuotaCards,
   fromDateKey,
   type MobilePlanDraft,
   type PlansSubTab,
@@ -41,6 +44,8 @@ export function PlansTab({
 
   const [plans, setPlans] = useState<MobilePlanItem[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
+  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [enginesLoading, setEnginesLoading] = useState(true);
   const [submittingQuick, setSubmittingQuick] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
@@ -81,9 +86,20 @@ export function PlansTab({
     }
   }, [api]);
 
+  const loadEngines = useCallback(async () => {
+    setEnginesLoading(true);
+    try {
+      const list = await api.fetchEngines();
+      setEngines(list);
+    } finally {
+      setEnginesLoading(false);
+    }
+  }, [api]);
+
   useEffect(() => {
     void loadPlans();
-  }, [loadPlans]);
+    void loadEngines();
+  }, [loadPlans, loadEngines]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -93,8 +109,32 @@ export function PlansTab({
   useEffect(() => {
     if (subTab === "plans") {
       void loadPlans();
+    } else if (subTab === "billing") {
+      void loadEngines();
     }
-  }, [subTab, loadPlans]);
+  }, [subTab, loadPlans, loadEngines]);
+
+  const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
+  const calendarBillingMarkers = useMemo(
+    () => buildCalendarBillingMarkers(quotaCards, nowMs),
+    [quotaCards, nowMs],
+  );
+
+  const handleSaveAccountBilling = async (
+    accountId: string,
+    patch: {
+      engine?: string;
+      renewalDay: number | null;
+      monthlyCostUsd: number | null;
+      billingCycle: "monthly" | "yearly" | "payg" | null;
+    },
+  ): Promise<boolean> => {
+    const ok = await api.updateEngineAccountBilling(accountId, patch);
+    if (ok) {
+      await loadEngines();
+    }
+    return ok;
+  };
 
   const todoCount = useMemo(() => plans.filter((p) => p.status !== "done").length, [plans]);
   const visibleRoutines = useMemo(
@@ -289,8 +329,9 @@ export function PlansTab({
   };
 
   const segments: Array<{ id: PlansSubTab; label: string; Icon: typeof ListChecks; count?: number }> = [
-    { id: "plans", label: "待办与提醒", Icon: ListChecks, count: todoCount },
-    { id: "routines", label: "定时任务", Icon: CalendarClock, count: visibleRoutines.length },
+    { id: "plans", label: "待办", Icon: ListChecks, count: todoCount },
+    { id: "routines", label: "定时", Icon: CalendarClock, count: visibleRoutines.length },
+    { id: "billing", label: "订阅与重置", Icon: CreditCard, count: quotaCards.length },
   ];
 
   return (
@@ -328,12 +369,12 @@ export function PlansTab({
         }
       />
 
-      {/* 2-Tab Segmented Pill: 待办与提醒 | 定时任务 */}
+      {/* 3-Tab Segmented Pill: 待办 | 定时 | 订阅与重置 */}
       <div className="tp-duo-plans-bar" style={{ padding: "2px 16px 10px", flexShrink: 0 }}>
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
             gap: 4,
             padding: 3,
             borderRadius: 999,
@@ -356,23 +397,25 @@ export function PlansTab({
                   border: "none",
                   background: active ? "var(--m-capsule-bg)" : "transparent",
                   color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                  fontSize: 13,
-                  fontWeight: active ? 600 : 500,
+                  fontSize: 12.5,
+                  fontWeight: active ? 500 : 400,
                   display: "inline-flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  gap: 6,
+                  gap: 4.5,
                   cursor: "pointer",
                   transition: "background-color 160ms ease, color 160ms ease",
+                  whiteSpace: "nowrap",
+                  padding: "0 6px",
                 }}
               >
-                <Icon size={14} strokeWidth={active ? 2.1 : 1.75} />
+                <Icon size={13.5} strokeWidth={active ? 2 : 1.7} style={{ flexShrink: 0 }} />
                 <span>{label}</span>
                 {typeof count === "number" && count > 0 && (
                   <span
                     className="tp-tabular"
                     style={{
-                      fontSize: 11,
+                      fontSize: 10.5,
                       opacity: active ? 0.8 : 0.65,
                     }}
                   >
@@ -385,7 +428,7 @@ export function PlansTab({
         </div>
       </div>
 
-      {/* Scrollable Body (Zero Quotas) */}
+      {/* Scrollable Body */}
       <div
         className="tp-scroll-y tp-duo-plans-scroll"
         style={{
@@ -398,26 +441,36 @@ export function PlansTab({
         }}
       >
         {subTab === "plans" ? (
-          <MobileWeekPlansTab
-            plans={plans}
-            plansLoading={plansLoading}
-            nowMs={nowMs}
-            bots={snapshot.bots}
-            defaultBotId={defaultBotId}
-            dispatchingId={dispatchingId}
-            submittingQuick={submittingQuick}
-            onQuickAdd={handleQuickAdd}
-            onOpenNewSheet={openNewSheet}
-            onOpenEditSheet={openEditSheet}
-            onTogglePlan={handleTogglePlan}
-            onDeletePlan={handleDeletePlan}
-            onDispatchPlan={handleDispatchPlan}
-          />
-        ) : (
+          <>
+            <MobileBillingSummaryCard
+              quotaCards={quotaCards}
+              nowMs={nowMs}
+              loading={enginesLoading}
+              onOpenBillingTab={() => setSubTab("billing")}
+            />
+            <MobileWeekPlansTab
+              plans={plans}
+              plansLoading={plansLoading}
+              nowMs={nowMs}
+              bots={snapshot.bots}
+              defaultBotId={defaultBotId}
+              dispatchingId={dispatchingId}
+              submittingQuick={submittingQuick}
+              calendarMarkers={calendarBillingMarkers}
+              onQuickAdd={handleQuickAdd}
+              onOpenNewSheet={openNewSheet}
+              onOpenEditSheet={openEditSheet}
+              onTogglePlan={handleTogglePlan}
+              onDeletePlan={handleDeletePlan}
+              onDispatchPlan={handleDispatchPlan}
+            />
+          </>
+        ) : subTab === "routines" ? (
           <MobileMonthRoutinesTab
             routines={visibleRoutines}
             bots={snapshot.bots}
             nowMs={nowMs}
+            quotaCards={quotaCards}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
             runningRoutineId={runningRoutineId}
@@ -425,6 +478,14 @@ export function PlansTab({
             onToggleRoutine={handleToggleRoutine}
             onUpdateRoutineSchedule={handleUpdateRoutineSchedule}
             onDeleteRoutine={handleDeleteRoutine}
+          />
+        ) : (
+          <MobileBillingTab
+            quotaCards={quotaCards}
+            nowMs={nowMs}
+            loading={enginesLoading}
+            onRefresh={() => void loadEngines()}
+            onSaveAccountBilling={handleSaveAccountBilling}
           />
         )}
       </div>

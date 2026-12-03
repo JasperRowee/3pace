@@ -10,7 +10,24 @@ import type {
   LocalFileNode,
   ProjectContentPolicy,
   SheetTab,
+  SkillItem,
+  SkillSharePayload,
+  UsageHeatmapResponse,
 } from "@3pace/shared";
+
+export interface ArtifactPreviewMeta {
+  ok: boolean;
+  id?: string;
+  title?: string;
+  kind?: string;
+  mimeType?: string;
+  filePath?: string;
+  sizeBytes?: number;
+  textContent?: string;
+  truncated?: boolean;
+  rawUrl?: string;
+  error?: string;
+}
 
 export type MobilePlanRepeatRule = "none" | "daily" | "weekdays" | "weekly";
 export type MobilePlanPriority = "low" | "normal" | "high";
@@ -56,7 +73,15 @@ export interface MobileApiClient {
     avatarUrl?: string | null;
     bio?: string;
     presence?: "online" | "focus" | "busy";
+    publicBotIds?: string[];
   }) => Promise<boolean>;
+  fetchMyFriendCard: () => Promise<{
+    ok?: boolean;
+    shareCard?: string;
+    nodeId?: string;
+    friendQrUri?: string;
+    friendQrSvg?: string;
+  } | null>;
   updateThreadFlags: (
     threadId: string,
     patch: { hidden?: boolean; pinned?: boolean; markRead?: boolean },
@@ -66,6 +91,33 @@ export interface MobileApiClient {
     resolution: Exclude<ActionCardPayload["status"], "pending">,
   ) => Promise<boolean>;
   installSkill: (skillId: string) => Promise<boolean>;
+  importSharedSkill: (payload: {
+    skillShare: SkillSharePayload;
+    messageId?: string;
+    threadId?: string;
+  }) => Promise<{ ok: boolean; skill?: SkillItem; updated?: boolean; error?: string }>;
+  forwardMessage: (payload: {
+    targetThreadId: string;
+    messageId?: string;
+    sourceThreadId?: string;
+    artifactId?: string;
+    text?: string;
+    attachments?: ChatAttachment[];
+  }) => Promise<{ ok: boolean; error?: string }>;
+  fetchArtifactContent: (id: string) => Promise<ArtifactPreviewMeta | null>;
+  approveTaskCard: (taskLineId: string) => Promise<boolean>;
+  cancelTaskCard: (taskLineId: string) => Promise<boolean>;
+  updateEngineAccountBilling: (
+    accountId: string,
+    patch: {
+      engine?: string;
+      renewalDay?: number | null;
+      monthlyCostUsd?: number | null;
+      billingCycle?: "monthly" | "yearly" | "payg" | null;
+      currency?: string | null;
+    },
+  ) => Promise<boolean>;
+  fetchUsageHeatmap: (scope: "all" | "3pace", days?: number) => Promise<UsageHeatmapResponse | null>;
   revertReviewDiff: (diffId: string, decision?: "reverted" | "accepted") => Promise<boolean>;
   updateGroupMembers: (
     groupId: string,
@@ -308,6 +360,17 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async fetchMyFriendCard() {
+      const res = await requestJson<{
+        ok?: boolean;
+        shareCard?: string;
+        nodeId?: string;
+        friendQrUri?: string;
+        friendQrSvg?: string;
+      }>(`${base}/api/p2p/my-card`);
+      return res.ok && res.data ? res.data : null;
+    },
+
     async updateThreadFlags(threadId, patch) {
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}`, {
         method: "PATCH",
@@ -336,6 +399,82 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async importSharedSkill(payload) {
+      const res = await requestJson<{ ok?: boolean; skill?: SkillItem; updated?: boolean; error?: string }>(
+        `${base}/api/skills/import-shared`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok && res.data?.ok !== false) {
+        await refresh();
+        return { ok: true, skill: res.data?.skill, updated: res.data?.updated };
+      }
+      return { ok: false, error: res.data?.error ?? "安装失败" };
+    },
+
+    async forwardMessage(payload) {
+      try {
+        const res = await fetch(`${base}/api/messages/forward`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? "转发失败" };
+      } catch {
+        return { ok: false, error: "网络异常，转发失败" };
+      }
+    },
+
+    async fetchArtifactContent(id) {
+      const res = await requestJson<ArtifactPreviewMeta>(
+        `${base}/api/artifacts/${encodeURIComponent(id)}/content`,
+      );
+      return res.ok && res.data ? res.data : null;
+    },
+
+    async approveTaskCard(taskLineId) {
+      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/approve`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async cancelTaskCard(taskLineId) {
+      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async updateEngineAccountBilling(accountId, patch) {
+      const res = await requestJson(`${base}/api/engines/accounts/${encodeURIComponent(accountId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async fetchUsageHeatmap(scope, days = 140) {
+      const qs = new URLSearchParams({ scope, days: String(days) });
+      const res = await requestJson<UsageHeatmapResponse>(`${base}/api/usage/heatmap?${qs.toString()}`);
+      return res.ok && res.data ? res.data : null;
     },
 
     async revertReviewDiff(diffId, decision = "reverted") {

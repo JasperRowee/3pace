@@ -9,8 +9,33 @@ import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-no
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
 const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
+const PEER_STALE_MS = 60_000;
+const PEER_OFFLINE_FAILURE_THRESHOLD = 2;
 const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
 const MAX_OUTBOX_ENTRIES = 500;
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  ".md",
+  ".txt",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".json",
+  ".csv",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".html",
+  ".css",
+  ".sql",
+  ".sh",
+  ".log",
+  ".xml",
+]);
 
 type WireAttachment = ChatAttachment & {
   storagePath?: string;
@@ -108,6 +133,12 @@ export interface P2pMessageEnvelope {
   signature: string;
 }
 
+export interface PeerProbeHealth {
+  consecutiveFailures: number;
+  lastSeenAt: number | null;
+  lastProbeAt: number | null;
+}
+
 export interface PeerSyncCursor {
   peerNodeId: string;
   peerUrl?: string | null;
@@ -117,6 +148,37 @@ export interface PeerSyncCursor {
   deliveredCount: number;
   receivedCount: number;
   lastError?: string | null;
+  friendId?: string | null;
+  friendName?: string | null;
+  status?: Friend["status"];
+  online?: boolean;
+  lastSeenAt?: number | null;
+  lastProbeAt?: number | null;
+  consecutiveFailures?: number;
+  outboxCount?: number;
+}
+
+export interface P2pAttachmentBlobResponse {
+  ok: boolean;
+  attachmentId?: string;
+  filename?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  base64?: string;
+  error?: string;
+}
+
+export interface AttachmentSyncResult {
+  ok: boolean;
+  attachmentId: string;
+  alreadyLocal?: boolean;
+  localPath?: string;
+  url?: string;
+  filename?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  peerNodeId?: string;
+  error?: string;
 }
 
 export interface OutboxEntry {
@@ -147,6 +209,7 @@ export interface P2pReconcileBundle {
   pendingIncomingFriendRequest?: boolean;
   groups: P2pGroupInvitePayload[];
   projects: P2pProjectInvitePayload[];
+  miniApps?: Partial<MiniAppItem>[];
   messages: P2pMessageEnvelope[];
   botProfiles: P2pBotProfile[];
 }
@@ -158,6 +221,7 @@ export interface ReconcileResult {
   profileUpdated: boolean;
   syncedGroups: number;
   syncedProjects: number;
+  syncedMiniApps?: number;
   pulledMessages: number;
   deduplicated: number;
   syncedBots: number;
@@ -444,6 +508,10 @@ function upsertIncomingMiniAppIntoSnapshot(
 
   const existing = snap.miniApps.find((a) => a.id === id);
   if (existing) {
+    // Respect updatedAt LWW: ignore strictly older incoming snapshots
+    if (typeof existing.updatedAt === "number" && Number.isFinite(existing.updatedAt) && updatedAt < existing.updatedAt) {
+      return null;
+    }
     existing.name = name;
     existing.description = typeof item.description === "string" ? item.description : existing.description;
     existing.kind = kind;
@@ -540,6 +608,8 @@ export class P2pSyncCoordinator {
   private p2p?: IrohP2pEngine;
   private readonly cursors = new Map<string, PeerSyncCursor>();
   private readonly peerUrls = new Map<string, string>();
+  private readonly peerHealth = new Map<string, PeerProbeHealth>();
+  private readonly inFlightAttachmentFetches = new Set<string>();
   private readonly avatarCache = new Map<string, BotAvatarPayload>();
   private readonly seenMessageIds = new Set<string>();
   private readonly pendingRequestMeta = new Map<string, { bio?: string; note?: string }>();
@@ -558,6 +628,7 @@ export class P2pSyncCoordinator {
     this.loadCursors();
     this.loadOutbox();
     this.hydrateSeenMessages();
+    this.hydratePeerHealth();
     this.attachIrohHandler();
   }
 
@@ -822,6 +893,10 @@ export class P2pSyncCoordinator {
         this.peerUrls.delete(key);
       }
     }
+    if (targetRaw) {
+      this.peerHealth.delete(targetRaw);
+    }
+    this.peerHealth.delete(trimmed);
     const prevOutboxLen = this.outbox.length;
     this.outbox = this.outbox.filter(
       (e) => !(e.peerNodeId === trimmed || (targetRaw && e.peerRawId === targetRaw)),
@@ -839,9 +914,161 @@ export class P2pSyncCoordinator {
     }
   }
 
+  private hydratePeerHealth(): void {
+    const snap = this.store.getSnapshot();
+    for (const f of snap.friends) {
+      if (f.removedByPeer) continue;
+      const rawId = normalizeRawNodeId(f.irohNodeId) || f.irohNodeId?.trim();
+      if (!rawId) continue;
+      if (!this.peerHealth.has(rawId)) {
+        this.peerHealth.set(rawId, {
+          consecutiveFailures: 0,
+          lastSeenAt: typeof f.lastSeenAt === "number" && Number.isFinite(f.lastSeenAt) ? f.lastSeenAt : null,
+          lastProbeAt: null,
+        });
+      }
+    }
+  }
+
+  private getOrCreatePeerHealth(rawId: string): PeerProbeHealth {
+    let h = this.peerHealth.get(rawId);
+    if (!h) {
+      const friend = this.store
+        .getSnapshot()
+        .friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer);
+      h = {
+        consecutiveFailures: 0,
+        lastSeenAt:
+          friend && typeof friend.lastSeenAt === "number" && Number.isFinite(friend.lastSeenAt)
+            ? friend.lastSeenAt
+            : null,
+        lastProbeAt: null,
+      };
+      this.peerHealth.set(rawId, h);
+    }
+    return h;
+  }
+
+  public getPeerHealth(peerNodeId: string): PeerProbeHealth {
+    const rawId = normalizeRawNodeId(peerNodeId) || peerNodeId.trim();
+    if (!rawId) return { consecutiveFailures: 0, lastSeenAt: null, lastProbeAt: null };
+    return { ...this.getOrCreatePeerHealth(rawId) };
+  }
+
+  public markPeerOnline(peerNodeId: string, opts?: { skipStoreMutation?: boolean }): void {
+    const trimmed = (peerNodeId || "").trim();
+    if (!trimmed) return;
+    const rawId = normalizeRawNodeId(trimmed) || trimmed;
+    const snap = this.store.getSnapshot();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    if (myRawId && rawId === myRawId) return;
+
+    const now = Date.now();
+    const health = this.getOrCreatePeerHealth(rawId);
+    health.consecutiveFailures = 0;
+    health.lastSeenAt = now;
+    health.lastProbeAt = now;
+
+    for (const cursor of this.cursors.values()) {
+      const cRaw = normalizeRawNodeId(cursor.peerNodeId) || cursor.peerNodeId.trim();
+      if (cRaw === rawId) {
+        cursor.lastSeenAt = now;
+        cursor.lastProbeAt = now;
+        cursor.consecutiveFailures = 0;
+        cursor.lastError = null;
+      }
+    }
+
+    if (opts?.skipStoreMutation) return;
+
+    const friend = snap.friends.find(
+      (f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer,
+    );
+    if (!friend || friend.status === "pending_in" || friend.status === "pending_out") {
+      return;
+    }
+
+    this.store.mutate("p2p_peer_online", (draft) => {
+      const target = draft.friends.find((x) => x.id === friend.id);
+      if (
+        target &&
+        !target.removedByPeer &&
+        target.status !== "pending_in" &&
+        target.status !== "pending_out"
+      ) {
+        target.status = "online";
+        target.lastSeenAt = now;
+      }
+    });
+  }
+
+  public recordPeerProbeFailure(
+    peerNodeId: string,
+    opts?: { isStartup?: boolean; error?: string | null },
+  ): { flippedOffline: boolean; consecutiveFailures: number } {
+    const trimmed = (peerNodeId || "").trim();
+    if (!trimmed) return { flippedOffline: false, consecutiveFailures: 0 };
+    const rawId = normalizeRawNodeId(trimmed) || trimmed;
+    const snap = this.store.getSnapshot();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    if (myRawId && rawId === myRawId) return { flippedOffline: false, consecutiveFailures: 0 };
+
+    const now = Date.now();
+    const health = this.getOrCreatePeerHealth(rawId);
+    health.consecutiveFailures += 1;
+    health.lastProbeAt = now;
+
+    for (const cursor of this.cursors.values()) {
+      const cRaw = normalizeRawNodeId(cursor.peerNodeId) || cursor.peerNodeId.trim();
+      if (cRaw === rawId) {
+        cursor.lastProbeAt = now;
+        cursor.consecutiveFailures = health.consecutiveFailures;
+        if (opts?.error) cursor.lastError = opts.error;
+      }
+    }
+
+    const friend = snap.friends.find(
+      (f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer,
+    );
+    if (!friend || friend.status === "pending_in" || friend.status === "pending_out") {
+      return { flippedOffline: false, consecutiveFailures: health.consecutiveFailures };
+    }
+
+    const effectiveLastSeen =
+      health.lastSeenAt ??
+      (typeof friend.lastSeenAt === "number" && Number.isFinite(friend.lastSeenAt) ? friend.lastSeenAt : null);
+    const isStale = effectiveLastSeen === null || now - effectiveLastSeen > PEER_STALE_MS;
+    const shouldFlipOffline =
+      Boolean(opts?.isStartup) ||
+      health.consecutiveFailures >= PEER_OFFLINE_FAILURE_THRESHOLD ||
+      isStale;
+
+    let flippedOffline = false;
+    if (shouldFlipOffline && friend.status !== "offline") {
+      this.store.mutate("p2p_peer_offline", (draft) => {
+        const target = draft.friends.find((x) => x.id === friend.id);
+        if (
+          target &&
+          !target.removedByPeer &&
+          target.status !== "pending_in" &&
+          target.status !== "pending_out" &&
+          target.status !== "offline"
+        ) {
+          target.status = "offline";
+          flippedOffline = true;
+        }
+      });
+    }
+
+    return { flippedOffline, consecutiveFailures: health.consecutiveFailures };
+  }
+
   private attachIrohHandler(): void {
     if (!this.p2p) return;
     this.p2p.setSyncHandler(async (reqPath, body, remoteNodeId) => {
+      if (remoteNodeId && reqPath !== "/api/p2p/friend-remove") {
+        this.markPeerOnline(remoteNodeId);
+      }
       if (reqPath === "/api/p2p/profile") {
         return this.getLocalProfilePayload() as unknown as Record<string, unknown>;
       }
@@ -871,6 +1098,12 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/doc") {
         return this.handleIncomingDocSync(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/miniapp") {
+        return this.handleIncomingMiniAppSync(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/attachment-blob") {
+        return this.handleIncomingAttachmentBlobRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/envelope") {
         const envelope = (body.envelope ?? body) as P2pMessageEnvelope;
@@ -939,14 +1172,17 @@ export class P2pSyncCoordinator {
       { peerUrl: opts?.peerUrl, timeoutMs: opts?.timeoutMs ?? 5_000 },
     );
     if (!res.ok || !res.data || res.data.ok === false) {
+      const errMsg = res.error ?? (typeof res.data?.error === "string" ? res.data.error : "Peer profile lookup failed");
+      this.recordPeerProbeFailure(trimmed, { error: errMsg });
       return {
         ok: false,
         transport: res.transport,
         nodeId: `iroh://${parsed.rawNodeId}`,
         fallbackName: parsed.name,
-        error: res.error ?? (typeof res.data?.error === "string" ? res.data.error : "Peer profile lookup failed"),
+        error: errMsg,
       };
     }
+    this.markPeerOnline(trimmed);
     return {
       ok: true,
       transport: res.transport,
@@ -1022,6 +1258,8 @@ export class P2pSyncCoordinator {
       // Already active friends (not removedByPeer): refresh profile & relay only
       if (existingFriend && !existingFriend.removedByPeer && existingFriend.status !== "pending_in") {
         existingFriend.status = "online";
+        existingFriend.lastSeenAt = now;
+        this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
         existingFriend.irohNodeId = mergeRelayIntoNodeId(
           existingFriend.irohNodeId || `iroh://${rawId}`,
           fromRelayUrl,
@@ -1342,6 +1580,7 @@ export class P2pSyncCoordinator {
           avatarUrl: fromAvatarUrl,
           irohNodeId: storedNodeId,
           status: "online",
+          lastSeenAt: now,
           removedByPeer: false,
           dmThreadId,
           addedAt: now,
@@ -1352,6 +1591,7 @@ export class P2pSyncCoordinator {
         if (fromBio) friend.bio = fromBio;
         if (fromAvatarUrl !== null) friend.avatarUrl = fromAvatarUrl;
         friend.status = "online";
+        friend.lastSeenAt = now;
         friend.removedByPeer = false;
         friend.removedAt = undefined;
         friend.irohNodeId = mergeRelayIntoNodeId(
@@ -1360,6 +1600,7 @@ export class P2pSyncCoordinator {
           fromDirectAddrs,
         );
       }
+      this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
 
       let thread = snap.threads.find((t) => t.id === friend!.dmThreadId);
       if (!thread) {
@@ -1806,6 +2047,7 @@ export class P2pSyncCoordinator {
         snap.messagesByThread[dmThreadId] ??= [];
       } else {
         friend.status = "online";
+        friend.lastSeenAt = now;
         friend.irohNodeId = mergeRelayIntoNodeId(
           friend.irohNodeId || `iroh://${rawId}`,
           inviterRelayUrl,
@@ -1815,6 +2057,7 @@ export class P2pSyncCoordinator {
           friend.name = inviterName;
         }
       }
+      this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
 
       const incomingMemberBotIds = Array.isArray(rawGroup.memberBotIds)
         ? [...new Set(rawGroup.memberBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
@@ -2410,6 +2653,7 @@ export class P2pSyncCoordinator {
         snap.messagesByThread[dmThreadId] ??= [];
       } else {
         friend.status = "online";
+        friend.lastSeenAt = now;
         friend.irohNodeId = mergeRelayIntoNodeId(
           friend.irohNodeId || `iroh://${rawId}`,
           inviterRelayUrl,
@@ -2420,6 +2664,7 @@ export class P2pSyncCoordinator {
           friend.name = inviterName;
         }
       }
+      this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
 
       // 2. Merge shared botProfiles
       for (const profile of rawBotProfiles) {
@@ -2947,7 +3192,10 @@ export class P2pSyncCoordinator {
             : null;
       }
       if (body.presence === "online" || body.presence === "focus" || body.presence === "busy") {
-        friend.status = "online";
+        if (friend.status !== "pending_in" && friend.status !== "pending_out") {
+          friend.status = "online";
+          friend.lastSeenAt = Date.now();
+        }
       }
       if (relayUrl || directAddrs.length > 0) {
         friend.irohNodeId = mergeRelayIntoNodeId(
@@ -2957,6 +3205,7 @@ export class P2pSyncCoordinator {
         );
       }
 
+      this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
       return { ok: true, updated: true, friendId: friend.id, friend: structuredClone(friend) };
     });
   }
@@ -3089,8 +3338,605 @@ export class P2pSyncCoordinator {
       if (!upserted) {
         return { ok: false, error: "Failed to upsert synced doc" };
       }
+      if (friend && friend.status !== "pending_in" && friend.status !== "pending_out") {
+        friend.status = "online";
+        friend.lastSeenAt = Date.now();
+        this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
+      }
       return { ok: true, docId: upserted.id };
     });
+  }
+
+  public async pushMiniAppUpdate(
+    miniApp: MiniAppItem,
+    opts?: { timeoutMs?: number; threadId?: string | null; shareGlobally?: boolean },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const targetFriendIds = new Set<string>();
+    let scopedToEntity = false;
+
+    if (miniApp.projectId) {
+      scopedToEntity = true;
+      const proj = snap.projects.find((p) => p.id === miniApp.projectId);
+      if (proj) {
+        for (const fid of proj.memberFriendIds) targetFriendIds.add(fid);
+      }
+      for (const grp of snap.groups) {
+        if (grp.projectId === miniApp.projectId) {
+          for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+        }
+      }
+    }
+
+    const threadId =
+      typeof opts?.threadId === "string" && opts.threadId.trim()
+        ? opts.threadId.trim()
+        : typeof (miniApp as { threadId?: unknown }).threadId === "string"
+          ? String((miniApp as { threadId?: string }).threadId).trim()
+          : "";
+    if (threadId) {
+      scopedToEntity = true;
+      const thread = snap.threads.find((t) => t.id === threadId);
+      if (thread?.kind === "friend_dm") {
+        const fr = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === threadId);
+        if (fr) targetFriendIds.add(fr.id);
+      } else if (thread?.kind === "group") {
+        const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+        if (grp) {
+          for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+        }
+      }
+    }
+
+    if (!scopedToEntity || opts?.shareGlobally) {
+      for (const friend of snap.friends) {
+        if (friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+          continue;
+        }
+        targetFriendIds.add(friend.id);
+      }
+    }
+
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of targetFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const payload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      fromName: snap.me.name,
+      miniApp: sanitizeMiniAppForP2p(miniApp),
+    };
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/sync/miniapp",
+        payload as unknown as Record<string, unknown>,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 6_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/sync/miniapp",
+          dedupeKey: `miniapp-sync:${miniApp.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "MiniApp sync delivery failed",
+        });
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingMiniAppSync(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; miniAppId?: string; skippedStale?: boolean; error?: string } {
+    const rawApp = (body.miniApp && typeof body.miniApp === "object" ? body.miniApp : null) as Partial<MiniAppItem> | null;
+    const appId = typeof rawApp?.id === "string" ? rawApp.id.trim() : "";
+    const name = typeof rawApp?.name === "string" ? rawApp.name.trim() : "";
+    if (!rawApp || !appId || !name) {
+      return { ok: false, error: "Invalid miniapp sync payload: missing miniApp.id or miniApp.name" };
+    }
+
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+
+    return this.store.mutate("p2p_miniapp_synced", (snap) => {
+      const friend = rawId
+        ? snap.friends.find(
+            (f) =>
+              normalizeRawNodeId(f.irohNodeId) === rawId &&
+              !f.removedByPeer &&
+              f.status !== "pending_in" &&
+              f.status !== "pending_out",
+          )
+        : undefined;
+      const existingApp = snap.miniApps.find((a) => a.id === appId);
+      if (!friend) {
+        return { ok: false, error: "Rejected miniapp sync from unknown or unaccepted peer" };
+      }
+
+      const now = Date.now();
+      friend.status = "online";
+      friend.lastSeenAt = now;
+      this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
+
+      const incomingUpdatedAt =
+        typeof rawApp.updatedAt === "number" && Number.isFinite(rawApp.updatedAt) ? rawApp.updatedAt : now;
+      if (
+        existingApp &&
+        typeof existingApp.updatedAt === "number" &&
+        Number.isFinite(existingApp.updatedAt) &&
+        incomingUpdatedAt < existingApp.updatedAt
+      ) {
+        return { ok: true, miniAppId: existingApp.id, skippedStale: true };
+      }
+
+      const upserted = upsertIncomingMiniAppIntoSnapshot(
+        snap,
+        { ...rawApp, updatedAt: incomingUpdatedAt },
+        rawApp.projectId ?? existingApp?.projectId ?? null,
+        now,
+      );
+      if (!upserted) {
+        return { ok: true, miniAppId: existingApp?.id ?? appId, skippedStale: true };
+      }
+      return { ok: true, miniAppId: upserted.id, skippedStale: false };
+    });
+  }
+
+  private findLocalAttachmentFile(att: Partial<ChatAttachment>): string | null {
+    const wire = att as WireAttachment;
+    const directCandidates = [wire.localPath, wire.storagePath].filter(
+      (p): p is string => typeof p === "string" && p.trim().length > 0,
+    );
+    for (const candidate of directCandidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore unreadable path
+      }
+    }
+
+    const rawId = typeof att.id === "string" ? att.id.trim() : "";
+    const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safeId) return null;
+
+    const attDir = path.resolve(this.store.dataDir, "attachments");
+    if (!fs.existsSync(attDir)) return null;
+
+    // Primary layout: <dataDir>/attachments/<safeId>-<safeName>
+    try {
+      const prefix = `${safeId}-`;
+      const match = fs.readdirSync(attDir).find((f) => f.startsWith(prefix));
+      if (match) {
+        const full = path.resolve(attDir, match);
+        if (full.startsWith(attDir + path.sep) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return full;
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Secondary nested layout fallback: <dataDir>/attachments/<safeId>/<filename>
+    try {
+      const nestedDir = path.resolve(attDir, safeId);
+      if (nestedDir.startsWith(attDir + path.sep) && fs.existsSync(nestedDir) && fs.statSync(nestedDir).isDirectory()) {
+        const entries = fs.readdirSync(nestedDir);
+        for (const entry of entries) {
+          const full = path.resolve(nestedDir, entry);
+          if (full.startsWith(nestedDir + path.sep) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+            return full;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return null;
+  }
+
+  public handleIncomingAttachmentBlobRequest(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): P2pAttachmentBlobResponse {
+    const attachmentId = typeof body.attachmentId === "string" ? body.attachmentId.trim() : "";
+    if (!attachmentId) {
+      return { ok: false, error: "Missing attachmentId" };
+    }
+
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Missing caller node identity" };
+    }
+
+    const snap = this.store.getSnapshot();
+    const friend = snap.friends.find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: false, error: "Unauthorized peer for attachment blob request" };
+    }
+
+    this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId);
+
+    // Only permit attachments present in a thread shared with this accepted friend
+    const permittedThreadIds = new Set<string>();
+    if (friend.dmThreadId) {
+      permittedThreadIds.add(friend.dmThreadId);
+    }
+    for (const grp of snap.groups) {
+      if (!grp.removedByPeer && grp.memberFriendIds.includes(friend.id) && grp.threadId) {
+        permittedThreadIds.add(grp.threadId);
+      }
+    }
+
+    let matchedAttachment: ChatAttachment | null = null;
+    for (const threadId of permittedThreadIds) {
+      const msgs = snap.messagesByThread[threadId] ?? [];
+      for (const m of msgs) {
+        const found = (m.attachments ?? []).find((a) => a.id === attachmentId);
+        if (found) {
+          matchedAttachment = found;
+          break;
+        }
+      }
+      if (matchedAttachment) break;
+    }
+
+    if (!matchedAttachment) {
+      return { ok: false, error: `Attachment not found in shared threads: ${attachmentId}` };
+    }
+
+    const localPath = this.findLocalAttachmentFile(matchedAttachment);
+    if (!localPath) {
+      return { ok: false, error: `Attachment binary missing on disk: ${attachmentId}` };
+    }
+
+    try {
+      const stat = fs.statSync(localPath);
+      if (!stat.isFile()) {
+        return { ok: false, error: "Attachment path is not a file" };
+      }
+      if (stat.size > MAX_P2P_ATTACHMENT_BLOB_BYTES) {
+        return {
+          ok: false,
+          error: `Attachment exceeds max P2P blob size (${MAX_P2P_ATTACHMENT_BLOB_BYTES} bytes)`,
+        };
+      }
+      const buf = fs.readFileSync(localPath);
+      return {
+        ok: true,
+        attachmentId: matchedAttachment.id,
+        filename: matchedAttachment.name || path.basename(localPath),
+        mimeType: matchedAttachment.mimeType || "application/octet-stream",
+        sizeBytes: buf.length,
+        base64: buf.toString("base64"),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  public async fetchAttachmentBlobFromPeer(
+    peerNodeId: string,
+    attachmentId: string,
+    opts?: { peerUrl?: string | null; threadId?: string; messageId?: string; timeoutMs?: number },
+  ): Promise<AttachmentSyncResult> {
+    const cleanAttId = (attachmentId || "").trim();
+    if (!cleanAttId) {
+      return { ok: false, attachmentId: "", error: "Missing attachmentId" };
+    }
+    if (this.inFlightAttachmentFetches.has(cleanAttId)) {
+      return { ok: false, attachmentId: cleanAttId, error: "Attachment fetch already in progress" };
+    }
+
+    this.inFlightAttachmentFetches.add(cleanAttId);
+    try {
+      const snap = this.store.getSnapshot();
+      const myNodeId = snap.me.irohNodeId || this.p2p?.getStatus()?.nodeId || "iroh://local";
+      const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
+      const res = await this.sendPeerRequest(
+        peerNodeId,
+        "/api/p2p/attachment-blob",
+        {
+          fromNodeId: myNodeId,
+          attachmentId: cleanAttId,
+        },
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 20_000 },
+      );
+
+      if (!res.ok || !res.data || res.data.ok === false || typeof res.data.base64 !== "string") {
+        return {
+          ok: false,
+          attachmentId: cleanAttId,
+          peerNodeId,
+          error:
+            res.error ??
+            (typeof res.data?.error === "string" ? res.data.error : "Attachment blob fetch failed"),
+        };
+      }
+
+      const buf = Buffer.from(res.data.base64, "base64");
+      if (buf.length > MAX_P2P_ATTACHMENT_BLOB_BYTES) {
+        return {
+          ok: false,
+          attachmentId: cleanAttId,
+          peerNodeId,
+          error: "Fetched attachment exceeds size limit",
+        };
+      }
+
+      const safeId = cleanAttId.replace(/[^a-zA-Z0-9_-]/g, "") || makeId("att");
+      const filename =
+        typeof res.data.filename === "string" && res.data.filename.trim()
+          ? res.data.filename.trim()
+          : "attachment";
+      const safeName = sanitizeAttachmentFilename(filename);
+      const mimeType =
+        typeof res.data.mimeType === "string" && res.data.mimeType.trim()
+          ? res.data.mimeType.trim()
+          : "application/octet-stream";
+
+      const dir = path.join(this.store.dataDir, "attachments");
+      fs.mkdirSync(dir, { recursive: true });
+      const localPath = path.join(dir, `${safeId}-${safeName}`);
+      fs.writeFileSync(localPath, buf);
+
+      const url = `/api/attachments/${encodeURIComponent(safeId)}/${encodeURIComponent(safeName)}`;
+      const ext = path.extname(safeName).toLowerCase();
+      let textPreview: string | undefined;
+      if (
+        (TEXT_PREVIEW_EXTENSIONS.has(ext) || mimeType.startsWith("text/")) &&
+        buf.length <= 2 * 1024 * 1024
+      ) {
+        try {
+          textPreview = buf.toString("utf8").slice(0, 8000);
+        } catch {
+          // ignore
+        }
+      }
+
+      this.store.mutate("p2p_attachment_synced", (draft) => {
+        const threadIds = opts?.threadId ? [opts.threadId] : Object.keys(draft.messagesByThread);
+        let updatedAny = false;
+        const applyToThread = (tid: string) => {
+          const msgs = draft.messagesByThread[tid] ?? [];
+          for (const m of msgs) {
+            if (opts?.messageId && m.id !== opts.messageId) continue;
+            for (const att of m.attachments ?? []) {
+              if (att.id === cleanAttId || att.id === safeId) {
+                att.localPath = localPath;
+                att.url = url;
+                att.sizeBytes = buf.length;
+                if (mimeType) att.mimeType = mimeType;
+                if (!att.name) att.name = filename;
+                if (textPreview && !att.textPreview) att.textPreview = textPreview;
+                updatedAny = true;
+              }
+            }
+          }
+        };
+        for (const tid of threadIds) applyToThread(tid);
+        if (!updatedAny && opts?.threadId) {
+          for (const tid of Object.keys(draft.messagesByThread)) {
+            if (tid !== opts.threadId) applyToThread(tid);
+          }
+        }
+      });
+
+      return {
+        ok: true,
+        attachmentId: safeId,
+        localPath,
+        url,
+        filename,
+        mimeType,
+        sizeBytes: buf.length,
+        peerNodeId,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        attachmentId: cleanAttId,
+        peerNodeId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      this.inFlightAttachmentFetches.delete(cleanAttId);
+    }
+  }
+
+  private enqueueMissingAttachmentsForMessage(
+    peerNodeId: string,
+    threadId: string,
+    message: Message,
+  ): void {
+    if (!Array.isArray(message.attachments) || message.attachments.length === 0) return;
+    const snap = this.store.getSnapshot();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const peerRawId = normalizeRawNodeId(peerNodeId);
+    if (!peerNodeId || (myRawId && peerRawId && myRawId === peerRawId)) return;
+
+    for (const att of message.attachments) {
+      if (!att?.id) continue;
+      if (this.findLocalAttachmentFile(att)) continue;
+      void this.fetchAttachmentBlobFromPeer(peerNodeId, att.id, {
+        threadId,
+        messageId: message.id,
+      }).catch(() => {});
+    }
+  }
+
+  public async syncAttachmentById(
+    attachmentId: string,
+    opts?: { peerNodeId?: string; peerUrl?: string | null; timeoutMs?: number },
+  ): Promise<AttachmentSyncResult> {
+    const cleanAttId = (attachmentId || "").trim();
+    if (!cleanAttId) {
+      return { ok: false, attachmentId: "", error: "Missing attachmentId" };
+    }
+
+    const snap = this.store.getSnapshot();
+    let foundThreadId: string | undefined;
+    let foundMessage: Message | undefined;
+    let foundAttachment: ChatAttachment | undefined;
+
+    for (const [tid, msgs] of Object.entries(snap.messagesByThread)) {
+      for (const m of msgs) {
+        const att = (m.attachments ?? []).find((a) => a.id === cleanAttId);
+        if (att) {
+          foundThreadId = tid;
+          foundMessage = m;
+          foundAttachment = att;
+          break;
+        }
+      }
+      if (foundAttachment) break;
+    }
+
+    const existingFile = this.findLocalAttachmentFile(foundAttachment ?? { id: cleanAttId });
+    if (existingFile) {
+      const safeId = cleanAttId.replace(/[^a-zA-Z0-9_-]/g, "") || cleanAttId;
+      const filename = foundAttachment?.name || path.basename(existingFile).replace(new RegExp(`^${safeId}-`), "");
+      const safeName = sanitizeAttachmentFilename(filename);
+      const url = `/api/attachments/${encodeURIComponent(safeId)}/${encodeURIComponent(safeName)}`;
+      if (foundAttachment && (!foundAttachment.localPath || foundAttachment.localPath !== existingFile)) {
+        this.store.mutate("p2p_attachment_local_repaired", (draft) => {
+          for (const msgs of Object.values(draft.messagesByThread)) {
+            for (const m of msgs) {
+              for (const a of m.attachments ?? []) {
+                if (a.id === cleanAttId) {
+                  a.localPath = existingFile;
+                  a.url = url;
+                }
+              }
+            }
+          }
+        });
+      }
+      return {
+        ok: true,
+        alreadyLocal: true,
+        attachmentId: cleanAttId,
+        localPath: existingFile,
+        url,
+        filename,
+        mimeType: foundAttachment?.mimeType,
+        sizeBytes: fs.statSync(existingFile).size,
+      };
+    }
+
+    // Build ordered candidate peers to fetch from
+    const candidatePeers: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    const seenRaw = new Set<string>();
+    const addCandidate = (nodeId?: string | null, noteOrUrl?: string | null) => {
+      const trimmed = (nodeId ?? "").trim();
+      if (!trimmed) return;
+      const rawId = normalizeRawNodeId(trimmed) || trimmed;
+      const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+      if (myRawId && rawId === myRawId) return;
+      if (seenRaw.has(rawId)) return;
+      seenRaw.add(rawId);
+      candidatePeers.push({
+        peerNodeId: trimmed,
+        peerUrl: opts?.peerUrl ?? this.resolvePeerHttpUrl(trimmed, noteOrUrl),
+      });
+    };
+
+    if (opts?.peerNodeId) {
+      addCandidate(opts.peerNodeId, opts.peerUrl);
+    }
+    if (foundMessage?.senderFriendId) {
+      const fr = snap.friends.find(
+        (f) => f.id === foundMessage!.senderFriendId || normalizeRawNodeId(f.irohNodeId) === foundMessage!.senderFriendId,
+      );
+      if (fr && !fr.removedByPeer) addCandidate(fr.irohNodeId, fr.note);
+    }
+    if (foundThreadId) {
+      const thread = snap.threads.find((t) => t.id === foundThreadId);
+      if (thread?.kind === "friend_dm") {
+        const fr = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === foundThreadId);
+        if (fr && !fr.removedByPeer) addCandidate(fr.irohNodeId, fr.note);
+      } else if (thread?.kind === "group") {
+        const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === foundThreadId);
+        if (grp) {
+          for (const fid of grp.memberFriendIds) {
+            const fr = snap.friends.find((f) => f.id === fid);
+            if (fr && !fr.removedByPeer) addCandidate(fr.irohNodeId, fr.note);
+          }
+        }
+      }
+    }
+    for (const fr of snap.friends) {
+      if (!fr.removedByPeer && fr.status !== "pending_in" && fr.status !== "pending_out") {
+        addCandidate(fr.irohNodeId, fr.note);
+      }
+    }
+
+    if (candidatePeers.length === 0) {
+      return { ok: false, attachmentId: cleanAttId, error: "No reachable peer found for attachment" };
+    }
+
+    let lastError = "Failed to fetch attachment from peers";
+    for (const candidate of candidatePeers) {
+      const fetched = await this.fetchAttachmentBlobFromPeer(candidate.peerNodeId, cleanAttId, {
+        peerUrl: candidate.peerUrl,
+        threadId: foundThreadId,
+        messageId: foundMessage?.id,
+        timeoutMs: opts?.timeoutMs,
+      });
+      if (fetched.ok) return fetched;
+      if (fetched.error) lastError = fetched.error;
+    }
+
+    return { ok: false, attachmentId: cleanAttId, error: lastError };
   }
 
   private ensureCursor(peerNodeId: string, peerUrl?: string | null): PeerSyncCursor {
@@ -3141,6 +3987,9 @@ export class P2pSyncCoordinator {
         timeoutMs,
       });
       if (quicRes.ok) {
+        if (reqPath !== "/api/p2p/friend-remove") {
+          this.markPeerOnline(peerNodeId);
+        }
         return { ok: true, transport: "iroh", data: quicRes.response };
       }
       irohError = quicRes.error;
@@ -3160,8 +4009,12 @@ export class P2pSyncCoordinator {
         });
         const text = await res.text();
         const data = text ? (JSON.parse(text) as Record<string, unknown>) : { ok: res.ok };
+        const ok = res.ok && data.ok !== false;
+        if (ok && reqPath !== "/api/p2p/friend-remove") {
+          this.markPeerOnline(peerNodeId);
+        }
         return {
-          ok: res.ok && data.ok !== false,
+          ok,
           transport: "http",
           data,
           error: res.ok ? undefined : String(data.error ?? `HTTP ${res.status}`),
@@ -3428,6 +4281,15 @@ export class P2pSyncCoordinator {
       this.seenMessageIds.add(msg.id);
       this.deduplicatedCount += 1;
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, msg.createdAt || Date.now());
+      this.markPeerOnline(fromNodeId);
+      // If a previously received message still lacks attachment binaries on disk, enqueue fetch now
+      for (const [tid, list] of Object.entries(currentSnap.messagesByThread)) {
+        const existingMsg = list.find((m) => m.id === msg.id);
+        if (existingMsg && existingMsg.attachments?.length) {
+          this.enqueueMissingAttachmentsForMessage(fromNodeId, tid, existingMsg);
+          break;
+        }
+      }
       return { ok: true, deduplicated: true, threadId: msg.threadId, message: msg };
     }
 
@@ -3481,12 +4343,14 @@ export class P2pSyncCoordinator {
               avatarUrl: null,
               irohNodeId: mergeRelayIntoNodeId(`iroh://${fromRawId}`, parsedFrom.relayUrl, parsedFrom.directAddrs),
               status: "online",
+              lastSeenAt: now,
               dmThreadId,
               addedAt: now,
             };
             snap.friends.push(friend);
           } else if (friend) {
             friend.status = "online";
+            friend.lastSeenAt = now;
             if (parsedFrom.relayUrl || parsedFrom.directAddrs.length > 0) {
               friend.irohNodeId = mergeRelayIntoNodeId(
                 friend.irohNodeId || `iroh://${fromRawId}`,
@@ -3569,6 +4433,12 @@ export class P2pSyncCoordinator {
         (normalized.attachments?.length ? `[附件] ${normalized.attachments[0]!.name}` : resolvedThread.lastMessagePreview);
       resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, normalized.createdAt);
 
+      if (friend && !friend.removedByPeer && friend.status !== "pending_in" && friend.status !== "pending_out") {
+        friend.status = "online";
+        friend.lastSeenAt = Date.now();
+        this.markPeerOnline(fromNodeId, { skipStoreMutation: true });
+      }
+
       helpers.emitMessage(normalized);
       return { ok: true, deduplicated: false, threadId: resolvedThread.id, message: normalized };
     });
@@ -3586,6 +4456,9 @@ export class P2pSyncCoordinator {
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, result.message?.createdAt ?? Date.now());
       cursor.lastError = null;
       this.persistCursors();
+      if (result.threadId && result.message) {
+        this.enqueueMissingAttachmentsForMessage(fromNodeId, result.threadId, result.message);
+      }
       const myName = this.store.getSnapshot().me.name;
       void notifyPairedMobiles(
         { kind: classifyMessagePushKind(result.message?.text, myName), threadId: result.threadId },
@@ -3647,6 +4520,10 @@ export class P2pSyncCoordinator {
 
     if (!friend) {
       return emptyPayload();
+    }
+
+    if (!friend.removedByPeer && friend.status !== "pending_in" && friend.status !== "pending_out") {
+      this.markPeerOnline(rawFromNodeId);
     }
 
     const permittedThreadIds = new Set<string>();
@@ -3729,6 +4606,7 @@ export class P2pSyncCoordinator {
 
     if (!res.ok || !res.data) {
       cursor.lastError = res.error ?? "Pull-sync failed";
+      this.recordPeerProbeFailure(peerNodeId, { error: cursor.lastError });
       return {
         ok: false,
         peerNodeId,
@@ -3847,18 +4725,34 @@ export class P2pSyncCoordinator {
         pendingIncomingFriendRequest,
         groups: [],
         projects: [],
+        miniApps: [],
         messages: [],
         botProfiles: [],
       };
     }
 
-    const groups = latestSnap.groups
-      .filter((g) => !g.removedByPeer && g.memberFriendIds.includes(friend.id))
-      .map((g) => this.buildGroupInvitePayload(latestSnap, g));
+    if (friend.status !== "pending_in" && friend.status !== "pending_out") {
+      this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId);
+    }
 
-    const projects = latestSnap.projects
-      .filter((p) => p.memberFriendIds.includes(friend.id))
-      .map((p) => this.buildProjectInvitePayload(latestSnap, p));
+    const sharedGroupsRaw = latestSnap.groups.filter((g) => !g.removedByPeer && g.memberFriendIds.includes(friend.id));
+    const groups = sharedGroupsRaw.map((g) => this.buildGroupInvitePayload(latestSnap, g));
+
+    const sharedProjectsRaw = latestSnap.projects.filter((p) => p.memberFriendIds.includes(friend.id));
+    const projects = sharedProjectsRaw.map((p) => this.buildProjectInvitePayload(latestSnap, p));
+
+    const permittedProjectIds = new Set<string>(sharedProjectsRaw.map((p) => p.id));
+    for (const g of sharedGroupsRaw) {
+      if (g.projectId) permittedProjectIds.add(g.projectId);
+    }
+    const miniApps = latestSnap.miniApps
+      .filter((a) => {
+        const visible = !a.projectId || permittedProjectIds.has(a.projectId);
+        if (!visible) return false;
+        if (sinceTs > 0 && typeof a.updatedAt === "number" && a.updatedAt <= sinceTs) return false;
+        return true;
+      })
+      .map(sanitizeMiniAppForP2p);
 
     const missed = this.exportMissedSince(sinceTs, {
       fromNodeId: rawFromInput || `iroh://${rawId}`,
@@ -3873,6 +4767,7 @@ export class P2pSyncCoordinator {
       pendingIncomingFriendRequest,
       groups,
       projects,
+      miniApps,
       messages: missed.messages,
       botProfiles: missed.botProfiles,
     };
@@ -3880,7 +4775,7 @@ export class P2pSyncCoordinator {
 
   public async reconcileWithPeer(
     peerNodeId: string,
-    opts?: { peerUrl?: string | null; sinceTs?: number; timeoutMs?: number },
+    opts?: { peerUrl?: string | null; sinceTs?: number; timeoutMs?: number; isStartup?: boolean },
   ): Promise<ReconcileResult> {
     const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
     const effectiveSince =
@@ -3913,6 +4808,10 @@ export class P2pSyncCoordinator {
 
     if (!res.ok || !res.data) {
       cursor.lastError = res.error ?? "Reconcile failed";
+      this.recordPeerProbeFailure(peerNodeId, {
+        isStartup: opts?.isStartup,
+        error: cursor.lastError,
+      });
       this.persistCursors();
       return {
         ok: false,
@@ -3921,6 +4820,7 @@ export class P2pSyncCoordinator {
         profileUpdated: false,
         syncedGroups: 0,
         syncedProjects: 0,
+        syncedMiniApps: 0,
         pulledMessages: 0,
         deduplicated: 0,
         syncedBots: 0,
@@ -3929,6 +4829,8 @@ export class P2pSyncCoordinator {
         error: cursor.lastError,
       };
     }
+
+    this.markPeerOnline(peerNodeId);
 
     // 1. Apply remote friend's latest profile
     let profileUpdated = false;
@@ -3957,6 +4859,26 @@ export class P2pSyncCoordinator {
     for (const grpPayload of rawGroups) {
       const r = this.handleIncomingGroupInvite(grpPayload, peerNodeId);
       if (r.ok) syncedGroups += 1;
+    }
+
+    // 3b. Idempotently upsert updated MiniApps (LWW by updatedAt)
+    const rawMiniApps = Array.isArray(res.data.miniApps) ? (res.data.miniApps as Array<Record<string, unknown>>) : [];
+    let syncedMiniApps = 0;
+    if (rawMiniApps.length > 0) {
+      syncedMiniApps = this.store.mutate("p2p_reconcile_miniapps", (draft) => {
+        let count = 0;
+        const ts = Date.now();
+        for (const rawApp of rawMiniApps) {
+          const fallbackProj =
+            rawApp && typeof rawApp === "object" && typeof rawApp.projectId === "string"
+              ? rawApp.projectId
+              : null;
+          if (upsertIncomingMiniAppIntoSnapshot(draft, rawApp, fallbackProj, ts)) {
+            count += 1;
+          }
+        }
+        return count;
+      });
     }
 
     // 4. Merge botProfiles
@@ -3991,6 +4913,29 @@ export class P2pSyncCoordinator {
       }
     }
 
+    // 5b. Catch up any missing attachment binaries from shared threads with this peer
+    const peerRawId = normalizeRawNodeId(peerNodeId);
+    const postSnap = this.store.getSnapshot();
+    const peerFriend = peerRawId
+      ? postSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawId && !f.removedByPeer)
+      : undefined;
+    if (peerFriend) {
+      const sharedTids = new Set<string>();
+      if (peerFriend.dmThreadId) sharedTids.add(peerFriend.dmThreadId);
+      for (const g of postSnap.groups) {
+        if (!g.removedByPeer && g.memberFriendIds.includes(peerFriend.id) && g.threadId) {
+          sharedTids.add(g.threadId);
+        }
+      }
+      for (const tid of sharedTids) {
+        for (const m of postSnap.messagesByThread[tid] ?? []) {
+          if (m.attachments?.length) {
+            this.enqueueMissingAttachmentsForMessage(peerNodeId, tid, m);
+          }
+        }
+      }
+    }
+
     cursor.lastSyncAt = maxCreatedAt;
     cursor.lastError = null;
     this.persistCursors();
@@ -4005,6 +4950,7 @@ export class P2pSyncCoordinator {
       profileUpdated,
       syncedGroups,
       syncedProjects,
+      syncedMiniApps,
       pulledMessages,
       deduplicated,
       syncedBots,
@@ -4013,16 +4959,21 @@ export class P2pSyncCoordinator {
     };
   }
 
-  public async reconcileAllPeers(): Promise<ReconcileResult[]> {
+  public async reconcileAllPeers(opts?: { isStartup?: boolean }): Promise<ReconcileResult[]> {
     await this.flushOutbox();
     const snap = this.store.getSnapshot();
     const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const peerByRaw = new Map<string, string>();
+    const skippedRaw = new Set<string>();
     for (const f of snap.friends) {
-      if (f.removedByPeer) continue;
       const nodeId = f.irohNodeId?.trim();
       const rawId = normalizeRawNodeId(nodeId);
       const key = rawId || nodeId;
+      if (!key) continue;
+      if (f.removedByPeer || f.status === "pending_in" || f.status === "pending_out") {
+        skippedRaw.add(key);
+        continue;
+      }
       if (nodeId && (!myRawId || rawId !== myRawId) && nodeId !== snap.me.irohNodeId) {
         peerByRaw.set(key, nodeId);
       }
@@ -4030,13 +4981,14 @@ export class P2pSyncCoordinator {
     for (const key of this.cursors.keys()) {
       const rawId = normalizeRawNodeId(key);
       const dedupKey = rawId || key;
+      if (skippedRaw.has(dedupKey)) continue;
       if ((!myRawId || rawId !== myRawId) && key !== snap.me.irohNodeId && !peerByRaw.has(dedupKey)) {
         peerByRaw.set(dedupKey, key);
       }
     }
     const results: ReconcileResult[] = [];
     for (const peerNodeId of peerByRaw.values()) {
-      results.push(await this.reconcileWithPeer(peerNodeId));
+      results.push(await this.reconcileWithPeer(peerNodeId, { isStartup: opts?.isStartup }));
     }
     return results;
   }
@@ -4127,7 +5079,7 @@ export class P2pSyncCoordinator {
       this.startupSyncTimer = setTimeout(() => {
         this.startupSyncTimer = null;
         void this.flushOutbox()
-          .then(() => this.reconcileAllPeers())
+          .then(() => this.reconcileAllPeers({ isStartup: true }))
           .catch(() => {});
       }, 2_000);
       this.startupSyncTimer.unref?.();
@@ -4154,10 +5106,16 @@ export class P2pSyncCoordinator {
     const snap = this.store.getSnapshot();
     const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const peerByRaw = new Map<string, string>();
+    const skippedRaw = new Set<string>();
     for (const f of snap.friends) {
       const nodeId = f.irohNodeId?.trim();
       const rawId = normalizeRawNodeId(nodeId);
       const key = rawId || nodeId;
+      if (!key) continue;
+      if (f.removedByPeer || f.status === "pending_in" || f.status === "pending_out") {
+        skippedRaw.add(key);
+        continue;
+      }
       if (nodeId && (!myRawId || rawId !== myRawId) && nodeId !== snap.me.irohNodeId) {
         peerByRaw.set(key, nodeId);
       }
@@ -4165,6 +5123,7 @@ export class P2pSyncCoordinator {
     for (const key of this.cursors.keys()) {
       const rawId = normalizeRawNodeId(key);
       const dedupKey = rawId || key;
+      if (skippedRaw.has(dedupKey)) continue;
       if ((!myRawId || rawId !== myRawId) && key !== snap.me.irohNodeId && !peerByRaw.has(dedupKey)) {
         peerByRaw.set(dedupKey, key);
       }
@@ -4179,6 +5138,79 @@ export class P2pSyncCoordinator {
   public getP2pSyncStatus(): P2pSyncStatus {
     const p2pStatus = this.p2p?.getStatus();
     const snap = this.store.getSnapshot();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+
+    // Count queued outbox items per peer raw ID
+    const outboxByRaw = new Map<string, number>();
+    for (const entry of this.outbox) {
+      const key = entry.peerRawId || normalizeRawNodeId(entry.peerNodeId) || entry.peerNodeId.trim();
+      if (!key) continue;
+      outboxByRaw.set(key, (outboxByRaw.get(key) ?? 0) + 1);
+    }
+
+    const peerMap = new Map<string, PeerSyncCursor>();
+
+    // Seed from existing cursors first
+    for (const cursor of this.cursors.values()) {
+      const rawId = normalizeRawNodeId(cursor.peerNodeId) || cursor.peerNodeId.trim();
+      if (!rawId || (myRawId && rawId === myRawId)) continue;
+      const health = this.peerHealth.get(rawId);
+      const friend = snap.friends.find(
+        (f) => normalizeRawNodeId(f.irohNodeId) === rawId && !f.removedByPeer,
+      );
+      const status = friend?.status ?? (health && health.consecutiveFailures === 0 && health.lastSeenAt ? "online" : "offline");
+      peerMap.set(rawId, {
+        ...cursor,
+        friendId: friend?.id ?? null,
+        friendName: friend?.name ?? null,
+        status,
+        online: status === "online",
+        lastSeenAt: health?.lastSeenAt ?? friend?.lastSeenAt ?? null,
+        lastProbeAt: health?.lastProbeAt ?? (cursor.lastPullAt || null),
+        consecutiveFailures: health?.consecutiveFailures ?? 0,
+        outboxCount: outboxByRaw.get(rawId) ?? 0,
+      });
+    }
+
+    // Ensure every non-removed friend is represented in peers list with live presence & outbox count
+    for (const friend of snap.friends) {
+      if (friend.removedByPeer) continue;
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId) || nodeId;
+      if (!rawId || (myRawId && rawId === myRawId)) continue;
+      const health = this.peerHealth.get(rawId);
+      const existing = peerMap.get(rawId);
+      if (existing) {
+        existing.friendId = friend.id;
+        existing.friendName = friend.name;
+        existing.status = friend.status;
+        existing.online = friend.status === "online";
+        existing.lastSeenAt = health?.lastSeenAt ?? friend.lastSeenAt ?? existing.lastSeenAt ?? null;
+        existing.lastProbeAt = health?.lastProbeAt ?? existing.lastProbeAt ?? null;
+        existing.consecutiveFailures = health?.consecutiveFailures ?? existing.consecutiveFailures ?? 0;
+        existing.outboxCount = outboxByRaw.get(rawId) ?? 0;
+      } else {
+        peerMap.set(rawId, {
+          peerNodeId: nodeId,
+          peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note),
+          lastPullAt: 0,
+          lastPushAt: 0,
+          lastSyncAt: 0,
+          deliveredCount: 0,
+          receivedCount: 0,
+          lastError: null,
+          friendId: friend.id,
+          friendName: friend.name,
+          status: friend.status,
+          online: friend.status === "online",
+          lastSeenAt: health?.lastSeenAt ?? friend.lastSeenAt ?? null,
+          lastProbeAt: health?.lastProbeAt ?? null,
+          consecutiveFailures: health?.consecutiveFailures ?? 0,
+          outboxCount: outboxByRaw.get(rawId) ?? 0,
+        });
+      }
+    }
+
     return {
       nodeId: p2pStatus?.nodeId || snap.me.irohNodeId,
       online: Boolean(p2pStatus?.online ?? snap.me.p2pOnline),
@@ -4188,7 +5220,7 @@ export class P2pSyncCoordinator {
       receivedCount: this.receivedCount,
       deduplicatedCount: this.deduplicatedCount,
       outboxCount: this.outbox.length,
-      peers: Array.from(this.cursors.values()),
+      peers: Array.from(peerMap.values()),
     };
   }
 }

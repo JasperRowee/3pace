@@ -51,7 +51,16 @@ import { BrandLogo } from "./studio/BrandLogo.tsx";
 
 type ModelLabTab = "tier_routing" | "blind_arena" | "domain_scoreboard" | "history";
 type AaFilterMode = "all" | "local";
-type ModelFamilyFilter = "all" | "openai" | "anthropic" | "google";
+type ModelFamilyFilter =
+  | "all"
+  | "openai"
+  | "anthropic"
+  | "google"
+  | "xai"
+  | "deepseek"
+  | "moonshot"
+  | "alibaba"
+  | "zhipu";
 type SupportedPlatformBucket = Exclude<ModelFamilyFilter, "all">;
 type ArenaCategoryId = "frontend" | "backend" | "mobile" | "debug" | "architecture" | "docs";
 
@@ -60,6 +69,11 @@ const MODEL_FAMILY_FILTERS: ReadonlyArray<{ id: ModelFamilyFilter; label: string
   { id: "openai", label: "OpenAI" },
   { id: "anthropic", label: "Anthropic" },
   { id: "google", label: "Google" },
+  { id: "xai", label: "xAI (Grok)" },
+  { id: "deepseek", label: "DeepSeek" },
+  { id: "moonshot", label: "Moonshot (Kimi)" },
+  { id: "alibaba", label: "Alibaba (Qwen)" },
+  { id: "zhipu", label: "Zhipu (GLM)" },
 ];
 
 const EFFORT_LEVEL_OPTIONS: ReadonlyArray<{ value: ModelLabEffortLevel | null; label: string }> = [
@@ -82,11 +96,16 @@ const SYSTEM_PROMPT_MODE_OPTIONS: ReadonlyArray<{
 ];
 
 const ENGINE_PRIORITY: Record<string, number> = {
-  claude: 6,
-  codex: 5,
-  gemini: 4,
-  antigravity: 3,
-  "antigravity-acp": 2,
+  claude: 10,
+  codex: 9,
+  gemini: 8,
+  grok: 7,
+  deepseek: 6,
+  kimi: 5,
+  qwen: 4,
+  glm: 3,
+  antigravity: 2,
+  "antigravity-acp": 1,
   openai: 1,
 };
 
@@ -192,12 +211,144 @@ const ROUTING_TIERS: ReadonlyArray<{
   label: string;
   code: string;
   hint: string;
+  competitionRule: string;
 }> = [
-  { id: "flagship", label: "旗舰", code: "T1", hint: "高难架构、复杂推理与关键决策，优先调用最强旗舰" },
-  { id: "sub_flagship", label: "次旗舰", code: "T2", hint: "高复杂度开发与深度评审，兼顾质量与吞吐" },
-  { id: "mainstream", label: "主力", code: "T3", hint: "日常编码、常规改动与中长对话，稳定均衡" },
-  { id: "value", label: "性价比", code: "T4", hint: "轻量问答、摘要分类、高频自动化与快速检索" },
+  {
+    id: "flagship",
+    label: "旗舰",
+    code: "T1",
+    hint: "高难架构、复杂推理与关键决策，优先调用最强旗舰",
+    competitionRule: "全部 4 档模型可参与竞争（低价高分可越级）",
+  },
+  {
+    id: "sub_flagship",
+    label: "次旗舰",
+    code: "T2",
+    hint: "高复杂度开发与深度评审，兼顾质量与吞吐",
+    competitionRule: "仅限次旗舰 / 主力 / 性价比参与",
+  },
+  {
+    id: "mainstream",
+    label: "主力",
+    code: "T3",
+    hint: "日常编码、常规改动与中长对话，稳定均衡",
+    competitionRule: "仅限主力 / 性价比参与",
+  },
+  {
+    id: "value",
+    label: "性价比",
+    code: "T4",
+    hint: "轻量问答、摘要分类、高频自动化与快速检索",
+    competitionRule: "仅限性价比模型参与",
+  },
 ];
+
+const MODEL_TIER_RANK: Record<ModelTierId, number> = {
+  value: 0,
+  mainstream: 1,
+  sub_flagship: 2,
+  flagship: 3,
+};
+
+const TIER_LABEL_MAP: Record<ModelTierId, string> = {
+  flagship: "旗舰",
+  sub_flagship: "次旗舰",
+  mainstream: "主力",
+  value: "性价比",
+};
+
+function canModelCompeteInTier(baseTier: ModelTierId, targetTier: ModelTierId): boolean {
+  return MODEL_TIER_RANK[baseTier] <= MODEL_TIER_RANK[targetTier];
+}
+
+function isUpwardCompeting(baseTier: ModelTierId, targetTier: ModelTierId): boolean {
+  return MODEL_TIER_RANK[baseTier] < MODEL_TIER_RANK[targetTier];
+}
+
+function deriveClientModelPriceTier(
+  model: string,
+  pricePer1MUsd?: number | null,
+  explicitTier?: ModelTierId | null,
+): ModelTierId {
+  if (
+    explicitTier === "flagship" ||
+    explicitTier === "sub_flagship" ||
+    explicitTier === "mainstream" ||
+    explicitTier === "value"
+  ) {
+    return explicitTier;
+  }
+
+  const m = (model ?? "").trim().toLowerCase();
+
+  // 1) Explicit value anchors
+  if (
+    /gemini[-_\s.]*4[-_\s.]*hydrogen/.test(m) ||
+    /gpt[-_\s.]*6\.?1[-_\s.]*terra/.test(m) ||
+    /(?:^|[-_\s.])terra(?:$|[-_\s.\d])/.test(m) ||
+    /gpt[-_\s.]*6[-_\s.]*luna/.test(m) ||
+    /(?:^|[-_\s.])luna(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*haiku/.test(m) ||
+    /(?:^|[-_\s.])haiku(?:$|[-_\s.\d])/.test(m) ||
+    /(?:^|[-_\s.])(flash|mini|lite|nano|small|instant)(?:$|[-_\s.\d])/.test(m)
+  ) {
+    return "value";
+  }
+
+  // 2) Explicit flagship anchors
+  if (
+    /claude[-_\s.]*fable/.test(m) ||
+    /(?:^|[-_\s.])fable(?:$|[-_\s.\d])/.test(m) ||
+    /gpt[-_\s.]*6(?:\.?2)?[-_\s.]*astra/.test(m) ||
+    /(?:^|[-_\s.])astra(?:$|[-_\s.\d])/.test(m)
+  ) {
+    return "flagship";
+  }
+
+  // 3) Explicit sub_flagship anchors
+  if (
+    /gemini[-_\s.]*4[-_\s.]*carbon/.test(m) ||
+    /(?:^|[-_\s.])carbon(?:$|[-_\s.\d])/.test(m) ||
+    /gemini[-_\s.]*4[-_\s.]*argon/.test(m) ||
+    /(?:^|[-_\s.])argon(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*opus/.test(m) ||
+    /(?:^|[-_\s.])opus(?:$|[-_\s.\d])/.test(m) ||
+    /grok[-_\s.]*4[-_\s.]*7/.test(m)
+  ) {
+    return "sub_flagship";
+  }
+
+  // 4) Explicit mainstream anchors
+  if (
+    /gpt[-_\s.]*6\.?2[-_\s.]*sol/.test(m) ||
+    /(?:^|[-_\s.])sol(?:$|[-_\s.\d])/.test(m) ||
+    /gemini[-_\s.]*4[-_\s.]*neon/.test(m) ||
+    /(?:^|[-_\s.])neon(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*sonnet/.test(m) ||
+    /(?:^|[-_\s.])sonnet(?:$|[-_\s.\d])/.test(m) ||
+    /kimi[-_\s.]*k3/.test(m) ||
+    /qwen\d*[-_\s.]*max/.test(m) ||
+    /glm[-_\s.]*5[-_\s.]*3/.test(m) ||
+    /deepseek[-_\s.]*v4[-_\s.]*pro/.test(m)
+  ) {
+    return "mainstream";
+  }
+
+  // 5) Price threshold classification ($/1M blended)
+  if (typeof pricePer1MUsd === "number" && Number.isFinite(pricePer1MUsd) && pricePer1MUsd >= 0) {
+    if (pricePer1MUsd >= 12) return "flagship";
+    if (pricePer1MUsd >= 5) return "sub_flagship";
+    if (pricePer1MUsd >= 1.5) return "mainstream";
+    return "value";
+  }
+
+  return "mainstream";
+}
+
+function formatApiPricePer1M(price?: number | null): string | null {
+  if (typeof price !== "number" || !Number.isFinite(price) || price < 0) return null;
+  return `$${price.toFixed(2)}/M`;
+}
 
 function clampThresholdPct(val: number): number {
   if (!Number.isFinite(val)) return 0;
@@ -305,33 +456,46 @@ function computeDomainTierSortScore(
   const isGeminiPro = /(neon|carbon|pro\b)/.test(modelLower);
   const isFastValue = /(haiku|flash|mini|luna|argon|hydrogen)/.test(modelLower);
 
-  // Differentiated domain specialization across our 3 official platforms (OpenAI / Anthropic / Google)
+  // Differentiated domain specialization across our 8 official platforms
   let affinity = 0;
   switch (domainId) {
     case "frontend":
       if (platform === "anthropic") affinity = 5.5 + (isSonnet && tierId !== "flagship" ? 2.2 : 0);
       else if (platform === "google") affinity = 4.5 + (isGeminiPro ? 0.6 : 0);
-      else if (platform === "openai") affinity = 0;
+      else if (platform === "alibaba" || platform === "moonshot") affinity = 2.0;
+      else if (platform === "zhipu") affinity = 1.4;
+      else if (platform === "openai" || platform === "deepseek" || platform === "xai") affinity = 0;
       break;
     case "backend":
       if (platform === "openai") affinity = 6.2;
-      else if (platform === "anthropic") affinity = 1.8;
-      else if (platform === "google") affinity = 0;
+      else if (platform === "deepseek") affinity = 4.8;
+      else if (platform === "alibaba") affinity = 3.2;
+      else if (platform === "anthropic" || platform === "xai") affinity = 1.8;
+      else if (platform === "zhipu") affinity = 1.2;
+      else if (platform === "google" || platform === "moonshot") affinity = 0;
       break;
     case "mobile":
       if (platform === "google") affinity = 6.5;
       else if (platform === "anthropic") affinity = 2.4;
       else if (platform === "openai") affinity = 0.5;
+      else affinity = 0;
       break;
     case "debug":
       if (platform === "openai") affinity = 5.4;
       else if (platform === "anthropic") affinity = 4.2 + (isOpusOrFable ? 2.4 : 0);
+      else if (platform === "deepseek") affinity = 4.0;
+      else if (platform === "xai") affinity = 2.2;
+      else if (platform === "alibaba") affinity = 1.6;
       else if (platform === "google") affinity = 0.5;
+      else affinity = 0;
       break;
     case "docs":
       if (platform === "anthropic") affinity = 6.8 + (isSonnet && tierId !== "flagship" ? 3.2 : 0);
+      else if (platform === "moonshot") affinity = 5.2;
+      else if (platform === "zhipu") affinity = 4.0;
       else if (platform === "google") affinity = 3.8 + (isFastValue && tierId !== "flagship" ? 1.5 : 0);
-      else if (platform === "openai") affinity = 0;
+      else if (platform === "deepseek" || platform === "alibaba") affinity = 1.6;
+      else affinity = 0;
       break;
     default:
       affinity = 0;
@@ -496,7 +660,13 @@ function buildFallbackTierRoutingFromLocal(
     .sort((a, b) => (b.aaIntelligence ?? b.aaCoding ?? 0) - (a.aaIntelligence ?? a.aaCoding ?? 0));
 
   const seen = new Set<string>();
-  const uniquePool: Array<{ engine: AiEngineId; model: string; label: string; score: number }> = [];
+  const uniquePool: Array<{
+    engine: AiEngineId;
+    model: string;
+    label: string;
+    score: number;
+    priceTier: ModelTierId;
+  }> = [];
 
   for (const m of ranked) {
     const key = m.model.trim().toLowerCase();
@@ -507,6 +677,7 @@ function buildFallbackTierRoutingFromLocal(
       model: m.model,
       label: formatCleanModelLabel(m.model, m.displayName),
       score: m.aaIntelligence ?? m.aaCoding ?? 50,
+      priceTier: deriveClientModelPriceTier(m.model, m.pricePer1MUsd, m.priceTier),
     });
   }
   for (const s of selectable) {
@@ -519,6 +690,7 @@ function buildFallbackTierRoutingFromLocal(
       model: s.model,
       label: s.label,
       score: 48,
+      priceTier: s.priceTier,
     });
   }
 
@@ -529,19 +701,18 @@ function buildFallbackTierRoutingFromLocal(
     label: item.label,
   });
 
-  const isValue = (m: string) => /(haiku|mini|flash|lite|nano|small|instant)/i.test(m);
-  const isMainstream = (m: string) => /(sonnet|4\.1|5\.4|pro\b|carbon|sol\b)/i.test(m) && !isValue(m);
-
-  const flagshipPool = uniquePool.filter((x) => !isValue(x.model)).slice(0, 3);
-  const subFlagshipPool = uniquePool.filter((x) => !isValue(x.model)).slice(1, 4);
-  const mainstreamPool = uniquePool.filter((x) => isMainstream(x.model)).slice(0, 3);
-  const valuePool = uniquePool.filter((x) => isValue(x.model)).slice(0, 3);
+  // Strictly respect upward competition rule: low-price models can compete upward, expensive models never invade lower tiers
+  const pickForTier = (targetTier: ModelTierId) =>
+    uniquePool
+      .filter((x) => canModelCompeteInTier(x.priceTier, targetTier))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
 
   const defaultMap = createEmptyDomainTierChainMap();
-  defaultMap.flagship = flagshipPool.map(toSlot);
-  defaultMap.sub_flagship = (subFlagshipPool.length > 0 ? subFlagshipPool : flagshipPool).map(toSlot);
-  defaultMap.mainstream = (mainstreamPool.length > 0 ? mainstreamPool : uniquePool.slice(0, 2)).map(toSlot);
-  defaultMap.value = (valuePool.length > 0 ? valuePool : uniquePool.slice(-2)).map(toSlot);
+  defaultMap.flagship = pickForTier("flagship").map(toSlot);
+  defaultMap.sub_flagship = pickForTier("sub_flagship").map(toSlot);
+  defaultMap.mainstream = pickForTier("mainstream").map(toSlot);
+  defaultMap.value = pickForTier("value").map(toSlot);
 
   return {
     defaultThresholds: {
@@ -1152,6 +1323,17 @@ const KNOWN_CLEAN_MODEL_LABELS: Record<string, string> = {
   "gemini-3-pro": "Gemini 3 Pro",
   "gemini-2.5-pro": "Gemini 2.5 Pro",
   "gemini-2.5-flash": "Gemini 2.5 Flash",
+  "grok-4.7": "Grok 4.7",
+  "grok-4-7": "Grok 4.7",
+  "deepseek-v4-pro": "DeepSeek V4 Pro",
+  "deepseek-r1": "DeepSeek R1",
+  "deepseek-v3": "DeepSeek V3",
+  "kimi-k3": "Kimi K3",
+  "kimi-k2.5": "Kimi K2.5",
+  "qwen4-max": "Qwen4 Max",
+  "qwen3-max": "Qwen3 Max",
+  "glm-5.3": "GLM 5.3",
+  "glm-5-3": "GLM 5.3",
 };
 
 export function formatCleanModelLabel(modelSlug: string, rawLabel?: string | null): string {
@@ -1244,21 +1426,21 @@ function resolveAiBrandIdentity(
   const engineText = (engine ?? "").trim().toLowerCase();
   const mvHay = `${vendorText} ${modelText}`.trim();
 
-  // 1. Check explicit third-party brands first on vendor + model ONLY (never let engine="openai" hijack them!)
+  // 1. Check explicit brands first on vendor + model ONLY (never let engine="openai" hijack them!)
   if (mvHay.includes("deepseek")) {
-    return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: vendor?.trim() || "DeepSeek" };
+    return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: "DeepSeek" };
   }
-  if (/(qwen|alibaba|qwq)/.test(mvHay)) {
-    return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: vendor?.trim() || "Alibaba" };
+  if (/(qwen|alibaba|qwq|tongyi)/.test(mvHay)) {
+    return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: "Alibaba" };
   }
   if (/(kimi|moonshot)/.test(mvHay)) {
-    return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: vendor?.trim() || "Moonshot" };
+    return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: "Moonshot" };
   }
-  if (/(grok|\bxai\b)/.test(mvHay)) {
-    return { kind: "grok", brandLogoSlug: null, vendorLabel: vendor?.trim() || "xAI" };
+  if (/(grok|\bxai\b|x\.ai)/.test(mvHay)) {
+    return { kind: "grok", brandLogoSlug: null, vendorLabel: "xAI" };
   }
-  if (/(zhipu|\bglm\b|glm[-_\s]?\d|chatglm)/.test(mvHay)) {
-    return { kind: "zhipu", brandLogoSlug: null, vendorLabel: vendor?.trim() || "Zhipu" };
+  if (/(zhipu|\bglm\b|glm[-_\s.]?\d|chatglm|\bz\.ai\b|\bzai\b|bigmodel)/.test(mvHay)) {
+    return { kind: "zhipu", brandLogoSlug: null, vendorLabel: "Zhipu" };
   }
   if (mvHay.includes("minimax")) {
     return { kind: "minimax", brandLogoSlug: "minimax", vendorLabel: vendor?.trim() || "MiniMax" };
@@ -1301,7 +1483,7 @@ function resolveAiBrandIdentity(
     };
   }
 
-  // 2. Match our 3 official supported platforms strictly on vendor + model
+  // 2. Match OpenAI / Anthropic / Google strictly on vendor + model
   if (/(\banthropic\b|\bclaude\b|claude[-_\s]|fable|opus|sonnet|haiku)/.test(mvHay)) {
     return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
   }
@@ -1311,7 +1493,7 @@ function resolveAiBrandIdentity(
   if (/(\bgemini\b|gemini[-_\s]|antigravity)/.test(mvHay)) {
     return { kind: "gemini", brandLogoSlug: null, vendorLabel: "Google" };
   }
-  if (/(\bgoogle\b|\bgemma\b)/.test(mvHay)) {
+  if (/(\bgoogle\b|\bgemma\b|deepmind)/.test(mvHay)) {
     return { kind: "google", brandLogoSlug: null, vendorLabel: "Google" };
   }
 
@@ -1327,6 +1509,21 @@ function resolveAiBrandIdentity(
     }
     if (engineText === "codex") {
       return { kind: "openai", brandLogoSlug: null, vendorLabel: "OpenAI" };
+    }
+    if (engineText === "grok") {
+      return { kind: "grok", brandLogoSlug: null, vendorLabel: "xAI" };
+    }
+    if (engineText === "deepseek") {
+      return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: "DeepSeek" };
+    }
+    if (engineText === "kimi") {
+      return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: "Moonshot" };
+    }
+    if (engineText === "qwen") {
+      return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: "Alibaba" };
+    }
+    if (engineText === "glm") {
+      return { kind: "zhipu", brandLogoSlug: null, vendorLabel: "Zhipu" };
     }
   }
 
@@ -1518,10 +1715,27 @@ function resolveSupportedPlatformBucket(
   engine?: string | null,
 ): SupportedPlatformBucket | null {
   const kind = resolveAiBrandIdentity(model, vendor, engine).kind;
-  if (kind === "openai") return "openai";
-  if (kind === "claude") return "anthropic";
-  if (kind === "gemini" || kind === "google") return "google";
-  return null;
+  switch (kind) {
+    case "openai":
+      return "openai";
+    case "claude":
+      return "anthropic";
+    case "gemini":
+    case "google":
+      return "google";
+    case "grok":
+      return "xai";
+    case "deepseek":
+      return "deepseek";
+    case "kimi":
+      return "moonshot";
+    case "qwen":
+      return "alibaba";
+    case "zhipu":
+      return "zhipu";
+    default:
+      return null;
+  }
 }
 
 function isSupportedOfficialModel(
@@ -1796,6 +2010,8 @@ interface SelectableModelOption extends ModelLabCandidateInput {
   available: boolean;
   vendor?: string | null;
   canonicalKey: string;
+  pricePer1MUsd?: number | null;
+  priceTier: ModelTierId;
 }
 
 const FALLBACK_LOCAL_MODELS: ReadonlyArray<{
@@ -1884,7 +2100,7 @@ function formatAaTtftSec(sec?: number | null): string | null {
 }
 
 const SCOREBOARD_GRID_TEMPLATE =
-  "72px minmax(188px, 1.85fr) minmax(176px, 1.5fr) 46px 56px 72px minmax(184px, 1.15fr)";
+  "72px minmax(208px, 1.95fr) minmax(160px, 1.35fr) 46px 84px 64px minmax(184px, 1.1fr)";
 
 const EMPTY_DOMAIN_PREFS: ModelDomainPreferences = {
   customOrder: {},
@@ -2252,7 +2468,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   ]);
 
   // Merge AA benchmark models + any locally configured engine models not yet on AA table,
-  // strictly scoped to our 3 official supported platforms: OpenAI (ChatGPT), Anthropic (Claude), Google (Gemini).
+  // strictly scoped to our 8 official supported platforms:
+  // OpenAI, Anthropic, Google, xAI (Grok), DeepSeek, Moonshot (Kimi), Alibaba (Qwen), Zhipu (GLM).
   const unifiedScoreboardEntries = useMemo<ModelBenchmarkEntry[]>(() => {
     const supportedAa = aaModels.filter((entry) =>
       isSupportedOfficialModel(entry.model || entry.displayName, entry.vendor, entry.engine),
@@ -2309,11 +2526,21 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   }, [aaModels, engineStatuses]);
 
   const selectableModels = useMemo<SelectableModelOption[]>(() => {
-    // Strictly scoped to OpenAI (ChatGPT), Anthropic (Claude), and Google (Gemini).
+    // Strictly scoped to all 8 official supported platforms.
     // Deduplicate strictly by canonical normalized model ID, preferring:
     // 1) available === true
-    // 2) higher engine priority: claude > codex > gemini > antigravity > antigravity-acp > openai
+    // 2) higher engine priority
     const byCanonicalId = new Map<string, SelectableModelOption>();
+
+    const findMatchedBench = (modelId: string) => {
+      const lower = modelId.trim().toLowerCase();
+      const stem = normalizeModelStem(modelId);
+      return unifiedScoreboardEntries.find(
+        (b) =>
+          b.model.trim().toLowerCase() === lower ||
+          (Boolean(stem) && normalizeModelStem(b.model || b.displayName) === stem),
+      );
+    };
 
     const upsertModel = (candidate: SelectableModelOption) => {
       const canonicalId = candidate.model.trim().toLowerCase();
@@ -2345,8 +2572,11 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       for (const m of opts) {
         const canonicalId = m.id.trim().toLowerCase();
         if (!canonicalId) continue;
-        const familyBucket = resolveSupportedPlatformBucket(m.id, null, eng.engine);
+        const matchedBench = findMatchedBench(m.id);
+        const familyBucket = resolveSupportedPlatformBucket(m.id, matchedBench?.vendor ?? null, eng.engine);
         if (!familyBucket) continue;
+        const pricePer1MUsd = matchedBench?.pricePer1MUsd ?? null;
+        const priceTier = deriveClientModelPriceTier(m.id, pricePer1MUsd, matchedBench?.priceTier ?? null);
         upsertModel({
           id: `cand_${canonicalId}`,
           engine: eng.engine,
@@ -2356,8 +2586,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           family: detectModelFamily(m.id, eng.engine),
           familyBucket,
           available: eng.available,
-          vendor: resolveAiBrandIdentity(m.id, null, eng.engine).vendorLabel,
+          vendor:
+            matchedBench?.vendor ??
+            resolveAiBrandIdentity(m.id, matchedBench?.vendor ?? null, eng.engine).vendorLabel,
           canonicalKey: canonicalId,
+          pricePer1MUsd,
+          priceTier,
         });
       }
     }
@@ -2381,6 +2615,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         formatCleanModelLabel(bench.model, bench.displayName),
         resolveEntryEffortTier(bench),
       );
+      const pricePer1MUsd = bench.pricePer1MUsd ?? null;
+      const priceTier = deriveClientModelPriceTier(bench.model, pricePer1MUsd, bench.priceTier ?? null);
       upsertModel({
         id: `cand_${canonicalId}`,
         engine: bench.engine,
@@ -2392,6 +2628,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         available: bench.connected,
         vendor: bench.vendor ?? resolveAiBrandIdentity(bench.model, bench.vendor, bench.engine).vendorLabel,
         canonicalKey: canonicalId,
+        pricePer1MUsd,
+        priceTier,
       });
     }
 
@@ -2411,6 +2649,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           available: true,
           vendor: fb.vendor,
           canonicalKey: canonicalId,
+          pricePer1MUsd: null,
+          priceTier: deriveClientModelPriceTier(fb.model, null, null),
         });
       }
     }
@@ -3624,9 +3864,36 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     [tierRouting, persistTierRouting],
   );
 
+  const resolveModelBenchmarkMeta = useCallback(
+    (model: string) => {
+      const lower = model.trim().toLowerCase();
+      const stem = normalizeModelStem(model);
+      const matched = unifiedScoreboardEntries.find(
+        (entry) =>
+          entry.model.trim().toLowerCase() === lower ||
+          (Boolean(stem) && normalizeModelStem(entry.model || entry.displayName) === stem),
+      );
+      const pricePer1MUsd = matched?.pricePer1MUsd ?? null;
+      const priceTier = deriveClientModelPriceTier(model, pricePer1MUsd, matched?.priceTier ?? null);
+      return {
+        matched,
+        vendor: matched?.vendor ?? null,
+        pricePer1MUsd,
+        priceTier,
+      };
+    },
+    [unifiedScoreboardEntries],
+  );
+
   const handleAddTierSlot = useCallback(
     async (tierId: ModelTierId, opt: SelectableModelOption) => {
       const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
+      if (!canModelCompeteInTier(opt.priceTier, tierId)) {
+        showToast(
+          `「${opt.label}」基础档位为${TIER_LABEL_MAP[opt.priceTier]}，不能加入更低档位「${tierLabel}」`,
+        );
+        return;
+      }
       const newSlot: ModelTierSlot = {
         id: makeTierSlotId(opt.engine, opt.model),
         engine: opt.engine,
@@ -3643,7 +3910,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       setTierPickerTierId(null);
       setTierPickerSearch("");
     },
-    [routingDomain, updateTierSlotsForDomain],
+    [routingDomain, updateTierSlotsForDomain, showToast],
   );
 
   const handleRemoveTierSlot = useCallback(
@@ -3742,6 +4009,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       const domLabel = ROUTING_DOMAINS.find((d) => d.id === domainId)?.label ?? domainId;
       const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
       const cleanLabel = formatCleanModelLabel(candidate.model, candidate.label);
+      const baseTier = resolveModelBenchmarkMeta(candidate.model).priceTier;
+      if (!canModelCompeteInTier(baseTier, tierId)) {
+        showToast(
+          `「${cleanLabel}」基础档位为${TIER_LABEL_MAP[baseTier]}，不能加入更低档位「${tierLabel}」`,
+        );
+        return;
+      }
 
       await updateTierSlotsForDomain(
         domainId,
@@ -3775,7 +4049,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       setPromoteSlotId(null);
       setAaPromoteRowKey(null);
     },
-    [updateTierSlotsForDomain],
+    [updateTierSlotsForDomain, resolveModelBenchmarkMeta, showToast],
   );
 
   const handleAddModelToTierEnd = useCallback(
@@ -3791,6 +4065,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       const domLabel = ROUTING_DOMAINS.find((d) => d.id === domainId)?.label ?? domainId;
       const tierLabel = ROUTING_TIERS.find((t) => t.id === tierId)?.label ?? tierId;
       const cleanLabel = formatCleanModelLabel(candidate.model, candidate.label);
+      const baseTier = resolveModelBenchmarkMeta(candidate.model).priceTier;
+      if (!canModelCompeteInTier(baseTier, tierId)) {
+        showToast(
+          `「${cleanLabel}」基础档位为${TIER_LABEL_MAP[baseTier]}，不能加入更低档位「${tierLabel}」`,
+        );
+        return;
+      }
 
       await updateTierSlotsForDomain(
         domainId,
@@ -3814,12 +4095,15 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       );
       setAaPromoteRowKey(null);
     },
-    [updateTierSlotsForDomain],
+    [updateTierSlotsForDomain, resolveModelBenchmarkMeta, showToast],
   );
 
   const filteredTierPickerModels = useMemo(() => {
     const q = tierPickerSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
+      if (tierPickerTierId && !canModelCompeteInTier(m.priceTier, tierPickerTierId)) {
+        return false;
+      }
       if (tierPickerFamily !== "all" && m.familyBucket !== tierPickerFamily) {
         return false;
       }
@@ -3831,7 +4115,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, tierPickerSearch, tierPickerFamily]);
+  }, [selectableModels, tierPickerTierId, tierPickerSearch, tierPickerFamily]);
 
   const activeRoutingDomainMeta = useMemo(
     () => ROUTING_DOMAINS.find((d) => d.id === routingDomain) ?? ROUTING_DOMAINS[0]!,
@@ -4165,9 +4449,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                           borderBottom: slots.length > 0 ? "0.5px solid var(--edge-hairline)" : "none",
                         }}
                       >
-                        <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex min-w-0 items-start gap-2.5">
                           <span
-                            className="tp-tabular inline-flex h-[22px] min-w-[28px] items-center justify-center rounded-[6px] px-1.5"
+                            className="tp-tabular mt-0.5 inline-flex h-[22px] min-w-[28px] shrink-0 items-center justify-center rounded-[6px] px-1.5"
                             style={{
                               background: "var(--bg-subtle)",
                               border: "0.5px solid var(--edge-hairline)",
@@ -4178,12 +4462,17 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                           >
                             {tier.code}
                           </span>
-                          <div className="flex min-w-0 flex-wrap items-baseline gap-2">
-                            <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
-                              {tier.label}
-                            </span>
-                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                              {tier.hint}
+                          <div className="flex min-w-0 flex-col gap-0.5">
+                            <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+                              <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                {tier.label}
+                              </span>
+                              <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                                {tier.hint}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                              竞争规则：{tier.competitionRule}
                             </span>
                           </div>
                         </div>
@@ -4231,25 +4520,30 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                             {isPickerOpen ? (
                               <div
-                                className="absolute right-0 z-30 mt-2 flex w-[348px] flex-col gap-2.5 rounded-[14px] p-3"
+                                className="absolute right-0 z-30 mt-2 flex w-[396px] flex-col gap-2.5 rounded-[14px] p-3"
                                 style={{
                                   background: "var(--bg-elevated)",
                                   border: "0.5px solid var(--edge-strong)",
                                   boxShadow: "var(--shadow-float)",
                                 }}
                               >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                    添加「{tier.label}」备选模型
+                                <div className="flex flex-col gap-0.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                      添加「{tier.label}」备选模型
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setTierPickerTierId(null)}
+                                      className="inline-flex h-5 w-5 items-center justify-center rounded-full"
+                                      style={{ color: "var(--ink-muted)" }}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                  <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                    {tier.competitionRule}
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setTierPickerTierId(null)}
-                                    className="inline-flex h-5 w-5 items-center justify-center rounded-full"
-                                    style={{ color: "var(--ink-muted)" }}
-                                  >
-                                    <X size={12} />
-                                  </button>
                                 </div>
 
                                 <div className="relative">
@@ -4269,7 +4563,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   />
                                 </div>
 
-                                {/* Family Filter Pills */}
+                                {/* Platform Filter Pills (All 8 Official Platforms) */}
                                 <div className="flex flex-wrap items-center gap-1">
                                   {MODEL_FAMILY_FILTERS.map((fam) => {
                                     const famActive = tierPickerFamily === fam.id;
@@ -4295,13 +4589,13 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   })}
                                 </div>
 
-                                <div className="flex max-h-[250px] flex-col gap-1 overflow-y-auto pr-0.5">
+                                <div className="flex max-h-[260px] flex-col gap-1 overflow-y-auto pr-0.5">
                                   {filteredTierPickerModels.length === 0 ? (
                                     <div
                                       className="py-5 text-center"
                                       style={{ fontSize: 12, color: "var(--ink-muted)" }}
                                     >
-                                      未找到匹配的模型
+                                      当前筛选下暂无符合「{tier.label}」准入规则的模型
                                     </div>
                                   ) : (
                                     filteredTierPickerModels.map((opt) => {
@@ -4325,6 +4619,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                         tierRouting.defaultThresholds.fiveHourMinPct,
                                         tierRouting.defaultThresholds.sevenDayMinPct,
                                       );
+                                      const optUpward = isUpwardCompeting(opt.priceTier, tier.id);
+                                      const optPriceLabel = formatApiPricePer1M(opt.pricePer1MUsd);
 
                                       return (
                                         <button
@@ -4341,21 +4637,55 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                               size="sm"
                                             />
                                             <div className="min-w-0">
-                                              <div
-                                                className="truncate"
-                                                style={{
-                                                  fontSize: 12,
-                                                  fontWeight: 500,
-                                                  color: "var(--ink-primary)",
-                                                }}
-                                              >
-                                                {opt.label}
+                                              <div className="flex items-center gap-1.5">
+                                                <span
+                                                  className="truncate"
+                                                  style={{
+                                                    fontSize: 12,
+                                                    fontWeight: 500,
+                                                    color: "var(--ink-primary)",
+                                                  }}
+                                                >
+                                                  {opt.label}
+                                                </span>
+                                                <span
+                                                  className="shrink-0 rounded-full px-1.5 py-0.5"
+                                                  style={{
+                                                    fontSize: 9.5,
+                                                    fontWeight: 400,
+                                                    lineHeight: 1.1,
+                                                    background: "var(--bg-card)",
+                                                    border: "0.5px solid var(--edge-hairline)",
+                                                    color: "var(--ink-tertiary)",
+                                                  }}
+                                                >
+                                                  {TIER_LABEL_MAP[opt.priceTier]}
+                                                </span>
+                                                {optUpward ? (
+                                                  <span
+                                                    className="shrink-0 rounded-full px-1.5 py-0.5"
+                                                    style={{
+                                                      fontSize: 9.5,
+                                                      fontWeight: 400,
+                                                      lineHeight: 1.1,
+                                                      background: "var(--bg-subtle)",
+                                                      border: "0.5px solid var(--edge-hairline)",
+                                                      color: "var(--ink-secondary)",
+                                                    }}
+                                                    title={`基础价格档位为「${TIER_LABEL_MAP[opt.priceTier]}」，可越级参与「${tier.label}」竞争`}
+                                                  >
+                                                    越级
+                                                  </span>
+                                                ) : null}
                                               </div>
                                               <div
                                                 className="flex items-center gap-1.5"
-                                                style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                                                style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}
                                               >
-                                                <span>{opt.engine}</span>
+                                                <span>{opt.vendor || opt.engine}</span>
+                                                {optPriceLabel ? (
+                                                  <span className="tp-tabular">· {optPriceLabel}</span>
+                                                ) : null}
                                                 {optQuota.hasWindowQuota ? (
                                                   <span className="tp-tabular">
                                                     ·
@@ -4433,6 +4763,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                             const isDragOverThis =
                               dragOverTierSlot?.tierId === tier.id && dragOverTierSlot.slotId === slot.id;
                             const cleanLabel = formatCleanModelLabel(slot.model, slot.label);
+                            const slotMeta = resolveModelBenchmarkMeta(slot.model);
+                            const slotUpward = isUpwardCompeting(slotMeta.priceTier, tier.id);
+                            const slotPriceLabel = formatApiPricePer1M(slotMeta.pricePer1MUsd);
 
                             return (
                               <div
@@ -4491,7 +4824,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                         : undefined,
                                 }}
                               >
-                                {/* Left: Drag Handle + Priority Rank + Brand Logo + Model Name + Engine Tag */}
+                                {/* Left: Drag Handle + Priority Rank + Brand Logo + Model Name + Upward Badge + Engine/Price Tag */}
                                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
                                   <span
                                     className="inline-flex cursor-grab items-center active:cursor-grabbing"
@@ -4515,6 +4848,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                                   <ModelBrandLogo
                                     model={slot.model}
+                                    vendor={slotMeta.vendor}
                                     engine={slot.engine}
                                     size="sm"
                                   />
@@ -4531,6 +4865,22 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                       {cleanLabel}
                                     </span>
 
+                                    {slotUpward ? (
+                                      <span
+                                        className="inline-flex h-[18px] items-center rounded-full px-1.5"
+                                        style={{
+                                          background: "var(--bg-subtle)",
+                                          border: "0.5px solid var(--edge-hairline)",
+                                          fontSize: 10.5,
+                                          fontWeight: 400,
+                                          color: "var(--ink-secondary)",
+                                        }}
+                                        title={`基础价格档位为「${TIER_LABEL_MAP[slotMeta.priceTier]}」，正越级参与「${tier.label}」竞争`}
+                                      >
+                                        越级
+                                      </span>
+                                    ) : null}
+
                                     <span
                                       className="inline-flex h-[18px] items-center rounded-full px-1.5"
                                       style={{
@@ -4541,8 +4891,22 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                         color: "var(--ink-tertiary)",
                                       }}
                                     >
-                                      {slot.engine}
+                                      {slotMeta.vendor || slot.engine}
                                     </span>
+
+                                    {slotPriceLabel ? (
+                                      <span
+                                        className="tp-tabular"
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 400,
+                                          color: "var(--ink-muted)",
+                                        }}
+                                        title={`API 混合单价 ${slotPriceLabel} · 基础档位：${TIER_LABEL_MAP[slotMeta.priceTier]}`}
+                                      >
+                                        {slotPriceLabel}
+                                      </span>
+                                    ) : null}
                                   </div>
                                 </div>
 
@@ -5076,7 +5440,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                     <div>模型</div>
                     <div>{activeDomainMeta.label}能力值（可调）</div>
                     <div className="text-right">AA 参考</div>
-                    <div className="text-right">成本</div>
+                    <div className="text-right" title="API 混合单价 ($/1M tokens) 与 AA 基准单任务成本">
+                      API 均价
+                    </div>
                     <div className="text-right">耗时</div>
                     <div className="text-right">派单优先级</div>
                   </div>
@@ -5146,8 +5512,14 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                           entry.aaIntelligence != null && entry.aaIntelligence > 0
                             ? Math.round(entry.aaIntelligence)
                             : null;
+                        const basePriceTier = deriveClientModelPriceTier(
+                          entry.model || displayLabel,
+                          entry.pricePer1MUsd,
+                          entry.priceTier,
+                        );
+                        const apiPriceLabel = formatApiPricePer1M(entry.pricePer1MUsd);
                         const effectiveCost = resolveEffectiveCostUsd(entry);
-                        const costLabel = effectiveCost != null ? `$${effectiveCost.toFixed(2)}` : "—";
+                        const costLabel = effectiveCost != null ? `$${effectiveCost.toFixed(2)}` : null;
                         const timeLabel = formatAaTimeMin(entry.aaTimeMin);
                         const ttftLabel = formatAaTtftSec(entry.aaTtftSec);
                         const metaParts = [vendorLabel, entry.contextWindow || null].filter(Boolean);
@@ -5241,6 +5613,21 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                     style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
                                   >
                                     {displayLabel}
+                                  </span>
+
+                                  <span
+                                    className="shrink-0 rounded-full px-1.5 py-0.5"
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: 400,
+                                      lineHeight: 1.1,
+                                      background: "var(--bg-elevated)",
+                                      color: "var(--ink-secondary)",
+                                      border: "0.5px solid var(--edge-hairline)",
+                                    }}
+                                    title={`API 价格基础档位：${TIER_LABEL_MAP[basePriceTier]}${apiPriceLabel ? ` (${apiPriceLabel})` : ""}`}
+                                  >
+                                    {TIER_LABEL_MAP[basePriceTier]}
                                   </span>
 
                                   {effortTier ? (
@@ -5466,16 +5853,34 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                               {aaRefScore !== null ? aaRefScore : "—"}
                             </div>
 
-                            {/* 5. 成本 */}
+                            {/* 5. API 均价 ($/1M) + AA 单任务成本 */}
                             <div
-                              className="tp-tabular text-right"
+                              className="tp-tabular flex flex-col items-end justify-center leading-tight"
                               style={{
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 fontWeight: 400,
-                                color: costLabel === "—" ? "var(--ink-muted)" : "var(--ink-tertiary)",
+                                color: apiPriceLabel || costLabel ? "var(--ink-secondary)" : "var(--ink-muted)",
                               }}
+                              title={
+                                apiPriceLabel
+                                  ? `API 混合均价 ${apiPriceLabel}${costLabel ? ` · AA 单任务成本 ${costLabel}` : ""}`
+                                  : costLabel
+                                    ? `AA 单任务成本 ${costLabel}`
+                                    : "暂无价格数据"
+                              }
                             >
-                              {costLabel}
+                              {apiPriceLabel ? (
+                                <>
+                                  <span>{apiPriceLabel}</span>
+                                  {costLabel ? (
+                                    <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                                      {costLabel}/次
+                                    </span>
+                                  ) : null}
+                                </>
+                              ) : (
+                                <span>{costLabel ?? "—"}</span>
+                              )}
                             </div>
 
                             {/* 6. 耗时 / TTFT */}
@@ -5544,7 +5949,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                     } else {
                                       setAaPromoteRowKey(entry.id);
                                       setAaPromoteDomain(matchedRoutingDomain);
-                                      setAaPromoteTier(suggestTierForAaScore(entry.aaIntelligence));
+                                      const suggested = suggestTierForAaScore(entry.aaIntelligence);
+                                      setAaPromoteTier(
+                                        canModelCompeteInTier(basePriceTier, suggested)
+                                          ? suggested
+                                          : basePriceTier,
+                                      );
                                     }
                                   }}
                                   className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-subtle)]"
@@ -5649,12 +6059,22 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                       <div className="grid grid-cols-2 gap-1.5">
                                         {ROUTING_TIERS.map((tier) => {
                                           const tierActive = aaPromoteTier === tier.id;
+                                          const eligible = canModelCompeteInTier(basePriceTier, tier.id);
+                                          const upward = eligible && isUpwardCompeting(basePriceTier, tier.id);
                                           return (
                                             <button
                                               key={tier.id}
                                               type="button"
+                                              disabled={!eligible}
                                               onClick={() => setAaPromoteTier(tier.id)}
-                                              className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors"
+                                              title={
+                                                eligible
+                                                  ? upward
+                                                    ? `基础档位为「${TIER_LABEL_MAP[basePriceTier]}」，越级参与「${tier.label}」竞争`
+                                                    : `参与「${tier.label}」竞争`
+                                                  : `基础档位为「${TIER_LABEL_MAP[basePriceTier]}」，不可降入低档「${tier.label}」`
+                                              }
+                                              className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors disabled:cursor-not-allowed disabled:opacity-35"
                                               style={{
                                                 background: tierActive
                                                   ? "var(--ink-primary)"
@@ -5673,6 +6093,11 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                                 {tier.code}
                                               </span>
                                               <span>{tier.label}</span>
+                                              {upward ? (
+                                                <span style={{ fontSize: 9.5, fontWeight: 400, opacity: 0.78 }}>
+                                                  越级
+                                                </span>
+                                              ) : null}
                                             </button>
                                           );
                                         })}
@@ -6256,7 +6681,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                       {contenderPickerOpen ? (
                         <div
-                          className="absolute left-0 z-30 mt-2 flex w-[332px] flex-col gap-2 rounded-[14px] p-3"
+                          className="absolute left-0 z-30 mt-2 flex w-[388px] flex-col gap-2 rounded-[14px] p-3"
                           style={{
                             background: "var(--bg-elevated)",
                             border: "0.5px solid var(--edge-strong)",
@@ -6453,7 +6878,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                       {judgePickerOpen ? (
                         <div
-                          className="absolute left-0 z-30 mt-2 flex w-[332px] flex-col gap-2 rounded-[14px] p-3"
+                          className="absolute left-0 z-30 mt-2 flex w-[388px] flex-col gap-2 rounded-[14px] p-3"
                           style={{
                             background: "var(--bg-elevated)",
                             border: "0.5px solid var(--edge-strong)",
@@ -7282,12 +7707,24 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                         <div className="grid grid-cols-2 gap-1.5">
                                           {ROUTING_TIERS.map((tier) => {
                                             const tierActive = promoteTier === tier.id;
+                                            const resultBaseTier = resolveModelBenchmarkMeta(result.model).priceTier;
+                                            const eligible = canModelCompeteInTier(resultBaseTier, tier.id);
+                                            const upward =
+                                              eligible && isUpwardCompeting(resultBaseTier, tier.id);
                                             return (
                                               <button
                                                 key={tier.id}
                                                 type="button"
+                                                disabled={!eligible}
                                                 onClick={() => setPromoteTier(tier.id)}
-                                                className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors"
+                                                title={
+                                                  eligible
+                                                    ? upward
+                                                      ? `基础档位为「${TIER_LABEL_MAP[resultBaseTier]}」，越级参与「${tier.label}」竞争`
+                                                      : `参与「${tier.label}」竞争`
+                                                    : `基础档位为「${TIER_LABEL_MAP[resultBaseTier]}」，不可降入低档「${tier.label}」`
+                                                }
+                                                className="tp-press inline-flex h-[26px] items-center justify-center gap-1 rounded-[8px] px-2 transition-colors disabled:cursor-not-allowed disabled:opacity-35"
                                                 style={{
                                                   background: tierActive
                                                     ? "var(--ink-primary)"
@@ -7303,6 +7740,11 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                                 }}
                                               >
                                                 <span>{tier.label}</span>
+                                                {upward ? (
+                                                  <span style={{ fontSize: 9.5, fontWeight: 400, opacity: 0.78 }}>
+                                                    越级
+                                                  </span>
+                                                ) : null}
                                               </button>
                                             );
                                           })}

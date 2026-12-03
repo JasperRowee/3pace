@@ -129,6 +129,62 @@ interface QueuedChatItem {
 
 const DRAFT_STORAGE_PREFIX = "3pace-draft:";
 
+/**
+ * Confirm-Before-Render gate:
+ * Suppress premature empty bot placeholders and early unconfirmed `task_card`s
+ * (planning / dispatching with no confirmed workers, claim pool, or approval plan yet)
+ * so the left side never jumps/flashes before real content is ready.
+ */
+function isUnconfirmedPendingMessage(msg: Message, matchedDiffsCount: number): boolean {
+  if (msg.role !== "bot") return false;
+  const raw = msg as Message & {
+    isRemoteFriend?: boolean;
+    senderFriendId?: string | null;
+    toolCalls?: Array<{ name?: string }>;
+  };
+  if (raw.isRemoteFriend || raw.senderFriendId) return false;
+
+  if (msg.kind === "task_card" && msg.liveTaskCard) {
+    const card = msg.liveTaskCard;
+    const stage = (card as unknown as { stage?: string }).stage;
+    const hasWorkers = (card.workers?.length ?? 0) > 0;
+    const hasClaimItems =
+      (card.claimPool?.tasks?.length ?? 0) > 0 || (card.claimPool?.workers?.length ?? 0) > 0;
+    const hasSteps = (card.steps?.length ?? 0) > 0;
+    const hasBlindResult = Boolean(card.blindResult);
+
+    if (stage === "planning" && !hasWorkers && !hasClaimItems && !hasSteps) {
+      return true;
+    }
+    if (card.phase === "dispatching" && !hasWorkers && !hasClaimItems && !hasBlindResult) {
+      return true;
+    }
+    if (card.approvalRequired && card.phase === "dispatching") {
+      return true;
+    }
+    return false;
+  }
+
+  if (msg.kind === "text") {
+    const hasText = Boolean(msg.text && msg.text.trim().length > 0);
+    const hasToolCalls = Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0;
+    const hasAttachments = (msg.attachments?.length ?? 0) > 0;
+    const hasExtras = Boolean(
+      msg.actionCard ||
+        msg.skillShare ||
+        msg.liveTaskCard ||
+        msg.blindResult ||
+        (msg.workflowSteps?.length ?? 0) > 0 ||
+        matchedDiffsCount > 0,
+    );
+    if (!hasText && !hasToolCalls && !hasAttachments && !hasExtras) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function readSessionDraft(map: Map<string, string>, threadId: string): string {
   if (!threadId) return "";
   const inMem = map.get(threadId);
@@ -328,6 +384,8 @@ export function ChatStream({
   const [threadMoreMenu, setThreadMoreMenu] = useState<{ x: number; y: number } | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesInnerRef = useRef<HTMLDivElement | null>(null);
+  const rafScrollRef = useRef<number | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const prevThreadIdRef = useRef<string | undefined>(undefined);
   const prevMsgCountRef = useRef<number>(0);
@@ -856,8 +914,22 @@ export function ChatStream({
 
   const lastMessageLength = messages[messages.length - 1]?.text.length ?? 0;
 
+  const pinToBottom = useCallback(() => {
+    if (rafScrollRef.current !== null) return;
+    rafScrollRef.current = window.requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+    });
+  }, []);
+
   // Instant Scroll-to-Latest on Thread Switch (frame 0, zero animation)
   useLayoutEffect(() => {
+    if (rafScrollRef.current !== null) {
+      window.cancelAnimationFrame(rafScrollRef.current);
+      rafScrollRef.current = null;
+    }
     const el = scrollContainerRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
@@ -869,7 +941,30 @@ export function ChatStream({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [thread?.id]);
 
-  // Same-thread streaming deltas & newly arrived messages scroll handling
+  // Zero-flicker ResizeObserver auto-scroll: tracks streaming markdown, expanding task cards, and loading images
+  useEffect(() => {
+    const inner = messagesInnerRef.current;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    let prevHeight = inner.getBoundingClientRect().height;
+    const ro = new ResizeObserver((entries) => {
+      const nextHeight = entries[0]?.contentRect.height ?? inner.getBoundingClientRect().height;
+      if (Math.abs(nextHeight - prevHeight) < 0.5) return;
+      prevHeight = nextHeight;
+      if (isNearBottomRef.current) {
+        pinToBottom();
+      }
+    });
+    ro.observe(inner);
+    return () => {
+      ro.disconnect();
+      if (rafScrollRef.current !== null) {
+        window.cancelAnimationFrame(rafScrollRef.current);
+        rafScrollRef.current = null;
+      }
+    };
+  }, [thread?.id, pinToBottom]);
+
+  // Same-thread streaming deltas & newly arrived messages scroll handling (zero competing smooth scroll)
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -886,30 +981,34 @@ export function ChatStream({
       messages.length === prevMsgCountRef.current && lastMessageLength !== prevLastMsgLenRef.current;
     const isNewMessage = messages.length > prevMsgCountRef.current;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const withinThreshold = isNearBottomRef.current || distanceFromBottom <= 180;
+    const withinThreshold = isNearBottomRef.current || distanceFromBottom <= 160;
 
     if (wasInitialEmpty) {
+      isNearBottomRef.current = true;
       el.scrollTop = el.scrollHeight;
     } else if (isDeltaInSameMessage) {
       if (withinThreshold) {
-        el.scrollTop = el.scrollHeight;
+        pinToBottom();
       }
     } else if (isNewMessage) {
       const newest = messages[messages.length - 1];
-      if (newest?.role === "user" || withinThreshold) {
-        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      if (newest?.role === "user") {
+        isNearBottomRef.current = true;
+        pinToBottom();
+      } else if (withinThreshold) {
+        pinToBottom();
       }
     }
 
     prevMsgCountRef.current = messages.length;
     prevLastMsgLenRef.current = lastMessageLength;
-  }, [thread?.id, messages, lastMessageLength]);
+  }, [thread?.id, messages, lastMessageLength, pinToBottom]);
 
-  const handleStreamScroll = () => {
+  const handleStreamScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 180;
-  };
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 160;
+  }, []);
 
   // Auto-grow composer textarea
   useLayoutEffect(() => {
@@ -1182,6 +1281,143 @@ export function ChatStream({
     }
   };
 
+  // Confirm-Before-Render partition + lookup maps (declared unconditionally before early return)
+  const messageById = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const m of messages) map.set(m.id, m);
+    return map;
+  }, [messages]);
+
+  const { visibleMessages, suppressedPendingMessages } = useMemo(() => {
+    const visible: Message[] = [];
+    const suppressed: Message[] = [];
+    for (const m of messages) {
+      const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;
+      if (isUnconfirmedPendingMessage(m, diffsCount)) {
+        suppressed.push(m);
+      } else {
+        visible.push(m);
+      }
+    }
+    return { visibleMessages: visible, suppressedPendingMessages: suppressed };
+  }, [messages, reviewDiffsByMessageId]);
+
+  const blindTaskLineIdByMsgId = useMemo(() => {
+    const map = new Map<string, string | null>();
+    if (!currentThreadId) return map;
+    for (const msg of visibleMessages) {
+      if (!msg.blindResult) continue;
+      const matched =
+        msg.liveTaskCard?.taskLineId ??
+        snapshot.taskLines.find(
+          (tl) =>
+            tl.threadId === currentThreadId &&
+            tl.liveTaskCard?.mode === "blind" &&
+            ((msg.blindResult?.labRunId &&
+              tl.liveTaskCard?.blindResult?.labRunId === msg.blindResult.labRunId) ||
+              tl.liveTaskCard?.workers?.some((w) =>
+                msg.blindResult?.rankings?.some((r) => r.workerId === w.id),
+              )),
+        )?.id ??
+        null;
+      map.set(msg.id, matched);
+    }
+    return map;
+  }, [visibleMessages, snapshot.taskLines, currentThreadId]);
+
+  // Stabilized callbacks for React.memo(MessageBubbleRow) so SSE updates don't flash unrelated rows
+  const focusLiveSurface = useCallback(
+    (
+      surface: "file" | "terminal" | "web",
+      opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
+    ) => {
+      if (onFocusLiveSurface) {
+        onFocusLiveSurface(surface, opts);
+      } else if (!dockOpen) {
+        onToggleDock();
+      }
+    },
+    [onFocusLiveSurface, dockOpen, onToggleDock],
+  );
+
+  const handleReplyMessage = useCallback((m: Message) => {
+    setReplyTo(m);
+    inputRef.current?.focus();
+  }, []);
+
+  const handleTogglePinMessage = useCallback(
+    (m: Message) => {
+      const tid = currentThreadIdRef.current;
+      if (!tid) return;
+      void togglePinMessage(tid, m.id, !m.pinned);
+    },
+    [togglePinMessage],
+  );
+
+  const handleResolveCardCallback = useCallback(
+    (
+      cardId: string,
+      decision: "approved_once" | "approved_always" | "denied" | "signed_in",
+    ) => {
+      void resolveActionCard(cardId, decision);
+    },
+    [resolveActionCard],
+  );
+
+  const handleResolveReviewCallback = useCallback(
+    (reviewId: string, decision: "accepted" | "reverted") => {
+      void resolveReview(reviewId, decision);
+    },
+    [resolveReview],
+  );
+
+  const handlePreviewDiffCallback = useCallback(
+    (rev: ReviewDiffItem) => {
+      focusLiveSurface("file", {
+        docId: rev.docId ?? null,
+        reviewId: rev.id,
+        botId: rev.botId,
+      });
+    },
+    [focusLiveSurface],
+  );
+
+  const handleOpenDocCallback = useCallback(
+    (docId: string) => {
+      const tid = currentThreadIdRef.current;
+      openDocInWorkspace(docId, { summonThreadId: tid || undefined });
+    },
+    [openDocInWorkspace],
+  );
+
+  const handlePickBotCallback = useCallback(
+    async (messageId: string, botId: string) => {
+      const tid = currentThreadIdRef.current;
+      if (!tid) return;
+      const apiWithPick = desktopApi as typeof desktopApi & {
+        pickMessageForBot?: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
+      };
+      if (typeof apiWithPick.pickMessageForBot === "function") {
+        await apiWithPick.pickMessageForBot(tid, messageId, botId);
+      } else {
+        const origin =
+          typeof window !== "undefined" && window.location.protocol === "file:"
+            ? "http://127.0.0.1:19300"
+            : "";
+        await fetch(
+          `${origin}/api/threads/${encodeURIComponent(tid)}/messages/${encodeURIComponent(messageId)}/pick`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ botId }),
+          },
+        );
+      }
+      await refreshSnapshot();
+    },
+    [refreshSnapshot],
+  );
+
   if (!thread) {
     return (
       <div className="flex flex-1 items-center justify-center" style={{ color: "var(--ink-tertiary)", fontSize: 13.5 }}>
@@ -1195,17 +1431,6 @@ export function ChatStream({
       onOpenRoomPanel(section);
     } else {
       onOpenThreadInfo?.(section === "members" ? "members" : "overview");
-    }
-  };
-
-  const focusLiveSurface = (
-    surface: "file" | "terminal" | "web",
-    opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
-  ) => {
-    if (onFocusLiveSurface) {
-      onFocusLiveSurface(surface, opts);
-    } else if (!dockOpen) {
-      onToggleDock();
     }
   };
 
@@ -1328,6 +1553,8 @@ export function ChatStream({
     setPendingAttachments([]);
     setAttachedCapsule(null);
     setReplyTo(null);
+    isNearBottomRef.current = true;
+    pinToBottom();
 
     if (isRecipientBusy && !forceImmediate) {
       setQueuedMessages((prev) => [
@@ -1375,6 +1602,8 @@ export function ChatStream({
 
   const handleSendQueuedNow = async (item: QueuedChatItem) => {
     setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
+    isNearBottomRef.current = true;
+    pinToBottom();
     await sendMessage(item.threadId, item.text, {
       replyToId: item.replyTo?.id ?? null,
       attachments: item.attachments.length > 0 ? item.attachments : undefined,
@@ -1529,29 +1758,6 @@ export function ChatStream({
     } finally {
       setStopping(false);
     }
-  };
-
-  const handlePickBot = async (messageId: string, botId: string) => {
-    const apiWithPick = desktopApi as typeof desktopApi & {
-      pickMessageForBot?: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
-    };
-    if (typeof apiWithPick.pickMessageForBot === "function") {
-      await apiWithPick.pickMessageForBot(thread.id, messageId, botId);
-    } else {
-      const origin =
-        typeof window !== "undefined" && window.location.protocol === "file:"
-          ? "http://127.0.0.1:19300"
-          : "";
-      await fetch(
-        `${origin}/api/threads/${encodeURIComponent(thread.id)}/messages/${encodeURIComponent(messageId)}/pick`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ botId }),
-        },
-      );
-    }
-    await refreshSnapshot();
   };
 
   const handleDeleteRemovedThread = async () => {
@@ -1889,7 +2095,7 @@ export function ChatStream({
             <span className="flex min-w-0 items-center gap-1.5">
               <Pin size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
               <span className="shrink-0 font-medium text-[var(--ink-primary)]">
-                📌 {pinnedMessages.length} 条置顶消息：
+                {pinnedMessages.length} 条置顶消息：
               </span>
               <span className="truncate">{latestPinned.text.replace(/\s+/g, " ")}</span>
             </span>
@@ -1906,72 +2112,75 @@ export function ChatStream({
         style={{ paddingRight: rightFloatingInset }}
       >
         <div
+          ref={messagesInnerRef}
           className={cn(
             COLUMN,
             "flex flex-col gap-5 pb-6",
             pinnedMessages.length > 0 ? "pt-[102px]" : "pt-[72px]",
           )}
         >
-          {messages.length === 0 ? (
+          {visibleMessages.length === 0 && suppressedPendingMessages.length === 0 ? (
             <div className="flex flex-col items-center gap-3 py-24" style={{ color: "var(--ink-tertiary)" }}>
               <ThreadFace thread={thread} snapshot={snapshot} size={56} />
               <span style={{ fontSize: 13.5 }}>和 {thread.title} 说点什么</span>
             </div>
           ) : null}
 
-          {messages.map((msg) => {
-            const matchedBlindTaskLineId = msg.blindResult
-              ? (msg.liveTaskCard?.taskLineId ??
-                snapshot.taskLines.find(
-                  (tl) =>
-                    tl.threadId === thread.id &&
-                    tl.liveTaskCard?.mode === "blind" &&
-                    ((msg.blindResult?.labRunId &&
-                      tl.liveTaskCard?.blindResult?.labRunId === msg.blindResult.labRunId) ||
-                      tl.liveTaskCard?.workers?.some((w) =>
-                        msg.blindResult?.rankings?.some((r) => r.workerId === w.id),
-                      )),
-                )?.id ??
-                null)
-              : null;
-            return (
-              <MessageBubbleRow
-                key={msg.id}
-                msg={msg}
-                quoted={msg.replyToId ? messages.find((m) => m.id === msg.replyToId) : undefined}
-                bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
-                friends={snapshot.friends}
-                groupBots={group && !isRemovedByPeer ? memberBots : undefined}
-                skills={snapshot.skills}
-                reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
-                modelOptions={modelOptions}
-                blindTaskLineId={matchedBlindTaskLineId}
-                isSearchMatch={searchMatchSet.has(msg.id)}
-                isActiveSearchMatch={activeSearchMatchId === msg.id}
-                isFlashHighlighted={flashMessageId === msg.id}
-                isStreaming={streamingMessageIds.has(msg.id)}
-                showWakeMember={wakeMemberMessageIds.has(msg.id)}
-                onReply={(m) => {
-                  setReplyTo(m);
-                  inputRef.current?.focus();
-                }}
-                onTogglePin={(m) => void togglePinMessage(thread.id, m.id, !m.pinned)}
-                onPickBot={group && !isRemovedByPeer ? handlePickBot : undefined}
-                onResolveCard={(cardId, decision) => void resolveActionCard(cardId, decision)}
-                onResolveReview={(reviewId, decision) => void resolveReview(reviewId, decision)}
-                onPreviewDiff={(rev) =>
-                  focusLiveSurface("file", {
-                    docId: rev.docId ?? null,
-                    reviewId: rev.id,
-                    botId: rev.botId,
-                  })
-                }
-                onFocusLiveSurface={focusLiveSurface}
-                onOpenDoc={(docId) => openDocInWorkspace(docId, { summonThreadId: thread.id })}
-                onRefresh={refreshSnapshot}
-              />
-            );
-          })}
+          {visibleMessages.map((msg) => (
+            <MessageBubbleRow
+              key={msg.id}
+              msg={msg}
+              quoted={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
+              bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+              friends={snapshot.friends}
+              groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+              skills={snapshot.skills}
+              reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+              modelOptions={modelOptions}
+              blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
+              isSearchMatch={searchMatchSet.has(msg.id)}
+              isActiveSearchMatch={activeSearchMatchId === msg.id}
+              isFlashHighlighted={flashMessageId === msg.id}
+              isStreaming={streamingMessageIds.has(msg.id)}
+              showWakeMember={wakeMemberMessageIds.has(msg.id)}
+              onReply={handleReplyMessage}
+              onTogglePin={handleTogglePinMessage}
+              onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
+              onResolveCard={handleResolveCardCallback}
+              onResolveReview={handleResolveReviewCallback}
+              onPreviewDiff={handlePreviewDiffCallback}
+              onFocusLiveSurface={focusLiveSurface}
+              onOpenDoc={handleOpenDocCallback}
+              onRefresh={refreshSnapshot}
+            />
+          ))}
+
+          {/* Quiet Inline Confirm-Before-Render Planning Indicator (no premature left-side bot avatar/card jump) */}
+          {suppressedPendingMessages.length > 0 ||
+          (isThreadBusy &&
+            visibleMessages.length > 0 &&
+            visibleMessages[visibleMessages.length - 1]?.role === "user") ? (
+            <div className="flex items-center justify-between gap-3 py-1 pl-1">
+              <div className="flex min-w-0 items-center gap-2 text-[12px] text-[var(--ink-tertiary)]">
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-[6px] w-[6px] shrink-0 rounded-full animate-pulse"
+                  style={{ background: "var(--ink-tertiary)" }}
+                />
+                <span className="truncate">正在规划与确认方案…</span>
+              </div>
+              {isThreadBusy ? (
+                <button
+                  type="button"
+                  disabled={stopping}
+                  onClick={() => void handleStop()}
+                  className="shrink-0 border-0 bg-transparent px-1.5 py-0.5 text-[11.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                >
+                  {stopping ? "停止中…" : "停止"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
 

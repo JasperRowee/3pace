@@ -24,17 +24,18 @@ import {
   Trash2,
   Trophy,
   Wrench,
+  X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { memo, useEffect, useMemo, useState, type DragEvent } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { ModelFamilyIcon } from "./ComposerControls.tsx";
 import { formatEffortLabel, formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
 
 const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
-  solo: "自己做",
+  solo: "单人推进",
   parallel: "并行派单",
   self_claim: "自领任务",
-  blind: "盲选",
+  blind: "盲选对比",
 };
 
 const EFFORT_SELECT_OPTIONS: ReadonlyArray<{
@@ -66,6 +67,32 @@ function formatElapsed(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function StatusDot({
+  tone,
+  pulse = false,
+}: {
+  tone: "warning" | "active" | "done" | "danger" | "muted";
+  pulse?: boolean;
+}) {
+  const bg =
+    tone === "warning"
+      ? "var(--status-warning)"
+      : tone === "done"
+        ? "var(--status-online)"
+        : tone === "danger"
+          ? "var(--status-danger)"
+          : tone === "active"
+            ? "var(--ink-primary)"
+            : "var(--ink-muted)";
+  return (
+    <span
+      aria-hidden="true"
+      className={cn("inline-block h-[6px] w-[6px] shrink-0 rounded-full", pulse && "animate-pulse")}
+      style={{ background: bg }}
+    />
+  );
+}
+
 function StatusGlyph({
   status,
 }: {
@@ -75,7 +102,7 @@ function StatusGlyph({
     return (
       <CheckCircle2
         size={12}
-        strokeWidth={1.9}
+        strokeWidth={1.85}
         className="shrink-0"
         style={{ color: "var(--status-online)" }}
       />
@@ -85,7 +112,7 @@ function StatusGlyph({
     return (
       <Loader2
         size={12}
-        strokeWidth={2}
+        strokeWidth={1.9}
         className="shrink-0 animate-spin"
         style={{ color: "var(--ink-primary)" }}
       />
@@ -95,7 +122,7 @@ function StatusGlyph({
     return (
       <AlertCircle
         size={12}
-        strokeWidth={1.9}
+        strokeWidth={1.85}
         className="shrink-0"
         style={{ color: "var(--status-danger)" }}
       />
@@ -105,7 +132,7 @@ function StatusGlyph({
     return (
       <AlertCircle
         size={12}
-        strokeWidth={1.9}
+        strokeWidth={1.85}
         className="shrink-0"
         style={{ color: "var(--status-warning)" }}
       />
@@ -113,8 +140,8 @@ function StatusGlyph({
   }
   return (
     <Circle
-      size={11}
-      strokeWidth={1.7}
+      size={10.5}
+      strokeWidth={1.65}
       className="shrink-0"
       style={{ color: "var(--ink-muted)" }}
     />
@@ -132,6 +159,68 @@ function resolveDefaultModelChoice(modelOptions: QuickModelOption[]): {
   return { engine: "codex", model: "gpt-5.3-codex" };
 }
 
+function computeProgressRatio(card: LiveTaskCardPayload): {
+  done: number;
+  total: number;
+  pct: number;
+  label: string;
+} {
+  if (card.phase === "completed") {
+    if (card.mode === "solo") {
+      const total = card.steps?.length ?? 0;
+      return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
+    }
+    if (card.mode === "self_claim") {
+      const total = card.claimPool?.tasks.length ?? 0;
+      return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
+    }
+    const total = card.workers?.length ?? 0;
+    return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
+  }
+
+  if (card.mode === "solo") {
+    const steps = card.steps ?? [];
+    const done = steps.filter((s) => s.status === "done").length;
+    const running = steps.filter((s) => s.status === "running").length;
+    const pct =
+      steps.length > 0 ? Math.min(96, Math.round(((done + running * 0.35) / steps.length) * 100)) : 12;
+    return {
+      done,
+      total: steps.length,
+      pct: Math.max(8, pct),
+      label: steps.length > 0 ? `${done}/${steps.length}` : "执行中",
+    };
+  }
+
+  if (card.mode === "self_claim") {
+    const tasks = card.claimPool?.tasks ?? [];
+    const done = tasks.filter((t) => t.status === "done" || t.status === "failed").length;
+    const claimed = tasks.filter((t) => t.status === "claimed").length;
+    const pct =
+      tasks.length > 0 ? Math.min(96, Math.round(((done + claimed * 0.35) / tasks.length) * 100)) : 12;
+    return {
+      done,
+      total: tasks.length,
+      pct: Math.max(8, pct),
+      label: tasks.length > 0 ? `${done}/${tasks.length}` : "准备中",
+    };
+  }
+
+  const workers = card.workers ?? [];
+  const done = workers.filter((w) => w.status === "done" || w.status === "failed").length;
+  const running = workers.filter((w) => w.status === "running").length;
+  const pct =
+    workers.length > 0
+      ? Math.min(96, Math.round(((done + running * 0.35) / workers.length) * 100))
+      : 12;
+  return {
+    done,
+    total: workers.length,
+    pct: Math.max(8, pct),
+    label: workers.length > 0 ? `${done}/${workers.length}` : "派单中",
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* BlindResultFooter                                                          */
 /* -------------------------------------------------------------------------- */
@@ -142,7 +231,7 @@ export interface BlindResultFooterProps {
   onRefresh?: () => Promise<void>;
 }
 
-export function BlindResultFooter({
+export const BlindResultFooter = memo(function BlindResultFooter({
   blindResult,
   taskLineId,
   onRefresh,
@@ -177,20 +266,25 @@ export function BlindResultFooter({
 
   return (
     <div
-      className="flex w-full max-w-[560px] flex-col gap-2.5 rounded-[14px] p-3"
+      className="flex w-full max-w-[560px] flex-col overflow-hidden rounded-[13px]"
       style={{
         background: "var(--bg-elevated)",
-        border: "0.5px solid var(--edge-strong)",
-        boxShadow: "var(--shadow-xs)",
+        border: "0.5px solid var(--edge-hairline)",
       }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Trophy size={13} className="shrink-0 text-[var(--ink-secondary)]" />
-          <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">盲选结果对比</span>
+      {/* Header */}
+      <div
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Trophy size={13} strokeWidth={1.75} className="shrink-0 text-[var(--ink-secondary)]" />
+          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+            盲选对比
+          </span>
           {rankings.length > 0 ? (
-            <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
-              · {rankings.length} 个参赛模型
+            <span className="tp-tabular shrink-0 text-[11.5px] text-[var(--ink-muted)]">
+              · {rankings.length} 个模型
             </span>
           ) : null}
         </div>
@@ -198,11 +292,7 @@ export function BlindResultFooter({
         <button
           type="button"
           onClick={handleOpenLab}
-          className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer transition-colors"
-          style={{
-            background: "transparent",
-            border: "0.5px solid var(--edge-strong)",
-          }}
+          className="tp-press inline-flex h-[24px] shrink-0 items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer transition-colors"
         >
           <ExternalLink size={11} />
           <span>进入模型实验室预览</span>
@@ -210,13 +300,16 @@ export function BlindResultFooter({
       </div>
 
       {blindResult.summary ? (
-        <div className="text-[12px] leading-[1.5] text-[var(--ink-secondary)]">
+        <div
+          className="px-3.5 py-2 text-[12px] leading-[1.55] text-[var(--ink-secondary)]"
+          style={{ borderBottom: rankings.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined }}
+        >
           {stripMarkdownFileLinks(blindResult.summary)}
         </div>
       ) : null}
 
       {rankings.length > 0 ? (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
           {rankings.map((item, idx) => {
             const isWinner =
               (blindResult.winnerWorkerId && blindResult.winnerWorkerId === item.workerId) ||
@@ -230,66 +323,44 @@ export function BlindResultFooter({
             return (
               <div
                 key={item.workerId}
-                className="flex flex-col gap-1.5 rounded-[10px] px-2.5 py-2"
-                style={{
-                  background: isWinner
-                    ? "color-mix(in srgb, var(--bg-subtle) 85%, transparent)"
-                    : "var(--bg-card)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
+                className="flex flex-col gap-1.5 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]/40"
+                style={{ borderColor: "var(--edge-hairline)" }}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() =>
                       setExpandedWorkerId((prev) => (prev === item.workerId ? null : item.workerId))
                     }
-                    className="flex min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent p-0 text-left cursor-pointer"
+                    className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
                   >
-                    <span className="tp-tabular shrink-0 text-[11px] font-medium text-[var(--ink-muted)]">
+                    <span className="tp-tabular w-4 shrink-0 text-[11px] font-medium text-[var(--ink-muted)]">
                       #{idx + 1}
                     </span>
                     <ModelFamilyIcon family={family} size={12} />
-                    <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
                       {formatModelLabel(item.model)}
                     </span>
                     {item.effortLevel ? (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-tertiary)]"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
+                      <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">
                         {formatEffortLabel(item.effortLevel)}
                       </span>
                     ) : null}
-                    {item.role ? (
-                      <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                        · {item.role}
-                      </span>
-                    ) : null}
                     {isWinner ? (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
-                        style={{
-                          background: "var(--ink-primary)",
-                          color: "var(--bg-canvas)",
-                        }}
-                      >
-                        推荐
+                      <span className="shrink-0 text-[10.5px] font-medium text-[var(--ink-primary)]">
+                        · 推荐
                       </span>
                     ) : null}
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2.5">
                     {typeof item.score === "number" ? (
                       <span className="tp-tabular text-[11.5px] font-medium text-[var(--ink-primary)]">
-                        {item.score.toFixed(1)} 分
+                        {item.score.toFixed(1)}
                       </span>
                     ) : null}
                     {typeof item.durationMs === "number" && item.durationMs > 0 ? (
-                      <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                      <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
                         {(item.durationMs / 1000).toFixed(1)}s
                       </span>
                     ) : null}
@@ -299,23 +370,25 @@ export function BlindResultFooter({
                         disabled={Boolean(adoptingId) || isAdopted}
                         onClick={() => void handleAdopt(item.workerId)}
                         className={cn(
-                          "tp-press inline-flex h-[24px] items-center gap-1 rounded-full border-0 px-2.5 text-[11px] cursor-pointer transition-colors",
-                          isAdopted ? "opacity-80 cursor-default" : "",
+                          "tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] transition-colors cursor-pointer",
+                          isAdopted && "opacity-80 cursor-default",
                         )}
                         style={
                           isAdopted
                             ? {
-                                background: "color-mix(in srgb, var(--status-online) 14%, transparent)",
+                                background: "transparent",
+                                border: "0.5px solid var(--edge-hairline)",
                                 color: "var(--status-online)",
                               }
                             : isWinner
                               ? {
                                   background: "var(--ink-primary)",
+                                  border: "none",
                                   color: "var(--bg-canvas)",
                                   fontWeight: 500,
                                 }
                               : {
-                                  background: "var(--bg-elevated)",
+                                  background: "transparent",
                                   border: "0.5px solid var(--edge-strong)",
                                   color: "var(--ink-primary)",
                                 }
@@ -333,16 +406,16 @@ export function BlindResultFooter({
                 </div>
 
                 {item.comment ? (
-                  <div className="pl-5 text-[11.5px] leading-[1.45] text-[var(--ink-tertiary)]">
+                  <div className="pl-6 text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]">
                     {stripMarkdownFileLinks(item.comment)}
                   </div>
                 ) : null}
 
                 {isExpanded && cleanOutput ? (
                   <div
-                    className="mt-1 max-h-[200px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
+                    className="mt-1 ml-6 max-h-[200px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
                     style={{
-                      background: "var(--bg-elevated)",
+                      background: "var(--bg-subtle)",
                       border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
@@ -356,7 +429,7 @@ export function BlindResultFooter({
       ) : null}
     </div>
   );
-}
+});
 
 /* -------------------------------------------------------------------------- */
 /* LiveTaskCard                                                               */
@@ -371,12 +444,16 @@ export interface LiveTaskCardProps {
 type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
 type ClaimWorkerDraft = NonNullable<LiveTaskCardPayload["claimPool"]>["workers"][number];
 
-export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProps) {
+export const LiveTaskCard = memo(function LiveTaskCard({
+  card,
+  modelOptions,
+  onRefresh,
+}: LiveTaskCardProps) {
   const isApproval = card.phase === "awaiting_approval";
   const isActiveExecution = card.phase !== "completed" && card.phase !== "awaiting_approval";
 
   // ALL hooks declared unconditionally at top
-  const [expanded, setExpanded] = useState<boolean>(isApproval);
+  const [expanded, setExpanded] = useState<boolean>(isApproval || card.phase === "running");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
   const [expandedToolStepIds, setExpandedToolStepIds] = useState<Record<string, boolean>>({});
@@ -411,7 +488,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
     return () => window.clearInterval(timer);
   }, [isActiveExecution]);
 
-  // Keep approval card expanded when entering awaiting_approval
+  // Expand cleanly on awaiting_approval; auto-collapse only if user didn't open it on completed
   useEffect(() => {
     if (card.phase === "awaiting_approval") {
       setExpanded(true);
@@ -431,30 +508,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
     }
   }, [card.taskLineId, card.updatedAt, card.phase]);
 
-  const progressSummary = useMemo(() => {
-    if (card.mode === "solo") {
-      const steps = card.steps ?? [];
-      const done = steps.filter((s) => s.status === "done").length;
-      const running = steps.filter((s) => s.status === "running").length;
-      if (steps.length === 0) return card.phase === "completed" ? "已完成" : "执行中";
-      if (running > 0) return `已完成 ${done}/${steps.length} · ${running} 步运行中`;
-      return `已完成 ${done}/${steps.length}`;
-    }
-    if (card.mode === "self_claim") {
-      const tasks = card.claimPool?.tasks ?? [];
-      const done = tasks.filter((t) => t.status === "done" || t.status === "failed").length;
-      const running = tasks.filter((t) => t.status === "claimed").length;
-      if (tasks.length === 0) return card.phase === "completed" ? "已完成" : "准备中";
-      if (running > 0) return `已完成 ${done}/${tasks.length} · ${running} 个运行中`;
-      return `已完成 ${done}/${tasks.length}`;
-    }
-    const workers = card.workers ?? [];
-    const done = workers.filter((w) => w.status === "done" || w.status === "failed").length;
-    const running = workers.filter((w) => w.status === "running").length;
-    if (workers.length === 0) return card.phase === "completed" ? "已完成" : "派单中";
-    if (running > 0) return `已完成 ${done}/${workers.length} · ${running} 个运行中`;
-    return `已完成 ${done}/${workers.length}`;
-  }, [card]);
+  const progress = useMemo(() => computeProgressRatio(card), [card]);
 
   const totalToolCalls = useMemo(() => {
     if (typeof card.toolCallCount === "number" && card.toolCallCount > 0) {
@@ -543,7 +597,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
       }
       const appRes = await desktopApi.approveTaskCard(card.taskLineId);
       if (!appRes.ok) {
-        setEditorError(appRes.error ?? "确认开工失败");
+        setEditorError(appRes.error ?? "启动执行失败");
         return;
       }
       await onRefresh();
@@ -580,7 +634,6 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
       if (srcIdx < 0 || dstIdx < 0) return prev;
       const src = prev[srcIdx]!;
       const dst = prev[dstIdx]!;
-      // Reassign source's task onto target worker (swap tasks cleanly)
       return prev.map((w, idx) => {
         if (idx === srcIdx) return { ...w, task: dst.task };
         if (idx === dstIdx) return { ...w, task: src.task };
@@ -608,10 +661,10 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
             onChange(val.slice(0, idx) as AiEngineId, val.slice(idx + 1));
           }
         }}
-        className="h-6 max-w-[146px] rounded-[7px] px-1.5 text-[11px] text-[var(--ink-primary)] outline-none cursor-pointer"
+        className="h-[24px] max-w-[144px] rounded-[6px] px-1.5 text-[11px] text-[var(--ink-secondary)] outline-none cursor-pointer transition-colors hover:text-[var(--ink-primary)]"
         style={{
-          background: "var(--bg-elevated)",
-          border: "0.5px solid var(--edge-strong)",
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
         }}
       >
         {!hasCurrent ? (
@@ -634,10 +687,10 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
       value={effort ?? "medium"}
       onChange={(e) => onChange(e.target.value as NonNullable<Bot["effortLevel"]>)}
       aria-label="思考强度"
-      className="h-6 rounded-[7px] px-1.5 text-[11px] text-[var(--ink-secondary)] outline-none cursor-pointer"
+      className="h-[24px] rounded-[6px] px-1.5 text-[11px] text-[var(--ink-tertiary)] outline-none cursor-pointer transition-colors hover:text-[var(--ink-primary)]"
       style={{
-        background: "var(--bg-elevated)",
-        border: "0.5px solid var(--edge-strong)",
+        background: "var(--bg-subtle)",
+        border: "0.5px solid var(--edge-hairline)",
       }}
     >
       {EFFORT_SELECT_OPTIONS.map((opt) => (
@@ -648,7 +701,17 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
     </select>
   );
 
-  const modeLabel = MODE_LABELS[card.mode] ?? "执行中";
+  const modeLabel = MODE_LABELS[card.mode] ?? "执行方案";
+  const stageLabel =
+    card.phase === "awaiting_approval"
+      ? "待你审批"
+      : card.phase === "completed"
+        ? card.mode === "blind" && card.blindResult
+          ? "盲选对比"
+          : "已完成"
+        : card.phase === "summarizing"
+          ? "汇总中"
+          : "执行中";
 
   /* ======================================================================== */
   /* APPROVAL EDITOR MODE (phase === "awaiting_approval")                     */
@@ -658,416 +721,413 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
 
     return (
       <div
-        className="flex w-full max-w-[560px] flex-col overflow-hidden rounded-[14px]"
+        className="flex w-full max-w-[560px] flex-col overflow-hidden rounded-[13px]"
         style={{
           background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-strong)",
-          boxShadow: "var(--shadow-xs)",
         }}
       >
-        {/* Header */}
+        {/* Clean Single-Line Header */}
         <div
-          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+          className="flex items-center justify-between gap-2 px-4 py-2.5"
           style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span
-              className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-              style={{
-                background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
-                color: "var(--status-warning)",
-              }}
-            >
-              待确认开工
-            </span>
-            <span
-              className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)]"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <StatusDot tone="warning" />
+            <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
               {modeLabel}
             </span>
+            <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">·</span>
+            <span
+              className="shrink-0 text-[11.5px]"
+              style={{ color: "var(--status-warning)" }}
+            >
+              {stageLabel}
+            </span>
             {card.specEnabled ? (
-              <span
-                className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] text-[var(--ink-tertiary)]"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                规格
-              </span>
+              <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">· 规格</span>
             ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              aria-label={expanded ? "收起方案" : "展开方案"}
+              onClick={() => setExpanded((v) => !v)}
+              className="tp-icon-btn"
+              style={{ width: 24, height: 24 }}
+            >
+              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            <button
+              type="button"
+              aria-label="取消任务"
+              title="取消任务"
+              disabled={Boolean(submitting)}
+              onClick={() => void handleCancel()}
+              className="tp-icon-btn"
+              style={{ width: 24, height: 24 }}
+            >
+              <X size={13} />
+            </button>
           </div>
         </div>
 
-        {/* Body */}
-        <div className="flex flex-col gap-3 p-3.5">
-          {/* Editable Task Title */}
-          <input
-            value={draftTitle}
-            onChange={(e) => setDraftTitle(e.target.value)}
-            placeholder="任务标题"
-            className="w-full rounded-[8px] px-2.5 py-1.5 text-[13px] font-medium text-[var(--ink-primary)] outline-none"
-            style={{
-              background: "var(--bg-card)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
-          />
-
-          {/* SOLO EDITOR */}
-          {card.mode === "solo" ? (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-                  执行步骤 ({draftSteps.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraftSteps((prev) => [
-                      ...prev,
-                      {
-                        id: `step-${Date.now()}-${prev.length + 1}`,
-                        title: `步骤 ${prev.length + 1}`,
-                        prompt: "",
-                        status: "pending",
-                      },
-                    ])
-                  }
-                  className="tp-press inline-flex items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                >
-                  <Plus size={11.5} />
-                  <span>添加步骤</span>
-                </button>
-              </div>
-
-              {draftSteps.map((st, idx) => {
-                const key = `solo:${st.id}`;
-                const isOpen = expandedEditorKey === key;
-                return (
-                  <div
-                    key={st.id}
-                    className="flex flex-col gap-1.5 rounded-[10px] p-2"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <span className="tp-tabular w-4 shrink-0 text-center text-[11px] text-[var(--ink-muted)]">
-                        {idx + 1}
-                      </span>
-                      <input
-                        value={st.title}
-                        onChange={(e) =>
-                          setDraftSteps((prev) =>
-                            prev.map((item) =>
-                              item.id === st.id ? { ...item, title: e.target.value } : item,
-                            ),
-                          )
-                        }
-                        placeholder="步骤标题"
-                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setExpandedEditorKey(isOpen ? null : key)}
-                        className="border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      >
-                        {isOpen ? "收起提示词" : "编辑提示词"}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="删除步骤"
-                        onClick={() =>
-                          setDraftSteps((prev) => prev.filter((item) => item.id !== st.id))
-                        }
-                        className="border-0 bg-transparent p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-
-                    {isOpen ? (
-                      <div className="flex flex-col gap-1.5 pt-1">
-                        <textarea
-                          rows={3}
-                          value={st.prompt ?? ""}
-                          onChange={(e) =>
-                            setDraftSteps((prev) =>
-                              prev.map((item) =>
-                                item.id === st.id ? { ...item, prompt: e.target.value } : item,
-                              ),
-                            )
-                          }
-                          placeholder="输入该步骤的具体执行提示词…"
-                          className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.5] text-[var(--ink-primary)] outline-none"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: "0.5px solid var(--edge-strong)",
-                          }}
-                        />
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            disabled={!(st.prompt || st.title).trim() || Boolean(rewritingKey)}
-                            onClick={() =>
-                              void handleRewritePrompt(
-                                key,
-                                st.prompt?.trim() || st.title,
-                                `主任务：${draftTitle}\n步骤：${st.title}`,
-                                (rewritten) =>
-                                  setDraftSteps((prev) =>
-                                    prev.map((item) =>
-                                      item.id === st.id ? { ...item, prompt: rewritten } : item,
-                                    ),
-                                  ),
-                              )
-                            }
-                            className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-strong)",
-                            }}
-                          >
-                            {rewritingKey === key ? (
-                              <Loader2 size={11} className="animate-spin" />
-                            ) : (
-                              <Sparkles size={11} />
-                            )}
-                            <span>AI 重写提示词</span>
-                          </button>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
+        {/* Crisp Body */}
+        {expanded ? (
+          <div className="flex flex-col">
+            {/* Editable Task Title */}
+            <div
+              className="px-4 py-2.5"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <input
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                placeholder="任务标题"
+                className="w-full border-0 bg-transparent text-[13.5px] font-medium text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+              />
             </div>
-          ) : null}
 
-          {/* PARALLEL EDITOR */}
-          {card.mode === "parallel" ? (
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] text-[var(--ink-muted)]">
-                  拖拽左侧手柄可将任务调配到其他模型行
-                </span>
-                <div className="flex items-center gap-1">
+            {/* SOLO EDITOR */}
+            {card.mode === "solo" ? (
+              <div className="flex flex-col">
+                <div className="flex items-center justify-between px-4 pt-2.5 pb-1.5">
+                  <span className="text-[11px] text-[var(--ink-muted)]">
+                    执行步骤 ({draftSteps.length})
+                  </span>
                   <button
                     type="button"
                     onClick={() =>
-                      setDraftWorkers((prev) => [
+                      setDraftSteps((prev) => [
                         ...prev,
                         {
-                          id: `w-${Date.now()}-${prev.length + 1}`,
-                          role: `执行代理 ${prev.length + 1}`,
-                          engine: defChoice.engine,
-                          model: defChoice.model,
-                          effortLevel: "medium",
-                          task: "",
+                          id: `step-${Date.now()}-${prev.length + 1}`,
+                          title: `步骤 ${prev.length + 1}`,
+                          prompt: "",
                           status: "pending",
                         },
                       ])
                     }
-                    className="tp-press inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
+                    className="inline-flex items-center gap-1 border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
                     <Plus size={11} />
-                    <span>添加模型</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const newId = `w-${Date.now()}-${draftWorkers.length + 1}`;
-                      setDraftWorkers((prev) => [
-                        ...prev,
-                        {
-                          id: newId,
-                          role: `子任务 ${prev.length + 1}`,
-                          engine: defChoice.engine,
-                          model: defChoice.model,
-                          effortLevel: "medium",
-                          task: "请补充该子任务的具体目标与交付物",
-                          status: "pending",
-                        },
-                      ]);
-                      setExpandedEditorKey(`parallel:${newId}`);
-                    }}
-                    className="tp-press inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <Plus size={11} />
-                    <span>添加任务</span>
+                    <span>添加步骤</span>
                   </button>
                 </div>
-              </div>
 
-              {draftWorkers.map((w) => {
-                const key = `parallel:${w.id}`;
-                const isOpen = expandedEditorKey === key;
-                const isDropTarget = dragOverWorkerId === w.id && dragWorkerId !== w.id;
-                return (
-                  <div
-                    key={w.id}
-                    draggable
-                    onDragStart={(e) => {
-                      setDragWorkerId(w.id);
-                      e.dataTransfer.setData("text/plain", w.id);
-                      e.dataTransfer.effectAllowed = "move";
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      if (dragOverWorkerId !== w.id) setDragOverWorkerId(w.id);
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverWorkerId === w.id) setDragOverWorkerId(null);
-                    }}
-                    onDrop={(e) => handleWorkerDrop(e, w.id)}
-                    onDragEnd={() => {
-                      setDragWorkerId(null);
-                      setDragOverWorkerId(null);
-                    }}
-                    className={cn(
-                      "flex flex-col gap-1.5 rounded-[10px] p-2 transition-colors",
-                      isDropTarget && "ring-1 ring-[var(--ink-primary)]",
-                    )}
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className="cursor-grab text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                        title="拖拽以交换任务归属"
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {draftSteps.map((st, idx) => {
+                    const key = `solo:${st.id}`;
+                    const isOpen = expandedEditorKey === key;
+                    return (
+                      <div
+                        key={st.id}
+                        className="group/row flex flex-col gap-2 px-4 py-2 transition-colors hover:bg-[var(--bg-hover)]/45"
+                        style={{ borderColor: "var(--edge-hairline)" }}
                       >
-                        <GripVertical size={12.5} />
-                      </span>
-                      <input
-                        value={w.role}
-                        onChange={(e) =>
-                          setDraftWorkers((prev) =>
-                            prev.map((item) =>
-                              item.id === w.id ? { ...item, role: e.target.value } : item,
-                            ),
-                          )
-                        }
-                        placeholder="角色名"
-                        className="min-w-[84px] flex-1 border-0 bg-transparent text-[12px] font-medium text-[var(--ink-primary)] outline-none"
-                      />
-                      {renderModelSelect(w.engine, w.model, (engine, model) =>
-                        setDraftWorkers((prev) =>
-                          prev.map((item) =>
-                            item.id === w.id ? { ...item, engine, model } : item,
-                          ),
-                        ),
-                      )}
-                      {renderEffortSelect(w.effortLevel, (effortLevel) =>
-                        setDraftWorkers((prev) =>
-                          prev.map((item) =>
-                            item.id === w.id ? { ...item, effortLevel } : item,
-                          ),
-                        ),
-                      )}
-                      <button
-                        type="button"
-                        aria-label="删除任务行"
-                        onClick={() =>
-                          setDraftWorkers((prev) => prev.filter((item) => item.id !== w.id))
-                        }
-                        className="border-0 bg-transparent p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setExpandedEditorKey(isOpen ? null : key)}
-                      className="flex items-center justify-between gap-2 border-0 bg-transparent pl-4 text-left text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      <span className="truncate">{w.task || "点击编辑完整提示词…"}</span>
-                      <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
-                        {isOpen ? "收起" : "编辑提示词"}
-                      </span>
-                    </button>
-
-                    {isOpen ? (
-                      <div className="flex flex-col gap-1.5 pt-1 pl-4">
-                        <textarea
-                          rows={3}
-                          value={w.task}
-                          onChange={(e) =>
-                            setDraftWorkers((prev) =>
-                              prev.map((item) =>
-                                item.id === w.id ? { ...item, task: e.target.value } : item,
-                              ),
-                            )
-                          }
-                          placeholder="输入交给该代理的完整提示词…"
-                          className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.5] text-[var(--ink-primary)] outline-none"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: "0.5px solid var(--edge-strong)",
-                          }}
-                        />
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            disabled={!w.task.trim() || Boolean(rewritingKey)}
-                            onClick={() =>
-                              void handleRewritePrompt(
-                                key,
-                                w.task,
-                                `主任务：${draftTitle}\n角色：${w.role}\n模型：${w.model}`,
-                                (rewritten) =>
-                                  setDraftWorkers((prev) =>
-                                    prev.map((item) =>
-                                      item.id === w.id ? { ...item, task: rewritten } : item,
-                                    ),
-                                  ),
+                        <div className="flex items-center gap-2">
+                          <span className="tp-tabular w-4 shrink-0 text-[11px] text-[var(--ink-muted)]">
+                            {idx + 1}
+                          </span>
+                          <input
+                            value={st.title}
+                            onChange={(e) =>
+                              setDraftSteps((prev) =>
+                                prev.map((item) =>
+                                  item.id === st.id ? { ...item, title: e.target.value } : item,
+                                ),
                               )
                             }
-                            className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-strong)",
-                            }}
+                            placeholder="步骤标题"
+                            className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setExpandedEditorKey(isOpen ? null : key)}
+                            className="shrink-0 border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
                           >
-                            {rewritingKey === key ? (
-                              <Loader2 size={11} className="animate-spin" />
-                            ) : (
-                              <Sparkles size={11} />
-                            )}
-                            <span>AI 重写提示词</span>
+                            {isOpen ? "收起" : "提示词"}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="删除步骤"
+                            onClick={() =>
+                              setDraftSteps((prev) => prev.filter((item) => item.id !== st.id))
+                            }
+                            className="shrink-0 border-0 bg-transparent p-1 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover/row:opacity-100 hover:text-[var(--status-danger)] cursor-pointer"
+                          >
+                            <Trash2 size={12} />
                           </button>
                         </div>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
 
-          {/* SELF_CLAIM EDITOR */}
-          {card.mode === "self_claim" ? (
-            <div className="flex flex-col gap-3">
-              {/* Task Pool */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                        {isOpen ? (
+                          <div className="flex flex-col gap-1.5 pl-6">
+                            <textarea
+                              rows={3}
+                              value={st.prompt ?? ""}
+                              onChange={(e) =>
+                                setDraftSteps((prev) =>
+                                  prev.map((item) =>
+                                    item.id === st.id ? { ...item, prompt: e.target.value } : item,
+                                  ),
+                                )
+                              }
+                              placeholder="输入该步骤的具体执行提示词…"
+                              className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.55] text-[var(--ink-primary)] outline-none"
+                              style={{
+                                background: "var(--bg-canvas)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={!(st.prompt || st.title).trim() || Boolean(rewritingKey)}
+                                onClick={() =>
+                                  void handleRewritePrompt(
+                                    key,
+                                    st.prompt?.trim() || st.title,
+                                    `主任务：${draftTitle}\n步骤：${st.title}`,
+                                    (rewritten) =>
+                                      setDraftSteps((prev) =>
+                                        prev.map((item) =>
+                                          item.id === st.id ? { ...item, prompt: rewritten } : item,
+                                        ),
+                                      ),
+                                  )
+                                }
+                                className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                                style={{
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {rewritingKey === key ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Sparkles size={11} />
+                                )}
+                                <span>AI 重写提示词</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* PARALLEL EDITOR */}
+            {card.mode === "parallel" ? (
+              <div className="flex flex-col">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-2.5 pb-1.5">
+                  <span className="text-[11px] text-[var(--ink-muted)]">
+                    并行执行分配 ({draftWorkers.length}) · 拖拽左侧手柄可交换任务
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftWorkers((prev) => [
+                          ...prev,
+                          {
+                            id: `w-${Date.now()}-${prev.length + 1}`,
+                            role: `执行代理 ${prev.length + 1}`,
+                            engine: defChoice.engine,
+                            model: defChoice.model,
+                            effortLevel: "medium",
+                            task: "",
+                            status: "pending",
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <Plus size={11} />
+                      <span>添加模型</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const newId = `w-${Date.now()}-${draftWorkers.length + 1}`;
+                        setDraftWorkers((prev) => [
+                          ...prev,
+                          {
+                            id: newId,
+                            role: `子任务 ${prev.length + 1}`,
+                            engine: defChoice.engine,
+                            model: defChoice.model,
+                            effortLevel: "medium",
+                            task: "请补充该子任务的具体目标与交付物",
+                            status: "pending",
+                          },
+                        ]);
+                        setExpandedEditorKey(`parallel:${newId}`);
+                      }}
+                      className="inline-flex items-center gap-1 border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <Plus size={11} />
+                      <span>添加任务</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {draftWorkers.map((w) => {
+                    const key = `parallel:${w.id}`;
+                    const isOpen = expandedEditorKey === key;
+                    const isDropTarget = dragOverWorkerId === w.id && dragWorkerId !== w.id;
+                    return (
+                      <div
+                        key={w.id}
+                        draggable
+                        onDragStart={(e) => {
+                          setDragWorkerId(w.id);
+                          e.dataTransfer.setData("text/plain", w.id);
+                          e.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "move";
+                          if (dragOverWorkerId !== w.id) setDragOverWorkerId(w.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverWorkerId === w.id) setDragOverWorkerId(null);
+                        }}
+                        onDrop={(e) => handleWorkerDrop(e, w.id)}
+                        onDragEnd={() => {
+                          setDragWorkerId(null);
+                          setDragOverWorkerId(null);
+                        }}
+                        className={cn(
+                          "group/row flex flex-col gap-1.5 px-4 py-2.5 transition-colors hover:bg-[var(--bg-hover)]/45",
+                          isDropTarget && "bg-[var(--bg-subtle)]",
+                        )}
+                        style={{ borderColor: "var(--edge-hairline)" }}
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="cursor-grab text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                            title="拖拽以交换任务归属"
+                          >
+                            <GripVertical size={12} />
+                          </span>
+                          <input
+                            value={w.role}
+                            onChange={(e) =>
+                              setDraftWorkers((prev) =>
+                                prev.map((item) =>
+                                  item.id === w.id ? { ...item, role: e.target.value } : item,
+                                ),
+                              )
+                            }
+                            placeholder="角色名"
+                            className="min-w-[80px] flex-1 border-0 bg-transparent text-[12.5px] font-medium text-[var(--ink-primary)] outline-none"
+                          />
+                          {renderModelSelect(w.engine, w.model, (engine, model) =>
+                            setDraftWorkers((prev) =>
+                              prev.map((item) =>
+                                item.id === w.id ? { ...item, engine, model } : item,
+                              ),
+                            ),
+                          )}
+                          {renderEffortSelect(w.effortLevel, (effortLevel) =>
+                            setDraftWorkers((prev) =>
+                              prev.map((item) =>
+                                item.id === w.id ? { ...item, effortLevel } : item,
+                              ),
+                            ),
+                          )}
+                          <button
+                            type="button"
+                            aria-label="删除任务行"
+                            onClick={() =>
+                              setDraftWorkers((prev) => prev.filter((item) => item.id !== w.id))
+                            }
+                            className="border-0 bg-transparent p-1 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover/row:opacity-100 hover:text-[var(--status-danger)] cursor-pointer"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setExpandedEditorKey(isOpen ? null : key)}
+                          className="flex items-center justify-between gap-2 border-0 bg-transparent pl-5 text-left text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          <span className="truncate">{w.task || "点击编辑完整提示词…"}</span>
+                          <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                            {isOpen ? "收起" : "编辑"}
+                          </span>
+                        </button>
+
+                        {isOpen ? (
+                          <div className="flex flex-col gap-1.5 pt-1 pl-5">
+                            <textarea
+                              rows={3}
+                              value={w.task}
+                              onChange={(e) =>
+                                setDraftWorkers((prev) =>
+                                  prev.map((item) =>
+                                    item.id === w.id ? { ...item, task: e.target.value } : item,
+                                  ),
+                                )
+                              }
+                              placeholder="输入交给该代理的完整提示词…"
+                              className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.55] text-[var(--ink-primary)] outline-none"
+                              style={{
+                                background: "var(--bg-canvas)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={!w.task.trim() || Boolean(rewritingKey)}
+                                onClick={() =>
+                                  void handleRewritePrompt(
+                                    key,
+                                    w.task,
+                                    `主任务：${draftTitle}\n角色：${w.role}\n模型：${w.model}`,
+                                    (rewritten) =>
+                                      setDraftWorkers((prev) =>
+                                        prev.map((item) =>
+                                          item.id === w.id ? { ...item, task: rewritten } : item,
+                                        ),
+                                      ),
+                                  )
+                                }
+                                className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                                style={{
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {rewritingKey === key ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Sparkles size={11} />
+                                )}
+                                <span>AI 重写提示词</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* SELF_CLAIM EDITOR */}
+            {card.mode === "self_claim" ? (
+              <div className="flex flex-col">
+                <div className="flex items-center justify-between px-4 pt-2.5 pb-1.5">
+                  <span className="text-[11px] text-[var(--ink-muted)]">
                     任务池 ({draftClaimTasks.length})
                   </span>
                   <button
@@ -1085,122 +1145,122 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                       ]);
                       setExpandedEditorKey(`claim:${newId}`);
                     }}
-                    className="tp-press inline-flex items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    className="inline-flex items-center gap-1 border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
                     <Plus size={11} />
                     <span>添加任务</span>
                   </button>
                 </div>
 
-                {draftClaimTasks.map((t, idx) => {
-                  const key = `claim:${t.id}`;
-                  const isOpen = expandedEditorKey === key;
-                  return (
-                    <div
-                      key={t.id}
-                      className="flex flex-col gap-1.5 rounded-[10px] p-2"
-                      style={{
-                        background: "var(--bg-card)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span className="tp-tabular w-4 shrink-0 text-center text-[11px] text-[var(--ink-muted)]">
-                          {idx + 1}
-                        </span>
-                        <input
-                          value={t.title}
-                          onChange={(e) =>
-                            setDraftClaimTasks((prev) =>
-                              prev.map((item) =>
-                                item.id === t.id ? { ...item, title: e.target.value } : item,
-                              ),
-                            )
-                          }
-                          placeholder="任务标题"
-                          className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setExpandedEditorKey(isOpen ? null : key)}
-                          className="border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                        >
-                          {isOpen ? "收起" : "编辑提示词"}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="删除任务"
-                          onClick={() =>
-                            setDraftClaimTasks((prev) => prev.filter((item) => item.id !== t.id))
-                          }
-                          className="border-0 bg-transparent p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-
-                      {isOpen ? (
-                        <div className="flex flex-col gap-1.5 pt-1">
-                          <textarea
-                            rows={3}
-                            value={t.prompt}
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {draftClaimTasks.map((t, idx) => {
+                    const key = `claim:${t.id}`;
+                    const isOpen = expandedEditorKey === key;
+                    return (
+                      <div
+                        key={t.id}
+                        className="group/row flex flex-col gap-1.5 px-4 py-2 transition-colors hover:bg-[var(--bg-hover)]/45"
+                        style={{ borderColor: "var(--edge-hairline)" }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="tp-tabular w-4 shrink-0 text-[11px] text-[var(--ink-muted)]">
+                            {idx + 1}
+                          </span>
+                          <input
+                            value={t.title}
                             onChange={(e) =>
                               setDraftClaimTasks((prev) =>
                                 prev.map((item) =>
-                                  item.id === t.id ? { ...item, prompt: e.target.value } : item,
+                                  item.id === t.id ? { ...item, title: e.target.value } : item,
                                 ),
                               )
                             }
-                            placeholder="输入任务完整提示词…"
-                            className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.5] text-[var(--ink-primary)] outline-none"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-strong)",
-                            }}
+                            placeholder="任务标题"
+                            className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
                           />
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              disabled={!(t.prompt || t.title).trim() || Boolean(rewritingKey)}
-                              onClick={() =>
-                                void handleRewritePrompt(
-                                  key,
-                                  t.prompt.trim() || t.title,
-                                  `主任务：${draftTitle}\n子任务：${t.title}`,
-                                  (rewritten) =>
-                                    setDraftClaimTasks((prev) =>
-                                      prev.map((item) =>
-                                        item.id === t.id ? { ...item, prompt: rewritten } : item,
-                                      ),
-                                    ),
+                          <button
+                            type="button"
+                            onClick={() => setExpandedEditorKey(isOpen ? null : key)}
+                            className="shrink-0 border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {isOpen ? "收起" : "提示词"}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="删除任务"
+                            onClick={() =>
+                              setDraftClaimTasks((prev) => prev.filter((item) => item.id !== t.id))
+                            }
+                            className="shrink-0 border-0 bg-transparent p-1 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover/row:opacity-100 hover:text-[var(--status-danger)] cursor-pointer"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+
+                        {isOpen ? (
+                          <div className="flex flex-col gap-1.5 pl-6">
+                            <textarea
+                              rows={3}
+                              value={t.prompt}
+                              onChange={(e) =>
+                                setDraftClaimTasks((prev) =>
+                                  prev.map((item) =>
+                                    item.id === t.id ? { ...item, prompt: e.target.value } : item,
+                                  ),
                                 )
                               }
-                              className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                              placeholder="输入任务完整提示词…"
+                              className="w-full resize-y rounded-[8px] p-2 text-[12px] leading-[1.55] text-[var(--ink-primary)] outline-none"
                               style={{
-                                background: "var(--bg-elevated)",
-                                border: "0.5px solid var(--edge-strong)",
+                                background: "var(--bg-canvas)",
+                                border: "0.5px solid var(--edge-hairline)",
                               }}
-                            >
-                              {rewritingKey === key ? (
-                                <Loader2 size={11} className="animate-spin" />
-                              ) : (
-                                <Sparkles size={11} />
-                              )}
-                              <span>AI 重写提示词</span>
-                            </button>
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={!(t.prompt || t.title).trim() || Boolean(rewritingKey)}
+                                onClick={() =>
+                                  void handleRewritePrompt(
+                                    key,
+                                    t.prompt.trim() || t.title,
+                                    `主任务：${draftTitle}\n子任务：${t.title}`,
+                                    (rewritten) =>
+                                      setDraftClaimTasks((prev) =>
+                                        prev.map((item) =>
+                                          item.id === t.id ? { ...item, prompt: rewritten } : item,
+                                        ),
+                                      ),
+                                  )
+                                }
+                                className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                                style={{
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {rewritingKey === key ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Sparkles size={11} />
+                                )}
+                                <span>AI 重写提示词</span>
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
 
-              {/* Worker Pool */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-                    临时工池 ({draftClaimWorkers.length})
+                {/* Worker Pool */}
+                <div
+                  className="flex items-center justify-between px-4 pt-3 pb-1.5"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span className="text-[11px] text-[var(--ink-muted)]">
+                    执行模型池 ({draftClaimWorkers.length})
                   </span>
                   <button
                     type="button"
@@ -1209,7 +1269,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                         ...prev,
                         {
                           id: `cw-${Date.now()}-${prev.length + 1}`,
-                          role: `临时工 ${prev.length + 1}`,
+                          role: `执行者 ${prev.length + 1}`,
                           engine: defChoice.engine,
                           model: defChoice.model,
                           effortLevel: "medium",
@@ -1217,122 +1277,120 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                         },
                       ])
                     }
-                    className="tp-press inline-flex items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    className="inline-flex items-center gap-1 border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
                     <Plus size={11} />
-                    <span>添加临时工</span>
+                    <span>添加模型</span>
                   </button>
                 </div>
 
-                {draftClaimWorkers.map((cw) => (
-                  <div
-                    key={cw.id}
-                    className="flex flex-wrap items-center gap-1.5 rounded-[10px] px-2.5 py-1.5"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <input
-                      value={cw.role}
-                      onChange={(e) =>
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {draftClaimWorkers.map((cw) => (
+                    <div
+                      key={cw.id}
+                      className="group/row flex flex-wrap items-center gap-2 px-4 py-2 transition-colors hover:bg-[var(--bg-hover)]/45"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <input
+                        value={cw.role}
+                        onChange={(e) =>
+                          setDraftClaimWorkers((prev) =>
+                            prev.map((item) =>
+                              item.id === cw.id ? { ...item, role: e.target.value } : item,
+                            ),
+                          )
+                        }
+                        placeholder="执行者名称"
+                        className="min-w-[80px] flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
+                      />
+                      {renderModelSelect(cw.engine, cw.model, (engine, model) =>
                         setDraftClaimWorkers((prev) =>
                           prev.map((item) =>
-                            item.id === cw.id ? { ...item, role: e.target.value } : item,
+                            item.id === cw.id ? { ...item, engine, model } : item,
                           ),
-                        )
-                      }
-                      placeholder="临时工名称"
-                      className="min-w-[80px] flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
-                    />
-                    {renderModelSelect(cw.engine, cw.model, (engine, model) =>
-                      setDraftClaimWorkers((prev) =>
-                        prev.map((item) =>
-                          item.id === cw.id ? { ...item, engine, model } : item,
                         ),
-                      ),
-                    )}
-                    {renderEffortSelect(cw.effortLevel, (effortLevel) =>
-                      setDraftClaimWorkers((prev) =>
-                        prev.map((item) =>
-                          item.id === cw.id ? { ...item, effortLevel } : item,
+                      )}
+                      {renderEffortSelect(cw.effortLevel, (effortLevel) =>
+                        setDraftClaimWorkers((prev) =>
+                          prev.map((item) =>
+                            item.id === cw.id ? { ...item, effortLevel } : item,
+                          ),
                         ),
-                      ),
-                    )}
+                      )}
+                      <button
+                        type="button"
+                        aria-label="移除执行者"
+                        onClick={() =>
+                          setDraftClaimWorkers((prev) => prev.filter((item) => item.id !== cw.id))
+                        }
+                        className="border-0 bg-transparent p-1 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover/row:opacity-100 hover:text-[var(--status-danger)] cursor-pointer"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {/* BLIND EDITOR */}
+            {card.mode === "blind" ? (
+              <div className="flex flex-col">
+                <div
+                  className="flex flex-col gap-2 px-4 py-3"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-[var(--ink-muted)]">盲选统一题目</span>
                     <button
                       type="button"
-                      aria-label="移除临时工"
+                      disabled={!sharedBlindPrompt.trim() || Boolean(rewritingKey)}
                       onClick={() =>
-                        setDraftClaimWorkers((prev) => prev.filter((item) => item.id !== cw.id))
+                        void handleRewritePrompt(
+                          "blind:shared",
+                          sharedBlindPrompt,
+                          `盲选主题：${draftTitle}`,
+                          (rewritten) => {
+                            setSharedBlindPrompt(rewritten);
+                            setDraftWorkers((prev) =>
+                              prev.map((item) => ({ ...item, task: rewritten })),
+                            );
+                          },
+                        )
                       }
-                      className="border-0 bg-transparent p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                      className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                      style={{
+                        background: "transparent",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
                     >
-                      <Trash2 size={12} />
+                      {rewritingKey === "blind:shared" ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={11} />
+                      )}
+                      <span>AI 重写提示词</span>
                     </button>
                   </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {/* BLIND EDITOR */}
-          {card.mode === "blind" ? (
-            <div className="flex flex-col gap-2.5">
-              {/* Shared Prompt */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">盲选统一题目</span>
-                  <button
-                    type="button"
-                    disabled={!sharedBlindPrompt.trim() || Boolean(rewritingKey)}
-                    onClick={() =>
-                      void handleRewritePrompt(
-                        "blind:shared",
-                        sharedBlindPrompt,
-                        `盲选主题：${draftTitle}`,
-                        (rewritten) => {
-                          setSharedBlindPrompt(rewritten);
-                          setDraftWorkers((prev) =>
-                            prev.map((item) => ({ ...item, task: rewritten })),
-                          );
-                        },
-                      )
-                    }
-                    className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                    style={{
-                      background: "var(--bg-card)",
-                      border: "0.5px solid var(--edge-strong)",
+                  <textarea
+                    rows={3}
+                    value={sharedBlindPrompt}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSharedBlindPrompt(next);
+                      setDraftWorkers((prev) => prev.map((item) => ({ ...item, task: next })));
                     }}
-                  >
-                    {rewritingKey === "blind:shared" ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : (
-                      <Sparkles size={11} />
-                    )}
-                    <span>AI 重写提示词</span>
-                  </button>
+                    placeholder="输入所有参赛模型共同作答的完整提示词…"
+                    className="w-full resize-y rounded-[8px] p-2.5 text-[12px] leading-[1.55] text-[var(--ink-primary)] outline-none"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  />
                 </div>
-                <textarea
-                  rows={3}
-                  value={sharedBlindPrompt}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSharedBlindPrompt(next);
-                    setDraftWorkers((prev) => prev.map((item) => ({ ...item, task: next })));
-                  }}
-                  placeholder="输入所有参赛模型共同作答的完整提示词…"
-                  className="w-full resize-y rounded-[9px] p-2.5 text-[12px] leading-[1.5] text-[var(--ink-primary)] outline-none"
-                  style={{
-                    background: "var(--bg-card)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                />
-              </div>
 
-              {/* Contenders */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                <div className="flex items-center justify-between px-4 pt-2.5 pb-1.5">
+                  <span className="text-[11px] text-[var(--ink-muted)]">
                     参赛模型 ({draftWorkers.length})
                   </span>
                   <button
@@ -1351,148 +1409,145 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                         },
                       ])
                     }
-                    className="tp-press inline-flex items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    className="inline-flex items-center gap-1 border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
                     <Plus size={11} />
-                    <span>添加参赛模型</span>
+                    <span>添加模型</span>
                   </button>
                 </div>
 
-                {draftWorkers.map((w) => {
-                  const key = `blind:${w.id}`;
-                  const isOpen = expandedEditorKey === key;
-                  return (
-                    <div
-                      key={w.id}
-                      className="flex flex-col gap-1.5 rounded-[10px] p-2"
-                      style={{
-                        background: "var(--bg-card)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <input
-                          value={w.role}
-                          onChange={(e) =>
-                            setDraftWorkers((prev) =>
-                              prev.map((item) =>
-                                item.id === w.id ? { ...item, role: e.target.value } : item,
-                              ),
-                            )
-                          }
-                          placeholder="方案名"
-                          className="min-w-[72px] flex-1 border-0 bg-transparent text-[12px] font-medium text-[var(--ink-primary)] outline-none"
-                        />
-                        {renderModelSelect(w.engine, w.model, (engine, model) =>
-                          setDraftWorkers((prev) =>
-                            prev.map((item) =>
-                              item.id === w.id ? { ...item, engine, model } : item,
-                            ),
-                          ),
-                        )}
-                        {renderEffortSelect(w.effortLevel, (effortLevel) =>
-                          setDraftWorkers((prev) =>
-                            prev.map((item) =>
-                              item.id === w.id ? { ...item, effortLevel } : item,
-                            ),
-                          ),
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setExpandedEditorKey(isOpen ? null : key)}
-                          className="border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                        >
-                          {isOpen ? "收起" : "独立提示词"}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="移除参赛模型"
-                          onClick={() =>
-                            setDraftWorkers((prev) => prev.filter((item) => item.id !== w.id))
-                          }
-                          className="border-0 bg-transparent p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-
-                      {isOpen ? (
-                        <div className="flex flex-col gap-1.5 pt-1">
-                          <textarea
-                            rows={2}
-                            value={w.task}
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {draftWorkers.map((w) => {
+                    const key = `blind:${w.id}`;
+                    const isOpen = expandedEditorKey === key;
+                    return (
+                      <div
+                        key={w.id}
+                        className="group/row flex flex-col gap-1.5 px-4 py-2 transition-colors hover:bg-[var(--bg-hover)]/45"
+                        style={{ borderColor: "var(--edge-hairline)" }}
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            value={w.role}
                             onChange={(e) =>
                               setDraftWorkers((prev) =>
                                 prev.map((item) =>
-                                  item.id === w.id ? { ...item, task: e.target.value } : item,
+                                  item.id === w.id ? { ...item, role: e.target.value } : item,
                                 ),
                               )
                             }
-                            className="w-full resize-y rounded-[8px] p-2 text-[11.5px] leading-[1.5] text-[var(--ink-primary)] outline-none"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-strong)",
-                            }}
+                            placeholder="方案名"
+                            className="min-w-[72px] flex-1 border-0 bg-transparent text-[12.5px] font-medium text-[var(--ink-primary)] outline-none"
                           />
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              disabled={!w.task.trim() || Boolean(rewritingKey)}
-                              onClick={() =>
-                                void handleRewritePrompt(
-                                  key,
-                                  w.task,
-                                  `盲选参赛者：${w.role} (${w.model})`,
-                                  (rewritten) =>
-                                    setDraftWorkers((prev) =>
-                                      prev.map((item) =>
-                                        item.id === w.id ? { ...item, task: rewritten } : item,
-                                      ),
-                                    ),
+                          {renderModelSelect(w.engine, w.model, (engine, model) =>
+                            setDraftWorkers((prev) =>
+                              prev.map((item) =>
+                                item.id === w.id ? { ...item, engine, model } : item,
+                              ),
+                            ),
+                          )}
+                          {renderEffortSelect(w.effortLevel, (effortLevel) =>
+                            setDraftWorkers((prev) =>
+                              prev.map((item) =>
+                                item.id === w.id ? { ...item, effortLevel } : item,
+                              ),
+                            ),
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setExpandedEditorKey(isOpen ? null : key)}
+                            className="border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {isOpen ? "收起" : "独立提示词"}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="移除参赛模型"
+                            onClick={() =>
+                              setDraftWorkers((prev) => prev.filter((item) => item.id !== w.id))
+                            }
+                            className="border-0 bg-transparent p-1 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover/row:opacity-100 hover:text-[var(--status-danger)] cursor-pointer"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+
+                        {isOpen ? (
+                          <div className="flex flex-col gap-1.5 pt-1">
+                            <textarea
+                              rows={2}
+                              value={w.task}
+                              onChange={(e) =>
+                                setDraftWorkers((prev) =>
+                                  prev.map((item) =>
+                                    item.id === w.id ? { ...item, task: e.target.value } : item,
+                                  ),
                                 )
                               }
-                              className="tp-press inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                              className="w-full resize-y rounded-[8px] p-2 text-[11.5px] leading-[1.55] text-[var(--ink-primary)] outline-none"
                               style={{
-                                background: "var(--bg-elevated)",
-                                border: "0.5px solid var(--edge-strong)",
+                                background: "var(--bg-canvas)",
+                                border: "0.5px solid var(--edge-hairline)",
                               }}
-                            >
-                              {rewritingKey === key ? (
-                                <Loader2 size={11} className="animate-spin" />
-                              ) : (
-                                <Sparkles size={11} />
-                              )}
-                              <span>AI 重写提示词</span>
-                            </button>
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={!w.task.trim() || Boolean(rewritingKey)}
+                                onClick={() =>
+                                  void handleRewritePrompt(
+                                    key,
+                                    w.task,
+                                    `盲选参赛者：${w.role} (${w.model})`,
+                                    (rewritten) =>
+                                      setDraftWorkers((prev) =>
+                                        prev.map((item) =>
+                                          item.id === w.id ? { ...item, task: rewritten } : item,
+                                        ),
+                                      ),
+                                  )
+                                }
+                                className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                                style={{
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {rewritingKey === key ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Sparkles size={11} />
+                                )}
+                                <span>AI 重写提示词</span>
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {editorError ? (
-            <div className="text-[11.5px] text-[var(--status-danger)]">{editorError}</div>
-          ) : null}
-        </div>
+            {editorError ? (
+              <div className="px-4 py-2 text-[11.5px] text-[var(--status-danger)]">
+                {editorError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
-        {/* Footer */}
+        {/* Clean Footer */}
         <div
-          className="flex items-center justify-end gap-2 px-3.5 py-2.5"
+          className="flex items-center justify-end gap-2 px-4 py-2.5"
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <button
             type="button"
             disabled={Boolean(submitting)}
             onClick={() => void handleCancel()}
-            className="tp-press inline-flex h-7 items-center rounded-full px-3 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-            style={{
-              background: "transparent",
-              border: "0.5px solid var(--edge-strong)",
-            }}
+            className="tp-press inline-flex h-[28px] items-center rounded-full border-0 bg-transparent px-3 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
           >
             {submitting === "cancel" ? "取消中…" : "取消"}
           </button>
@@ -1500,7 +1555,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
             type="button"
             disabled={Boolean(submitting)}
             onClick={() => void handleApprove()}
-            className="tp-press inline-flex h-7 items-center gap-1.5 rounded-full border-0 px-3.5 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+            className="tp-press inline-flex h-[28px] items-center gap-1.5 rounded-full border-0 px-3.5 text-[12px] font-medium cursor-pointer disabled:opacity-45"
             style={{
               background: "var(--ink-primary)",
               color: "var(--bg-canvas)",
@@ -1509,9 +1564,9 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
             {submitting === "approve" ? (
               <Loader2 size={12} className="animate-spin" />
             ) : (
-              <Check size={12.5} strokeWidth={2.3} />
+              <Check size={12} strokeWidth={2.2} />
             )}
-            <span>{submitting === "approve" ? "启动中…" : "确认开工"}</span>
+            <span>{submitting === "approve" ? "启动中…" : "批准执行"}</span>
           </button>
         </div>
       </div>
@@ -1519,97 +1574,78 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
   }
 
   /* ======================================================================== */
-  /* EXECUTION MODE (collapsed by default)                                    */
+  /* EXECUTION & COMPLETED MODE                                               */
   /* ======================================================================== */
-  const parallelPhases: Array<{ id: LiveTaskCardPayload["phase"]; label: string }> = [
-    { id: "dispatching", label: "派单中" },
-    { id: "running", label: "并行执行中" },
-    { id: "summarizing", label: "汇总中" },
-  ];
-  const currentPhaseRank =
-    card.phase === "dispatching"
-      ? 0
-      : card.phase === "running"
-        ? 1
-        : card.phase === "summarizing"
-          ? 2
-          : 3;
-
   return (
     <div className="flex w-full max-w-[560px] flex-col gap-2">
       <div
-        className="flex w-full flex-col overflow-hidden rounded-[14px]"
+        className="flex w-full flex-col overflow-hidden rounded-[13px]"
         style={{
           background: "var(--bg-elevated)",
-          border: "0.5px solid var(--edge-strong)",
-          boxShadow: "var(--shadow-xs)",
+          border: "0.5px solid var(--edge-hairline)",
         }}
       >
-        {/* Collapsed / Always-visible Header Row */}
+        {/* Clean Single-Line Header */}
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          className="flex w-full items-center justify-between gap-2.5 border-0 bg-transparent px-3.5 py-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+          className="flex w-full items-center justify-between gap-3 border-0 bg-transparent px-3.5 py-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)]/45"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <StatusGlyph status={card.phase === "completed" ? "done" : "running"} />
-            <span
-              className="shrink-0 rounded-full px-2 py-[1px] text-[10.5px] font-normal text-[var(--ink-secondary)]"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              {modeLabel}
+            <StatusDot
+              tone={card.phase === "completed" ? "done" : "active"}
+              pulse={isActiveExecution}
+            />
+            <span className="min-w-0 truncate text-[13px] font-medium text-[var(--ink-primary)]">
+              {card.title || modeLabel}
             </span>
-            {card.specEnabled ? (
-              <span
-                className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-tertiary)]"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                规格
-              </span>
-            ) : null}
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--ink-primary)]">
-              {card.title}
+            <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">·</span>
+            <span className="shrink-0 text-[11.5px] text-[var(--ink-tertiary)]">
+              {stageLabel}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-tertiary)]">
-            <span className="tp-tabular">{progressSummary}</span>
+          <div className="flex shrink-0 items-center gap-2.5 text-[11px] text-[var(--ink-muted)]">
+            <span className="tp-tabular text-[var(--ink-secondary)]">{progress.label}</span>
             {totalToolCalls > 0 ? (
-              <span className="tp-tabular inline-flex items-center gap-0.5 text-[var(--ink-muted)]">
-                <Wrench size={10.5} />
+              <span className="tp-tabular inline-flex items-center gap-0.5">
+                <Wrench size={10} />
                 {totalToolCalls}
               </span>
             ) : null}
-            <span className="tp-tabular text-[var(--ink-muted)]">{formatElapsed(elapsedMs)}</span>
-            {expanded ? (
-              <ChevronDown size={13} className="text-[var(--ink-muted)]" />
-            ) : (
-              <ChevronRight size={13} className="text-[var(--ink-muted)]" />
-            )}
+            <span className="tp-tabular">{formatElapsed(elapsedMs)}</span>
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </div>
         </button>
 
-        {/* Expanded Details */}
+        {/* Compact 2px Hairline Progress Bar */}
+        {isActiveExecution ? (
+          <div
+            className="h-[2px] w-full overflow-hidden"
+            style={{ background: "var(--edge-hairline)" }}
+          >
+            <div
+              className="h-full transition-[width] duration-300 ease-out"
+              style={{
+                width: `${progress.pct}%`,
+                background: "var(--ink-primary)",
+              }}
+            />
+          </div>
+        ) : null}
+
+        {/* Expanded Body: Clean Rows Separated by 0.5px Hairlines */}
         {expanded ? (
           <div
-            className="flex flex-col gap-2.5 px-3.5 py-3"
-            style={{
-              borderTop: "0.5px solid var(--edge-hairline)",
-              background: "color-mix(in srgb, var(--bg-subtle) 55%, transparent)",
-            }}
+            className="flex flex-col"
+            style={{ borderTop: isActiveExecution ? undefined : "0.5px solid var(--edge-hairline)" }}
           >
-            {/* SOLO TIMELINE */}
+            {/* SOLO STEPS */}
             {card.mode === "solo" ? (
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {(card.steps ?? []).length === 0 ? (
-                  <div className="text-[12px] text-[var(--ink-muted)]">暂无步骤记录</div>
+                  <div className="px-3.5 py-2.5 text-[12px] text-[var(--ink-muted)]">暂无步骤记录</div>
                 ) : (
                   (card.steps ?? []).map((st) => {
                     const stepElapsed =
@@ -1619,24 +1655,28 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                     const tools = st.toolCalls ?? [];
                     const toolsOpen = Boolean(expandedToolStepIds[st.id]);
                     return (
-                      <div key={st.id} className="flex flex-col gap-1">
+                      <div
+                        key={st.id}
+                        className="flex flex-col gap-1.5 px-3.5 py-2"
+                        style={{ borderColor: "var(--edge-hairline)" }}
+                      >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             <StatusGlyph status={st.status} />
                             <span
                               className={cn(
                                 "truncate text-[12.5px]",
-                                st.status === "done"
-                                  ? "text-[var(--ink-secondary)]"
-                                  : st.status === "running"
-                                    ? "font-medium text-[var(--ink-primary)]"
+                                st.status === "running"
+                                  ? "font-medium text-[var(--ink-primary)]"
+                                  : st.status === "done"
+                                    ? "text-[var(--ink-secondary)]"
                                     : "text-[var(--ink-tertiary)]",
                               )}
                             >
                               {st.title}
                             </span>
                           </div>
-                          <div className="flex shrink-0 items-center gap-2">
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
                             {tools.length > 0 ? (
                               <button
                                 type="button"
@@ -1646,7 +1686,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                                     [st.id]: !prev[st.id],
                                   }))
                                 }
-                                className="inline-flex items-center gap-1 rounded-full border-0 bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                className="inline-flex items-center gap-0.5 border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
                               >
                                 <Wrench size={10} />
                                 <span className="tp-tabular">{tools.length}</span>
@@ -1654,9 +1694,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                               </button>
                             ) : null}
                             {stepElapsed !== null ? (
-                              <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
-                                {formatElapsed(stepElapsed)}
-                              </span>
+                              <span className="tp-tabular">{formatElapsed(stepElapsed)}</span>
                             ) : null}
                           </div>
                         </div>
@@ -1665,7 +1703,7 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                           <div
                             className="ml-5 flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px]"
                             style={{
-                              background: "var(--bg-elevated)",
+                              background: "var(--bg-subtle)",
                               border: "0.5px solid var(--edge-hairline)",
                             }}
                           >
@@ -1691,317 +1729,52 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
               </div>
             ) : null}
 
-            {/* PARALLEL VIEW */}
-            {card.mode === "parallel" ? (
-              <div className="flex flex-col gap-2.5">
-                {/* Phase Strip */}
-                <div className="flex items-center gap-1.5 text-[11px]">
-                  {parallelPhases.map((ph, idx) => {
-                    const active = currentPhaseRank === idx;
-                    const passed = currentPhaseRank > idx;
-                    return (
-                      <div key={ph.id} className="flex items-center gap-1.5">
-                        <span
-                          className={cn(
-                            "rounded-full px-2 py-0.5 transition-colors",
-                            active
-                              ? "font-medium text-[var(--ink-primary)]"
-                              : passed
-                                ? "text-[var(--ink-secondary)]"
-                                : "text-[var(--ink-muted)]",
-                          )}
-                          style={{
-                            background: active ? "var(--bg-elevated)" : "transparent",
-                            border: active
-                              ? "0.5px solid var(--edge-strong)"
-                              : "0.5px solid transparent",
-                          }}
-                        >
-                          {ph.label}
-                        </span>
-                        {idx < parallelPhases.length - 1 ? (
-                          <span className="text-[var(--ink-muted)]">→</span>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Worker Cards */}
-                <div className="flex flex-col gap-1.5">
-                  {(card.workers ?? []).map((w) => {
-                    const isOpen = Boolean(expandedOutputIds[w.id]);
-                    const wElapsed =
-                      w.startedAt != null
-                        ? Math.max(0, (w.completedAt ?? nowMs) - w.startedAt)
-                        : null;
-                    const cleanSummary = stripMarkdownFileLinks(w.summary);
-                    const cleanOutput = stripMarkdownFileLinks(w.output);
-                    const hasExpandable = Boolean(cleanOutput || (w.summary && w.summary.length > 60));
-                    const family = detectModelFamily(w.model, w.engine);
-
-                    return (
-                      <div
-                        key={w.id}
-                        className="flex flex-col gap-1 rounded-[10px] px-2.5 py-2"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!hasExpandable) return;
-                            setExpandedOutputIds((prev) => ({ ...prev, [w.id]: !prev[w.id] }));
-                          }}
-                          className={cn(
-                            "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
-                            hasExpandable ? "cursor-pointer" : "cursor-default",
-                          )}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <StatusGlyph status={w.status} />
-                            <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
-                              {w.role}
-                            </span>
-                            <span
-                              className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              <ModelFamilyIcon family={family} size={10} />
-                              <span>{formatModelLabel(w.model)}</span>
-                              {w.effortLevel ? (
-                                <span className="text-[var(--ink-muted)]">
-                                  · {formatEffortLabel(w.effortLevel)}
-                                </span>
-                              ) : null}
-                            </span>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
-                            {wElapsed !== null ? (
-                              <span className="tp-tabular text-[var(--ink-muted)]">
-                                {formatElapsed(wElapsed)}
-                              </span>
-                            ) : null}
-                            <span
-                              style={{
-                                color:
-                                  w.status === "done"
-                                    ? "var(--status-online)"
-                                    : w.status === "failed"
-                                      ? "var(--status-danger)"
-                                      : "var(--ink-tertiary)",
-                              }}
-                            >
-                              {w.status === "running"
-                                ? "执行中"
-                                : w.status === "done"
-                                  ? "已完成"
-                                  : w.status === "failed"
-                                    ? "失败"
-                                    : "等待"}
-                            </span>
-                          </div>
-                        </button>
-
-                        {cleanSummary && !isOpen ? (
-                          <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
-                            {cleanSummary}
-                          </div>
-                        ) : null}
-
-                        {isOpen && (cleanOutput || cleanSummary) ? (
-                          <div
-                            className="mt-1 max-h-[220px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            {cleanOutput || cleanSummary}
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-
-            {/* SELF_CLAIM VIEW */}
-            {card.mode === "self_claim" ? (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between text-[11.5px] text-[var(--ink-secondary)]">
-                  <span>
-                    共 {card.claimPool?.tasks.length ?? 0} 个任务 ·{" "}
-                    {card.claimPool?.workers.length ?? 0} 名临时工
-                  </span>
-                </div>
-
-                {/* Worker Slots Row */}
-                {(card.claimPool?.workers.length ?? 0) > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {(card.claimPool?.workers ?? []).map((cw) => {
-                      const family = detectModelFamily(cw.model, cw.engine);
-                      return (
-                        <span
-                          key={cw.id}
-                          className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)]"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <StatusGlyph status={cw.status} />
-                          <span className="font-medium text-[var(--ink-primary)]">{cw.role}</span>
-                          <ModelFamilyIcon family={family} size={10} />
-                          <span>{formatModelLabel(cw.model)}</span>
-                          {cw.effortLevel ? (
-                            <span className="text-[var(--ink-muted)]">
-                              · {formatEffortLabel(cw.effortLevel)}
-                            </span>
-                          ) : null}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : null}
-
-                {/* Grouped Tasks: Done / In-Progress / Pending */}
-                {(
-                  [
-                    { label: "已完成", items: groupedClaimTasks.done },
-                    { label: "进行中", items: groupedClaimTasks.claimed },
-                    { label: "待领取", items: groupedClaimTasks.pending },
-                  ] as const
-                ).map((grp) => {
-                  if (grp.items.length === 0) return null;
-                  return (
-                    <div key={grp.label} className="flex flex-col gap-1">
-                      <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">
-                        {grp.label} ({grp.items.length})
-                      </div>
-                      {grp.items.map((t) => {
-                        const isOpen = Boolean(expandedOutputIds[t.id]);
-                        const tElapsed =
-                          t.startedAt != null
-                            ? Math.max(0, (t.completedAt ?? nowMs) - t.startedAt)
-                            : null;
-                        const cleanOut = stripMarkdownFileLinks(t.output || t.summary);
-                        return (
-                          <div
-                            key={t.id}
-                            className="flex flex-col gap-1 rounded-[9px] px-2.5 py-1.5"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (!cleanOut) return;
-                                setExpandedOutputIds((prev) => ({
-                                  ...prev,
-                                  [t.id]: !prev[t.id],
-                                }));
-                              }}
-                              className={cn(
-                                "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
-                                cleanOut ? "cursor-pointer" : "cursor-default",
-                              )}
-                            >
-                              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                                <StatusGlyph status={t.status} />
-                                <span className="truncate text-[12px] text-[var(--ink-primary)]">
-                                  {t.title}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--ink-muted)]">
-                                {t.claimedByLabel ? <span>{t.claimedByLabel}</span> : null}
-                                {tElapsed !== null ? (
-                                  <span className="tp-tabular">{formatElapsed(tElapsed)}</span>
-                                ) : null}
-                              </div>
-                            </button>
-                            {isOpen && cleanOut ? (
-                              <div
-                                className="mt-1 max-h-[180px] overflow-y-auto rounded-[8px] px-2 py-1.5 text-[11px] leading-[1.5] whitespace-pre-wrap text-[var(--ink-secondary)]"
-                                style={{
-                                  background: "var(--bg-subtle)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                {cleanOut}
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            {/* BLIND CONTENDERS VIEW */}
-            {card.mode === "blind" ? (
-              <div className="flex flex-col gap-1.5">
+            {/* PARALLEL & BLIND WORKERS */}
+            {card.mode === "parallel" || card.mode === "blind" ? (
+              <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {(card.workers ?? []).map((w) => {
                   const isOpen = Boolean(expandedOutputIds[w.id]);
                   const wElapsed =
                     w.startedAt != null
                       ? Math.max(0, (w.completedAt ?? nowMs) - w.startedAt)
                       : null;
-                  const cleanOutput = stripMarkdownFileLinks(w.output || w.summary);
+                  const cleanSummary = stripMarkdownFileLinks(w.summary);
+                  const cleanOutput = stripMarkdownFileLinks(w.output);
+                  const expandableText = cleanOutput || cleanSummary;
+                  const hasExpandable = Boolean(expandableText);
                   const family = detectModelFamily(w.model, w.engine);
+
                   return (
                     <div
                       key={w.id}
-                      className="flex flex-col gap-1 rounded-[10px] px-2.5 py-2"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
+                      className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40"
+                      style={{ borderColor: "var(--edge-hairline)" }}
                     >
                       <button
                         type="button"
                         onClick={() => {
-                          if (!cleanOutput) return;
+                          if (!hasExpandable) return;
                           setExpandedOutputIds((prev) => ({ ...prev, [w.id]: !prev[w.id] }));
                         }}
                         className={cn(
                           "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
-                          cleanOutput ? "cursor-pointer" : "cursor-default",
+                          hasExpandable ? "cursor-pointer" : "cursor-default",
                         )}
                       >
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
                           <StatusGlyph status={w.status} />
-                          <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
-                            {w.role}
+                          <ModelFamilyIcon family={family} size={11.5} />
+                          <span className="shrink-0 text-[12px] font-medium text-[var(--ink-primary)]">
+                            {formatModelLabel(w.model)}
                           </span>
-                          <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <ModelFamilyIcon family={family} size={10} />
-                            <span>{formatModelLabel(w.model)}</span>
-                            {w.effortLevel ? (
-                              <span className="text-[var(--ink-muted)]">
-                                · {formatEffortLabel(w.effortLevel)}
-                              </span>
-                            ) : null}
-                          </span>
+                          {w.role ? (
+                            <span className="min-w-0 truncate text-[11.5px] text-[var(--ink-tertiary)]">
+                              · {w.role}
+                            </span>
+                          ) : null}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+
+                        <div className="flex shrink-0 items-center gap-2 text-[11px]">
                           {wElapsed !== null ? (
                             <span className="tp-tabular text-[var(--ink-muted)]">
                               {formatElapsed(wElapsed)}
@@ -2018,7 +1791,9 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                             }}
                           >
                             {w.status === "running"
-                              ? "盲跑中"
+                              ? card.mode === "blind"
+                                ? "作答中"
+                                : "执行中"
                               : w.status === "done"
                                 ? "已完成"
                                 : w.status === "failed"
@@ -2028,20 +1803,118 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
                         </div>
                       </button>
 
-                      {isOpen && cleanOutput ? (
+                      {cleanSummary && !isOpen ? (
+                        <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
+                          {cleanSummary}
+                        </div>
+                      ) : null}
+
+                      {isOpen && expandableText ? (
                         <div
-                          className="mt-1 max-h-[200px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
+                          className="mt-1 ml-5 max-h-[200px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
                           style={{
                             background: "var(--bg-subtle)",
                             border: "0.5px solid var(--edge-hairline)",
                           }}
                         >
-                          {cleanOutput}
+                          {expandableText}
                         </div>
                       ) : null}
                     </div>
                   );
                 })}
+              </div>
+            ) : null}
+
+            {/* SELF_CLAIM VIEW */}
+            {card.mode === "self_claim" ? (
+              <div className="flex flex-col">
+                {(card.claimPool?.workers.length ?? 0) > 0 ? (
+                  <div
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 py-2 text-[11px] text-[var(--ink-tertiary)]"
+                    style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    {(card.claimPool?.workers ?? []).map((cw) => {
+                      const family = detectModelFamily(cw.model, cw.engine);
+                      return (
+                        <span key={cw.id} className="inline-flex items-center gap-1.5">
+                          <StatusGlyph status={cw.status} />
+                          <ModelFamilyIcon family={family} size={10.5} />
+                          <span className="font-medium text-[var(--ink-primary)]">
+                            {formatModelLabel(cw.model)}
+                          </span>
+                          <span className="text-[var(--ink-muted)]">{cw.role}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                  {[...groupedClaimTasks.claimed, ...groupedClaimTasks.pending, ...groupedClaimTasks.done].map(
+                    (t) => {
+                      const isOpen = Boolean(expandedOutputIds[t.id]);
+                      const tElapsed =
+                        t.startedAt != null
+                          ? Math.max(0, (t.completedAt ?? nowMs) - t.startedAt)
+                          : null;
+                      const cleanOut = stripMarkdownFileLinks(t.output || t.summary);
+                      return (
+                        <div
+                          key={t.id}
+                          className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40"
+                          style={{ borderColor: "var(--edge-hairline)" }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!cleanOut) return;
+                              setExpandedOutputIds((prev) => ({
+                                ...prev,
+                                [t.id]: !prev[t.id],
+                              }));
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
+                              cleanOut ? "cursor-pointer" : "cursor-default",
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <StatusGlyph status={t.status} />
+                              <span className="truncate text-[12px] text-[var(--ink-primary)]">
+                                {t.title}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                              {t.claimedByLabel ? <span>{t.claimedByLabel}</span> : null}
+                              {tElapsed !== null ? (
+                                <span className="tp-tabular">{formatElapsed(tElapsed)}</span>
+                              ) : null}
+                            </div>
+                          </button>
+
+                          {!isOpen && t.summary ? (
+                            <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
+                              {stripMarkdownFileLinks(t.summary)}
+                            </div>
+                          ) : null}
+
+                          {isOpen && cleanOut ? (
+                            <div
+                              className="mt-1 ml-5 max-h-[180px] overflow-y-auto rounded-[8px] px-2.5 py-1.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              {cleanOut}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    },
+                  )}
+                </div>
               </div>
             ) : null}
           </div>
@@ -2057,4 +1930,4 @@ export function LiveTaskCard({ card, modelOptions, onRefresh }: LiveTaskCardProp
       ) : null}
     </div>
   );
-}
+});

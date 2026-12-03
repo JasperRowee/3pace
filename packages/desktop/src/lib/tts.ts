@@ -1,35 +1,24 @@
+import { desktopApi } from "./api.ts";
+
 type TtsListener = () => void;
 
 let activeSpeakingMessageId: string | null = null;
+let activeAudio: HTMLAudioElement | null = null;
+let activeRequestSeq = 0;
 let preferredRate = 1.0;
 let preferredVoiceName = "";
-let cachedVoices: SpeechSynthesisVoice[] = [];
 const listeners = new Set<TtsListener>();
-
-function refreshVoices(): SpeechSynthesisVoice[] {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return [];
-  const list = window.speechSynthesis.getVoices();
-  if (list.length > 0) cachedVoices = list;
-  return cachedVoices;
-}
-
-if (typeof window !== "undefined" && "speechSynthesis" in window) {
-  refreshVoices();
-  window.speechSynthesis.addEventListener?.("voiceschanged", () => {
-    refreshVoices();
-  });
-}
 
 export function applyTtsPrefs(prefs: { rate?: number; voiceName?: string }): void {
   if (typeof prefs.rate === "number" && Number.isFinite(prefs.rate)) {
     preferredRate = Math.max(0.6, Math.min(1.8, prefs.rate));
   }
   if (typeof prefs.voiceName === "string") {
-    preferredVoiceName = prefs.voiceName;
+    preferredVoiceName = prefs.voiceName.trim();
   }
 }
 
-function notifyListeners() {
+function notifyListeners(): void {
   for (const fn of listeners) {
     fn();
   }
@@ -47,7 +36,7 @@ export function getSpeakingMessageId(): string | null {
 }
 
 export function isTtsSupported(): boolean {
-  return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+  return typeof window !== "undefined" && typeof Audio !== "undefined";
 }
 
 export function stripMarkdownForTts(raw: string): string {
@@ -77,74 +66,48 @@ export function normalizeVoiceLang(lang?: string): string {
   return (lang || "").replace(/_/g, "-").toLowerCase();
 }
 
-export function isCantoneseVoice(v: SpeechSynthesisVoice): boolean {
+export function isCantoneseVoice(v: Pick<SpeechSynthesisVoice, "lang" | "name">): boolean {
   const normLang = normalizeVoiceLang(v.lang);
   return (
     normLang.includes("zh-hk") ||
     normLang.includes("yue") ||
-    /sin[- ]?ji|善怡|粤|cantonese|hong\s*kong|香港/i.test(v.name || "")
+    /sin[- ]?ji|hiugaai|hiumaan|wanlung|善怡|粤|cantonese|hong\s*kong|香港/i.test(v.name || "")
   );
 }
 
-function selectVoice(text: string): { lang: string; voice: SpeechSynthesisVoice | null } {
-  const isChinese = /[\u4e00-\u9fff]/.test(text);
-  const preferredLang = isChinese ? "zh-CN" : "en-US";
-  if (!isTtsSupported()) return { lang: preferredLang, voice: null };
-
-  const voices = refreshVoices();
-  if (!voices.length) return { lang: preferredLang, voice: null };
-
-  if (preferredVoiceName) {
-    const custom = voices.find((v) => v.name === preferredVoiceName);
-    if (custom && !isCantoneseVoice(custom)) {
-      return { lang: (custom.lang || preferredLang).replace(/_/g, "-"), voice: custom };
-    }
+/**
+ * Only forward valid Edge Neural / macOS server voice identifiers (`zh-*`, `en-*`, `macos:*`).
+ * Legacy browser SpeechSynthesis voice names (e.g. "Sinji", "Tingting", "Samantha") return
+ * `undefined` so the server automatically selects Mandarin (`zh-CN-XiaoxiaoNeural`) or English
+ * (`en-US-AriaNeural`) without ever falling back to Cantonese.
+ */
+function resolveServerVoice(rawVoice: string): string | undefined {
+  const trimmed = rawVoice.trim();
+  if (!trimmed) return undefined;
+  if (!/^(zh-|en-|macos:)/i.test(trimmed)) return undefined;
+  if (/^zh-hk/i.test(trimmed) || /yue|sin[- ]?ji|hiugaai|hiumaan|wanlung|cantonese/i.test(trimmed)) {
+    return undefined;
   }
+  return trimmed;
+}
 
-  if (isChinese) {
-    const nonCantonese = voices.filter((v) => !isCantoneseVoice(v));
-    const isMandarinCn = (v: SpeechSynthesisVoice) => {
-      const normLang = normalizeVoiceLang(v.lang);
-      return normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
-    };
-    const mandarinExact =
-      nonCantonese.find(
-        (v) =>
-          isMandarinCn(v) &&
-          /ting[- ]?ting|婷婷|xiaoxiao|晓晓|yunjian|yunxi|siri|li-mu|yu-shu/i.test(v.name || ""),
-      ) ??
-      nonCantonese.find(isMandarinCn) ??
-      nonCantonese.find((v) => {
-        const normLang = normalizeVoiceLang(v.lang);
-        return normLang.startsWith("zh-tw") || normLang.startsWith("zh-sg");
-      }) ??
-      nonCantonese.find((v) => normalizeVoiceLang(v.lang).startsWith("zh")) ??
-      null;
-    return {
-      lang: mandarinExact ? (mandarinExact.lang || "zh-CN").replace(/_/g, "-") : "zh-CN",
-      voice: mandarinExact,
-    };
+function teardownAudio(): void {
+  if (!activeAudio) return;
+  const audio = activeAudio;
+  activeAudio = null;
+  audio.onended = null;
+  audio.onerror = null;
+  try {
+    audio.pause();
+    audio.src = "";
+  } catch {
+    // Ignore audio teardown errors
   }
-
-  const enVoice =
-    voices.find(
-      (v) =>
-        normalizeVoiceLang(v.lang) === "en-us" &&
-        /samantha|ava|allison|alex/i.test(v.name || ""),
-    ) ??
-    voices.find((v) => normalizeVoiceLang(v.lang) === "en-us") ??
-    voices.find((v) => normalizeVoiceLang(v.lang).startsWith("en")) ??
-    null;
-  return {
-    lang: enVoice ? (enVoice.lang || "en-US").replace(/_/g, "-") : "en-US",
-    voice: enVoice,
-  };
 }
 
 export function stopSpeaking(): void {
-  if (isTtsSupported()) {
-    window.speechSynthesis.cancel();
-  }
+  activeRequestSeq += 1;
+  teardownAudio();
   if (activeSpeakingMessageId !== null) {
     activeSpeakingMessageId = null;
     notifyListeners();
@@ -165,42 +128,46 @@ export function toggleSpeakMessage(messageId: string, rawText: string): void {
     return;
   }
 
-  window.speechSynthesis.cancel();
+  teardownAudio();
+  const seq = ++activeRequestSeq;
   activeSpeakingMessageId = messageId;
   notifyListeners();
 
-  const startUtterance = () => {
-    const utterance = new SpeechSynthesisUtterance(cleaned);
-    const { lang, voice } = selectVoice(cleaned);
-    utterance.lang = lang;
-    if (voice) utterance.voice = voice;
-    utterance.rate = preferredRate;
-
-    const clearIfCurrent = () => {
-      if (activeSpeakingMessageId === messageId) {
-        activeSpeakingMessageId = null;
-        notifyListeners();
-      }
-    };
-
-    utterance.onend = clearIfCurrent;
-    utterance.onerror = clearIfCurrent;
-    window.speechSynthesis.speak(utterance);
+  const clearIfCurrent = () => {
+    if (seq !== activeRequestSeq) return;
+    teardownAudio();
+    if (activeSpeakingMessageId === messageId) {
+      activeSpeakingMessageId = null;
+      notifyListeners();
+    }
   };
 
-  // If voices haven't finished loading on first click, wait briefly for voiceschanged so macOS doesn't fall back to system Cantonese
-  if (refreshVoices().length === 0) {
-    let fired = false;
-    const go = () => {
-      if (fired) return;
-      fired = true;
-      startUtterance();
-    };
-    window.speechSynthesis.addEventListener?.("voiceschanged", go, { once: true });
-    window.setTimeout(go, 120);
-  } else {
-    startUtterance();
-  }
+  void desktopApi
+    .synthesizeTts({
+      text: cleaned,
+      voice: resolveServerVoice(preferredVoiceName),
+      rate: preferredRate,
+    })
+    .then((res) => {
+      if (seq !== activeRequestSeq || activeSpeakingMessageId !== messageId) return;
+      if (!res.ok || !res.audioBase64) {
+        clearIfCurrent();
+        return;
+      }
+
+      const mimeType = res.mimeType || "audio/mpeg";
+      const audio = new Audio(`data:${mimeType};base64,${res.audioBase64}`);
+      activeAudio = audio;
+      audio.onended = clearIfCurrent;
+      audio.onerror = clearIfCurrent;
+
+      void audio.play().catch(() => {
+        clearIfCurrent();
+      });
+    })
+    .catch(() => {
+      clearIfCurrent();
+    });
 }
 
 export function speakText(rawText: string, id = "preview"): void {

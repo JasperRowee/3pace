@@ -1,9 +1,25 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, systemPreferences } from "electron";
+import { promisify } from "node:util";
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  desktopCapturer,
+  dialog,
+  ipcMain,
+  screen,
+  shell,
+  systemPreferences,
+} from "electron";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -12,6 +28,827 @@ const DEV_PORT = 15300;
 
 let spawnedServer = null;
 let ipcRegistered = false;
+let bridgeServer = null;
+let bridgeUrl = null;
+let bridgeToken = null;
+
+const MAC_PRIVACY_URLS = {
+  full_disk: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+  accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+  screen_recording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+  automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+  microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+  notifications: "x-apple.systempreferences:com.apple.preference.notifications",
+  folders: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+};
+
+const ACCESSIBILITY_HINT =
+  "需要授予辅助功能权限：请在 Mac 上打开「系统设置 → 隐私与安全性 → 辅助功能」允许 3pace 控制电脑（若刚升级过 3pace，请关闭再重新开启开关以重新绑定新签名版本）";
+const SCREEN_RECORDING_HINT =
+  "截屏失败：请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」允许 3pace 录制屏幕（若刚升级过 3pace，请关闭再重新开启开关以重新绑定新签名版本）";
+
+const SPECIAL_KEY_CODES = {
+  return: 36,
+  enter: 36,
+  tab: 48,
+  space: 49,
+  delete: 51,
+  backspace: 51,
+  escape: 53,
+  esc: 53,
+  forwarddelete: 117,
+  home: 115,
+  end: 119,
+  pageup: 116,
+  pagedown: 121,
+  left: 123,
+  arrowleft: 123,
+  right: 124,
+  arrowright: 124,
+  down: 125,
+  arrowdown: 125,
+  up: 126,
+  arrowup: 126,
+  f1: 122,
+  f2: 120,
+  f3: 99,
+  f4: 118,
+  f5: 96,
+  f6: 97,
+  f7: 98,
+  f8: 100,
+  f9: 101,
+  f10: 109,
+  f11: 103,
+  f12: 111,
+};
+
+const CHAR_KEY_CODES = {
+  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9,
+  b: 11, q: 12, w: 13, e: 14, r: 15, y: 16, t: 17,
+  "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24,
+  "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, o: 31,
+  u: 32, "[": 33, i: 34, p: 35, l: 37, j: 38, "'": 39, k: 40,
+  ";": 41, "\\": 42, ",": 43, "/": 44, n: 45, m: 46, ".": 47, "`": 50,
+};
+
+const MODIFIER_FLAGS = {
+  shift: 0x00020000,
+  ctrl: 0x00040000,
+  control: 0x00040000,
+  alt: 0x00080000,
+  opt: 0x00080000,
+  option: 0x00080000,
+  cmd: 0x00100000,
+  command: 0x00100000,
+  meta: 0x00100000,
+};
+
+const MODIFIER_APPLESCRIPT = {
+  shift: "shift down",
+  ctrl: "control down",
+  control: "control down",
+  alt: "option down",
+  opt: "option down",
+  option: "option down",
+  cmd: "command down",
+  command: "command down",
+  meta: "command down",
+};
+
+function probeFullDiskInMain() {
+  if (process.platform !== "darwin") return "granted";
+  const home = os.homedir();
+  const protectedDirs = [
+    path.join(home, "Library", "Safari"),
+    path.join(home, "Library", "Mail"),
+    path.join(home, "Library", "Messages"),
+    path.join(home, "Library", "Application Support", "com.apple.TCC"),
+  ];
+  for (const dir of protectedDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      fs.readdirSync(dir);
+      return "granted";
+    } catch {
+      // TCC blocked this protected directory
+    }
+  }
+  return "not_granted";
+}
+
+function probeFoldersInMain() {
+  if (process.platform !== "darwin") return "granted";
+  const home = os.homedir();
+  const dirs = [path.join(home, "Desktop"), path.join(home, "Downloads")];
+  let checkedAny = false;
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    checkedAny = true;
+    try {
+      fs.accessSync(dir, fs.constants.R_OK);
+      fs.readdirSync(dir);
+    } catch {
+      return "not_granted";
+    }
+  }
+  return checkedAny ? "granted" : "not_granted";
+}
+
+function probeNativeMacPermissions() {
+  if (process.platform !== "darwin") {
+    return {
+      ok: true,
+      platform: process.platform,
+      accessibility: "granted",
+      microphone: "granted",
+      screen_recording: "granted",
+      full_disk: "granted",
+      folders: "granted",
+    };
+  }
+  let accessibility = "not_granted";
+  let microphone = "not_granted";
+  let screen_recording = "not_granted";
+  try {
+    accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? "granted" : "not_granted";
+  } catch {
+    accessibility = "not_granted";
+  }
+  try {
+    const micStatus = systemPreferences.getMediaAccessStatus("microphone");
+    microphone = micStatus === "granted" ? "granted" : micStatus === "not-determined" ? "prompt" : "not_granted";
+  } catch {
+    microphone = "not_granted";
+  }
+  try {
+    const scrStatus = systemPreferences.getMediaAccessStatus("screen");
+    screen_recording = scrStatus === "granted" ? "granted" : scrStatus === "not-determined" ? "prompt" : "not_granted";
+  } catch {
+    screen_recording = "not_granted";
+  }
+  const full_disk = probeFullDiskInMain();
+  const folders = probeFoldersInMain();
+
+  return {
+    ok: true,
+    platform: "darwin",
+    accessibility,
+    microphone,
+    screen_recording,
+    full_disk,
+    folders,
+  };
+}
+
+async function promptNativeMacPermission(permissionId) {
+  if (process.platform !== "darwin" || typeof permissionId !== "string") {
+    return { ok: false };
+  }
+  try {
+    if (permissionId === "accessibility") {
+      const trusted = systemPreferences.isTrustedAccessibilityClient(true);
+      if (!trusted) {
+        await shell.openExternal(MAC_PRIVACY_URLS.accessibility);
+      }
+      return { ok: true, granted: trusted, openedUrl: MAC_PRIVACY_URLS.accessibility };
+    }
+    if (permissionId === "microphone") {
+      const status = systemPreferences.getMediaAccessStatus("microphone");
+      if (status === "not-determined" && typeof systemPreferences.askForMediaAccess === "function") {
+        const granted = await systemPreferences.askForMediaAccess("microphone");
+        if (granted) return { ok: true, granted: true, openedUrl: MAC_PRIVACY_URLS.microphone };
+      }
+      await shell.openExternal(MAC_PRIVACY_URLS.microphone);
+      return { ok: true, granted: false, openedUrl: MAC_PRIVACY_URLS.microphone };
+    }
+    const targetUrl = MAC_PRIVACY_URLS[permissionId];
+    if (targetUrl) {
+      await shell.openExternal(targetUrl);
+      return { ok: true, openedUrl: targetUrl };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function resolveTargetDisplay(displayIndex) {
+  const allDisplays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+  if (
+    typeof displayIndex === "number" &&
+    Number.isInteger(displayIndex) &&
+    displayIndex >= 1 &&
+    displayIndex <= allDisplays.length
+  ) {
+    return { display: allDisplays[displayIndex - 1], index: displayIndex - 1 };
+  }
+  const primaryIdx = Math.max(0, allDisplays.findIndex((d) => d.id === primary.id));
+  return { display: primary, index: primaryIdx };
+}
+
+async function captureScreenInElectron(options = {}) {
+  if (process.platform !== "darwin") {
+    return { ok: false, status: 400, error: "unsupported_platform", message: "当前仅支持 macOS 屏幕捕获" };
+  }
+
+  const { display: targetDisplay, index: displayIdx } = resolveTargetDisplay(options.display);
+  const logicalWidth = Math.max(1, Math.round(targetDisplay.size.width));
+  const logicalHeight = Math.max(1, Math.round(targetDisplay.size.height));
+  const scaleFactor = Number(targetDisplay.scaleFactor) > 0 ? Number(targetDisplay.scaleFactor) : 1;
+
+  let thumbWidth = Math.min(1280, Math.round(logicalWidth * scaleFactor));
+  if (typeof options.width === "number" && Number.isFinite(options.width) && options.width >= 160) {
+    thumbWidth = Math.min(2560, Math.round(options.width));
+  } else if (
+    typeof options.scale === "number" &&
+    Number.isFinite(options.scale) &&
+    options.scale > 0 &&
+    options.scale < 1
+  ) {
+    const clampedScale = Math.min(1, Math.max(0.1, options.scale));
+    thumbWidth = Math.max(160, Math.round(logicalWidth * scaleFactor * clampedScale));
+  }
+  const thumbHeight = Math.max(1, Math.round((thumbWidth * logicalHeight) / logicalWidth));
+
+  // Primary path: Electron desktopCapturer (uses 3pace.app's own Screen Recording TCC grant directly)
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: thumbWidth, height: thumbHeight },
+    });
+    const matched =
+      sources.find((s) => String(s.display_id) === String(targetDisplay.id)) ||
+      sources[displayIdx] ||
+      sources[0];
+
+    if (matched && matched.thumbnail && !matched.thumbnail.isEmpty()) {
+      const imgSize = matched.thumbnail.getSize();
+      const buffer = matched.thumbnail.toJPEG(82);
+      if (buffer && buffer.length > 0 && imgSize.width > 0 && imgSize.height > 0) {
+        return {
+          ok: true,
+          buffer,
+          mime: "image/jpeg",
+          width: imgSize.width,
+          height: imgSize.height,
+          displayWidth: logicalWidth,
+          displayHeight: logicalHeight,
+          source: "electron-desktop-capturer",
+        };
+      }
+    }
+  } catch (err) {
+    console.warn("[3pace] desktopCapturer fallback triggered:", err instanceof Error ? err.message : String(err));
+  }
+
+  // Fallback path: /usr/sbin/screencapture spawned directly from Electron main
+  const tmpFile = path.join(os.tmpdir(), `3pace-electron-screen-${crypto.randomUUID()}.jpg`);
+  try {
+    const args = ["-x", "-t", "jpg"];
+    if (typeof options.display === "number" && Number.isInteger(options.display) && options.display >= 1 && options.display <= 16) {
+      args.push("-D", String(options.display));
+    }
+    args.push(tmpFile);
+    await execFileAsync("/usr/sbin/screencapture", args, { timeout: 6000 });
+    if (fs.existsSync(tmpFile)) {
+      if (thumbWidth > 0) {
+        try {
+          await execFileAsync("/usr/bin/sips", ["-Z", String(Math.max(thumbWidth, thumbHeight)), tmpFile], {
+            timeout: 4000,
+          });
+        } catch {
+          // keep original capture if sips fails
+        }
+      }
+      const buffer = fs.readFileSync(tmpFile);
+      if (buffer.length > 0) {
+        let outW = thumbWidth;
+        let outH = thumbHeight;
+        try {
+          const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", tmpFile], {
+            timeout: 3000,
+            encoding: "utf8",
+          });
+          const wm = stdout.match(/pixelWidth:\s*(\d+)/);
+          const hm = stdout.match(/pixelHeight:\s*(\d+)/);
+          if (wm?.[1]) outW = Number(wm[1]);
+          if (hm?.[1]) outH = Number(hm[1]);
+        } catch {
+          // ignore
+        }
+        return {
+          ok: true,
+          buffer,
+          mime: "image/jpeg",
+          width: outW,
+          height: outH,
+          displayWidth: logicalWidth,
+          displayHeight: logicalHeight,
+          source: "screencapture-fallback",
+        };
+      }
+    }
+  } catch {
+    // fall through to error
+  } finally {
+    try {
+      fs.rmSync(tmpFile, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  const scrStatus = (() => {
+    try {
+      return systemPreferences.getMediaAccessStatus("screen");
+    } catch {
+      return "denied";
+    }
+  })();
+  return {
+    ok: false,
+    status: scrStatus !== "granted" ? 403 : 500,
+    error: scrStatus !== "granted" ? "screen_recording_denied" : "screen_capture_failed",
+    message: SCREEN_RECORDING_HINT,
+  };
+}
+
+function parseHotkeyInMain(rawKeys) {
+  const parts = String(rawKeys || "")
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  let flags = 0;
+  const appleModifiers = [];
+  let keyToken = null;
+
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower in MODIFIER_FLAGS) {
+      flags |= MODIFIER_FLAGS[lower];
+      const modClause = MODIFIER_APPLESCRIPT[lower];
+      if (modClause && !appleModifiers.includes(modClause)) {
+        appleModifiers.push(modClause);
+      }
+    } else if (keyToken === null) {
+      keyToken = part;
+    } else {
+      return null;
+    }
+  }
+  if (!keyToken) return null;
+
+  const lowerKey = keyToken.toLowerCase();
+  if (lowerKey in SPECIAL_KEY_CODES) {
+    return { keyCode: SPECIAL_KEY_CODES[lowerKey], flags, appleModifiers };
+  }
+  if (lowerKey in CHAR_KEY_CODES) {
+    return { keyCode: CHAR_KEY_CODES[lowerKey], flags, appleModifiers };
+  }
+  if (keyToken.length === 1 && /^[\x20-\x7e]$/.test(keyToken)) {
+    return { keyChar: lowerKey, flags, appleModifiers };
+  }
+  return null;
+}
+
+async function postCGKeyEvent(keyCode, flags = 0) {
+  const jxa = [
+    'ObjC.import("CoreGraphics");',
+    "function run(argv) {",
+    "  const code = parseInt(argv[0], 10);",
+    "  const fl = parseInt(argv[1], 10);",
+    "  const down = $.CGEventCreateKeyboardEvent($(), code, true);",
+    "  const up = $.CGEventCreateKeyboardEvent($(), code, false);",
+    "  if (fl > 0) {",
+    "    $.CGEventSetFlags(down, fl);",
+    "    $.CGEventSetFlags(up, fl);",
+    "  }",
+    "  $.CGEventPost($.kCGHIDEventTap, down);",
+    "  $.CGEventPost($.kCGHIDEventTap, up);",
+    "}",
+  ].join("\n");
+  await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa, String(keyCode), String(flags)], {
+    timeout: 5000,
+  });
+}
+
+async function executeRemoteActionInElectron(body) {
+  const rawAction = typeof body?.action === "string" ? body.action.trim() : "";
+  if (!rawAction) {
+    return { ok: false, status: 400, error: "missing_action", message: "缺少 action 参数" };
+  }
+  if (process.platform !== "darwin") {
+    return { ok: false, status: 400, action: rawAction, error: "unsupported_platform", message: "远程控制动作目前仅支持 macOS" };
+  }
+
+  let action = rawAction;
+  let buttonOverride = null;
+  if (rawAction === "double_click") {
+    action = "click";
+    buttonOverride = "double";
+  } else if (rawAction === "right_click") {
+    action = "click";
+    buttonOverride = "right";
+  } else if (rawAction === "type") {
+    action = "type_text";
+  } else if (rawAction === "media") {
+    action = "media_toggle";
+  }
+
+  const requiresAccessibility =
+    action === "click" ||
+    action === "scroll" ||
+    action === "type_text" ||
+    action === "hotkey" ||
+    action === "media_toggle";
+
+  if (requiresAccessibility) {
+    let trusted = false;
+    try {
+      trusted = systemPreferences.isTrustedAccessibilityClient(false);
+    } catch {
+      trusted = false;
+    }
+    if (!trusted) {
+      return {
+        ok: false,
+        status: 403,
+        action: rawAction,
+        error: "accessibility_denied",
+        message: ACCESSIBILITY_HINT,
+      };
+    }
+  }
+
+  try {
+    if (action === "click") {
+      const x = body.x;
+      const y = body.y;
+      const button = buttonOverride || (typeof body.button === "string" ? body.button.trim() : "left");
+      if (
+        typeof x !== "number" ||
+        !Number.isFinite(x) ||
+        x < 0 ||
+        x > 1 ||
+        typeof y !== "number" ||
+        !Number.isFinite(y) ||
+        y < 0 ||
+        y > 1
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_coords",
+          message: "点击坐标 x、y 需为 0 到 1 之间的归一化数值",
+        };
+      }
+      if (button !== "left" && button !== "right" && button !== "double") {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_button",
+          message: "button 仅支持 left、right 或 double",
+        };
+      }
+      const { display: targetDisplay } = resolveTargetDisplay(
+        typeof body.display === "number" ? body.display : undefined,
+      );
+      const absX = Math.round(targetDisplay.bounds.x + x * targetDisplay.bounds.width);
+      const absY = Math.round(targetDisplay.bounds.y + y * targetDisplay.bounds.height);
+      const jxa = [
+        'ObjC.import("CoreGraphics");',
+        "function run(argv) {",
+        "  const px = parseFloat(argv[0]);",
+        "  const py = parseFloat(argv[1]);",
+        "  const btn = argv[2];",
+        "  const pt = $.CGPointMake(px, py);",
+        "  const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
+        "  $.CGEventPost($.kCGHIDEventTap, moveEv);",
+        '  if (btn === "right") {',
+        "    const down = $.CGEventCreateMouseEvent($(), 3, pt, 1);",
+        "    const up = $.CGEventCreateMouseEvent($(), 4, pt, 1);",
+        "    $.CGEventPost($.kCGHIDEventTap, down);",
+        "    $.CGEventPost($.kCGHIDEventTap, up);",
+        "  } else {",
+        "    const down1 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
+        "    const up1 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
+        "    $.CGEventPost($.kCGHIDEventTap, down1);",
+        "    $.CGEventPost($.kCGHIDEventTap, up1);",
+        '    if (btn === "double") {',
+        "      const down2 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
+        "      const up2 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
+        "      $.CGEventSetIntegerValueField(down2, 1, 2);",
+        "      $.CGEventSetIntegerValueField(up2, 1, 2);",
+        "      $.CGEventPost($.kCGHIDEventTap, down2);",
+        "      $.CGEventPost($.kCGHIDEventTap, up2);",
+        "    }",
+        "  }",
+        "}",
+      ].join("\n");
+      await execFileAsync(
+        "/usr/bin/osascript",
+        ["-l", "JavaScript", "-e", jxa, String(absX), String(absY), button],
+        { timeout: 5000 },
+      );
+      const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
+      return { ok: true, action: rawAction, detail: `已点击 ${coordLabel}` };
+    }
+
+    if (action === "scroll") {
+      const dy = body.dy;
+      const dx = body.dx === undefined ? 0 : body.dx;
+      if (typeof dy !== "number" || !Number.isFinite(dy) || typeof dx !== "number" || !Number.isFinite(dx)) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_scroll",
+          message: "滚动量 dy / dx 需为有效数字",
+        };
+      }
+      const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
+      const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
+      const jxa = [
+        'ObjC.import("CoreGraphics");',
+        "function run(argv) {",
+        "  const dY = parseInt(argv[0], 10);",
+        "  const dX = parseInt(argv[1], 10);",
+        "  const ev = $.CGEventCreateScrollWheelEvent($(), 0, 2, dY, dX);",
+        "  $.CGEventPost($.kCGHIDEventTap, ev);",
+        "}",
+      ].join("\n");
+      await execFileAsync(
+        "/usr/bin/osascript",
+        ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
+        { timeout: 5000 },
+      );
+      return { ok: true, action: rawAction, detail: `已滚动 dy=${clampedDy}, dx=${clampedDx}` };
+    }
+
+    if (action === "type_text") {
+      const text = body.text;
+      if (typeof text !== "string" || text.length === 0 || text.length > 2000) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_text",
+          message: "text 需为 1 到 2000 字符的非空字符串",
+        };
+      }
+      // Save clipboard, write text via Electron native clipboard, paste via CoreGraphics Cmd+V
+      // (works for ASCII, CJK, emoji, multiline without requiring System Events Automation permission)
+      let prevClipboard = null;
+      try {
+        prevClipboard = clipboard.readText();
+      } catch {
+        prevClipboard = null;
+      }
+      clipboard.writeText(text);
+      await postCGKeyEvent(9, MODIFIER_FLAGS.cmd); // Cmd+V (kVK_ANSI_V = 9)
+      if (prevClipboard !== null) {
+        const restoreTimer = setTimeout(() => {
+          try {
+            if (clipboard.readText() === text) {
+              clipboard.writeText(prevClipboard);
+            }
+          } catch {
+            // ignore
+          }
+        }, 350);
+        if (typeof restoreTimer.unref === "function") restoreTimer.unref();
+      }
+      return { ok: true, action: rawAction, detail: `已输入 ${text.length} 个字符` };
+    }
+
+    if (action === "hotkey") {
+      const keys = typeof body.keys === "string" ? body.keys.trim() : "";
+      const parsed = parseHotkeyInMain(keys);
+      if (!parsed) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_hotkey",
+          message: "无效的快捷键格式，例如 Return、Escape、Tab、cmd+c、cmd+v、space",
+        };
+      }
+      if (typeof parsed.keyCode === "number") {
+        await postCGKeyEvent(parsed.keyCode, parsed.flags);
+      } else {
+        const usingClause =
+          parsed.appleModifiers.length > 0 ? ` using {${parsed.appleModifiers.join(", ")}}` : "";
+        const escapedChar = (parsed.keyChar || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        await execFileAsync(
+          "/usr/bin/osascript",
+          ["-e", `tell application "System Events" to keystroke "${escapedChar}"${usingClause}`],
+          { timeout: 5000 },
+        );
+      }
+      return { ok: true, action: rawAction, detail: `已发送快捷键 ${keys}` };
+    }
+
+    if (action === "media_toggle") {
+      const jxa = [
+        'ObjC.import("AppKit");',
+        'ObjC.import("CoreGraphics");',
+        "function postMediaKey(down) {",
+        "  const flags = down ? 0x0a00 : 0x0b00;",
+        "  const data1 = (16 << 16) | flags;",
+        "  const ev = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(",
+        "    14, $.NSMakePoint(0, 0), flags, 0, 0, $(), 8, data1, -1",
+        "  );",
+        "  const cg = ev.CGEvent;",
+        "  if (cg) $.CGEventPost($.kCGHIDEventTap, cg);",
+        "}",
+        "postMediaKey(true);",
+        "postMediaKey(false);",
+      ].join("\n");
+      await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa], { timeout: 5000 });
+      return { ok: true, action: rawAction, detail: "已切换媒体播放状态" };
+    }
+
+    return {
+      ok: false,
+      status: 400,
+      action: rawAction,
+      error: "unsupported_bridge_action",
+      message: `Electron 桥接不支持该动作: ${rawAction}`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const denied =
+      msg.includes("not allowed assistive access") ||
+      msg.includes("ACCESSIBILITY_DENIED") ||
+      msg.includes("(-10004)") ||
+      msg.includes("(1002)");
+    return {
+      ok: false,
+      status: denied ? 403 : 500,
+      action: rawAction,
+      error: denied ? "accessibility_denied" : `${action}_failed`,
+      message: denied ? ACCESSIBILITY_HINT : msg,
+    };
+  }
+}
+
+function isAuthorizedBridgeRequest(req) {
+  if (!bridgeToken) return false;
+  const auth = req.headers.authorization;
+  if (typeof auth !== "string" || !auth.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(auth.slice(7).trim(), "utf8");
+  const expected = Buffer.from(bridgeToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
+function readBridgeJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > 256 * 1024) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendBridgeJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(body)));
+  res.setHeader("Cache-Control", "no-store");
+  res.end(body);
+}
+
+async function ensureElectronBridgeServer() {
+  if (bridgeServer && bridgeUrl && bridgeToken) {
+    return { url: bridgeUrl, token: bridgeToken };
+  }
+  const token = crypto.randomBytes(24).toString("hex");
+  const srv = http.createServer(async (req, res) => {
+    if (!isAuthorizedBridgeRequest(req)) {
+      sendBridgeJson(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const pathname = reqUrl.pathname;
+    const method = (req.method || "GET").toUpperCase();
+
+    try {
+      if (method === "GET" && pathname === "/permissions") {
+        sendBridgeJson(res, 200, probeNativeMacPermissions());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/permissions/prompt") {
+        const body = await readBridgeJsonBody(req);
+        const promptRes = await promptNativeMacPermission(body?.permissionId);
+        const permissions = probeNativeMacPermissions();
+        sendBridgeJson(res, promptRes.ok ? 200 : 400, { ...promptRes, permissions });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/remote-control/screen") {
+        const widthParam = reqUrl.searchParams.get("width");
+        const scaleParam = reqUrl.searchParams.get("scale");
+        const displayParam = reqUrl.searchParams.get("display");
+        const width = widthParam !== null ? Number(widthParam) : undefined;
+        const scale = scaleParam !== null ? Number(scaleParam) : undefined;
+        const display = displayParam !== null ? Number(displayParam) : undefined;
+        const shot = await captureScreenInElectron({
+          width: Number.isFinite(width) ? width : undefined,
+          scale: Number.isFinite(scale) ? scale : undefined,
+          display: Number.isFinite(display) ? display : undefined,
+        });
+        if (!shot.ok) {
+          sendBridgeJson(res, shot.status || 500, shot);
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", shot.mime);
+        res.setHeader("Content-Length", String(shot.buffer.length));
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Image-Width", String(shot.width));
+        res.setHeader("X-Image-Height", String(shot.height));
+        res.setHeader("X-Display-Width", String(shot.displayWidth));
+        res.setHeader("X-Display-Height", String(shot.displayHeight));
+        res.setHeader("X-Capture-Source", shot.source);
+        res.end(shot.buffer);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/remote-control/action") {
+        const body = await readBridgeJsonBody(req);
+        const result = await executeRemoteActionInElectron(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      sendBridgeJson(res, 404, { ok: false, error: "not_found" });
+    } catch (err) {
+      sendBridgeJson(res, 500, {
+        ok: false,
+        error: "bridge_internal_error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  const addr = srv.address();
+  if (!addr || typeof addr === "string") {
+    srv.close();
+    throw new Error("Failed to bind Electron main bridge server");
+  }
+
+  bridgeServer = srv;
+  bridgeToken = token;
+  bridgeUrl = `http://127.0.0.1:${addr.port}`;
+  return { url: bridgeUrl, token: bridgeToken };
+}
+
+function closeElectronBridgeServer() {
+  const srv = bridgeServer;
+  bridgeServer = null;
+  bridgeUrl = null;
+  bridgeToken = null;
+  if (!srv) return;
+  try {
+    srv.close();
+  } catch {
+    // ignore
+  }
+}
 
 function isPortListening(port, host = "127.0.0.1") {
   return new Promise((resolve) => {
@@ -129,6 +966,11 @@ function killSpawnedServer() {
 }
 
 async function ensureLocalServer() {
+  const bridge = await ensureElectronBridgeServer().catch((err) => {
+    console.error("[3pace] failed to start Electron main bridge:", err);
+    return null;
+  });
+
   if (await isPortListening(SERVER_PORT)) {
     const health = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/health`, 1500);
     const updater = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/updater/status`, 1500);
@@ -143,6 +985,13 @@ async function ensureLocalServer() {
     await terminateProcessOnPort(SERVER_PORT);
   }
 
+  const bridgeEnv = bridge
+    ? {
+        THREE_PACE_ELECTRON_BRIDGE_URL: bridge.url,
+        THREE_PACE_ELECTRON_BRIDGE_TOKEN: bridge.token,
+      }
+    : {};
+
   const bundledServerCandidates = [
     path.join(REPO_ROOT, "packages/server/dist/server-bundle.mjs"),
     path.join(REPO_ROOT, "server-bundle.mjs"),
@@ -155,6 +1004,7 @@ async function ensureLocalServer() {
       stdio: "inherit",
       env: {
         ...process.env,
+        ...bridgeEnv,
         ELECTRON_RUN_AS_NODE: "1",
         PATH: FULL_PATH,
         PORT: String(SERVER_PORT),
@@ -169,7 +1019,7 @@ async function ensureLocalServer() {
     spawnedServer = spawn(cmd, args, {
       cwd: REPO_ROOT,
       stdio: "inherit",
-      env: { ...process.env, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
+      env: { ...process.env, ...bridgeEnv, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
     });
   }
 
@@ -262,83 +1112,12 @@ function registerIpcHandlers() {
     }
   });
 
-  const MAC_PRIVACY_URLS = {
-    full_disk: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-    accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-    screen_recording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-    automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
-    microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-    notifications: "x-apple.systempreferences:com.apple.preference.notifications",
-    folders: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
-  };
-
   ipcMain.handle("threePace:getMacPermissions", async () => {
-    if (process.platform !== "darwin") {
-      return {
-        platform: process.platform,
-        accessibility: "granted",
-        microphone: "granted",
-        screen_recording: "granted",
-      };
-    }
-    let accessibility = "not_granted";
-    let microphone = "not_granted";
-    let screen_recording = "not_granted";
-    try {
-      accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? "granted" : "not_granted";
-    } catch {
-      accessibility = "not_granted";
-    }
-    try {
-      const micStatus = systemPreferences.getMediaAccessStatus("microphone");
-      microphone = micStatus === "granted" ? "granted" : micStatus === "not-determined" ? "prompt" : "not_granted";
-    } catch {
-      microphone = "not_granted";
-    }
-    try {
-      const scrStatus = systemPreferences.getMediaAccessStatus("screen");
-      screen_recording = scrStatus === "granted" ? "granted" : scrStatus === "not-determined" ? "prompt" : "not_granted";
-    } catch {
-      screen_recording = "not_granted";
-    }
-    return {
-      platform: "darwin",
-      accessibility,
-      microphone,
-      screen_recording,
-    };
+    return probeNativeMacPermissions();
   });
 
   ipcMain.handle("threePace:promptMacPermission", async (_event, permissionId) => {
-    if (process.platform !== "darwin" || typeof permissionId !== "string") {
-      return { ok: false };
-    }
-    try {
-      if (permissionId === "accessibility") {
-        const trusted = systemPreferences.isTrustedAccessibilityClient(true);
-        if (!trusted) {
-          await shell.openExternal(MAC_PRIVACY_URLS.accessibility);
-        }
-        return { ok: true, granted: trusted };
-      }
-      if (permissionId === "microphone") {
-        const status = systemPreferences.getMediaAccessStatus("microphone");
-        if (status === "not-determined" && typeof systemPreferences.askForMediaAccess === "function") {
-          const granted = await systemPreferences.askForMediaAccess("microphone");
-          if (granted) return { ok: true, granted: true };
-        }
-        await shell.openExternal(MAC_PRIVACY_URLS.microphone);
-        return { ok: true, granted: false };
-      }
-      const targetUrl = MAC_PRIVACY_URLS[permissionId];
-      if (targetUrl) {
-        await shell.openExternal(targetUrl);
-        return { ok: true, openedUrl: targetUrl };
-      }
-      return { ok: false };
-    } catch {
-      return { ok: false };
-    }
+    return promptNativeMacPermission(permissionId);
   });
 }
 
@@ -447,10 +1226,12 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("before-quit", () => {
+    closeElectronBridgeServer();
     killSpawnedServer();
   });
 
   app.on("will-quit", () => {
+    closeElectronBridgeServer();
     killSpawnedServer();
   });
 }

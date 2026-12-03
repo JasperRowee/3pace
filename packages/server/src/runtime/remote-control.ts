@@ -34,9 +34,46 @@ const CAPTURE_CMD_TIMEOUT_MS = 6_000;
 const DEFAULT_MAX_SCREEN_WIDTH = 1280;
 
 const ACCESSIBILITY_HINT =
-  "需要授予辅助功能权限：请在 Mac 上打开「系统设置 → 隐私与安全性 → 辅助功能」允许 3pace / 终端控制电脑";
+  "需要授予辅助功能权限：请在 Mac 上打开「系统设置 → 隐私与安全性 → 辅助功能」允许 3pace / 终端控制电脑（若刚升级过 3pace，请关闭再重新开启开关以重新绑定新签名版本）";
 const SCREEN_RECORDING_HINT =
-  "截屏失败：请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」允许 3pace 录制屏幕";
+  "截屏失败：请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」允许 3pace 录制屏幕（若刚升级过 3pace，请关闭再重新开启开关以重新绑定新签名版本）";
+
+function getElectronBridgeConfig(): { url: string; token: string } | null {
+  if (process.env.THREE_PACE_TEST_MODE === "1") return null;
+  const url = process.env.THREE_PACE_ELECTRON_BRIDGE_URL?.trim();
+  const token = process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN?.trim();
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+async function callElectronBridgeAction(
+  payload: Record<string, unknown>,
+): Promise<RemoteControlActionResult | null> {
+  const bridge = getElectronBridgeConfig();
+  if (!bridge || process.platform !== "darwin") return null;
+  try {
+    const res = await fetch(`${bridge.url}/remote-control/action`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bridge.token}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(ACTION_CMD_TIMEOUT_MS + 1_500),
+    });
+    const data = (await res.json()) as RemoteControlActionResult;
+    if (data && typeof data.ok === "boolean") {
+      return {
+        ...data,
+        status: data.status ?? res.status,
+      };
+    }
+    return null;
+  } catch {
+    // Bridge unreachable: allow caller to fall back to standalone Node execution
+    return null;
+  }
+}
 
 export interface RemoteControlActionLog {
   id: string;
@@ -74,6 +111,8 @@ export interface ScreenCaptureResult {
   mime: "image/jpeg";
   width: number;
   height: number;
+  displayWidth?: number;
+  displayHeight?: number;
   capturedAt: number;
 }
 
@@ -341,6 +380,64 @@ export class RemoteControlManager {
       throw new Error("当前仅支持 macOS 屏幕捕获");
     }
 
+    // Primary path: Electron main bridge (desktopCapturer using 3pace.app's own Screen Recording TCC grant)
+    const bridge = getElectronBridgeConfig();
+    if (bridge) {
+      const qs = new URLSearchParams();
+      if (typeof options?.maxWidth === "number" && Number.isFinite(options.maxWidth)) {
+        qs.set("width", String(Math.round(options.maxWidth)));
+      }
+      if (typeof options?.scale === "number" && Number.isFinite(options.scale)) {
+        qs.set("scale", String(options.scale));
+      }
+      if (typeof options?.display === "number" && Number.isInteger(options.display)) {
+        qs.set("display", String(options.display));
+      }
+      const query = qs.toString();
+      const targetUrl = query
+        ? `${bridge.url}/remote-control/screen?${query}`
+        : `${bridge.url}/remote-control/screen`;
+
+      let bridgeDeniedMessage: string | null = null;
+      try {
+        const res = await fetch(targetUrl, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${bridge.token}` },
+          signal: AbortSignal.timeout(CAPTURE_CMD_TIMEOUT_MS + 1_500),
+        });
+        if (res.ok) {
+          const buffer = Buffer.from(await res.arrayBuffer());
+          if (buffer.length > 0) {
+            const width = Number(res.headers.get("x-image-width") || "0") || 0;
+            const height = Number(res.headers.get("x-image-height") || "0") || 0;
+            const displayWidth = Number(res.headers.get("x-display-width") || "0") || undefined;
+            const displayHeight = Number(res.headers.get("x-display-height") || "0") || undefined;
+            return {
+              buffer,
+              mime: "image/jpeg",
+              width,
+              height,
+              displayWidth,
+              displayHeight,
+              capturedAt: Date.now(),
+            };
+          }
+        } else if (res.status === 403) {
+          try {
+            const errBody = (await res.json()) as { message?: string };
+            bridgeDeniedMessage = errBody?.message || SCREEN_RECORDING_HINT;
+          } catch {
+            bridgeDeniedMessage = SCREEN_RECORDING_HINT;
+          }
+        }
+      } catch {
+        // Bridge unreachable: fall through to standalone screencapture fallback
+      }
+      if (bridgeDeniedMessage) {
+        throw new Error(bridgeDeniedMessage);
+      }
+    }
+
     const tmpFile = path.join(os.tmpdir(), `3pace-rc-screen-${crypto.randomUUID()}.jpg`);
     try {
       const args = ["-x", "-t", "jpg"];
@@ -452,6 +549,7 @@ export class RemoteControlManager {
         return this.handleVolumeSet(body);
       case "volume_mute":
         return this.handleVolumeMute(body);
+      case "media":
       case "media_toggle":
         return this.handleMediaToggle();
       case "open_app":
@@ -460,8 +558,13 @@ export class RemoteControlManager {
         return this.handleQuitApp(body);
       case "click":
         return this.handleClick(body);
+      case "double_click":
+        return this.handleClick({ ...body, button: "double" });
+      case "right_click":
+        return this.handleClick({ ...body, button: "right" });
       case "scroll":
         return this.handleScroll(body);
+      case "type":
       case "type_text":
         return this.handleTypeText(body);
       case "hotkey":
@@ -612,6 +715,12 @@ export class RemoteControlManager {
   }
 
   private async handleMediaToggle(): Promise<RemoteControlActionResult> {
+    const bridged = await callElectronBridgeAction({ action: "media_toggle" });
+    if (bridged) {
+      this.recordAction("media_toggle", bridged.ok ? "播放/暂停媒体" : "媒体切换失败", bridged.ok);
+      return bridged;
+    }
+
     const jxa = [
       'ObjC.import("AppKit");',
       'ObjC.import("CoreGraphics");',
@@ -737,6 +846,19 @@ export class RemoteControlManager {
       };
     }
 
+    const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
+    const bridged = await callElectronBridgeAction({
+      action: "click",
+      x,
+      y,
+      button,
+      display: typeof body.display === "number" ? body.display : undefined,
+    });
+    if (bridged) {
+      this.recordAction("click", bridged.ok ? `点击 ${coordLabel}` : `点击失败 ${coordLabel}`, bridged.ok);
+      return bridged;
+    }
+
     const jxa = [
       'ObjC.import("CoreGraphics");',
       'ObjC.import("ApplicationServices");',
@@ -775,7 +897,6 @@ export class RemoteControlManager {
       "}",
     ].join("\n");
 
-    const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
     try {
       await execFileAsync(
         BIN_OSASCRIPT(),
@@ -819,6 +940,20 @@ export class RemoteControlManager {
 
     const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
     const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
+
+    const bridged = await callElectronBridgeAction({
+      action: "scroll",
+      dy: clampedDy,
+      dx: clampedDx,
+    });
+    if (bridged) {
+      this.recordAction(
+        "scroll",
+        bridged.ok ? `滚动 dy=${clampedDy} dx=${clampedDx}` : "滚动失败",
+        bridged.ok,
+      );
+      return bridged;
+    }
 
     const jxa = [
       'ObjC.import("CoreGraphics");',
@@ -870,6 +1005,19 @@ export class RemoteControlManager {
 
     const isAsciiPrintable = /^[\x20-\x7e]+$/.test(text);
     const preview = text.length > 24 ? `${text.slice(0, 24)}…` : text;
+
+    const bridged = await callElectronBridgeAction({
+      action: "type_text",
+      text,
+    });
+    if (bridged) {
+      this.recordAction(
+        "type_text",
+        bridged.ok ? `输入文本 (${text.length} 字): ${preview}` : "输入文本失败",
+        bridged.ok,
+      );
+      return bridged;
+    }
 
     try {
       if (isAsciiPrintable) {
@@ -948,6 +1096,19 @@ export class RemoteControlManager {
         error: "invalid_hotkey",
         message: "无效的快捷键格式，例如 Return、Escape、Tab、cmd+c、cmd+v、space",
       };
+    }
+
+    const bridged = await callElectronBridgeAction({
+      action: "hotkey",
+      keys,
+    });
+    if (bridged) {
+      this.recordAction(
+        "hotkey",
+        bridged.ok ? `快捷键 ${keys}` : `快捷键失败 ${keys}`,
+        bridged.ok,
+      );
+      return bridged;
     }
 
     const usingClause =

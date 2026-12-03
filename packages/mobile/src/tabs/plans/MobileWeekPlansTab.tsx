@@ -28,6 +28,7 @@ import {
   getWeekDays,
   startOfDay,
   toDateKey,
+  type CalendarQuotaMarker,
 } from "./types.ts";
 
 interface MobileWeekPlansTabProps {
@@ -38,6 +39,7 @@ interface MobileWeekPlansTabProps {
   defaultBotId: string;
   dispatchingId: string | null;
   submittingQuick: boolean;
+  calendarMarkers?: Map<string, CalendarQuotaMarker[]>;
   onQuickAdd: (title: string, selectedDateKey: string | null) => Promise<void>;
   onOpenNewSheet: (prefillTitle?: string, prefillDateKey?: string | null) => void;
   onOpenEditSheet: (plan: MobilePlanItem) => void;
@@ -54,6 +56,7 @@ export function MobileWeekPlansTab({
   defaultBotId,
   dispatchingId,
   submittingQuick,
+  calendarMarkers,
   onQuickAdd,
   onOpenNewSheet,
   onOpenEditSheet,
@@ -218,6 +221,9 @@ export function MobileWeekPlansTab({
             const isToday = key === todayKey;
             const isSelected = key === selectedDateKey;
             const dayCount = allTodoPlans.filter((p) => doesPlanMatchDate(p, key)).length;
+            const markers = calendarMarkers?.get(key) ?? [];
+            const hasRenewal = markers.some((m) => m.kind === "renewal");
+            const hasReset = markers.some((m) => m.kind === "reset");
 
             return (
               <button
@@ -275,23 +281,80 @@ export function MobileWeekPlansTab({
                 </span>
                 <span
                   style={{
-                    width: 4.5,
-                    height: 4.5,
-                    borderRadius: 999,
-                    background:
-                      dayCount > 0
-                        ? isSelected
-                          ? "var(--m-capsule-ink)"
-                          : "var(--m-ink)"
-                        : "transparent",
-                    opacity: dayCount > 0 ? 0.85 : 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 3,
+                    height: 5,
                   }}
-                />
+                >
+                  {dayCount > 0 && (
+                    <span
+                      style={{
+                        width: 4.5,
+                        height: 4.5,
+                        borderRadius: 999,
+                        background: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                        opacity: 0.85,
+                      }}
+                    />
+                  )}
+                  {hasRenewal && (
+                    <span
+                      title="订阅续费日"
+                      style={{
+                        width: 4.5,
+                        height: 4.5,
+                        borderRadius: 999,
+                        border: isSelected ? "1.2px solid var(--m-capsule-ink)" : "1.2px solid var(--m-ink-2)",
+                        background: "transparent",
+                      }}
+                    />
+                  )}
+                  {hasReset && (
+                    <span
+                      title="额度重置日"
+                      style={{
+                        width: 4.5,
+                        height: 4.5,
+                        borderRadius: 999,
+                        background: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                        opacity: 0.65,
+                      }}
+                    />
+                  )}
+                </span>
               </button>
             );
           })}
         </div>
       </section>
+
+      {/* Selected Day Renewal / Quota Reset Markers */}
+      {(() => {
+        const selectedMarkers = calendarMarkers?.get(selectedDateKey) ?? [];
+        if (selectedMarkers.length === 0) return null;
+        return (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0 2px" }}>
+            {selectedMarkers.map((mk, idx) => (
+              <span
+                key={`${mk.kind}-${mk.accountName}-${idx}`}
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  padding: "3px 9px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                  border: "0.5px solid var(--m-hairline)",
+                }}
+              >
+                {mk.label}
+              </span>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* Quick Add Input */}
       <div

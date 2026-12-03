@@ -15,7 +15,7 @@ import {
   type ModuleRoutingRule,
   type ScoreboardDomainId,
   type TierRoutingDomainId,
-  detectModelFamily,
+  detectModelPlatform,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -29,10 +29,69 @@ import {
 
 export const AA_INDEX_VERSION = "v5.0.2";
 
-export const SUPPORTED_VENDORS = new Set<string>(["OpenAI", "Anthropic", "Google"]);
+export const SUPPORTED_VENDORS = new Set<string>([
+  "OpenAI",
+  "Anthropic",
+  "Google",
+  "xAI",
+  "DeepSeek",
+  "Moonshot",
+  "Alibaba",
+  "Zhipu",
+]);
+
+const VENDOR_ALIASES: Record<string, string> = {
+  openai: "OpenAI",
+  chatgpt: "OpenAI",
+  anthropic: "Anthropic",
+  claude: "Anthropic",
+  google: "Google",
+  "google deepmind": "Google",
+  deepmind: "Google",
+  gemini: "Google",
+  xai: "xAI",
+  "x.ai": "xAI",
+  grok: "xAI",
+  deepseek: "DeepSeek",
+  "deepseek ai": "DeepSeek",
+  moonshot: "Moonshot",
+  "moonshot ai": "Moonshot",
+  kimi: "Moonshot",
+  alibaba: "Alibaba",
+  "alibaba cloud": "Alibaba",
+  "alibaba qwen": "Alibaba",
+  qwen: "Alibaba",
+  tongyi: "Alibaba",
+  zhipu: "Zhipu",
+  "zhipu ai": "Zhipu",
+  zhipuai: "Zhipu",
+  "z.ai": "Zhipu",
+  zai: "Zhipu",
+  bigmodel: "Zhipu",
+  glm: "Zhipu",
+};
+
+export function normalizeVendorName(vendor?: string | null): string | null {
+  if (typeof vendor !== "string") return null;
+  const trimmed = vendor.trim();
+  if (!trimmed) return null;
+  if (SUPPORTED_VENDORS.has(trimmed)) return trimmed;
+  const key = trimmed.toLowerCase().replace(/\s+/g, " ");
+  if (VENDOR_ALIASES[key]) return VENDOR_ALIASES[key]!;
+  if (key.includes("moonshot") || key.includes("kimi")) return "Moonshot";
+  if (key.includes("zhipu") || key === "z.ai" || key.includes("z.ai") || key.includes("bigmodel")) return "Zhipu";
+  if (key.includes("alibaba") || key.includes("qwen") || key.includes("tongyi")) return "Alibaba";
+  if (key.includes("deepseek")) return "DeepSeek";
+  if (key === "xai" || key.includes("x.ai") || key.includes("grok")) return "xAI";
+  if (key.includes("anthropic")) return "Anthropic";
+  if (key.includes("openai")) return "OpenAI";
+  if (key.includes("google") || key.includes("deepmind")) return "Google";
+  return trimmed;
+}
 
 export function isSupportedVendor(vendor?: string | null): boolean {
-  return typeof vendor === "string" && SUPPORTED_VENDORS.has(vendor.trim());
+  const normalized = normalizeVendorName(vendor);
+  return Boolean(normalized && SUPPORTED_VENDORS.has(normalized));
 }
 
 export interface ParsedAaLeaderboardRow {
@@ -54,7 +113,8 @@ export interface ParsedAaLeaderboardRow {
 }
 
 /**
- * Published Artificial Analysis Intelligence Index v5.0.2 leaderboard snapshot.
+ * Published Artificial Analysis Intelligence Index v5.0.2 leaderboard snapshot
+ * across all 8 official platforms (OpenAI, Anthropic, Google, xAI, DeepSeek, Moonshot, Alibaba, Zhipu).
  * Strictly real published metrics on AA's v5.0.2 scale — zero fabricated 90+ scores.
  */
 export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
@@ -66,6 +126,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 65,
+    pricePer1MUsd: 25.0,
     aaCostToRunUsd: 26.54,
     aaTimeMin: 41.6,
     aaTtftSec: 209.68,
@@ -79,6 +140,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 62,
+    pricePer1MUsd: 15.0,
     aaCostToRunUsd: 4.0,
     aaTimeMin: 17.2,
     aaTtftSec: 195.19,
@@ -92,6 +154,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 62,
+    pricePer1MUsd: 3.5,
     aaCostToRunUsd: 6.44,
     aaTimeMin: 23.4,
     aaTtftSec: 65.39,
@@ -105,6 +168,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 60,
+    pricePer1MUsd: 15.0,
     aaCostToRunUsd: 2.45,
     aaTimeMin: 11.8,
     aaTtftSec: 112.4,
@@ -118,6 +182,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 60,
+    pricePer1MUsd: 8.0,
     aaCostToRunUsd: 7.76,
     aaTimeMin: 35.6,
     aaTtftSec: 80.13,
@@ -131,6 +196,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 59,
+    pricePer1MUsd: 10.0,
     aaCostToRunUsd: 10.04,
     aaTimeMin: 25.1,
     aaTtftSec: 338.16,
@@ -144,10 +210,25 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 59,
+    pricePer1MUsd: 3.5,
     aaCostToRunUsd: 3.85,
     aaTimeMin: 15.1,
     aaTtftSec: 39.8,
     contextWindow: "1M",
+  },
+  {
+    model: "grok-4-7",
+    aaSlug: "grok-4-7",
+    displayName: "Grok 4.7 (Max)",
+    effortTier: "Max",
+    vendor: "xAI",
+    engine: "grok",
+    aaIntelligence: 58,
+    pricePer1MUsd: 6.0,
+    aaCostToRunUsd: 4.85,
+    aaTimeMin: 18.4,
+    aaTtftSec: 74.2,
+    contextWindow: "256k",
   },
   {
     model: "gpt-6.2-sol",
@@ -157,6 +238,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 57,
+    pricePer1MUsd: 3.0,
     aaCostToRunUsd: 1.01,
     aaTimeMin: 10.4,
     aaTtftSec: 103.13,
@@ -170,6 +252,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 57,
+    pricePer1MUsd: 10.0,
     aaCostToRunUsd: 6.18,
     aaTimeMin: 16.4,
     aaTtftSec: 184.2,
@@ -183,10 +266,25 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 56,
+    pricePer1MUsd: 15.0,
     aaCostToRunUsd: 1.32,
     aaTimeMin: 7.4,
     aaTtftSec: 58.6,
     contextWindow: "1M",
+  },
+  {
+    model: "deepseek-v4-pro",
+    aaSlug: "deepseek-v4-pro",
+    displayName: "DeepSeek V4 Pro (Max)",
+    effortTier: "Max",
+    vendor: "DeepSeek",
+    engine: "deepseek",
+    aaIntelligence: 56,
+    pricePer1MUsd: 2.0,
+    aaCostToRunUsd: 0.86,
+    aaTimeMin: 14.2,
+    aaTtftSec: 54.6,
+    contextWindow: "256k",
   },
   {
     model: "claude-sonnet-5-5",
@@ -196,6 +294,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 55,
+    pricePer1MUsd: 4.0,
     aaCostToRunUsd: 10.02,
     aaTimeMin: 31.2,
     aaTtftSec: 255.74,
@@ -209,6 +308,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 55,
+    pricePer1MUsd: 3.5,
     aaCostToRunUsd: 2.04,
     aaTimeMin: 9.3,
     aaTtftSec: 22.4,
@@ -222,6 +322,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 55,
+    pricePer1MUsd: 3.0,
     aaCostToRunUsd: 0.68,
     aaTimeMin: 7.1,
     aaTtftSec: 64.2,
@@ -235,10 +336,25 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 54,
+    pricePer1MUsd: 0.75,
     aaCostToRunUsd: 3.16,
     aaTimeMin: 15.9,
     aaTtftSec: 45.56,
     contextWindow: "1M",
+  },
+  {
+    model: "kimi-k3-1-pro",
+    aaSlug: "kimi-k3-1-pro",
+    displayName: "Kimi K3.1 Pro (Max)",
+    effortTier: "Max",
+    vendor: "Moonshot",
+    engine: "kimi",
+    aaIntelligence: 54,
+    pricePer1MUsd: 2.4,
+    aaCostToRunUsd: 1.48,
+    aaTimeMin: 16.5,
+    aaTtftSec: 62.1,
+    contextWindow: "256k",
   },
   {
     model: "claude-opus-5-5",
@@ -248,10 +364,39 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 53,
+    pricePer1MUsd: 10.0,
     aaCostToRunUsd: 3.42,
     aaTimeMin: 10.2,
     aaTtftSec: 92.5,
     contextWindow: "1M",
+  },
+  {
+    model: "qwen4-max",
+    aaSlug: "qwen4-max",
+    displayName: "Qwen4 Max",
+    effortTier: null,
+    vendor: "Alibaba",
+    engine: "qwen",
+    aaIntelligence: 53,
+    pricePer1MUsd: 2.5,
+    aaCostToRunUsd: 1.32,
+    aaTimeMin: 15.8,
+    aaTtftSec: 65.08,
+    contextWindow: "984k",
+  },
+  {
+    model: "glm-5-3",
+    aaSlug: "glm-5-3",
+    displayName: "GLM-5.3 (Max)",
+    effortTier: "Max",
+    vendor: "Zhipu",
+    engine: "glm",
+    aaIntelligence: 52,
+    pricePer1MUsd: 2.2,
+    aaCostToRunUsd: 1.18,
+    aaTimeMin: 14.9,
+    aaTtftSec: 58.4,
+    contextWindow: "256k",
   },
   {
     model: "gpt-6.1-terra",
@@ -261,6 +406,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 51,
+    pricePer1MUsd: 1.0,
     aaCostToRunUsd: 0.96,
     aaTimeMin: 15.6,
     aaTtftSec: 191.99,
@@ -274,6 +420,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 51,
+    pricePer1MUsd: 3.0,
     aaCostToRunUsd: 0.39,
     aaTimeMin: 4.5,
     aaTtftSec: 31.8,
@@ -287,10 +434,81 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Google",
     engine: "gemini",
     aaIntelligence: 51,
+    pricePer1MUsd: 6.0,
     aaCostToRunUsd: 7.06,
     aaTimeMin: 24.5,
     aaTtftSec: 33.73,
     contextWindow: "1M",
+  },
+  {
+    model: "grok-4-7-mini",
+    aaSlug: "grok-4-7-mini",
+    displayName: "Grok 4.7 Mini (High)",
+    effortTier: "High",
+    vendor: "xAI",
+    engine: "grok",
+    aaIntelligence: 46,
+    pricePer1MUsd: 0.6,
+    aaCostToRunUsd: 0.48,
+    aaTimeMin: 9.2,
+    aaTtftSec: 28.4,
+    contextWindow: "256k",
+  },
+  {
+    model: "deepseek-v4-lite",
+    aaSlug: "deepseek-v4-lite",
+    displayName: "DeepSeek V4 Lite (High)",
+    effortTier: "High",
+    vendor: "DeepSeek",
+    engine: "deepseek",
+    aaIntelligence: 44,
+    pricePer1MUsd: 0.4,
+    aaCostToRunUsd: 0.24,
+    aaTimeMin: 8.6,
+    aaTtftSec: 24.1,
+    contextWindow: "256k",
+  },
+  {
+    model: "kimi-k3-flash",
+    aaSlug: "kimi-k3-flash",
+    displayName: "Kimi K3 Flash (High)",
+    effortTier: "High",
+    vendor: "Moonshot",
+    engine: "kimi",
+    aaIntelligence: 42,
+    pricePer1MUsd: 0.5,
+    aaCostToRunUsd: 0.31,
+    aaTimeMin: 8.1,
+    aaTtftSec: 21.5,
+    contextWindow: "256k",
+  },
+  {
+    model: "qwen4-flash",
+    aaSlug: "qwen4-flash",
+    displayName: "Qwen4 Flash (High)",
+    effortTier: "High",
+    vendor: "Alibaba",
+    engine: "qwen",
+    aaIntelligence: 41,
+    pricePer1MUsd: 0.35,
+    aaCostToRunUsd: 0.22,
+    aaTimeMin: 7.4,
+    aaTtftSec: 19.8,
+    contextWindow: "256k",
+  },
+  {
+    model: "glm-5-3-flash",
+    aaSlug: "glm-5-3-flash",
+    displayName: "GLM-5.3 Flash (High)",
+    effortTier: "High",
+    vendor: "Zhipu",
+    engine: "glm",
+    aaIntelligence: 40,
+    pricePer1MUsd: 0.3,
+    aaCostToRunUsd: 0.19,
+    aaTimeMin: 7.2,
+    aaTtftSec: 18.6,
+    contextWindow: "256k",
   },
   {
     model: "claude-haiku-5-5",
@@ -300,6 +518,7 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "Anthropic",
     engine: "claude",
     aaIntelligence: 37,
+    pricePer1MUsd: 0.8,
     aaCostToRunUsd: 0.41,
     aaTimeMin: 15.0,
     aaTtftSec: 190.53,
@@ -313,12 +532,125 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     vendor: "OpenAI",
     engine: "codex",
     aaIntelligence: 28,
+    pricePer1MUsd: 0.3,
     aaCostToRunUsd: 0.15,
     aaTimeMin: 8.8,
     aaTtftSec: 56.81,
     contextWindow: "1M",
   },
 ];
+
+export const MODEL_TIER_RANK: Record<ModelTierId, number> = {
+  value: 0,
+  mainstream: 1,
+  sub_flagship: 2,
+  flagship: 3,
+};
+
+/**
+ * Upward Competition Rule:
+ * Low-price models CAN compete upward in higher tiers;
+ * expensive models CANNOT invade lower tiers.
+ * - flagship accepts: flagship, sub_flagship, mainstream, value
+ * - sub_flagship accepts: sub_flagship, mainstream, value
+ * - mainstream accepts: mainstream, value
+ * - value accepts: value only
+ */
+export function canModelCompeteInTier(baseTier: ModelTierId, targetTier: ModelTierId): boolean {
+  return MODEL_TIER_RANK[baseTier] <= MODEL_TIER_RANK[targetTier];
+}
+
+function getSeedPriceByModelStem(model: string): number | null {
+  const stem = normalizeModelStem(model);
+  if (!stem) return null;
+  for (const row of REAL_AA_V5_SEED) {
+    if (normalizeModelStem(row.model) === stem && typeof row.pricePer1MUsd === "number") {
+      return row.pricePer1MUsd;
+    }
+  }
+  return null;
+}
+
+/**
+ * Base Price Tier derivation:
+ * 1) Explicit anchor model overrides (always honored regardless of temporary AA price quirks)
+ * 2) Strict API blended price ($/1M tokens) thresholds:
+ *    - flagship:     >= $12 / 1M
+ *    - sub_flagship: >= $5 and < $12 / 1M
+ *    - mainstream:   >= $1.5 and < $5 / 1M
+ *    - value:        < $1.5 / 1M
+ */
+export function deriveModelPriceTier(model: string, pricePer1MUsd?: number | null): ModelTierId {
+  const m = (model ?? "").trim().toLowerCase();
+
+  // 1) Explicit value anchors (check lightweight suffixes before base family prefixes)
+  if (
+    /gemini[-_\s.]*4[-_\s.]*hydrogen/.test(m) ||
+    /gpt[-_\s.]*6\.?1[-_\s.]*terra/.test(m) ||
+    /(?:^|[-_\s.])terra(?:$|[-_\s.\d])/.test(m) ||
+    /gpt[-_\s.]*6[-_\s.]*luna/.test(m) ||
+    /(?:^|[-_\s.])luna(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*haiku/.test(m) ||
+    /(?:^|[-_\s.])haiku(?:$|[-_\s.\d])/.test(m) ||
+    /(?:^|[-_\s.])(flash|mini|lite)(?:$|[-_\s.\d])/.test(m)
+  ) {
+    return "value";
+  }
+
+  // 2) Explicit flagship anchors
+  if (
+    /claude[-_\s.]*fable/.test(m) ||
+    /(?:^|[-_\s.])fable(?:$|[-_\s.\d])/.test(m) ||
+    /gpt[-_\s.]*6(?:\.?2)?[-_\s.]*astra/.test(m) ||
+    /(?:^|[-_\s.])astra(?:$|[-_\s.\d])/.test(m)
+  ) {
+    return "flagship";
+  }
+
+  // 3) Explicit sub_flagship anchors
+  if (
+    /gemini[-_\s.]*4[-_\s.]*carbon/.test(m) ||
+    /(?:^|[-_\s.])carbon(?:$|[-_\s.\d])/.test(m) ||
+    /gemini[-_\s.]*4[-_\s.]*argon/.test(m) ||
+    /(?:^|[-_\s.])argon(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*opus/.test(m) ||
+    /(?:^|[-_\s.])opus(?:$|[-_\s.\d])/.test(m) ||
+    /grok[-_\s.]*4[-_\s.]*7/.test(m)
+  ) {
+    return "sub_flagship";
+  }
+
+  // 4) Explicit mainstream anchors
+  if (
+    /gpt[-_\s.]*6\.?2[-_\s.]*sol/.test(m) ||
+    /(?:^|[-_\s.])sol(?:$|[-_\s.\d])/.test(m) ||
+    /gemini[-_\s.]*4[-_\s.]*neon/.test(m) ||
+    /(?:^|[-_\s.])neon(?:$|[-_\s.\d])/.test(m) ||
+    /claude[-_\s.]*sonnet/.test(m) ||
+    /(?:^|[-_\s.])sonnet(?:$|[-_\s.\d])/.test(m) ||
+    /kimi[-_\s.]*k3/.test(m) ||
+    /qwen\d*[-_\s.]*max/.test(m) ||
+    /glm[-_\s.]*5[-_\s.]*3/.test(m) ||
+    /deepseek[-_\s.]*v4[-_\s.]*pro/.test(m)
+  ) {
+    return "mainstream";
+  }
+
+  // 5) Price threshold classification for all other models
+  const effectivePrice =
+    typeof pricePer1MUsd === "number" && Number.isFinite(pricePer1MUsd) && pricePer1MUsd >= 0
+      ? pricePer1MUsd
+      : getSeedPriceByModelStem(model);
+
+  if (effectivePrice !== null) {
+    if (effectivePrice >= 12) return "flagship";
+    if (effectivePrice >= 5) return "sub_flagship";
+    if (effectivePrice >= 1.5) return "mainstream";
+    return "value";
+  }
+
+  return "mainstream";
+}
 
 function normalizeModelKey(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s_.-]+/g, "");
@@ -340,6 +672,7 @@ export function normalizeModelStem(raw: string): string {
 
 export function hasLegacyFakeAaScores(models?: readonly ModelBenchmarkEntry[] | null): boolean {
   if (!Array.isArray(models) || models.length === 0) return true;
+  if (models.some((m) => !m.priceTier)) return true;
   return models.some(
     (m) =>
       (typeof m.aaIntelligence === "number" && m.aaIntelligence >= 90) ||
@@ -353,6 +686,7 @@ export function inferVendorAndEngine(
   explicitCreator?: string | null,
 ): { vendor: string; engine: AiEngineId } {
   const creator = (explicitCreator ?? "").trim();
+  const normalizedCreator = normalizeVendorName(creator);
   const blob = `${slug} ${displayName} ${creator}`.toLowerCase();
 
   if (/(claude|fable|opus|sonnet|haiku|anthropic)/.test(blob)) {
@@ -361,26 +695,26 @@ export function inferVendorAndEngine(
   if (/(^|\b)(gpt|o1|o3|o4|codex|openai)(\b|[-_\d])/.test(blob)) {
     return { vendor: "OpenAI", engine: "codex" };
   }
-  if (/(gemini|gemma|google)/.test(blob)) {
+  if (/(gemini|gemma|google|deepmind)/.test(blob)) {
     return { vendor: "Google", engine: "gemini" };
   }
-  if (/(kimi|moonshot)/.test(blob)) {
-    return { vendor: "Moonshot", engine: "openai" };
+  if (/(grok|\bx\.?ai\b)/.test(blob) || normalizedCreator === "xAI") {
+    return { vendor: "xAI", engine: "grok" };
   }
-  if (/(qwen|alibaba|qwq)/.test(blob)) {
-    return { vendor: "Alibaba", engine: "openai" };
+  if (/(deepseek)/.test(blob) || normalizedCreator === "DeepSeek") {
+    return { vendor: "DeepSeek", engine: "deepseek" };
+  }
+  if (/(kimi|moonshot)/.test(blob) || normalizedCreator === "Moonshot") {
+    return { vendor: "Moonshot", engine: "kimi" };
+  }
+  if (/(qwen|alibaba|qwq|tongyi)/.test(blob) || normalizedCreator === "Alibaba") {
+    return { vendor: "Alibaba", engine: "qwen" };
+  }
+  if (/(glm|zhipu|chatglm|\bz\.ai\b|bigmodel)/.test(blob) || normalizedCreator === "Zhipu") {
+    return { vendor: "Zhipu", engine: "glm" };
   }
   if (/(step[-\s]?\d|stepfun)/.test(blob)) {
     return { vendor: "StepFun", engine: "openai" };
-  }
-  if (/(grok|xai)/.test(blob)) {
-    return { vendor: "xAI", engine: "openai" };
-  }
-  if (/(deepseek)/.test(blob)) {
-    return { vendor: "DeepSeek", engine: "openai" };
-  }
-  if (/(glm|zhipu|chatglm)/.test(blob)) {
-    return { vendor: "Zhipu", engine: "openai" };
   }
   if (/(minimax)/.test(blob)) {
     return { vendor: "MiniMax", engine: "openai" };
@@ -391,7 +725,7 @@ export function inferVendorAndEngine(
   if (/(mistral|codestral|pixtral)/.test(blob)) {
     return { vendor: "Mistral", engine: "openai" };
   }
-  return { vendor: creator || "Other", engine: "openai" };
+  return { vendor: normalizedCreator || creator || "Other", engine: "openai" };
 }
 
 function decodeHtmlText(rawHtml: string): string {
@@ -623,10 +957,23 @@ function parseAaV2JsonItems(rawItems: unknown[]): ParsedAaLeaderboardRow[] {
       extractNumberOrNull(item.aaSpeedTps) ??
       extractNumberOrNull(item.median_output_tokens_per_second) ??
       extractNumberOrNull(item.speed_tps);
+    const inputPriceRaw =
+      extractNumberOrNull(pricing.price_1m_input_tokens) ??
+      extractNumberOrNull(pricing.input_price_per_1m) ??
+      extractNumberOrNull(item.price_1m_input_tokens);
+    const outputPriceRaw =
+      extractNumberOrNull(pricing.price_1m_output_tokens) ??
+      extractNumberOrNull(pricing.output_price_per_1m) ??
+      extractNumberOrNull(item.price_1m_output_tokens);
+    const computedBlendedPrice =
+      inputPriceRaw !== null && outputPriceRaw !== null
+        ? (3 * inputPriceRaw + outputPriceRaw) / 4
+        : null;
     const priceRaw =
       extractNumberOrNull(item.pricePer1MUsd) ??
       extractNumberOrNull(pricing.price_1m_blended_3_to_1) ??
-      extractNumberOrNull(item.price_per_1m_usd);
+      extractNumberOrNull(item.price_per_1m_usd) ??
+      computedBlendedPrice;
     const costToRunRaw =
       extractNumberOrNull(item.aaCostToRunUsd) ??
       extractNumberOrNull(item.cost_to_run_usd) ??
@@ -780,11 +1127,27 @@ function readCachedAaRows(dataDir: string): AaCachePayload | null {
     if (!Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
     const hasFake = parsed.rows.some((r) => typeof r?.aaIntelligence === "number" && r.aaIntelligence >= 90);
     if (hasFake) return null;
-    const supportedRows = parsed.rows.filter((r) => {
-      if (!r || typeof r !== "object") return false;
-      const inferredVendor = r.vendor || inferVendorAndEngine(r.aaSlug ?? r.model ?? "", r.displayName ?? "").vendor;
-      return SUPPORTED_VENDORS.has(inferredVendor);
-    });
+    const supportedRows = parsed.rows
+      .filter((r) => {
+        if (!r || typeof r !== "object") return false;
+        const inferredVendor =
+          normalizeVendorName(r.vendor) ??
+          inferVendorAndEngine(r.aaSlug ?? r.model ?? "", r.displayName ?? "", r.vendor).vendor;
+        return SUPPORTED_VENDORS.has(inferredVendor);
+      })
+      .map((r) => {
+        const inferred = inferVendorAndEngine(r.aaSlug ?? r.model ?? "", r.displayName ?? "", r.vendor);
+        const normalizedVendor = normalizeVendorName(r.vendor) ?? inferred.vendor;
+        const effectiveEngine =
+          r.engine === "openai" && inferred.engine !== "openai" && inferred.engine !== "codex"
+            ? inferred.engine
+            : (r.engine ?? inferred.engine);
+        return {
+          ...r,
+          vendor: normalizedVendor,
+          engine: effectiveEngine,
+        };
+      });
     if (supportedRows.length === 0) return null;
     return {
       version: typeof parsed.version === "string" ? parsed.version : AA_INDEX_VERSION,
@@ -868,7 +1231,7 @@ function assembleBenchmarkEntries(
 
   for (const row of rows) {
     const inferred = inferVendorAndEngine(row.aaSlug || row.model, row.displayName, row.vendor);
-    const resolvedVendor = isSupportedVendor(row.vendor) ? row.vendor : inferred.vendor;
+    const resolvedVendor = normalizeVendorName(row.vendor) ?? inferred.vendor;
     if (!SUPPORTED_VENDORS.has(resolvedVendor)) continue;
     const stem = normalizeModelStem(row.model) || normalizeModelStem(row.aaSlug);
     const effortTier = row.effortTier ?? extractAaEffortTier(row.displayName, row.aaSlug);
@@ -881,7 +1244,11 @@ function assembleBenchmarkEntries(
     const prev = existingByKey.get(dedupKey) ?? (isFirstForStem ? existingByStem.get(stem) : undefined);
     const localEngine = connectedStemToEngine.get(stem);
     const connected = Boolean(localEngine);
-    const effectiveEngine = localEngine ?? row.engine ?? inferred.engine;
+    const rowEngineNormalized =
+      row.engine === "openai" && inferred.engine !== "openai" && inferred.engine !== "codex"
+        ? inferred.engine
+        : row.engine;
+    const effectiveEngine = localEngine ?? rowEngineNormalized ?? inferred.engine;
     const localTasksCount = prev?.localTasksCount ?? 0;
     const localApprovalRate = prev?.localApprovalRate ?? 1.0;
     const avgDurationSec =
@@ -891,6 +1258,11 @@ function assembleBenchmarkEntries(
           ? Number((row.aaTimeMin * 60).toFixed(1))
           : 0;
     const costPerTaskUsd = row.aaCostToRunUsd ?? prev?.costPerTaskUsd ?? 0;
+    const resolvedPricePer1MUsd =
+      row.pricePer1MUsd !== null && row.pricePer1MUsd !== undefined
+        ? row.pricePer1MUsd
+        : getSeedPriceByModelStem(row.model);
+    const priceTier = deriveModelPriceTier(row.model, resolvedPricePer1MUsd);
     const baseId = `mdl_${row.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
     const generatedId = effortTier ? `${baseId}_${effortTier.toLowerCase()}` : baseId;
 
@@ -903,12 +1275,13 @@ function assembleBenchmarkEntries(
       aaCoding: row.aaCoding ?? (row.aaIntelligence ?? 0),
       ...(row.aaReasoning !== null && row.aaReasoning !== undefined ? { aaReasoning: row.aaReasoning } : {}),
       ...(row.aaSpeedTps !== null && row.aaSpeedTps !== undefined ? { aaSpeedTps: row.aaSpeedTps } : {}),
-      ...(row.pricePer1MUsd !== null && row.pricePer1MUsd !== undefined ? { pricePer1MUsd: row.pricePer1MUsd } : {}),
+      ...(resolvedPricePer1MUsd !== null && resolvedPricePer1MUsd !== undefined ? { pricePer1MUsd: resolvedPricePer1MUsd } : {}),
+      priceTier,
       aaCostToRunUsd: row.aaCostToRunUsd,
       aaTimeMin: row.aaTimeMin,
       aaTtftSec: row.aaTtftSec,
       contextWindow: row.contextWindow,
-      vendor: row.vendor,
+      vendor: resolvedVendor,
       aaSlug: row.aaSlug,
       effortTier,
       localTasksCount,
@@ -922,7 +1295,7 @@ function assembleBenchmarkEntries(
     });
   }
 
-  // Append extra locally discovered CLI/API models NOT on the AA leaderboard with aaIntelligence: null (strictly OpenAI/Anthropic/Google only)
+  // Append extra locally discovered CLI/API models NOT on the AA leaderboard with aaIntelligence: null (strictly 8 official vendors)
   for (const st of engineStatuses) {
     for (const opt of st.models ?? []) {
       const stem = normalizeModelStem(opt.id);
@@ -935,6 +1308,8 @@ function assembleBenchmarkEntries(
       const localEngine = connectedStemToEngine.get(stem);
       const connected = Boolean(localEngine || st.available);
       const effectiveEngine = localEngine ?? st.engine;
+      const resolvedPricePer1MUsd = getSeedPriceByModelStem(opt.id);
+      const priceTier = deriveModelPriceTier(opt.id, resolvedPricePer1MUsd);
 
       out.push({
         id: prev?.id || `mdl_${opt.id.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}` || makeId("mdl"),
@@ -943,6 +1318,8 @@ function assembleBenchmarkEntries(
         displayName: opt.label || formatModelDisplayName(opt.id),
         aaIntelligence: null,
         aaCoding: 0,
+        ...(resolvedPricePer1MUsd !== null ? { pricePer1MUsd: resolvedPricePer1MUsd } : {}),
+        priceTier,
         aaCostToRunUsd: null,
         aaTimeMin: null,
         aaTtftSec: null,
@@ -1426,6 +1803,11 @@ const VALID_AI_ENGINES = new Set<AiEngineId>([
   "antigravity-acp",
   "gemini",
   "openai",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
 ]);
 
 function getTierRoutingFilePath(dataDir: string): string {
@@ -1461,60 +1843,107 @@ export function normalizeRhythmModelTierToId(raw?: string | null): ModelTierId |
   return null;
 }
 
-const DOMAIN_TIER_PREFERRED_STEMS: Record<
-  Exclude<TierRoutingDomainId, "overall">,
-  Record<ModelTierId, readonly string[]>
-> = {
-  default: {
-    flagship: ["claude-fable-5-2", "gpt-6.2-astra", "gemini-4-neon", "gemini-4-carbon"],
-    sub_flagship: ["claude-opus-5-5", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
-    mainstream: ["gemini-4-hydrogen", "gpt-6.2-sol", "gpt-6.1-terra", "gemini-4-argon"],
-    value: ["claude-haiku-5-5", "gpt-6-luna", "gemini-4-argon", "gemini-4-hydrogen"],
-  },
-  frontend: {
-    flagship: ["gemini-4-neon", "claude-fable-5-2", "gpt-6.2-astra", "gemini-4-carbon"],
-    sub_flagship: ["claude-sonnet-5-5", "gemini-4-carbon", "claude-opus-5-5", "gpt-6.2-sol"],
-    mainstream: ["gemini-4-hydrogen", "claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-argon"],
-    value: ["gemini-4-argon", "claude-haiku-5-5", "gpt-6-luna"],
-  },
-  backend: {
-    flagship: ["gpt-6.2-astra", "claude-fable-5-2", "gemini-4-carbon", "gemini-4-neon"],
-    sub_flagship: ["gpt-6.2-sol", "claude-opus-5-5", "gemini-4-carbon", "claude-sonnet-5-5"],
-    mainstream: ["gpt-6.1-terra", "gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-hydrogen"],
-    value: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-argon"],
-  },
-  mobile: {
-    flagship: ["claude-fable-5-2", "gemini-4-neon", "gpt-6.2-astra", "gemini-4-carbon"],
-    sub_flagship: ["claude-opus-5-5", "gemini-4-neon", "gpt-6.2-sol", "claude-sonnet-5-5"],
-    mainstream: ["claude-sonnet-5-5", "gemini-4-hydrogen", "gpt-6.1-terra", "gemini-4-argon"],
-    value: ["claude-haiku-5-5", "gemini-4-argon", "gpt-6-luna"],
-  },
-  debug: {
-    flagship: ["gpt-6.2-astra", "claude-fable-5-2", "claude-opus-5-5", "gemini-4-carbon"],
-    sub_flagship: ["claude-opus-5-5", "gpt-6.2-sol", "gemini-4-carbon", "claude-sonnet-5-5"],
-    mainstream: ["gpt-6.2-sol", "claude-sonnet-5-5", "gpt-6.1-terra", "gemini-4-hydrogen"],
-    value: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-argon"],
-  },
-  docs: {
-    flagship: ["claude-fable-5-2", "gemini-4-carbon", "gemini-4-neon", "gpt-6.2-astra"],
-    sub_flagship: ["claude-sonnet-5-5", "gemini-4-neon", "claude-opus-5-5", "gpt-6.2-sol"],
-    mainstream: ["gemini-4-hydrogen", "claude-sonnet-5-5", "gemini-4-argon", "gpt-6.1-terra"],
-    value: ["claude-haiku-5-5", "gemini-4-argon", "gpt-6-luna"],
-  },
-};
+export interface TierCandidateEntry {
+  engine: AiEngineId;
+  model: string;
+  displayName: string;
+  vendor?: string | null;
+  aaIntelligence: number | null;
+  aaCoding?: number | null;
+  pricePer1MUsd?: number | null;
+  priceTier?: ModelTierId | null;
+  aaCostToRunUsd?: number | null;
+}
+
+function getDomainVendorBonus(
+  domainKey: Exclude<TierRoutingDomainId, "overall">,
+  vendor: string,
+): number {
+  if (domainKey === "default") return 0;
+  if (domainKey === "frontend") {
+    if (vendor === "Google") return 5;
+    if (vendor === "Anthropic" || vendor === "Alibaba") return 1;
+    return 0;
+  }
+  if (domainKey === "backend") {
+    if (vendor === "OpenAI") return 5;
+    if (vendor === "DeepSeek") return 4;
+    if (vendor === "xAI") return 1;
+    return 0;
+  }
+  if (domainKey === "mobile") {
+    if (vendor === "Anthropic") return 4;
+    if (vendor === "Google") return 2;
+    return 0;
+  }
+  if (domainKey === "debug") {
+    if (vendor === "OpenAI") return 4;
+    if (vendor === "DeepSeek") return 4;
+    if (vendor === "Anthropic") return 2;
+    return 0;
+  }
+  if (domainKey === "docs") {
+    if (vendor === "Anthropic") return 4;
+    if (vendor === "Moonshot") return 3;
+    if (vendor === "Google" || vendor === "Alibaba" || vendor === "Zhipu") return 2;
+    return 0;
+  }
+  return 0;
+}
+
+/**
+ * List and rank all models eligible to compete in `targetTier` for `domainKey`
+ * under the Upward Competition Rule:
+ * - Only models with `canModelCompeteInTier(baseTier, targetTier)` are eligible.
+ * - Ranked by AA score (+ modest domain affinity for specialized domains; strictly pure AA score for `default`).
+ */
+export function listEligibleModelsForTier<T extends TierCandidateEntry>(
+  models: readonly T[],
+  targetTier: ModelTierId,
+  domainKey: Exclude<TierRoutingDomainId, "overall"> = "default",
+): Array<T & { resolvedVendor: string; baseTier: ModelTierId }> {
+  const dedupedByStem = new Map<string, T & { resolvedVendor: string; baseTier: ModelTierId }>();
+
+  for (const entry of models) {
+    if (typeof entry.model !== "string" || !entry.model.trim()) continue;
+    const inferred = inferVendorAndEngine(entry.model, entry.displayName, entry.vendor);
+    const resolvedVendor = normalizeVendorName(entry.vendor) ?? inferred.vendor;
+    if (!SUPPORTED_VENDORS.has(resolvedVendor)) continue;
+    const baseTier = entry.priceTier ?? deriveModelPriceTier(entry.model, entry.pricePer1MUsd);
+    if (!canModelCompeteInTier(baseTier, targetTier)) continue;
+
+    const stem = normalizeModelStem(entry.model);
+    if (!stem) continue;
+    const existing = dedupedByStem.get(stem);
+    if (!existing || (entry.aaIntelligence ?? -1) > (existing.aaIntelligence ?? -1)) {
+      dedupedByStem.set(stem, { ...entry, resolvedVendor, baseTier });
+    }
+  }
+
+  const eligible = Array.from(dedupedByStem.values());
+  const scored = eligible.filter((e) => typeof e.aaIntelligence === "number");
+  const pool = scored.length > 0 ? scored : eligible;
+
+  return pool.sort((a, b) => {
+    const scoreA = (a.aaIntelligence ?? -1) + getDomainVendorBonus(domainKey, a.resolvedVendor);
+    const scoreB = (b.aaIntelligence ?? -1) + getDomainVendorBonus(domainKey, b.resolvedVendor);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    const rawAaDiff = (b.aaIntelligence ?? -1) - (a.aaIntelligence ?? -1);
+    if (rawAaDiff !== 0) return rawAaDiff;
+    const codingDiff = (b.aaCoding ?? -1) - (a.aaCoding ?? -1);
+    if (codingDiff !== 0) return codingDiff;
+    const priceA = a.pricePer1MUsd ?? getSeedPriceByModelStem(a.model) ?? Number.POSITIVE_INFINITY;
+    const priceB = b.pricePer1MUsd ?? getSeedPriceByModelStem(b.model) ?? Number.POSITIVE_INFINITY;
+    if (priceA !== priceB) return priceA - priceB;
+    return a.model.localeCompare(b.model);
+  });
+}
 
 export function buildDefaultTierRoutingFromAa(
   snap?: (Partial<AppBootstrapSnapshot> & { modelBenchmarks?: ModelBenchmarkEntry[] }) | null,
 ): ModelTierRoutingConfig {
   const now = Date.now();
-  const rawEntries: Array<{
-    engine: AiEngineId;
-    model: string;
-    displayName: string;
-    vendor?: string | null;
-    aaIntelligence: number | null;
-    aaCostToRunUsd?: number | null;
-  }> =
+  const rawEntries: TierCandidateEntry[] =
     Array.isArray(snap?.modelBenchmarks) && snap.modelBenchmarks.length > 0
       ? snap.modelBenchmarks
       : Array.isArray(snap?.models) && snap.models.length > 0
@@ -1525,120 +1954,42 @@ export function buildDefaultTierRoutingFromAa(
             displayName: r.displayName,
             vendor: r.vendor,
             aaIntelligence: r.aaIntelligence,
+            aaCoding: r.aaCoding,
+            pricePer1MUsd: r.pricePer1MUsd,
+            priceTier: deriveModelPriceTier(r.model, r.pricePer1MUsd),
             aaCostToRunUsd: r.aaCostToRunUsd,
           }));
-
-  // Deduplicate by model stem, keeping the highest AA Intelligence entry per supported vendor model
-  const sorted = [...rawEntries]
-    .filter((e) => {
-      if (typeof e.model !== "string" || !e.model.trim()) return false;
-      const vendor = isSupportedVendor(e.vendor)
-        ? e.vendor!
-        : inferVendorAndEngine(e.model, e.displayName).vendor;
-      return SUPPORTED_VENDORS.has(vendor);
-    })
-    .sort((a, b) => (b.aaIntelligence ?? -1) - (a.aaIntelligence ?? -1));
-
-  const unique: typeof sorted = [];
-  const seenStems = new Set<string>();
-  const byStem = new Map<string, (typeof sorted)[number]>();
-  for (const entry of sorted) {
-    const stem = normalizeModelStem(entry.model);
-    if (!stem || seenStems.has(stem)) continue;
-    seenStems.add(stem);
-    unique.push(entry);
-    byStem.set(stem, entry);
-  }
-
-  // Also index bundled seed rows so differentiated domain chains always resolve cleanly
-  for (const seedRow of REAL_AA_V5_SEED) {
-    const stem = normalizeModelStem(seedRow.model);
-    if (stem && !byStem.has(stem)) {
-      byStem.set(stem, {
-        engine: seedRow.engine,
-        model: seedRow.model,
-        displayName: seedRow.displayName,
-        vendor: seedRow.vendor,
-        aaIntelligence: seedRow.aaIntelligence,
-        aaCostToRunUsd: seedRow.aaCostToRunUsd,
-      });
-    }
-  }
-
-  const buckets: Record<ModelTierId, typeof unique> = {
-    flagship: [],
-    sub_flagship: [],
-    mainstream: [],
-    value: [],
-  };
-
-  for (const item of unique) {
-    const score = item.aaIntelligence;
-    if (typeof score !== "number") continue;
-    if (score >= 60) {
-      buckets.flagship.push(item);
-    } else if (score >= 55) {
-      buckets.sub_flagship.push(item);
-    } else if (score >= 43) {
-      buckets.mainstream.push(item);
-    } else {
-      buckets.value.push(item);
-    }
-  }
-
-  const fallbacks = unique.length > 0 ? unique : REAL_AA_V5_SEED;
-  if (buckets.flagship.length === 0) buckets.flagship.push(...fallbacks.slice(0, 3));
-  if (buckets.sub_flagship.length === 0) buckets.sub_flagship.push(...fallbacks.slice(1, 4));
-  if (buckets.mainstream.length === 0) buckets.mainstream.push(...fallbacks.slice(2, 6));
-  if (buckets.value.length === 0) buckets.value.push(...fallbacks.slice(-4));
 
   const toSlots = (
     domainKey: string,
     tier: ModelTierId,
-    list: typeof unique,
+    list: readonly (TierCandidateEntry & { resolvedVendor: string; baseTier: ModelTierId })[],
   ): ModelTierSlot[] =>
-    list.slice(0, 6).map((item, idx) => ({
-      id: `tier_${domainKey}_${tier}_${idx + 1}_${item.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
-      engine: VALID_AI_ENGINES.has(item.engine) ? item.engine : inferVendorAndEngine(item.model, item.displayName).engine,
-      model: item.model,
-      label: stripEffortParen(item.displayName) || formatModelDisplayName(item.model),
-      accountProfileId: null,
-      fiveHourMinPct: null,
-      sevenDayMinPct: null,
-    }));
-
-  const buildDomainTierList = (
-    domainKey: Exclude<TierRoutingDomainId, "overall">,
-    tier: ModelTierId,
-  ): typeof unique => {
-    const preferredIds = DOMAIN_TIER_PREFERRED_STEMS[domainKey][tier];
-    const picked: typeof unique = [];
-    const usedStems = new Set<string>();
-    for (const modelId of preferredIds) {
-      const stem = normalizeModelStem(modelId);
-      const found = stem ? byStem.get(stem) : undefined;
-      if (found && !usedStems.has(stem)) {
-        usedStems.add(stem);
-        picked.push(found);
-      }
-    }
-    for (const fallbackItem of buckets[tier]) {
-      const stem = normalizeModelStem(fallbackItem.model);
-      if (stem && !usedStems.has(stem)) {
-        usedStems.add(stem);
-        picked.push(fallbackItem);
-      }
-    }
-    return picked.length > 0 ? picked : buckets[tier];
-  };
+    list.slice(0, 6).map((item, idx) => {
+      const inferred = inferVendorAndEngine(item.model, item.displayName, item.vendor);
+      const engine =
+        VALID_AI_ENGINES.has(item.engine) &&
+        !(item.engine === "openai" && inferred.engine !== "openai" && inferred.engine !== "codex")
+          ? item.engine
+          : inferred.engine;
+      return {
+        id: `tier_${domainKey}_${tier}_${idx + 1}_${item.model.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`,
+        engine,
+        model: item.model,
+        label: stripEffortParen(item.displayName) || formatModelDisplayName(item.model),
+        accountProfileId: null,
+        fiveHourMinPct: null,
+        sevenDayMinPct: null,
+      };
+    });
 
   const domains: ModelTierRoutingConfig["domains"] = {};
   for (const domKey of ["default", "frontend", "backend", "mobile", "debug", "docs"] as const) {
     domains[domKey] = {
-      flagship: toSlots(domKey, "flagship", buildDomainTierList(domKey, "flagship")),
-      sub_flagship: toSlots(domKey, "sub_flagship", buildDomainTierList(domKey, "sub_flagship")),
-      mainstream: toSlots(domKey, "mainstream", buildDomainTierList(domKey, "mainstream")),
-      value: toSlots(domKey, "value", buildDomainTierList(domKey, "value")),
+      flagship: toSlots(domKey, "flagship", listEligibleModelsForTier(rawEntries, "flagship", domKey)),
+      sub_flagship: toSlots(domKey, "sub_flagship", listEligibleModelsForTier(rawEntries, "sub_flagship", domKey)),
+      mainstream: toSlots(domKey, "mainstream", listEligibleModelsForTier(rawEntries, "mainstream", domKey)),
+      value: toSlots(domKey, "value", listEligibleModelsForTier(rawEntries, "value", domKey)),
     };
   }
 
@@ -1651,6 +2002,8 @@ export function buildDefaultTierRoutingFromAa(
     updatedAt: now,
   };
 }
+
+export const buildDefaultModelTierRouting = buildDefaultTierRoutingFromAa;
 
 export function sanitizeModelTierRoutingConfig(
   raw: unknown,
@@ -1841,9 +2194,12 @@ export function resolveTopModelsForTier(
   const config = loadModelTierRouting(store);
   const statuses = opts?.engineStatuses ?? getEngineStatuses(store.dataDir, store);
 
+  // Strictly respect upward competition: only consider `tier` and lower tiers (never let expensive tiers invade lower tiers)
   const tierOrder: ModelTierId[] = [
     tier,
-    ...(["flagship", "sub_flagship", "mainstream", "value"] as const).filter((t) => t !== tier),
+    ...(["flagship", "sub_flagship", "mainstream", "value"] as const).filter(
+      (t) => t !== tier && canModelCompeteInTier(t, tier),
+    ),
   ];
 
   const rawCandidates: ModelTierSlot[] = [];
@@ -1901,15 +2257,15 @@ export function resolveTopModelsForTier(
   const chosenStems = new Set<string>();
   const chosenFamilies = new Set<string>();
 
-  // Pass 1: maximize cross-vendor / cross-family diversity (Anthropic / OpenAI / Google)
+  // Pass 1: maximize cross-platform diversity across all 8 official platforms
   for (const slot of ranked) {
     if (chosen.length >= targetCount) break;
     const stem = normalizeModelStem(slot.model);
-    const family = detectModelFamily(slot.model, slot.engine);
-    if (chosenStems.has(stem) || chosenFamilies.has(family)) continue;
+    const platform = detectModelPlatform(slot.model, slot.engine);
+    if (chosenStems.has(stem) || chosenFamilies.has(platform)) continue;
     chosen.push(slot);
     chosenStems.add(stem);
-    chosenFamilies.add(family);
+    chosenFamilies.add(platform);
   }
 
   // Pass 2: fill remaining slots with distinct model stems

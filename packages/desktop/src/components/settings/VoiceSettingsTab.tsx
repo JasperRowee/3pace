@@ -1,9 +1,72 @@
+import type { TtsVoiceOption } from "@3pace/shared";
 import { Button, SegmentedControl, SelectMenu, Switch } from "@3pace/ui";
-import { Check, RefreshCw, Volume2 } from "lucide-react";
-import { useEffect, useState } from "react";
-import type { UserSettingsClient, VoiceStatusResponse } from "../../lib/api.ts";
-import { isCantoneseVoice, normalizeVoiceLang, speakText } from "../../lib/tts.ts";
+import { Check, RefreshCw, Square, Volume2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { desktopApi, type UserSettingsClient, type VoiceStatusResponse } from "../../lib/api.ts";
+import { applyTtsPrefs, getSpeakingMessageId, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
+
+const PREVIEW_ID = "voice_preview";
+const PREVIEW_TEXT = "你好，我是 3pace 的语音助手，当前使用自然普通话神经网络音色。";
+
+const FALLBACK_NEURAL_VOICES: TtsVoiceOption[] = [
+  {
+    id: "zh-CN-XiaoxiaoNeural",
+    name: "晓晓",
+    lang: "zh-CN",
+    gender: "female",
+    provider: "edge",
+    description: "温暖自然女声 · 推荐默认",
+  },
+  {
+    id: "zh-CN-YunxiNeural",
+    name: "云希",
+    lang: "zh-CN",
+    gender: "male",
+    provider: "edge",
+    description: "清澈自然男声",
+  },
+  {
+    id: "zh-CN-XiaoyiNeural",
+    name: "晓伊",
+    lang: "zh-CN",
+    gender: "female",
+    provider: "edge",
+    description: "活泼轻快女声",
+  },
+  {
+    id: "zh-CN-YunjianNeural",
+    name: "云健",
+    lang: "zh-CN",
+    gender: "male",
+    provider: "edge",
+    description: "沉稳播报男声",
+  },
+  {
+    id: "en-US-AriaNeural",
+    name: "Aria",
+    lang: "en-US",
+    gender: "female",
+    provider: "edge",
+    description: "自然英文女声",
+  },
+  {
+    id: "en-US-GuyNeural",
+    name: "Guy",
+    lang: "en-US",
+    gender: "male",
+    provider: "edge",
+    description: "自然英文男声",
+  },
+  {
+    id: "macos:Tingting",
+    name: "婷婷 (离线)",
+    lang: "zh-CN",
+    gender: "female",
+    provider: "macos_say",
+    description: "本机离线普通话",
+  },
+];
 
 export function VoiceSettingsTab({
   settings,
@@ -18,7 +81,9 @@ export function VoiceSettingsTab({
   onReload: () => void;
   onPatchSettings: (patch: Record<string, unknown>) => Promise<void>;
 }) {
-  const [voices, setVoices] = useState<Array<{ value: string; label: string }>>([{ value: "", label: "系统默认" }]);
+  const [neuralVoices, setNeuralVoices] = useState<TtsVoiceOption[]>(FALLBACK_NEURAL_VOICES);
+  const [defaultVoiceId, setDefaultVoiceId] = useState<string>("zh-CN-XiaoxiaoNeural");
+  const [speakingId, setSpeakingId] = useState<string | null>(() => getSpeakingMessageId());
   const [whisperPath, setWhisperPath] = useState(settings.voice.whisperPythonPath);
   const [savedPath, setSavedPath] = useState(false);
 
@@ -27,61 +92,70 @@ export function VoiceSettingsTab({
   }, [settings.voice.whisperPythonPath]);
 
   useEffect(() => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    const load = () => {
-      const list = window.speechSynthesis.getVoices();
-      const scoreVoice = (v: SpeechSynthesisVoice): number => {
-        const normLang = normalizeVoiceLang(v.lang);
-        const isMandarinCn =
-          normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
-        if (
-          isMandarinCn &&
-          /ting[- ]?ting|婷婷|xiaoxiao|晓晓|yunjian|yunxi|siri|li-mu|yu-shu/i.test(v.name || "")
-        ) {
-          return 0;
-        }
-        if (isMandarinCn) return 1;
-        if (normLang.startsWith("zh-tw") || normLang.startsWith("zh-sg")) return 2;
-        if (normLang.startsWith("zh")) return 3;
-        return 4;
-      };
+    return subscribeTts(() => {
+      setSpeakingId(getSpeakingMessageId());
+    });
+  }, []);
 
-      const filtered = list
-        .filter((v) => {
-          const normLang = normalizeVoiceLang(v.lang);
-          return /^(zh|cmn|en)\b/i.test(normLang) && !isCantoneseVoice(v);
-        })
-        .sort((a, b) => scoreVoice(a) - scoreVoice(b) || a.name.localeCompare(b.name))
-        .slice(0, 24);
-
-      setVoices([
-        { value: "", label: "系统默认 (普通话优先)" },
-        ...filtered.map((v) => {
-          const normLang = normalizeVoiceLang(v.lang);
-          const displayLang = (v.lang || "").replace(/_/g, "-");
-          const isMandarinCn =
-            normLang === "zh-cn" || normLang.startsWith("zh-cn") || normLang.startsWith("cmn-hans");
-          return {
-            value: v.name,
-            label: isMandarinCn
-              ? `${v.name} · 普通话 (${displayLang})`
-              : `${v.name} (${displayLang})`,
-          };
-        }),
-      ]);
-    };
-    load();
-    window.speechSynthesis.addEventListener?.("voiceschanged", load);
+  useEffect(() => {
+    let cancelled = false;
+    void desktopApi.fetchTtsVoices().then((res) => {
+      if (cancelled || !res) return;
+      if (Array.isArray(res.voices) && res.voices.length > 0) {
+        setNeuralVoices(res.voices);
+      }
+      if (res.defaultVoice) {
+        setDefaultVoiceId(res.defaultVoice);
+      }
+    });
     return () => {
-      window.speechSynthesis.removeEventListener?.("voiceschanged", load);
+      cancelled = true;
     };
   }, []);
+
+  const effectiveVoiceId = useMemo(() => {
+    const saved = (settings.voice.ttsVoice || "").trim();
+    if (saved && neuralVoices.some((v) => v.id === saved)) {
+      return saved;
+    }
+    return defaultVoiceId || neuralVoices[0]?.id || "zh-CN-XiaoxiaoNeural";
+  }, [settings.voice.ttsVoice, neuralVoices, defaultVoiceId]);
+
+  const selectedVoiceOption = useMemo(
+    () => neuralVoices.find((v) => v.id === effectiveVoiceId) ?? neuralVoices[0] ?? null,
+    [neuralVoices, effectiveVoiceId],
+  );
+
+  const selectOptions = useMemo(
+    () =>
+      neuralVoices.map((v) => ({
+        value: v.id,
+        label: `${v.name} · ${v.description}`,
+      })),
+    [neuralVoices],
+  );
 
   const rateKey = String(
     [0.8, 1.0, 1.2, 1.4].reduce((best, cur) =>
       Math.abs(cur - settings.voice.ttsRate) < Math.abs(best - settings.voice.ttsRate) ? cur : best,
     ),
   );
+
+  const handleVoiceChange = async (nextVoiceId: string) => {
+    applyTtsPrefs({ voiceName: nextVoiceId, rate: settings.voice.ttsRate });
+    await onPatchSettings({ voice: { ttsVoice: nextVoiceId } });
+  };
+
+  const handleRateChange = async (nextRateStr: string) => {
+    const rate = Number(nextRateStr);
+    applyTtsPrefs({ voiceName: effectiveVoiceId, rate });
+    await onPatchSettings({ voice: { ttsRate: rate } });
+  };
+
+  const handlePreviewVoice = () => {
+    applyTtsPrefs({ voiceName: effectiveVoiceId, rate: settings.voice.ttsRate });
+    toggleSpeakMessage(PREVIEW_ID, PREVIEW_TEXT);
+  };
 
   const saveWhisperPath = async () => {
     const trimmed = whisperPath.trim();
@@ -91,9 +165,14 @@ export function VoiceSettingsTab({
     setTimeout(() => setSavedPath(false), 1400);
   };
 
+  const isPreviewing = speakingId === PREVIEW_ID;
+
   return (
     <div className="flex flex-col gap-6">
-      <SettingsGroup title="语音朗读">
+      <SettingsGroup
+        title="神经网络语音朗读"
+        hint="默认使用普通话神经网络音色，离线自动回退至本机婷婷普通话"
+      >
         <SettingsRow
           title="启用回复朗读"
           description="允许在消息气泡中一键朗读 Bot 回复"
@@ -119,7 +198,7 @@ export function VoiceSettingsTab({
           control={
             <SegmentedControl
               value={rateKey}
-              onChange={(v) => void onPatchSettings({ voice: { ttsRate: Number(v) } })}
+              onChange={(v) => void handleRateChange(v)}
               options={[
                 { value: "0.8", label: "0.8×" },
                 { value: "1", label: "1.0×" },
@@ -130,18 +209,35 @@ export function VoiceSettingsTab({
           }
         />
         <SettingsRow
-          title="音色"
+          title="神经网络音色"
+          description={
+            selectedVoiceOption
+              ? `${selectedVoiceOption.provider === "macos_say" ? "macOS 本机离线引擎" : "Edge Neural 语音引擎"} · ${selectedVoiceOption.lang}`
+              : "选择普通话或英文自然神经网络音色"
+          }
           control={
-            <div className="flex items-center gap-2">
-              <div style={{ width: 200 }}>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <div style={{ width: 224 }}>
                 <SelectMenu
-                  value={settings.voice.ttsVoice}
-                  onChange={(v) => void onPatchSettings({ voice: { ttsVoice: v } })}
-                  options={voices}
+                  value={effectiveVoiceId}
+                  onChange={(v) => void handleVoiceChange(v)}
+                  options={selectOptions}
                 />
               </div>
-              <Button size="xs" variant="secondary" onClick={() => speakText("你好，这是 3pace 语音朗读试听。", "settings-preview")}>
-                <Volume2 size={12} /> 试听
+              <Button
+                size="xs"
+                variant={isPreviewing ? "primary" : "secondary"}
+                onClick={handlePreviewVoice}
+              >
+                {isPreviewing ? (
+                  <>
+                    <Square size={11} /> 停止试听
+                  </>
+                ) : (
+                  <>
+                    <Volume2 size={12} /> 试听当前音色
+                  </>
+                )}
               </Button>
             </div>
           }

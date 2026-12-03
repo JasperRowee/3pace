@@ -19,9 +19,12 @@ import {
   FileCode2,
   FileText,
   FolderOpen,
+  Forward,
+  Loader2,
   Pencil,
   Pin,
   PinOff,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Square,
@@ -32,14 +35,15 @@ import {
   Volume2,
   Wrench,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { FilePreviewModal } from "../../components/FilePreviewModal.tsx";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
+import { FilePreviewModal } from "./FilePreviewModal.tsx";
+import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import { StreamingMarkdown } from "./StreamingMarkdown.tsx";
@@ -368,36 +372,149 @@ function buildUnifiedDiffLines(beforeText: string, afterText: string): DiffLine[
   return result.slice(0, 140);
 }
 
+type ExtendedSkillShare = SkillSharePayload & {
+  category?: string | null;
+  authorName?: string;
+};
+
 function SkillShareCard({
+  messageId,
+  threadId,
   skill,
   installed,
   onRefresh,
 }: {
+  messageId: string;
+  threadId: string;
   skill: SkillSharePayload;
   installed: boolean;
   onRefresh: () => Promise<void>;
 }) {
+  const [installing, setInstalling] = useState(false);
+  const [locallyInstalled, setLocallyInstalled] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const ext = skill as ExtendedSkillShare;
+  const authorLabel = ext.authorName?.trim() || skill.author?.trim() || "好友";
+  const categoryLabel = ext.category?.trim() || "";
+  const isInstalled = installed || locallyInstalled;
+
+  const handleInstall = async () => {
+    if (installing || isInstalled) return;
+    setInstalling(true);
+    setErrorText(null);
+    try {
+      const res = await desktopApi.importSharedSkill({
+        messageId,
+        threadId,
+        skillShare: skill,
+      });
+      if (res.ok) {
+        setLocallyInstalled(true);
+        await onRefresh();
+      } else {
+        setErrorText(res.error || "安装失败");
+      }
+    } catch {
+      setErrorText("安装失败");
+    } finally {
+      setInstalling(false);
+    }
+  };
+
   return (
-    <div className="tp-card flex w-full max-w-[360px] flex-col gap-1.5 p-3.5 text-left">
-      <div className="flex items-center justify-between gap-2">
-        <span style={{ fontSize: 14, fontWeight: 600 }}>{skill.name}</span>
-        <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>技能 v{skill.version}</span>
-      </div>
-      <div style={{ fontSize: 13, color: "var(--ink-secondary)" }}>{skill.description}</div>
-      <div className="flex items-center justify-between pt-1.5">
-        <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>来自 {skill.author}</span>
-        <Button
-          size="xs"
-          variant={installed ? "secondary" : "primary"}
-          disabled={installed}
-          onClick={async () => {
-            await desktopApi.toggleSkill(skill.skillId, true);
-            await onRefresh();
+    <div
+      className="flex w-full max-w-[380px] flex-col overflow-hidden rounded-[13px] text-left"
+      style={{
+        background: "var(--bg-elevated)",
+        border: "0.5px solid var(--edge-hairline)",
+      }}
+    >
+      <div className="flex items-start gap-2.5 px-3.5 pt-3 pb-2.5">
+        <div
+          className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
           }}
         >
-          {installed ? <Check size={12} /> : <Download size={12} />}
-          {installed ? "已装" : "装上"}
-        </Button>
+          <Sparkles size={14} strokeWidth={1.75} className="text-[var(--ink-secondary)]" />
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+              {skill.name}
+            </span>
+            {categoryLabel ? (
+              <span
+                className="shrink-0 rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-tertiary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {categoryLabel}
+              </span>
+            ) : skill.version ? (
+              <span className="tp-tabular shrink-0 text-[11px] text-[var(--ink-muted)]">
+                v{skill.version}
+              </span>
+            ) : null}
+          </div>
+          {skill.description ? (
+            <div className="line-clamp-2 text-[12px] leading-[1.5] text-[var(--ink-secondary)]">
+              {skill.description}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div
+        className="flex items-center justify-between gap-2 px-3.5 py-2"
+        style={{
+          borderTop: "0.5px solid var(--edge-hairline)",
+          background: "color-mix(in srgb, var(--bg-subtle) 45%, transparent)",
+        }}
+      >
+        <span className="min-w-0 truncate text-[11.5px] text-[var(--ink-tertiary)]">
+          {errorText ? (
+            <span style={{ color: "var(--status-danger)" }}>{errorText}</span>
+          ) : (
+            `作者 ${authorLabel}`
+          )}
+        </span>
+        <button
+          type="button"
+          disabled={isInstalled || installing}
+          onClick={() => void handleInstall()}
+          className={cn(
+            "tp-press inline-flex h-[26px] shrink-0 items-center gap-1 rounded-full px-3 text-[11.5px] transition-colors",
+            isInstalled ? "cursor-default" : "cursor-pointer",
+          )}
+          style={
+            isInstalled
+              ? {
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-tertiary)",
+                }
+              : {
+                  background: "var(--ink-primary)",
+                  border: "none",
+                  color: "var(--bg-canvas)",
+                  fontWeight: 500,
+                }
+          }
+        >
+          {installing ? (
+            <Loader2 size={11.5} className="animate-spin" />
+          ) : isInstalled ? (
+            <Check size={11.5} />
+          ) : (
+            <Download size={11.5} />
+          )}
+          <span>{installing ? "安装中…" : isInstalled ? "已安装" : "一键安装"}</span>
+        </button>
       </div>
     </div>
   );
@@ -463,18 +580,59 @@ function Tool({
   );
 }
 
+type ExtendedAttachment = ChatAttachment & {
+  syncStatus?: "pending" | "synced" | "failed";
+  p2pPending?: boolean;
+};
+
+function isAttachmentPendingP2pSync(att: ChatAttachment, isRemoteMessage: boolean): boolean {
+  const ext = att as ExtendedAttachment;
+  if (ext.syncStatus === "pending" || ext.syncStatus === "failed" || ext.p2pPending) {
+    return true;
+  }
+  if (!isRemoteMessage) return false;
+  if (!att.id || att.id.startsWith("local-att-")) return false;
+  const hasInlineData = Boolean(
+    att.url && (att.url.startsWith("data:") || att.url.startsWith("blob:")),
+  );
+  return !att.localPath && !hasInlineData;
+}
+
 function MessageAttachmentsList({
   attachments,
   align,
+  isRemoteMessage = false,
   onOpenPreview,
+  onForwardAttachment,
+  onRefresh,
 }: {
   attachments: ChatAttachment[];
   align: "start" | "end";
+  isRemoteMessage?: boolean;
   onOpenPreview: (att: ChatAttachment) => void;
+  onForwardAttachment: (att: ChatAttachment) => void;
+  onRefresh: () => Promise<void>;
 }) {
+  const [failedImgIds, setFailedImgIds] = useState<Record<string, boolean>>({});
+  const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+
   if (attachments.length === 0) return null;
   const images = attachments.filter((a) => a.kind === "image");
   const files = attachments.filter((a) => a.kind !== "image");
+
+  const handleRetrySync = async (attId: string) => {
+    if (syncingIds[attId]) return;
+    setSyncingIds((prev) => ({ ...prev, [attId]: true }));
+    try {
+      const res = await desktopApi.syncAttachment(attId);
+      if (res.ok) {
+        setFailedImgIds((prev) => ({ ...prev, [attId]: false }));
+        await onRefresh();
+      }
+    } finally {
+      setSyncingIds((prev) => ({ ...prev, [attId]: false }));
+    }
+  };
 
   return (
     <div
@@ -490,22 +648,97 @@ function MessageAttachmentsList({
             align === "end" ? "justify-end" : "justify-start",
           )}
         >
-          {images.map((img) => (
-            <button
-              key={img.id}
-              type="button"
-              title={`${img.name} · 点击预览`}
-              onClick={() => onOpenPreview(img)}
-              className="tp-press overflow-hidden rounded-[14px] border-0 bg-[var(--bg-subtle)] p-0 cursor-zoom-in shadow-[var(--shadow-xs)]"
-              style={{ boxShadow: "0 0 0 0.5px var(--edge-hairline)" }}
-            >
-              <img
-                src={resolveAttachmentUrl(img.url)}
-                alt={img.name}
-                className="block max-h-[220px] max-w-[280px] object-cover transition-transform hover:scale-[1.015]"
-              />
-            </button>
-          ))}
+          {images.map((img) => {
+            const imgFailed = Boolean(failedImgIds[img.id]);
+            const pendingSync = imgFailed || isAttachmentPendingP2pSync(img, isRemoteMessage);
+            const isSyncing = Boolean(syncingIds[img.id]);
+
+            return (
+              <div key={img.id} className="group/att relative flex flex-col items-start gap-1">
+                {imgFailed ? (
+                  <div
+                    className="flex h-[96px] w-[220px] flex-col items-center justify-center gap-1.5 rounded-[12px] px-3 text-center"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <span className="max-w-full truncate text-[12px] text-[var(--ink-secondary)]">
+                      {img.name}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSyncing}
+                      onClick={() => void handleRetrySync(img.id)}
+                      className="inline-flex h-[24px] items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-strong)",
+                      }}
+                    >
+                      <RefreshCw size={11} className={isSyncing ? "animate-spin" : undefined} />
+                      <span>{isSyncing ? "同步中…" : "重试同步"}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    title={`${img.name} · 点击预览`}
+                    onClick={() => onOpenPreview(img)}
+                    className="tp-press overflow-hidden rounded-[13px] border-0 bg-[var(--bg-subtle)] p-0 cursor-zoom-in"
+                    style={{ boxShadow: "0 0 0 0.5px var(--edge-hairline)" }}
+                  >
+                    <img
+                      src={resolveAttachmentUrl(img.url)}
+                      alt={img.name}
+                      onError={() =>
+                        setFailedImgIds((prev) => ({ ...prev, [img.id]: true }))
+                      }
+                      className="block max-h-[220px] max-w-[280px] object-cover transition-transform hover:scale-[1.015]"
+                    />
+                  </button>
+                )}
+
+                <div className="pointer-events-auto absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover/att:opacity-100">
+                  {pendingSync && !imgFailed ? (
+                    <button
+                      type="button"
+                      title="重试同步图片"
+                      disabled={isSyncing}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleRetrySync(img.id);
+                      }}
+                      className="inline-flex h-[24px] items-center gap-1 rounded-full border-0 px-2 text-[10.5px] text-[var(--ink-primary)] cursor-pointer"
+                      style={{
+                        background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                        boxShadow: "0 0 0 0.5px var(--edge-strong)",
+                      }}
+                    >
+                      <RefreshCw size={10.5} className={isSyncing ? "animate-spin" : undefined} />
+                      <span>重试同步</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="转发图片"
+                    title="转发"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onForwardAttachment(img);
+                    }}
+                    className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                      boxShadow: "0 0 0 0.5px var(--edge-strong)",
+                    }}
+                  >
+                    <Forward size={11.5} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       ) : null}
 
@@ -518,14 +751,15 @@ function MessageAttachmentsList({
         >
           {files.map((file) => {
             const canReveal = Boolean(file.localPath && window.threePace?.revealInFinder);
+            const pendingSync = isAttachmentPendingP2pSync(file, isRemoteMessage);
+            const isSyncing = Boolean(syncingIds[file.id]);
             return (
               <div
                 key={file.id}
-                className="inline-flex max-w-[300px] items-center gap-2.5 rounded-[13px] px-3 py-2 transition-colors"
+                className="group/file inline-flex max-w-[330px] items-center gap-2 rounded-[12px] px-3 py-2 transition-colors"
                 style={{
                   background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-strong)",
-                  boxShadow: "var(--shadow-xs)",
+                  border: "0.5px solid var(--edge-hairline)",
                 }}
               >
                 <button
@@ -533,32 +767,63 @@ function MessageAttachmentsList({
                   onClick={() => onOpenPreview(file)}
                   className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
                 >
-                  <FileText size={16} className="shrink-0 text-[var(--ink-secondary)]" />
+                  <FileText size={15.5} className="shrink-0 text-[var(--ink-secondary)]" />
                   <span className="flex min-w-0 flex-col">
                     <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
                       {file.name}
                     </span>
                     <span className="tp-tabular text-[11px] text-[var(--ink-tertiary)]">
-                      {formatFileSize(file.sizeBytes)} · 点击预览
+                      {formatFileSize(file.sizeBytes)}
+                      {pendingSync ? " · 待同步" : " · 点击预览"}
                     </span>
                   </span>
                 </button>
-                {canReveal ? (
+
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {pendingSync ? (
+                    <button
+                      type="button"
+                      disabled={isSyncing}
+                      onClick={() => void handleRetrySync(file.id)}
+                      className="inline-flex h-[22px] items-center gap-1 rounded-full px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <RefreshCw size={10} className={isSyncing ? "animate-spin" : undefined} />
+                      <span>{isSyncing ? "同步中" : "重试同步"}</span>
+                    </button>
+                  ) : null}
+
                   <button
                     type="button"
-                    aria-label="在访达中显示"
-                    title="在访达中显示"
-                    onClick={() => {
-                      if (file.localPath) {
-                        void window.threePace?.revealInFinder(file.localPath);
-                      }
-                    }}
-                    className="tp-icon-btn"
+                    aria-label="转发文件"
+                    title="转发"
+                    onClick={() => onForwardAttachment(file)}
+                    className="tp-icon-btn opacity-0 transition-opacity group-hover/file:opacity-100 focus:opacity-100"
                     style={{ width: 24, height: 24 }}
                   >
-                    <FolderOpen size={13} />
+                    <Forward size={12.5} />
                   </button>
-                ) : null}
+
+                  {canReveal ? (
+                    <button
+                      type="button"
+                      aria-label="在访达中显示"
+                      title="在访达中显示"
+                      onClick={() => {
+                        if (file.localPath) {
+                          void window.threePace?.revealInFinder(file.localPath);
+                        }
+                      }}
+                      className="tp-icon-btn"
+                      style={{ width: 24, height: 24 }}
+                    >
+                      <FolderOpen size={12.5} />
+                    </button>
+                  ) : null}
+                </div>
               </div>
             );
           })}
@@ -741,7 +1006,7 @@ function InlineChangeCard({
   );
 }
 
-export function MessageBubbleRow({
+export const MessageBubbleRow = memo(function MessageBubbleRow({
   msg,
   quoted,
   bot,
@@ -771,6 +1036,7 @@ export function MessageBubbleRow({
   const [editDraft, setEditDraft] = useState(msg.text);
   const [busyAction, setBusyAction] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
+  const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<MessageFeedback>(() => readMessageFeedback(msg.id));
@@ -908,11 +1174,34 @@ export function MessageBubbleRow({
   const skillInstalled = skill
     ? skills.some((s) => (s.id === skill.skillId || s.slug === skill.slug) && s.installed)
     : false;
+  const isRedundantSkillShareText = Boolean(
+    msg.kind === "skill_share" &&
+      skill &&
+      msg.text.trim() === `分享技能：${skill.name}`,
+  );
 
   const attachments = msg.attachments ?? [];
   const isSyntheticAttachmentText =
     attachments.length > 0 &&
     (msg.text === "[图片]" || /^\[文件:\s*.+\]$/.test(msg.text.trim()));
+
+  const handleOpenForwardMessage = () => {
+    setForwardTarget({
+      sourceThreadId: msg.threadId,
+      messageId: msg.id,
+      text: msg.text,
+      attachments: attachments.length > 0 ? attachments : undefined,
+      title: skill ? `技能：${skill.name}` : undefined,
+    });
+  };
+
+  const handleOpenForwardAttachment = (att: ChatAttachment) => {
+    setForwardTarget({
+      sourceThreadId: msg.threadId,
+      attachments: [att],
+      title: att.name,
+    });
+  };
 
   const searchRingClass =
     isActiveSearchMatch || isFlashHighlighted
@@ -997,6 +1286,9 @@ export function MessageBubbleRow({
       <Tool label="回复" onClick={() => onReply(msg)}>
         <CornerUpLeft size={13.5} />
       </Tool>
+      <Tool label="转发" onClick={handleOpenForwardMessage}>
+        <Forward size={13.5} />
+      </Tool>
       {msg.role === "bot" && !isRemoteHuman ? (
         <>
           <Tool
@@ -1077,7 +1369,10 @@ export function MessageBubbleRow({
             <MessageAttachmentsList
               attachments={attachments}
               align="end"
+              isRemoteMessage={false}
               onOpenPreview={setPreviewAttachment}
+              onForwardAttachment={handleOpenForwardAttachment}
+              onRefresh={onRefresh}
             />
           </div>
         ) : null}
@@ -1122,7 +1417,7 @@ export function MessageBubbleRow({
               </Button>
             </div>
           </div>
-        ) : !isSyntheticAttachmentText ? (
+        ) : !isSyntheticAttachmentText && !isRedundantSkillShareText ? (
           <div className="flex w-full items-center justify-end gap-1.5">
             {msg.pinned ? <Pin size={12} style={{ color: "var(--ink-muted)" }} /> : null}
             <div
@@ -1142,6 +1437,16 @@ export function MessageBubbleRow({
           </div>
         ) : null}
 
+        {skill ? (
+          <SkillShareCard
+            messageId={msg.id}
+            threadId={msg.threadId}
+            skill={skill}
+            installed={skillInstalled}
+            onRefresh={onRefresh}
+          />
+        ) : null}
+
         {!editing ? (
           <div
             className={cn(
@@ -1155,11 +1460,23 @@ export function MessageBubbleRow({
           </div>
         ) : null}
 
-        {skill ? <SkillShareCard skill={skill} installed={skillInstalled} onRefresh={onRefresh} /> : null}
         <FilePreviewModal
-          target={previewAttachment ? { attachment: previewAttachment } : null}
+          target={
+            previewAttachment
+              ? {
+                  attachment: previewAttachment,
+                  sourceThreadId: msg.threadId,
+                  messageId: msg.id,
+                }
+              : null
+          }
           onClose={() => setPreviewAttachment(null)}
           onRefresh={onRefresh}
+        />
+        <ForwardMessageModal
+          target={forwardTarget}
+          currentThreadId={msg.threadId}
+          onClose={() => setForwardTarget(null)}
         />
       </div>
     );
@@ -1170,7 +1487,16 @@ export function MessageBubbleRow({
   const remoteAvatarUrl = rawMsg.senderAvatarUrl || matchedFriend?.avatarUrl || undefined;
   const remoteFriendId = matchedFriend?.id ?? rawMsg.senderFriendId ?? null;
   const { toolCalls, bodyText, isStopped } = parseBotMessagePresentation(msg);
-  const hasTextBody = Boolean(bodyText.trim()) && !isSyntheticAttachmentText;
+  const isRedundantTaskCardTitle = Boolean(
+    msg.kind === "task_card" &&
+      msg.liveTaskCard &&
+      bodyText.trim() === (msg.liveTaskCard.title ?? "").trim(),
+  );
+  const hasTextBody =
+    Boolean(bodyText.trim()) &&
+    !isSyntheticAttachmentText &&
+    !isRedundantSkillShareText &&
+    !isRedundantTaskCardTitle;
   const hasBody = hasTextBody || (msg.workflowSteps?.length ?? 0) > 0;
 
   return (
@@ -1223,7 +1549,10 @@ export function MessageBubbleRow({
               <MessageAttachmentsList
                 attachments={attachments}
                 align="start"
+                isRemoteMessage={isRemoteHuman}
                 onOpenPreview={setPreviewAttachment}
+                onForwardAttachment={handleOpenForwardAttachment}
+                onRefresh={onRefresh}
               />
             </div>
           ) : null}
@@ -1326,7 +1655,15 @@ export function MessageBubbleRow({
               onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
             />
           ) : null}
-          {skill ? <SkillShareCard skill={skill} installed={skillInstalled} onRefresh={onRefresh} /> : null}
+          {skill ? (
+            <SkillShareCard
+              messageId={msg.id}
+              threadId={msg.threadId}
+              skill={skill}
+              installed={skillInstalled}
+              onRefresh={onRefresh}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -1343,10 +1680,23 @@ export function MessageBubbleRow({
       </div>
 
       <FilePreviewModal
-        target={previewAttachment ? { attachment: previewAttachment } : null}
+        target={
+          previewAttachment
+            ? {
+                attachment: previewAttachment,
+                sourceThreadId: msg.threadId,
+                messageId: msg.id,
+              }
+            : null
+        }
         onClose={() => setPreviewAttachment(null)}
         onRefresh={onRefresh}
       />
+      <ForwardMessageModal
+        target={forwardTarget}
+        currentThreadId={msg.threadId}
+        onClose={() => setForwardTarget(null)}
+      />
     </div>
   );
-}
+});

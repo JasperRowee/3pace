@@ -4,6 +4,7 @@ import { Camera, Check, Copy, FolderKanban, Link2, MessageSquare, QrCode, Trash2
 import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type UserPresence } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
 
 export type OpenProfileEventDetail =
   | { mode: "me" }
@@ -537,7 +538,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
       onClose={onClose}
       title="我的主页与名片"
       subtitle="你的头像、昵称与在线状态会通过 P2P 自动同步给好友。"
-      widthClass="max-w-[500px]"
+      widthClass="max-w-[560px]"
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={saving}>
@@ -669,6 +670,9 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
             })}
           </div>
         </div>
+
+        {/* Codex-style Global AI Activity Heatmap */}
+        <UsageHeatmapCard title="AI 协作活跃热力图" />
 
         {/* Scan-to-Add-Friend QR & Node Card */}
         <div

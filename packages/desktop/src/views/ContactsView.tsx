@@ -12,6 +12,29 @@ import { FriendInspector, ProjectInspector } from "./contacts/ProjectAndFriendIn
 
 type DirectorySection = "projects" | "bots" | "friends";
 
+function formatFriendLastSeen(ts?: number | null): string | null {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return null;
+  const now = new Date();
+  const diffMs = Math.max(0, now.getTime() - ts);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return "刚刚";
+  if (mins < 60) return `${mins}分钟前`;
+  const d = new Date(ts);
+  const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return hhmm;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate();
+  if (isYesterday) return `昨天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
 export function ContactsView() {
   const { snapshot, openThread } = useAppState();
   const [section, setSection] = useState<DirectorySection>("projects");
@@ -290,9 +313,25 @@ export function ContactsView() {
           {section === "friends" ? (
             filteredFriends.length > 0 ? (
               filteredFriends.map((f) => {
-                const status = f.status ?? "online";
-                const statusLabel =
-                  status === "online" ? "在线" : status === "offline" ? "离线" : "等待验证";
+                const status = f.status ?? "offline";
+                const isOnline = status === "online";
+                const isOffline = status === "offline";
+                const lastSeen = isOffline ? formatFriendLastSeen(f.lastSeenAt) : null;
+                const statusLabel = isOnline
+                  ? "在线"
+                  : isOffline
+                    ? lastSeen
+                      ? `离线 · 最后在线 ${lastSeen}`
+                      : "离线"
+                    : status === "pending_in"
+                      ? "待确认"
+                      : "等待验证";
+                const dotColor = isOnline
+                  ? "var(--status-online)"
+                  : isOffline
+                    ? "var(--ink-muted)"
+                    : "var(--status-warning)";
+
                 return (
                   <div
                     key={f.id}
@@ -307,13 +346,38 @@ export function ContactsView() {
                     }}
                     className={cn("tp-list-item group", f.id === activeFriend?.id && "tp-is-active")}
                   >
-                    <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={36} online={status === "online"} />
+                    <span className="relative inline-flex shrink-0">
+                      <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={36} online={false} />
+                      <span
+                        title={statusLabel}
+                        style={{
+                          position: "absolute",
+                          right: -1,
+                          bottom: -1,
+                          width: 9,
+                          height: 9,
+                          borderRadius: "50%",
+                          background: dotColor,
+                          border: "2px solid var(--bg-panel)",
+                        }}
+                      />
+                    </span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
                         {f.name}
                       </span>
-                      <span className="mt-0.5 block truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                        {f.note || statusLabel}
+                      <span
+                        className="mt-0.5 flex items-center gap-1.5 truncate"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ background: dotColor }}
+                        />
+                        <span className="tp-tabular truncate">
+                          {statusLabel}
+                          {f.note ? ` · ${f.note}` : ""}
+                        </span>
                       </span>
                     </span>
                     <button

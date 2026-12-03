@@ -465,6 +465,30 @@ export function parseCliLine(engine: AiEngineId, line: string): string {
 
 export type CliEngineId = "codex" | "claude" | "gemini" | "antigravity-acp" | "antigravity";
 
+export type OpenAiCompatEngineId = "openai" | "grok" | "deepseek" | "kimi" | "qwen" | "glm";
+
+export const OPENAI_COMPAT_ENGINE_IDS = new Set<OpenAiCompatEngineId>([
+  "openai",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+]);
+
+export function isOpenAiCompatibleEngine(engine: AiEngineId | string): engine is OpenAiCompatEngineId {
+  return OPENAI_COMPAT_ENGINE_IDS.has(engine as OpenAiCompatEngineId);
+}
+
+const OPENAI_COMPAT_PROVIDER_LABELS: Record<OpenAiCompatEngineId, string> = {
+  openai: "OpenAI API",
+  grok: "Grok (xAI) API",
+  deepseek: "DeepSeek API",
+  kimi: "Kimi (Moonshot) API",
+  qwen: "Qwen (Alibaba) API",
+  glm: "GLM (Zhipu) API",
+};
+
 function resolveExistingDir(rawDir?: string | null): string | undefined {
   if (typeof rawDir !== "string") return undefined;
   const trimmed = rawDir.trim();
@@ -668,7 +692,7 @@ export async function runOpenAiStream(
   signal: AbortSignal,
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
-  options?: { effortLevel?: CliEffortLevel | null },
+  options?: { effortLevel?: CliEffortLevel | null; engine?: OpenAiCompatEngineId },
 ): Promise<string> {
   const messages: Array<{ role: "system" | "user"; content: string }> = [];
   if (systemContext.trim()) {
@@ -691,13 +715,15 @@ export async function runOpenAiStream(
     requestBody.reasoning_effort = validEffort === "max" ? "high" : validEffort;
   }
 
-  const res = await fetch(`${creds.baseUrl}/chat/completions`, {
+  const normalizedBaseUrl = creds.baseUrl.replace(/\/+$/, "");
+  const providerLabel = options?.engine ? OPENAI_COMPAT_PROVIDER_LABELS[options.engine] : "OpenAI API";
+  const res = await fetch(`${normalizedBaseUrl}/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.apiKey}` },
     body: JSON.stringify(requestBody),
     signal,
   });
-  if (!res.ok || !res.body) throw new Error(`OpenAI API HTTP ${res.status}`);
+  if (!res.ok || !res.body) throw new Error(`${providerLabel} HTTP ${res.status}`);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -720,4 +746,20 @@ export async function runOpenAiStream(
     }
   }
   return accumulated.trim();
+}
+
+export async function runOpenAiCompatEngineStream(
+  engine: OpenAiCompatEngineId,
+  creds: { apiKey: string; baseUrl: string; model: string },
+  systemContext: string,
+  userPrompt: string,
+  signal: AbortSignal,
+  onDelta: (chunk: string) => void,
+  onActivity?: () => void,
+  options?: { effortLevel?: CliEffortLevel | null },
+): Promise<string> {
+  return runOpenAiStream(creds, systemContext, userPrompt, signal, onDelta, onActivity, {
+    ...options,
+    engine,
+  });
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type {
   AppBootstrapSnapshot,
+  ArtifactItem,
   DefaultResponderMode,
   Group,
   Project,
@@ -10,6 +11,7 @@ import type {
 import { BotAvatar, PersonAvatar, SelectMenu } from "@3pace/ui";
 import { Check, Minimize2, Pin, Trash2, UserMinus, UserPlus, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { formatShortTime } from "../format.ts";
 import { InspectorTasksView } from "./InspectorTasksView.tsx";
 
 export interface ChatInspectorSheetProps {
@@ -18,6 +20,7 @@ export interface ChatInspectorSheetProps {
   api: MobileApiClient;
   diffStatusOverrides: Record<string, ReviewDiffItem["status"]>;
   onUpdateDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
+  onPreviewArtifact?: (artifact: ArtifactItem) => void;
   onThreadCleared?: () => void;
   onGroupDeleted?: () => void;
   onClose: () => void;
@@ -29,6 +32,7 @@ export function ChatInspectorSheet({
   api,
   diffStatusOverrides,
   onUpdateDiffLocal,
+  onPreviewArtifact,
   onThreadCleared,
   onGroupDeleted,
   onClose,
@@ -78,6 +82,7 @@ export function ChatInspectorSheet({
   }, [project?.id, project?.sharedMarkdown]);
 
   const threadTasks = snapshot.taskLines.filter((t) => t.threadId === thread.id);
+  const threadArtifacts = snapshot.artifacts.filter((a) => a.threadId === thread.id);
   const threadDiffs = snapshot.reviewDiffs
     .filter((d) => d.threadId === thread.id)
     .map((d) => ({ ...d, status: diffStatusOverrides[d.id] ?? d.status }));
@@ -443,7 +448,11 @@ export function ChatInspectorSheet({
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--m-ink)" }}>{f.name}</div>
                                 <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
-                                  {f.status === "online" ? "P2P 在线" : "离线"}
+                                  {f.status === "online"
+                                    ? "P2P 在线"
+                                    : f.lastSeenAt
+                                      ? `离线 · 最后在线 ${formatShortTime(f.lastSeenAt)}`
+                                      : "离线"}
                                 </div>
                               </div>
                             </div>
@@ -599,7 +608,13 @@ export function ChatInspectorSheet({
 
           {/* TAB 3: TASKS */}
           {tab === "tasks" && (
-            <InspectorTasksView tasks={threadTasks} diffs={threadDiffs} onRevertDiff={handleRevertDiff} />
+            <InspectorTasksView
+              tasks={threadTasks}
+              diffs={threadDiffs}
+              artifacts={threadArtifacts}
+              onRevertDiff={handleRevertDiff}
+              onPreviewArtifact={onPreviewArtifact}
+            />
           )}
 
           {/* TAB 4: SETTINGS (NEW) */}

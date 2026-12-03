@@ -77,12 +77,17 @@ export function formatEffortLabel(effort?: Bot["effortLevel"] | null): string {
 }
 
 const ENGINE_SHORT_LABELS: Record<AiEngineId, string> = {
-  codex: "Codex",
+  codex: "ChatGPT",
   claude: "Claude",
   gemini: "Gemini",
-  antigravity: "Antigravity",
-  "antigravity-acp": "AGY ACP",
+  antigravity: "Gemini",
+  "antigravity-acp": "Gemini",
   openai: "OpenAI",
+  grok: "Grok",
+  deepseek: "DeepSeek",
+  kimi: "Kimi",
+  qwen: "Qwen",
+  glm: "GLM",
 };
 
 const FAMILY_FALLBACK_MODELS: Array<{ engine: AiEngineId; model: string; label: string }> = [

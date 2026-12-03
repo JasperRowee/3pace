@@ -1,5 +1,6 @@
 import type { ThreePaceStore } from "./db.ts";
 import type { ExtRouteResult } from "./routes-ext.ts";
+import { DEFAULT_CHINESE_TTS_VOICE, synthesizeEdgeTts, TTS_VOICES } from "./runtime/tts-edge.ts";
 import {
   applyUpdate,
   checkForUpdates,
@@ -10,11 +11,13 @@ import {
   saveUpdaterConfig,
   startInstallerDownload,
 } from "./runtime/updater.ts";
+import { computeUsageHeatmap } from "./runtime/usage-heatmap.ts";
 import { getVoiceStatus, transcribeAudio } from "./runtime/voice.ts";
 
 export interface VoiceUpdaterRouteContext {
   store?: ThreePaceStore;
   updaterBaseDir?: string;
+  searchParams?: URLSearchParams;
 }
 
 export interface RouteRegistrarLike {
@@ -27,17 +30,37 @@ export interface RouteRegistrarLike {
 }
 
 export interface RegisteredVoiceUpdaterHandlers {
-  handleGet: (pathname: string) => ExtRouteResult;
+  handleGet: (pathname: string) => Promise<ExtRouteResult>;
   handleMutation: (method: string, pathname: string, body: Record<string, unknown>) => Promise<ExtRouteResult>;
   handleRoute: (method: string, pathname: string, body?: Record<string, unknown>) => Promise<ExtRouteResult>;
 }
 
-export function handleVoiceAndUpdaterGetRoute(
+export async function handleVoiceAndUpdaterGetRoute(
   pathname: string,
   ctx?: VoiceUpdaterRouteContext,
-): ExtRouteResult {
+): Promise<ExtRouteResult> {
   if (pathname === "/api/voice/status") {
     return { handled: true, status: 200, payload: { ok: true, ...getVoiceStatus() } };
+  }
+  if (pathname === "/api/voice/tts/voices") {
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        voices: TTS_VOICES,
+        defaultVoice: DEFAULT_CHINESE_TTS_VOICE,
+      },
+    };
+  }
+  if (pathname === "/api/usage/heatmap") {
+    const scopeParam = ctx?.searchParams?.get("scope");
+    const scope: "all" | "3pace" = scopeParam === "3pace" ? "3pace" : "all";
+    const daysParam = ctx?.searchParams?.get("days");
+    const parsedDays = daysParam ? Number(daysParam) : 182;
+    const days = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 182;
+    const payload = await computeUsageHeatmap(ctx?.store, { scope, days });
+    return { handled: true, status: 200, payload };
   }
   if (pathname === "/api/updater/status") {
     return { handled: true, status: 200, payload: getUpdaterStatus(ctx?.updaterBaseDir) };
@@ -61,6 +84,38 @@ export async function handleVoiceAndUpdaterMutationRoute(
       language: typeof body.language === "string" ? body.language : undefined,
     });
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  }
+
+  if (method === "POST" && pathname === "/api/voice/tts") {
+    const text = typeof body.text === "string" ? body.text : "";
+    const voice = typeof body.voice === "string" ? body.voice : undefined;
+    const rate = typeof body.rate === "number" && Number.isFinite(body.rate) ? body.rate : undefined;
+    if (!text.trim()) {
+      return { handled: true, status: 400, payload: { ok: false, error: "朗读文本不能为空" } };
+    }
+    try {
+      const result = await synthesizeEdgeTts(text, { voice, rate });
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          mimeType: result.mimeType,
+          audioBase64: result.audioBuffer.toString("base64"),
+          voice: result.voice,
+          provider: result.provider,
+        },
+      };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 500,
+        payload: {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
   }
 
   if (method === "POST" && pathname === "/api/updater/check") {
@@ -127,7 +182,7 @@ export function registerVoiceAndUpdaterRoutes(
   app?: RouteRegistrarLike | null,
   ctx?: VoiceUpdaterRouteContext,
 ): RegisteredVoiceUpdaterHandlers {
-  const handleGet = (pathname: string): ExtRouteResult => handleVoiceAndUpdaterGetRoute(pathname, ctx);
+  const handleGet = (pathname: string): Promise<ExtRouteResult> => handleVoiceAndUpdaterGetRoute(pathname, ctx);
   const handleMutation = (
     method: string,
     pathname: string,

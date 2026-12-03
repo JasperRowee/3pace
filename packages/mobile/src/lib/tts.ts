@@ -1,6 +1,11 @@
+import { getAuthHeaders, getNativeConfig } from "../api.ts";
+
 type TtsListener = (speakingMessageId: string | null) => void;
 
 let currentSpeakingId: string | null = null;
+let currentAudio: HTMLAudioElement | null = null;
+let currentAudioUrl: string | null = null;
+let playbackSeq = 0;
 let cachedVoices: SpeechSynthesisVoice[] = [];
 const listeners = new Set<TtsListener>();
 
@@ -24,8 +29,30 @@ function emitState() {
   }
 }
 
+function cleanupAudio() {
+  if (currentAudio) {
+    try {
+      currentAudio.onended = null;
+      currentAudio.onerror = null;
+      currentAudio.pause();
+      currentAudio.src = "";
+    } catch {
+      // ignore cleanup errors
+    }
+    currentAudio = null;
+  }
+  if (currentAudioUrl) {
+    try {
+      URL.revokeObjectURL(currentAudioUrl);
+    } catch {
+      // ignore revoke errors
+    }
+    currentAudioUrl = null;
+  }
+}
+
 export function isTtsSupported(): boolean {
-  return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+  return typeof window !== "undefined";
 }
 
 export function getSpeakingMessageId(): string | null {
@@ -70,7 +97,7 @@ function isCantoneseVoice(v: SpeechSynthesisVoice): boolean {
   );
 }
 
-function pickVoice(isChinese: boolean): SpeechSynthesisVoice | null {
+function pickFallbackWebVoice(isChinese: boolean): SpeechSynthesisVoice | null {
   const voices = refreshVoices();
   if (!voices.length) return null;
   if (isChinese) {
@@ -106,40 +133,36 @@ function pickVoice(isChinese: boolean): SpeechSynthesisVoice | null {
   );
 }
 
-export function stopSpeaking(): void {
-  if (!isTtsSupported()) {
-    currentSpeakingId = null;
-    emitState();
-    return;
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  window.speechSynthesis.cancel();
-  if (currentSpeakingId !== null) {
-    currentSpeakingId = null;
-    emitState();
-  }
+  return new Blob([bytes], { type: mimeType || "audio/mpeg" });
 }
 
-export function speakMessage(messageId: string, rawText: string): void {
-  if (!isTtsSupported()) return;
-
-  if (currentSpeakingId === messageId) {
-    stopSpeaking();
+function speakWithWebSpeechFallback(messageId: string, clean: string, seq: number): void {
+  if (
+    typeof window === "undefined" ||
+    !("speechSynthesis" in window) ||
+    typeof SpeechSynthesisUtterance === "undefined"
+  ) {
+    if (playbackSeq === seq && currentSpeakingId === messageId) {
+      currentSpeakingId = null;
+      emitState();
+    }
     return;
   }
-
-  const clean = stripMarkdownForSpeech(rawText);
-  if (!clean) return;
 
   const synth = window.speechSynthesis;
   synth.cancel();
 
-  currentSpeakingId = messageId;
-  emitState();
-
   const start = () => {
+    if (playbackSeq !== seq || currentSpeakingId !== messageId) return;
     const isChinese = /[\u4e00-\u9fff]/.test(clean);
     const utterance = new SpeechSynthesisUtterance(clean);
-    const voice = pickVoice(isChinese);
+    const voice = pickFallbackWebVoice(isChinese);
     utterance.lang = voice
       ? (voice.lang || (isChinese ? "zh-CN" : "en-US")).replace(/_/g, "-")
       : isChinese
@@ -149,7 +172,7 @@ export function speakMessage(messageId: string, rawText: string): void {
     if (voice) utterance.voice = voice;
 
     const finalize = () => {
-      if (currentSpeakingId === messageId) {
+      if (playbackSeq === seq && currentSpeakingId === messageId) {
         currentSpeakingId = null;
         emitState();
       }
@@ -171,4 +194,125 @@ export function speakMessage(messageId: string, rawText: string): void {
   } else {
     start();
   }
+}
+
+export function stopSpeaking(): void {
+  playbackSeq += 1;
+  cleanupAudio();
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  if (currentSpeakingId !== null) {
+    currentSpeakingId = null;
+    emitState();
+  }
+}
+
+export interface SpeakMessageOptions {
+  apiBase?: string;
+  voice?: string;
+  rate?: number;
+}
+
+export function speakMessage(
+  messageId: string,
+  rawText: string,
+  options?: SpeakMessageOptions,
+): void {
+  if (typeof window === "undefined") return;
+
+  if (currentSpeakingId === messageId) {
+    stopSpeaking();
+    return;
+  }
+
+  const clean = stripMarkdownForSpeech(rawText);
+  if (!clean) return;
+
+  stopSpeaking();
+  const seq = ++playbackSeq;
+  currentSpeakingId = messageId;
+  emitState();
+
+  const resolvedBase = (
+    options?.apiBase?.trim() ||
+    getNativeConfig()?.apiBase?.trim() ||
+    ""
+  ).replace(/\/+$/, "");
+
+  const canUseRelative =
+    window.location.protocol === "http:" || window.location.protocol === "https:";
+  const ttsUrl = resolvedBase
+    ? `${resolvedBase}/api/voice/tts`
+    : canUseRelative
+      ? "/api/voice/tts"
+      : "";
+
+  if (!ttsUrl) {
+    speakWithWebSpeechFallback(messageId, clean, seq);
+    return;
+  }
+
+  void (async () => {
+    try {
+      const res = await fetch(ttsUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          text: clean.slice(0, 4000),
+          ...(options?.voice ? { voice: options.voice } : {}),
+          ...(typeof options?.rate === "number" ? { rate: options.rate } : {}),
+        }),
+      });
+      if (playbackSeq !== seq) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        ok?: boolean;
+        mimeType?: string;
+        audioBase64?: string;
+      };
+      if (playbackSeq !== seq) return;
+      if (!data.ok || !data.audioBase64) throw new Error("Empty TTS audio");
+
+      const blob = base64ToBlob(data.audioBase64, data.mimeType || "audio/mpeg");
+      const url = URL.createObjectURL(blob);
+      if (playbackSeq !== seq) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+
+      const audio = new Audio(url);
+      audio.preload = "auto";
+      currentAudio = audio;
+      currentAudioUrl = url;
+
+      const finalize = () => {
+        if (playbackSeq === seq && currentSpeakingId === messageId) {
+          cleanupAudio();
+          currentSpeakingId = null;
+          emitState();
+        }
+      };
+
+      audio.onended = finalize;
+      audio.onerror = () => {
+        if (playbackSeq !== seq) return;
+        cleanupAudio();
+        speakWithWebSpeechFallback(messageId, clean, seq);
+      };
+
+      await audio.play();
+    } catch {
+      if (playbackSeq !== seq) return;
+      cleanupAudio();
+      speakWithWebSpeechFallback(messageId, clean, seq);
+    }
+  })();
 }

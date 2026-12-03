@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import type {
   AiEngineId,
+  DocItem,
   LiveTaskCardPayload,
   LiveTaskWorkerSlot,
   Message,
@@ -16,6 +19,7 @@ import {
   renameEngineAccount,
   saveEngineConfig,
   setActiveEngineAccount,
+  updateEngineAccount,
 } from "./ai/engines.ts";
 import {
   loadModelTierRouting,
@@ -47,6 +51,460 @@ export interface ExtRouteResult {
   handled: boolean;
   status?: number;
   payload?: unknown;
+}
+
+const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
+
+const PREVIEW_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".jsx": "text/plain; charset=utf-8",
+  ".py": "text/plain; charset=utf-8",
+  ".rs": "text/plain; charset=utf-8",
+  ".go": "text/plain; charset=utf-8",
+  ".java": "text/plain; charset=utf-8",
+  ".c": "text/plain; charset=utf-8",
+  ".cpp": "text/plain; charset=utf-8",
+  ".h": "text/plain; charset=utf-8",
+  ".sh": "text/plain; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".toml": "text/plain; charset=utf-8",
+  ".sql": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".ini": "text/plain; charset=utf-8",
+  ".env": "text/plain; charset=utf-8",
+  ".zip": "application/zip",
+};
+
+const PREVIEW_TEXT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".csv",
+  ".tsv",
+  ".json",
+  ".xml",
+  ".html",
+  ".htm",
+  ".css",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".py",
+  ".rs",
+  ".go",
+  ".java",
+  ".c",
+  ".cpp",
+  ".h",
+  ".sh",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".sql",
+  ".log",
+  ".ini",
+  ".env",
+  ".svg",
+]);
+
+function inferPreviewMime(filename: string, fallbackMime?: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext && PREVIEW_MIME_BY_EXT[ext]) return PREVIEW_MIME_BY_EXT[ext]!;
+  if (fallbackMime && fallbackMime.trim() && fallbackMime !== "application/octet-stream") {
+    return fallbackMime.trim();
+  }
+  return "application/octet-stream";
+}
+
+function isTextPreviewable(filename: string, mimeType: string): boolean {
+  const ext = path.extname(filename).toLowerCase();
+  if (PREVIEW_TEXT_EXTENSIONS.has(ext)) return true;
+  const lower = mimeType.toLowerCase();
+  return (
+    lower.startsWith("text/") ||
+    lower.includes("json") ||
+    lower.includes("xml") ||
+    lower.includes("javascript") ||
+    lower.includes("yaml")
+  );
+}
+
+function getAllowedPreviewRoots(store: ThreePaceStore): string[] {
+  const roots = new Set<string>();
+  const addRoot = (raw: string | undefined) => {
+    if (!raw || !raw.trim()) return;
+    const resolved = path.resolve(raw);
+    roots.add(resolved);
+    if (fs.existsSync(resolved)) {
+      try {
+        roots.add(fs.realpathSync(resolved));
+      } catch {
+        // ignore
+      }
+    }
+  };
+  addRoot(store.dataDir);
+  for (const folder of store.getSnapshot().mountedFolders) {
+    addRoot(folder.rootPath);
+  }
+  return Array.from(roots);
+}
+
+function isPreviewPathAllowed(targetPath: string, allowedRoots: string[]): boolean {
+  const resolved = path.resolve(targetPath);
+  for (const root of allowedRoots) {
+    if (resolved === root || resolved.startsWith(root + path.sep)) return true;
+  }
+  return false;
+}
+
+function readTruncatedTextFile(filePath: string): { textContent: string; truncated: boolean; sizeBytes: number } {
+  const stat = fs.statSync(filePath);
+  const bytesToRead = Math.min(stat.size, MAX_PREVIEW_TEXT_BYTES + 1);
+  const buf = Buffer.alloc(bytesToRead);
+  const fd = fs.openSync(filePath, "r");
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(fd, buf, 0, bytesToRead, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const truncated = stat.size > MAX_PREVIEW_TEXT_BYTES || bytesRead > MAX_PREVIEW_TEXT_BYTES;
+  const slice = buf.subarray(0, Math.min(bytesRead, MAX_PREVIEW_TEXT_BYTES));
+  return {
+    textContent: slice.toString("utf8"),
+    truncated,
+    sizeBytes: stat.size,
+  };
+}
+
+function truncateTextString(raw: string): { textContent: string; truncated: boolean; sizeBytes: number } {
+  const buf = Buffer.from(raw, "utf8");
+  if (buf.length <= MAX_PREVIEW_TEXT_BYTES) {
+    return { textContent: raw, truncated: false, sizeBytes: buf.length };
+  }
+  return {
+    textContent: buf.subarray(0, MAX_PREVIEW_TEXT_BYTES).toString("utf8"),
+    truncated: true,
+    sizeBytes: buf.length,
+  };
+}
+
+function renderDocPreviewContent(doc: DocItem): { text: string; mimeType: string } {
+  if (doc.kind === "sheet" && Array.isArray(doc.sheets) && doc.sheets.length > 0) {
+    const lines: string[] = [];
+    for (const tab of doc.sheets) {
+      if (doc.sheets.length > 1) lines.push(`# ${tab.title}`);
+      for (const row of tab.rows ?? []) {
+        lines.push(row.map((c) => String(c?.raw ?? "")).join(","));
+      }
+    }
+    return { text: lines.join("\n"), mimeType: "text/csv; charset=utf-8" };
+  }
+  if (doc.kind === "slide" && Array.isArray(doc.slides) && doc.slides.length > 0) {
+    const text = doc.slides
+      .map((s, i) => `## Slide ${i + 1}: ${s.title}\n${(s.bullets ?? []).map((b) => `- ${b}`).join("\n")}`)
+      .join("\n\n");
+    return { text, mimeType: "text/markdown; charset=utf-8" };
+  }
+  if (doc.kind === "board" && Array.isArray(doc.boardNodes) && doc.boardNodes.length > 0) {
+    return {
+      text: JSON.stringify({ title: doc.title, nodes: doc.boardNodes }, null, 2),
+      mimeType: "application/json; charset=utf-8",
+    };
+  }
+  return {
+    text: doc.content ?? "",
+    mimeType: doc.kind === "code" ? "text/plain; charset=utf-8" : "text/markdown; charset=utf-8",
+  };
+}
+
+export function buildFilePreviewMeta(
+  store: ThreePaceStore,
+  input: { id?: string; artifactId?: string; attachmentId?: string; reqPath?: string },
+): ExtRouteResult {
+  const snap = store.getSnapshot();
+  const allowedRoots = getAllowedPreviewRoots(store);
+  const lookupId = (input.artifactId || input.id || "").trim();
+  const attachmentLookupId = (input.attachmentId || input.id || "").trim();
+  const reqPath = (input.reqPath || "").trim();
+
+  // 1. Artifact lookup
+  if (lookupId) {
+    const artifact = snap.artifacts.find((a) => a.id === lookupId);
+    if (artifact) {
+      if (artifact.localFilePath && fs.existsSync(artifact.localFilePath)) {
+        let realPath = path.resolve(artifact.localFilePath);
+        try {
+          realPath = fs.realpathSync(artifact.localFilePath);
+        } catch {
+          // keep resolved
+        }
+        if (!isPreviewPathAllowed(realPath, allowedRoots)) {
+          return { handled: true, status: 403, payload: { ok: false, error: "Forbidden: artifact path outside allowed roots" } };
+        }
+        const stat = fs.statSync(realPath);
+        if (stat.isFile()) {
+          const mimeType = inferPreviewMime(realPath);
+          const rawUrl = `/api/files/raw?path=${encodeURIComponent(realPath)}`;
+          let textContent: string | undefined;
+          let truncated: boolean | undefined;
+          if (isTextPreviewable(realPath, mimeType)) {
+            const read = readTruncatedTextFile(realPath);
+            textContent = read.textContent;
+            truncated = read.truncated;
+          }
+          return {
+            handled: true,
+            status: 200,
+            payload: {
+              ok: true,
+              id: artifact.id,
+              title: artifact.title,
+              kind: artifact.kind,
+              mimeType,
+              filePath: realPath,
+              sizeBytes: stat.size,
+              ...(textContent !== undefined ? { textContent, truncated: Boolean(truncated) } : {}),
+              rawUrl,
+            },
+          };
+        }
+      }
+
+      if (artifact.docId) {
+        const doc = snap.docs.find((d) => d.id === artifact.docId);
+        if (doc) {
+          const rendered = renderDocPreviewContent(doc);
+          const trunc = truncateTextString(rendered.text);
+          return {
+            handled: true,
+            status: 200,
+            payload: {
+              ok: true,
+              id: artifact.id,
+              title: artifact.title || doc.title,
+              kind: artifact.kind,
+              mimeType: rendered.mimeType,
+              filePath: artifact.localFilePath ?? null,
+              sizeBytes: trunc.sizeBytes,
+              textContent: trunc.textContent,
+              truncated: trunc.truncated,
+              rawUrl: null,
+            },
+          };
+        }
+      }
+
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          id: artifact.id,
+          title: artifact.title,
+          kind: artifact.kind,
+          mimeType: artifact.kind === "pdf" ? "application/pdf" : "text/plain; charset=utf-8",
+          filePath: artifact.localFilePath ?? null,
+          rawUrl: artifact.localFilePath ? `/api/files/raw?path=${encodeURIComponent(artifact.localFilePath)}` : null,
+        },
+      };
+    }
+  }
+
+  // 2. Attachment lookup (by attachmentId or id)
+  if (attachmentLookupId) {
+    let foundAtt: { id: string; name: string; mimeType?: string; kind?: string; localPath?: string; url?: string; textPreview?: string } | null = null;
+    for (const msgs of Object.values(snap.messagesByThread)) {
+      for (const m of msgs) {
+        const hit = (m.attachments ?? []).find((a) => a.id === attachmentLookupId);
+        if (hit) {
+          foundAtt = hit;
+          break;
+        }
+      }
+      if (foundAtt) break;
+    }
+
+    let diskPath: string | null = foundAtt?.localPath && fs.existsSync(foundAtt.localPath) ? foundAtt.localPath : null;
+    if (!diskPath) {
+      const safeId = attachmentLookupId.replace(/[^a-zA-Z0-9_-]/g, "");
+      const attDir = path.resolve(store.dataDir, "attachments");
+      if (safeId && fs.existsSync(attDir)) {
+        const match = fs.readdirSync(attDir).find((f) => f.startsWith(`${safeId}-`));
+        if (match) {
+          const candidate = path.resolve(attDir, match);
+          if (candidate.startsWith(attDir + path.sep) && fs.existsSync(candidate)) {
+            diskPath = candidate;
+          }
+        }
+      }
+    }
+
+    if (foundAtt || diskPath) {
+      let realPath: string | null = null;
+      let sizeBytes: number | undefined;
+      if (diskPath) {
+        try {
+          realPath = fs.realpathSync(diskPath);
+        } catch {
+          realPath = path.resolve(diskPath);
+        }
+        if (!isPreviewPathAllowed(realPath, allowedRoots)) {
+          return { handled: true, status: 403, payload: { ok: false, error: "Forbidden: attachment path outside allowed roots" } };
+        }
+        sizeBytes = fs.statSync(realPath).size;
+      }
+
+      const title = foundAtt?.name || (realPath ? path.basename(realPath).replace(/^att_[a-zA-Z0-9_-]+-/, "") : attachmentLookupId);
+      const mimeType = inferPreviewMime(title, foundAtt?.mimeType);
+      const rawUrl =
+        foundAtt?.url || `/api/files/raw?attachmentId=${encodeURIComponent(attachmentLookupId)}`;
+
+      let textContent: string | undefined;
+      let truncated: boolean | undefined;
+      if (realPath && isTextPreviewable(title, mimeType)) {
+        const read = readTruncatedTextFile(realPath);
+        textContent = read.textContent;
+        truncated = read.truncated;
+        sizeBytes = read.sizeBytes;
+      } else if (foundAtt?.textPreview) {
+        const trunc = truncateTextString(foundAtt.textPreview);
+        textContent = trunc.textContent;
+        truncated = trunc.truncated;
+      }
+
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          id: attachmentLookupId,
+          title,
+          kind: foundAtt?.kind ?? (mimeType.startsWith("image/") ? "image" : "file"),
+          mimeType,
+          filePath: realPath,
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+          ...(textContent !== undefined ? { textContent, truncated: Boolean(truncated) } : {}),
+          rawUrl,
+        },
+      };
+    }
+  }
+
+  // 3. Doc lookup fallback by id
+  if (lookupId) {
+    const doc = snap.docs.find((d) => d.id === lookupId);
+    if (doc) {
+      const rendered = renderDocPreviewContent(doc);
+      const trunc = truncateTextString(rendered.text);
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          id: doc.id,
+          title: doc.title,
+          kind: doc.kind,
+          mimeType: rendered.mimeType,
+          filePath: null,
+          sizeBytes: trunc.sizeBytes,
+          textContent: trunc.textContent,
+          truncated: trunc.truncated,
+          rawUrl: null,
+        },
+      };
+    }
+  }
+
+  // 4. Direct path preview (only within allowed roots)
+  if (reqPath) {
+    const resolved = path.isAbsolute(reqPath) ? path.resolve(reqPath) : path.resolve(store.dataDir, reqPath);
+    if (!fs.existsSync(resolved)) {
+      if (!isPreviewPathAllowed(resolved, allowedRoots)) {
+        return { handled: true, status: 403, payload: { ok: false, error: "Forbidden: path outside allowed roots" } };
+      }
+      return { handled: true, status: 404, payload: { ok: false, error: "File not found" } };
+    }
+    let realPath = resolved;
+    try {
+      realPath = fs.realpathSync(resolved);
+    } catch {
+      // keep resolved
+    }
+    if (!isPreviewPathAllowed(realPath, allowedRoots)) {
+      return { handled: true, status: 403, payload: { ok: false, error: "Forbidden: path outside allowed roots" } };
+    }
+    const stat = fs.statSync(realPath);
+    if (!stat.isFile()) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Target is not a regular file" } };
+    }
+    const title = path.basename(realPath);
+    const mimeType = inferPreviewMime(title);
+    let textContent: string | undefined;
+    let truncated: boolean | undefined;
+    if (isTextPreviewable(title, mimeType)) {
+      const read = readTruncatedTextFile(realPath);
+      textContent = read.textContent;
+      truncated = read.truncated;
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        id: title,
+        title,
+        kind: mimeType.startsWith("image/") ? "image" : mimeType === "application/pdf" ? "pdf" : "file",
+        mimeType,
+        filePath: realPath,
+        sizeBytes: stat.size,
+        ...(textContent !== undefined ? { textContent, truncated: Boolean(truncated) } : {}),
+        rawUrl: `/api/files/raw?path=${encodeURIComponent(realPath)}`,
+      },
+    };
+  }
+
+  return {
+    handled: true,
+    status: 404,
+    payload: { ok: false, error: `Artifact or file not found: ${lookupId || attachmentLookupId || "(empty)"}` },
+  };
 }
 
 export async function handleExtendedGetRoute(
@@ -127,6 +585,12 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
+  const artifactContentMatch = cleanPath?.match(/^\/api\/artifacts\/([^/]+)\/content$/);
+  if (artifactContentMatch?.[1]) {
+    const targetId = decodeURIComponent(artifactContentMatch[1]);
+    return buildFilePreviewMeta(store, { id: targetId });
+  }
+
   return { handled: false };
 }
 
@@ -151,6 +615,10 @@ export async function handleExtendedMutationRoute(
       baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
       defaultModel: typeof body.defaultModel === "string" ? body.defaultModel : undefined,
       setDefault: Boolean(body.setDefault),
+      renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
+      monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
+      currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
+      billingCycle: body.billingCycle === null ? null : typeof body.billingCycle === "string" ? (body.billingCycle as "monthly" | "yearly" | "payg") : undefined,
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
   }
@@ -170,6 +638,38 @@ export async function handleExtendedMutationRoute(
       : null;
   if (renameAccParams?.accountId) {
     try {
+      const hasBillingOrExtra =
+        "renewalDay" in body ||
+        "monthlyCostUsd" in body ||
+        "currency" in body ||
+        "billingCycle" in body ||
+        "apiKey" in body ||
+        "baseUrl" in body ||
+        "defaultModel" in body ||
+        "engine" in body;
+      if (hasBillingOrExtra) {
+        const res = updateEngineAccount(
+          store.dataDir,
+          renameAccParams.accountId,
+          {
+            label: typeof body.label === "string" ? body.label : undefined,
+            apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+            baseUrl: body.baseUrl === null ? null : typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+            defaultModel: body.defaultModel === null ? null : typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+            renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
+            monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
+            currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
+            billingCycle:
+              body.billingCycle === null
+                ? null
+                : body.billingCycle === "monthly" || body.billingCycle === "yearly" || body.billingCycle === "payg"
+                  ? body.billingCycle
+                  : undefined,
+          },
+          store,
+        );
+        return { handled: true, status: 200, payload: res };
+      }
       const label = typeof body.label === "string" ? body.label : "";
       const res = renameEngineAccount(store.dataDir, renameAccParams.accountId, label, store);
       return { handled: true, status: 200, payload: res };

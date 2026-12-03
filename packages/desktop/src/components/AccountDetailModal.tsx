@@ -11,7 +11,8 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
-import { ModelFamilyIcon } from "../views/messages/ComposerControls.tsx";
+import { BrandLogo } from "../views/studio/BrandLogo.tsx";
+import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
 
 const ISO_TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/;
 
@@ -31,6 +32,43 @@ export function getPlatformName(engine: AiEngineId): string {
       return "Gemini";
     case "openai":
       return "OpenAI API";
+    case "grok":
+      return "Grok (xAI)";
+    case "deepseek":
+      return "DeepSeek";
+    case "kimi":
+      return "Kimi (Moonshot)";
+    case "qwen":
+      return "Qwen (通义千问)";
+    case "glm":
+      return "GLM (智谱)";
+    default:
+      return String(engine);
+  }
+}
+
+export function getPlatformLogoSlug(engine: AiEngineId): string {
+  switch (engine) {
+    case "codex":
+      return "chatgpt";
+    case "claude":
+      return "claude";
+    case "antigravity":
+    case "antigravity-acp":
+    case "gemini":
+      return "gemini";
+    case "openai":
+      return "openai";
+    case "grok":
+      return "grok";
+    case "deepseek":
+      return "deepseek";
+    case "kimi":
+      return "kimi";
+    case "qwen":
+      return "qwen";
+    case "glm":
+      return "glm";
     default:
       return String(engine);
   }
@@ -120,6 +158,18 @@ export function normalizeAccountDisplayName(
       (isDefault && trimmed.includes("默认"))
     ) {
       return "OpenAI API";
+    }
+  }
+
+  if (
+    engine === "grok" ||
+    engine === "deepseek" ||
+    engine === "kimi" ||
+    engine === "qwen" ||
+    engine === "glm"
+  ) {
+    if (lower === engine || lower === platform.toLowerCase() || (isDefault && trimmed.includes("默认"))) {
+      return platform;
     }
   }
 
@@ -241,9 +291,15 @@ export function AccountDetailModal({
   const [liveEngines, setLiveEngines] = useState<EngineAccountStatus[] | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState("");
-  const [busyAction, setBusyAction] = useState<null | "refresh" | "rename" | "login" | "default" | "delete">(null);
+  const [busyAction, setBusyAction] = useState<null | "refresh" | "rename" | "login" | "default" | "delete" | "billing">(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "neutral" | "error"; text: string } | null>(null);
+
+  // Subscription & billing metadata state
+  const [draftRenewalDay, setDraftRenewalDay] = useState<string>("");
+  const [draftMonthlyCost, setDraftMonthlyCost] = useState<string>("");
+  const [draftCurrency, setDraftCurrency] = useState<"USD" | "CNY">("USD");
+  const [draftBillingCycle, setDraftBillingCycle] = useState<"monthly" | "yearly" | "payg">("monthly");
 
   // Reset local modal state when opened or target account changes
   useEffect(() => {
@@ -286,6 +342,33 @@ export function AccountDetailModal({
     const matched = resolvedEngine.accounts?.find((a) => a.id === account.id);
     return matched ?? account;
   }, [account, resolvedEngine]);
+
+  useEffect(() => {
+    if (!open || !resolvedAccount) return;
+    setDraftRenewalDay(
+      typeof resolvedAccount.renewalDay === "number" && Number.isFinite(resolvedAccount.renewalDay)
+        ? String(resolvedAccount.renewalDay)
+        : "",
+    );
+    setDraftMonthlyCost(
+      typeof resolvedAccount.monthlyCostUsd === "number" && Number.isFinite(resolvedAccount.monthlyCostUsd)
+        ? String(resolvedAccount.monthlyCostUsd)
+        : "",
+    );
+    setDraftCurrency(resolvedAccount.currency?.toUpperCase() === "CNY" ? "CNY" : "USD");
+    setDraftBillingCycle(
+      resolvedAccount.billingCycle === "yearly" || resolvedAccount.billingCycle === "payg"
+        ? resolvedAccount.billingCycle
+        : "monthly",
+    );
+  }, [
+    open,
+    resolvedAccount?.id,
+    resolvedAccount?.renewalDay,
+    resolvedAccount?.monthlyCostUsd,
+    resolvedAccount?.currency,
+    resolvedAccount?.billingCycle,
+  ]);
 
   const isActive = useMemo(() => {
     if (!resolvedEngine || !resolvedAccount) return false;
@@ -333,7 +416,7 @@ export function AccountDetailModal({
   }
 
   const platformName = getPlatformName(resolvedEngine.engine);
-  const family = getPlatformFamily(resolvedEngine.engine);
+  const platformSlug = getPlatformLogoSlug(resolvedEngine.engine);
   const displayName = normalizeAccountDisplayName(
     resolvedEngine.engine,
     resolvedAccount.label || (resolvedAccount.isDefault ? resolvedEngine.accountName : undefined),
@@ -345,7 +428,10 @@ export function AccountDetailModal({
       (resolvedAccount.isDefault && resolvedEngine.available) ||
       hasLiveQuotaSignal(effectiveQuota),
   );
-  const supportsCliLogin = resolvedEngine.engine !== "openai";
+  const supportsCliLogin =
+    resolvedEngine.engine === "codex" ||
+    resolvedEngine.engine === "claude" ||
+    isGeminiFamilyEngine(resolvedEngine.engine);
 
   const fiveHourAvail = Boolean(
     effectiveQuota &&
@@ -508,6 +594,52 @@ export function AccountDetailModal({
     }
   };
 
+  const handleSaveBilling = async () => {
+    const trimmedDay = draftRenewalDay.trim();
+    let parsedDay: number | null = null;
+    if (trimmedDay) {
+      const n = Math.floor(Number(trimmedDay));
+      if (!Number.isFinite(n) || n < 1 || n > 31) {
+        setFeedback({ tone: "error", text: "续费日请输入 1 至 31 之间的整数" });
+        return;
+      }
+      parsedDay = n;
+    }
+
+    const trimmedCost = draftMonthlyCost.trim();
+    let parsedCost: number | null = null;
+    if (trimmedCost) {
+      const n = Number(trimmedCost);
+      if (!Number.isFinite(n) || n < 0) {
+        setFeedback({ tone: "error", text: "预计月费请输入有效的非负金额" });
+        return;
+      }
+      parsedCost = Number(n.toFixed(2));
+    }
+
+    setBusyAction("billing");
+    setFeedback(null);
+    try {
+      const res = await desktopApi.updateEngineAccount(resolvedAccount.id, {
+        engine: resolvedEngine.engine,
+        renewalDay: parsedDay,
+        monthlyCostUsd: parsedCost,
+        currency: draftCurrency,
+        billingCycle: draftBillingCycle,
+      });
+      if (res.ok) {
+        const fresh = await desktopApi.fetchEnginesStatus();
+        if (fresh?.engines) setLiveEngines(fresh.engines);
+        await notifyUpdated();
+        setFeedback({ tone: "neutral", text: "已保存订阅与账单设置" });
+      } else {
+        setFeedback({ tone: "error", text: res.error ?? "保存账单设置失败" });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const isBusy = busyAction !== null;
 
   return createPortal(
@@ -521,22 +653,14 @@ export function AccountDetailModal({
       className="tp-modal-backdrop"
       style={{ zIndex: 9600 }}
     >
-      <div className="tp-modal-panel w-full max-w-[480px]">
+      <div className="tp-modal-panel w-full max-w-[560px]">
         {/* Header */}
         <div
           className="flex items-start justify-between gap-3 px-6 pt-5 pb-4"
           style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <div
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px]"
-              style={{
-                background: "var(--bg-card)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <ModelFamilyIcon family={family} size={18} />
-            </div>
+            <BrandLogo slug={platformSlug} name={platformName} size={40} iconSize={21} />
 
             <div className="min-w-0 flex-1">
               {editingName ? (
@@ -848,6 +972,166 @@ export function AccountDetailModal({
                 </div>
               </div>
             </div>
+          </section>
+
+          {/* Subscription & Billing Metadata Editor */}
+          <section className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                订阅与账单
+              </span>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                用于续费提醒与月度预算统计
+              </span>
+            </div>
+
+            <div
+              className="flex flex-col gap-3 rounded-[13px] p-4"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    续费日（每月 1–31 日）
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={draftRenewalDay}
+                    disabled={isBusy}
+                    onChange={(e) => setDraftRenewalDay(e.target.value)}
+                    placeholder="如 15（留空不设）"
+                    className="tp-input tp-tabular"
+                    style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                  />
+                </label>
+
+                <div className="flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    预计月费
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <div
+                      className="inline-flex shrink-0 items-center rounded-[8px] p-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        height: 32,
+                      }}
+                    >
+                      {(["USD", "CNY"] as const).map((cur) => {
+                        const active = draftCurrency === cur;
+                        return (
+                          <button
+                            key={cur}
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setDraftCurrency(cur)}
+                            className="border-0 rounded-[6px] px-2 py-0.5 cursor-pointer outline-none"
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--bg-elevated)" : "transparent",
+                              color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            }}
+                          >
+                            {cur}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={draftMonthlyCost}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftMonthlyCost(e.target.value)}
+                      placeholder={draftCurrency === "CNY" ? "如 100" : "如 20"}
+                      className="tp-input tp-tabular min-w-0 flex-1"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>计费周期</span>
+                  <div
+                    className="inline-flex items-center rounded-[8px] p-0.5"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {(
+                      [
+                        { id: "monthly", label: "按月订阅" },
+                        { id: "yearly", label: "按年订阅" },
+                        { id: "payg", label: "按量 API" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = draftBillingCycle === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setDraftBillingCycle(opt.id)}
+                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? 500 : 400,
+                            background: active ? "var(--bg-elevated)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {(draftCurrency === "CNY" ? [20, 100, 200] : [20, 100, 200]).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setDraftMonthlyCost(String(preset))}
+                      className="tp-tabular rounded-full px-2 py-0.5 cursor-pointer outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{
+                        fontSize: 10.5,
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {draftCurrency === "CNY" ? `¥${preset}` : `$${preset}`}
+                    </button>
+                  ))}
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={isBusy}
+                    onClick={() => void handleSaveBilling()}
+                  >
+                    {busyAction === "billing" ? "保存中…" : "保存账单"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Codex-style Daily Usage Heatmap */}
+          <section className="flex flex-col gap-2.5">
+            <UsageHeatmapCard compact title="用量与活跃热力图" />
           </section>
 
           {/* Bound Bots Section */}

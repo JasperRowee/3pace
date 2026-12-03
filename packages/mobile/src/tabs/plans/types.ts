@@ -7,7 +7,7 @@ import type {
 } from "@3pace/shared";
 import type { MobilePlanItem, MobilePlanPriority, MobilePlanRepeatRule } from "../../api.ts";
 
-export type PlansSubTab = "plans" | "routines";
+export type PlansSubTab = "plans" | "routines" | "billing";
 
 export interface MobilePlanDraft {
   id?: string;
@@ -22,6 +22,8 @@ export interface MobilePlanDraft {
 
 export interface QuotaResetCardRow {
   id: string;
+  accountId: string;
+  engine: AiEngineId;
   accountName: string;
   engineTag: string;
   available: boolean;
@@ -34,6 +36,18 @@ export interface QuotaResetCardRow {
   tokensToday: number;
   resetLabel: string | null;
   isLow: boolean;
+  renewalDay: number | null;
+  monthlyCostUsd: number | null;
+  currency: string | null;
+  billingCycle: "monthly" | "yearly" | "payg" | null;
+}
+
+export interface CalendarQuotaMarker {
+  dateKey: string;
+  kind: "renewal" | "reset";
+  label: string;
+  accountName: string;
+  engineTag: string;
 }
 
 export interface QuotaMilestone {
@@ -512,6 +526,8 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
 
       rows.push({
         id: `${eng.engine}:${acc.id}`,
+        accountId: acc.id,
+        engine: eng.engine,
         accountName,
         engineTag,
         available: isConnected,
@@ -524,6 +540,16 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         tokensToday: q?.tokensToday ?? 0,
         resetLabel: q?.resetLabel ?? null,
         isLow,
+        renewalDay:
+          typeof acc.renewalDay === "number" && acc.renewalDay >= 1 && acc.renewalDay <= 31
+            ? Math.round(acc.renewalDay)
+            : null,
+        monthlyCostUsd:
+          typeof acc.monthlyCostUsd === "number" && Number.isFinite(acc.monthlyCostUsd) && acc.monthlyCostUsd >= 0
+            ? acc.monthlyCostUsd
+            : null,
+        currency: acc.currency ?? "USD",
+        billingCycle: acc.billingCycle ?? null,
       });
     }
   }
@@ -587,4 +613,76 @@ export function extractQuotaMilestones(quotaCards: QuotaResetCardRow[], nowMs: n
   }
 
   return milestones.sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function getNextRenewalDate(renewalDay: number, nowMs: number): Date {
+  const now = new Date(nowMs);
+  const todayStart = startOfDay(now);
+  const clampedForMonth = (year: number, month: number, day: number) => {
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    return new Date(year, month, Math.min(day, lastDay));
+  };
+  const thisMonth = clampedForMonth(now.getFullYear(), now.getMonth(), renewalDay);
+  if (thisMonth >= todayStart) return thisMonth;
+  return clampedForMonth(now.getFullYear(), now.getMonth() + 1, renewalDay);
+}
+
+export function daysUntilDate(target: Date, nowMs: number): number {
+  const todayStart = startOfDay(new Date(nowMs));
+  const targetStart = startOfDay(target);
+  return Math.max(0, Math.round((targetStart.getTime() - todayStart.getTime()) / 86_400_000));
+}
+
+export function buildCalendarBillingMarkers(
+  quotaCards: QuotaResetCardRow[],
+  nowMs: number,
+  referenceYear?: number,
+  referenceMonth?: number,
+): Map<string, CalendarQuotaMarker[]> {
+  const map = new Map<string, CalendarQuotaMarker[]>();
+  const pushMarker = (marker: CalendarQuotaMarker) => {
+    const list = map.get(marker.dateKey) ?? [];
+    list.push(marker);
+    map.set(marker.dateKey, list);
+  };
+
+  const now = new Date(nowMs);
+  const targetYear = referenceYear ?? now.getFullYear();
+  const targetMonth = referenceMonth ?? now.getMonth();
+
+  // Add renewal markers for the reference month + adjacent months so week views crossing month boundary work too
+  const monthsToProject = [
+    { y: targetMonth === 0 ? targetYear - 1 : targetYear, m: (targetMonth + 11) % 12 },
+    { y: targetYear, m: targetMonth },
+    { y: targetMonth === 11 ? targetYear + 1 : targetYear, m: (targetMonth + 1) % 12 },
+  ];
+
+  for (const row of quotaCards) {
+    if (row.renewalDay && row.renewalDay >= 1 && row.renewalDay <= 31) {
+      for (const ym of monthsToProject) {
+        const lastDay = new Date(ym.y, ym.m + 1, 0).getDate();
+        const d = new Date(ym.y, ym.m, Math.min(row.renewalDay, lastDay));
+        pushMarker({
+          dateKey: toDateKey(d),
+          kind: "renewal",
+          label: `${row.accountName} 续费日`,
+          accountName: row.accountName,
+          engineTag: row.engineTag,
+        });
+      }
+    }
+  }
+
+  const milestones = extractQuotaMilestones(quotaCards, nowMs);
+  for (const m of milestones) {
+    pushMarker({
+      dateKey: m.dateKey,
+      kind: "reset",
+      label: `${m.accountName} ${m.windowLabel}`,
+      accountName: m.accountName,
+      engineTag: m.engineTag,
+    });
+  }
+
+  return map;
 }

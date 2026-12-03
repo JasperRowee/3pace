@@ -28,12 +28,15 @@ import type {
   Project,
   RoutineItem,
   RuntimeEnvironmentStatus,
+  SandboxSessionItem,
   ScoreboardDomainId,
   ServerEvent,
   SkillItem,
   SkillSharePayload,
   ThinkingModulePreset,
   TierRoutingDomainId,
+  TtsVoiceOption,
+  UsageHeatmapResponse,
   WorkflowDefinition,
   WorkflowExecutionMode,
 } from "@3pace/shared";
@@ -1139,6 +1142,137 @@ export const desktopApi = {
   async resetLocalData(): Promise<boolean> {
     const res = await reqJson<{ ok?: boolean }>("/api/data/reset", { method: "POST", body: "{}" });
     return res.ok;
+  },
+
+  async updateEngineAccount(
+    accountId: string,
+    patch: {
+      engine?: AiEngineId;
+      label?: string;
+      renewalDay?: number | null;
+      monthlyCostUsd?: number | null;
+      currency?: string | null;
+      billingCycle?: "monthly" | "yearly" | "payg" | null;
+    },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/engines/accounts/${encodeURIComponent(accountId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async fetchTtsVoices(): Promise<{ voices: TtsVoiceOption[]; defaultVoice: string } | null> {
+    const res = await reqJson<{ ok: boolean; voices: TtsVoiceOption[]; defaultVoice: string }>("/api/voice/tts/voices");
+    return res.ok && res.data ? { voices: res.data.voices, defaultVoice: res.data.defaultVoice } : null;
+  },
+
+  async synthesizeTts(payload: {
+    text: string;
+    voice?: string;
+    rate?: number;
+  }): Promise<{ ok: boolean; mimeType?: string; audioBase64?: string; voice?: string; provider?: string; error?: string }> {
+    const res = await reqJson<{ ok: boolean; mimeType?: string; audioBase64?: string; voice?: string; provider?: string; error?: string }>(
+      "/api/voice/tts",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return res.data ?? { ok: false, error: `TTS 合成失败 (HTTP ${res.status})` };
+  },
+
+  async fetchUsageHeatmap(opts?: { scope?: "all" | "3pace"; days?: number }): Promise<UsageHeatmapResponse | null> {
+    const scope = opts?.scope ?? "all";
+    const days = opts?.days ?? 182;
+    const res = await reqJson<UsageHeatmapResponse>(
+      `/api/usage/heatmap?scope=${encodeURIComponent(scope)}&days=${encodeURIComponent(String(days))}`,
+    );
+    return res.ok && res.data ? res.data : null;
+  },
+
+  async fetchSandboxStatus(): Promise<{
+    ok: boolean;
+    tier1: { mode: "worktree_ephemeral"; available: boolean; detail: string };
+    tier2: { mode: "isolated_container"; available: boolean; runtime: string | null; detail: string; installGuide?: string; appleContainerNote?: string | null };
+    sessions: SandboxSessionItem[];
+  } | null> {
+    const res = await reqJson<{
+      ok: boolean;
+      tier1: { mode: "worktree_ephemeral"; available: boolean; detail: string };
+      tier2: { mode: "isolated_container"; available: boolean; runtime: string | null; detail: string; installGuide?: string; appleContainerNote?: string | null };
+      sessions: SandboxSessionItem[];
+    }>("/api/sandbox/status");
+    return res.ok && res.data ? res.data : null;
+  },
+
+  async shareSkillToThread(skillId: string, threadId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/skills/${encodeURIComponent(skillId)}/share-to-thread`,
+      { method: "POST", body: JSON.stringify({ threadId }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async importSharedSkill(payload: {
+    messageId?: string;
+    threadId?: string;
+    skillShare?: SkillSharePayload;
+  }): Promise<{ ok: boolean; skill?: SkillItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; skill?: SkillItem; error?: string }>(
+      "/api/skills/import-shared",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, skill: res.data?.skill, error: res.data?.error };
+  },
+
+  async forwardMessage(payload: {
+    targetThreadId: string;
+    messageId?: string;
+    sourceThreadId?: string;
+    artifactId?: string;
+    text?: string;
+    attachments?: ChatAttachment[];
+  }): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      "/api/messages/forward",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async fetchArtifactContent(artifactId: string): Promise<{
+    ok: boolean;
+    id?: string;
+    title?: string;
+    kind?: string;
+    mimeType?: string;
+    filePath?: string;
+    sizeBytes?: number;
+    textContent?: string;
+    truncated?: boolean;
+    rawUrl?: string;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok: boolean;
+      id?: string;
+      title?: string;
+      kind?: string;
+      mimeType?: string;
+      filePath?: string;
+      sizeBytes?: number;
+      textContent?: string;
+      truncated?: boolean;
+      rawUrl?: string;
+      error?: string;
+    }>(`/api/artifacts/${encodeURIComponent(artifactId)}/content`);
+    return res.data ?? { ok: false, error: `读取文件内容失败 (HTTP ${res.status})` };
+  },
+
+  async syncAttachment(attId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/p2p/attachments/${encodeURIComponent(attId)}/sync`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
 };
 

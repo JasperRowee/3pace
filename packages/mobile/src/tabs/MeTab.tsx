@@ -7,6 +7,7 @@ import type {
 import { PersonAvatar } from "@3pace/ui";
 import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Laptop, Monitor, Moon, Pencil, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import {
@@ -17,6 +18,7 @@ import {
   type UnifiedBrandId,
 } from "../lib/brandModels.tsx";
 import { MobileRootHeader } from "../MobileHeader.tsx";
+import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 
 export interface MeTabProps {
@@ -186,6 +188,7 @@ function isPushSynced(status: NativePushStatus | null): boolean {
 export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabProps) {
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [heatmapRefreshSeq, setHeatmapRefreshSeq] = useState(0);
 
   // Profile editor state
   const [editSheetOpen, setEditSheetOpen] = useState(false);
@@ -245,6 +248,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
 
   const [remoteControlOpen, setRemoteControlOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [profileHomeOpen, setProfileHomeOpen] = useState(false);
   const [mobileConnectInfo, setMobileConnectInfo] = useState<{
     lanUrl?: string;
     tailscaleUrl?: string | null;
@@ -507,6 +511,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
 
   const handleRefresh = async () => {
     setRefreshing(true);
+    setHeatmapRefreshSeq((n) => n + 1);
     try {
       await Promise.all([onRefresh(), fetchEngines()]);
       if (hasNativeIosBridge) {
@@ -567,7 +572,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         flexDirection: "column",
         flex: 1,
         minHeight: 0,
-        background: "var(--m-card-soft)",
+        background: "var(--m-canvas)",
       }}
     >
       <MobileRootHeader
@@ -623,7 +628,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
       <div
         className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{
-          background: "var(--m-card-soft)",
+          background: "var(--m-canvas)",
           padding: "12px 16px 0",
           paddingBottom: TAB_SCROLL_PAD,
         }}
@@ -633,9 +638,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         <div
           style={{
             borderRadius: 22,
-            border: "0.5px solid var(--m-hairline)",
+            border: "0.5px solid rgba(0, 0, 0, 0.045)",
             background: "var(--m-surface)",
-            boxShadow: "0 2px 12px rgba(0, 0, 0, 0.035)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
             color: "var(--m-ink)",
             overflow: "hidden",
           }}
@@ -689,7 +694,10 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
               </span>
             </button>
 
-            <div style={{ flex: 1, minWidth: 0 }}>
+            <div
+              onClick={() => setProfileHomeOpen(true)}
+              style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+            >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                   <span
@@ -730,27 +738,31 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
                   </span>
                 </div>
 
-                {api && (
-                  <button
-                    type="button"
-                    onClick={openProfileEditor}
-                    aria-label="编辑个人资料"
-                    className="tp-tap"
-                    style={{
-                      width: 30,
-                      minWidth: 30,
-                      height: 30,
-                      minHeight: 30,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <Pencil size={13} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setProfileHomeOpen(true);
+                  }}
+                  aria-label="打开账号主页与名片"
+                  className="tp-tap"
+                  style={{
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    gap: 3,
+                    flexShrink: 0,
+                  }}
+                >
+                  <span>主页</span>
+                  <ChevronRight size={13} />
+                </button>
               </div>
 
               <div
@@ -842,9 +854,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
             style={{
               padding: "14px 14px 13px",
               borderRadius: 20,
-              border: "0.5px solid var(--m-hairline)",
+              border: "0.5px solid rgba(0, 0, 0, 0.045)",
               background: "var(--m-surface)",
-              boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.055), 0 1px 3px rgba(0, 0, 0, 0.03)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -884,9 +896,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
             style={{
               padding: "14px 14px 13px",
               borderRadius: 20,
-              border: "0.5px solid var(--m-hairline)",
+              border: "0.5px solid rgba(0, 0, 0, 0.045)",
               background: "var(--m-surface)",
-              boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.055), 0 1px 3px rgba(0, 0, 0, 0.03)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -935,9 +947,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid var(--m-hairline)",
+            border: "0.5px solid rgba(0, 0, 0, 0.045)",
             background: "var(--m-surface)",
-            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
             overflow: "hidden",
           }}
         >
@@ -1035,15 +1047,15 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
 
               const quotaLines: Array<{ label: string; leftPct: number; secondary?: boolean }> = [];
               if (row.isGeminiFamily) {
-                const singleLeft = fiveHourLeft ?? modelAvgLeft ?? sevenDayLeft;
-                if (singleLeft !== null) {
-                  quotaLines.push({ label: "额度", leftPct: singleLeft });
+                const weeklyLeft = sevenDayLeft ?? modelAvgLeft ?? fiveHourLeft;
+                if (weeklyLeft !== null) {
+                  quotaLines.push({ label: "7d", leftPct: weeklyLeft });
                 }
               } else {
                 if (fiveHourLeft !== null) quotaLines.push({ label: "5h", leftPct: fiveHourLeft });
                 if (sevenDayLeft !== null) quotaLines.push({ label: "7d", leftPct: sevenDayLeft, secondary: true });
                 if (quotaLines.length === 0 && modelAvgLeft !== null) {
-                  quotaLines.push({ label: "额度", leftPct: modelAvgLeft });
+                  quotaLines.push({ label: "7d", leftPct: modelAvgLeft });
                 }
               }
 
@@ -1208,13 +1220,16 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
           )}
         </div>
 
+        {/* 3.5 Codex-Style Daily Token Usage Heatmap */}
+        <MobileUsageHeatmapCard api={api} refreshSignal={heatmapRefreshSeq} />
+
         {/* 4. 远程能力与连接（远程控制 Mac + 宿主机连接） */}
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid var(--m-hairline)",
+            border: "0.5px solid rgba(0, 0, 0, 0.045)",
             background: "var(--m-surface)",
-            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
             overflow: "hidden",
           }}
         >
@@ -1343,9 +1358,9 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid var(--m-hairline)",
+            border: "0.5px solid rgba(0, 0, 0, 0.045)",
             background: "var(--m-surface)",
-            boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
             overflow: "hidden",
           }}
         >
@@ -1404,6 +1419,17 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         </div>
         </div>
       </div>
+
+      {/* My Account Homepage & Card (SwipeBackScreen) */}
+      {profileHomeOpen && (
+        <ProfileHomeScreen
+          mode="me"
+          snapshot={snapshot}
+          api={api}
+          onRefresh={onRefresh}
+          onBack={() => setProfileHomeOpen(false)}
+        />
+      )}
 
       {/* Mac Remote Control Full-Screen Sheet */}
       {remoteControlOpen && (

@@ -2,6 +2,14 @@ import type { ThreePaceStore } from "./db.ts";
 import type { ExtRouteResult } from "./routes-ext.ts";
 import { loadComposioConfig, writeComposioConfig } from "./runtime/composio.ts";
 import {
+  cleanupSandboxSession,
+  createSandboxSession,
+  execInSandbox,
+  getLinuxSandboxStatus,
+  runOneShotInSandbox,
+  type SandboxMode,
+} from "./runtime/linux-sandbox.ts";
+import {
   deleteVaultKey,
   getPairingInfo,
   getStorageAndUsageStats,
@@ -38,6 +46,9 @@ export async function handleSettingsGetRoute(
   if (pathname === "/api/vault/keys") {
     return { handled: true, status: 200, payload: { ok: true, keys: listVaultKeys(store.dataDir) } };
   }
+  if (pathname === "/api/sandbox/status") {
+    return { handled: true, status: 200, payload: getLinuxSandboxStatus() };
+  }
   return { handled: false };
 }
 
@@ -69,6 +80,97 @@ export async function handleSettingsMutationRoute(
   if (method === "DELETE" && (params = matchPath(pathname, "/api/vault/keys/:keyId"))) {
     const keys = deleteVaultKey(store.dataDir, params.keyId!);
     return { handled: true, status: 200, payload: { ok: true, keys } };
+  }
+  if (method === "POST" && pathname === "/api/sandbox/sessions") {
+    const rawMode = typeof body.mode === "string" ? body.mode.trim() : undefined;
+    const mode =
+      rawMode === "worktree_ephemeral" || rawMode === "isolated_container"
+        ? (rawMode as SandboxMode)
+        : rawMode
+          ? (rawMode as SandboxMode)
+          : undefined;
+    const repoDir = typeof body.repoDir === "string" ? body.repoDir : undefined;
+    const image = typeof body.image === "string" ? body.image : undefined;
+    try {
+      const session = await createSandboxSession({
+        mode,
+        repoDir,
+        image,
+        dataDir: store.dataDir,
+      });
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 400,
+        payload: {
+          ok: false,
+          error: "sandbox_create_failed",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+  if (method === "POST" && pathname === "/api/sandbox/exec") {
+    const command = typeof body.command === "string" ? body.command : "";
+    if (!command.trim()) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "missing_command", message: "缺少 command 参数" },
+      };
+    }
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    const allowNetwork = body.allowNetwork === true;
+    const timeoutMs =
+      typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
+    try {
+      if (sessionId) {
+        const result = await execInSandbox(sessionId, command, { allowNetwork, timeoutMs });
+        return { handled: true, status: 200, payload: result };
+      }
+      const rawMode = typeof body.mode === "string" ? body.mode.trim() : undefined;
+      const mode =
+        rawMode === "worktree_ephemeral" || rawMode === "isolated_container"
+          ? (rawMode as SandboxMode)
+          : rawMode
+            ? (rawMode as SandboxMode)
+            : undefined;
+      const repoDir = typeof body.repoDir === "string" ? body.repoDir : undefined;
+      const image = typeof body.image === "string" ? body.image : undefined;
+      const result = await runOneShotInSandbox({
+        mode,
+        repoDir,
+        image,
+        command,
+        allowNetwork,
+        timeoutMs,
+        dataDir: store.dataDir,
+      });
+      return { handled: true, status: 200, payload: result };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNotFound = msg.includes("不存在或已清理");
+      return {
+        handled: true,
+        status: isNotFound ? 404 : 400,
+        payload: {
+          ok: false,
+          error: isNotFound ? "sandbox_session_not_found" : "sandbox_exec_error",
+          message: msg,
+        },
+      };
+    }
+  }
+  if (method === "DELETE" && (params = matchPath(pathname, "/api/sandbox/sessions/:id"))) {
+    const res = await cleanupSandboxSession(params.id!);
+    return {
+      handled: true,
+      status: res.removed ? 200 : 404,
+      payload: res.removed
+        ? res
+        : { ok: false, error: "sandbox_session_not_found", sessionId: params.id!, removed: false },
+    };
   }
   if (method === "POST" && pathname === "/api/data/import-backup") {
     return { handled: true, status: 200, payload: importThreePaceBackup(store, body) };

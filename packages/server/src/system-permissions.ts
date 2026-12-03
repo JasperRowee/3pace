@@ -4,9 +4,77 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MacPermissionId, MacPermissionItem, RuntimeEnvironmentStatus } from "@3pace/shared";
-import { resolveCliBinary } from "./ai/engines.ts";
+import { detectSandboxRuntimes } from "./runtime/linux-sandbox.ts";
 
 const execFileAsync = promisify(execFile);
+
+const UPGRADE_REBIND_HINT =
+  "如果已在系统设置中开启但仍显示未授权（升级 3pace 后常见），请在 macOS「系统设置 → 隐私与安全性」中先关闭该开关再重新开启，以重新绑定新签名版本。";
+
+export interface MacPermissionItemWithHint extends MacPermissionItem {
+  detail?: string;
+  hint?: string;
+}
+
+type PermissionStatus = MacPermissionItem["status"];
+
+interface ElectronBridgePermissionsPayload {
+  full_disk?: PermissionStatus;
+  accessibility?: PermissionStatus;
+  screen_recording?: PermissionStatus;
+  microphone?: PermissionStatus;
+  folders?: PermissionStatus;
+}
+
+interface AsyncMacProbeCache {
+  accessibility: PermissionStatus;
+  automation: PermissionStatus;
+  screen_recording?: PermissionStatus;
+  microphone?: PermissionStatus;
+  full_disk?: PermissionStatus;
+  folders?: PermissionStatus;
+  fromElectronBridge: boolean;
+  checkedAt: number;
+}
+
+const PROBE_CACHE_TTL_MS = 5_000;
+let macProbeCache: AsyncMacProbeCache | null = null;
+let macProbeInFlight: Promise<AsyncMacProbeCache> | null = null;
+
+function isPermissionStatus(value: unknown): value is PermissionStatus {
+  return value === "granted" || value === "not_granted" || value === "prompt";
+}
+
+function getElectronBridgeConfig(): { url: string; token: string } | null {
+  if (process.env.THREE_PACE_TEST_MODE === "1") return null;
+  const url = process.env.THREE_PACE_ELECTRON_BRIDGE_URL?.trim();
+  const token = process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN?.trim();
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+async function fetchElectronBridgePermissions(): Promise<ElectronBridgePermissionsPayload | null> {
+  const bridge = getElectronBridgeConfig();
+  if (!bridge || process.platform !== "darwin") return null;
+  try {
+    const res = await fetch(`${bridge.url}/permissions`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${bridge.token}` },
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Record<string, unknown>;
+    const payload: ElectronBridgePermissionsPayload = {};
+    if (isPermissionStatus(raw.full_disk)) payload.full_disk = raw.full_disk;
+    if (isPermissionStatus(raw.accessibility)) payload.accessibility = raw.accessibility;
+    if (isPermissionStatus(raw.screen_recording)) payload.screen_recording = raw.screen_recording;
+    if (isPermissionStatus(raw.microphone)) payload.microphone = raw.microphone;
+    if (isPermissionStatus(raw.folders)) payload.folders = raw.folders;
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 function probeFullDiskAccess(): "granted" | "not_granted" {
   if (process.platform !== "darwin") return "not_granted";
@@ -15,6 +83,7 @@ function probeFullDiskAccess(): "granted" | "not_granted" {
     path.join(home, "Library", "Safari"),
     path.join(home, "Library", "Mail"),
     path.join(home, "Library", "Messages"),
+    path.join(home, "Library", "Application Support", "com.apple.TCC"),
   ];
   for (const dir of protectedDirs) {
     try {
@@ -44,18 +113,6 @@ function probeDesktopDownloadsAccess(): "granted" | "not_granted" {
   }
   return checkedAny ? "granted" : "not_granted";
 }
-
-type PermissionStatus = MacPermissionItem["status"];
-
-interface AsyncMacProbeCache {
-  accessibility: PermissionStatus;
-  automation: PermissionStatus;
-  checkedAt: number;
-}
-
-const PROBE_CACHE_TTL_MS = 5_000;
-let macProbeCache: AsyncMacProbeCache | null = null;
-let macProbeInFlight: Promise<AsyncMacProbeCache> | null = null;
 
 async function probeAccessibilityAsync(): Promise<PermissionStatus> {
   try {
@@ -92,6 +149,7 @@ async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache>
     macProbeCache = {
       accessibility: "prompt",
       automation: "prompt",
+      fromElectronBridge: false,
       checkedAt: now,
     };
     return macProbeCache;
@@ -99,18 +157,26 @@ async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache>
   if (macProbeInFlight && !force) {
     return macProbeInFlight;
   }
-  const job = Promise.all([
-    probeAccessibilityAsync(),
-    probeAutomationAsync(),
-  ]).then(([accessibility, automation]) => {
+  const job = (async () => {
+    const [bridgePerms, automation] = await Promise.all([
+      fetchElectronBridgePermissions(),
+      probeAutomationAsync(),
+    ]);
+    const accessibility =
+      bridgePerms?.accessibility ?? (await probeAccessibilityAsync());
     const next: AsyncMacProbeCache = {
       accessibility,
       automation,
+      screen_recording: bridgePerms?.screen_recording,
+      microphone: bridgePerms?.microphone,
+      full_disk: bridgePerms?.full_disk,
+      folders: bridgePerms?.folders,
+      fromElectronBridge: Boolean(bridgePerms),
       checkedAt: Date.now(),
     };
     macProbeCache = next;
     return next;
-  }).finally(() => {
+  })().finally(() => {
     if (macProbeInFlight === job) {
       macProbeInFlight = null;
     }
@@ -119,13 +185,18 @@ async function refreshMacProbesAsync(force = false): Promise<AsyncMacProbeCache>
   return job;
 }
 
-export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPermissionItem[] {
-  const fullDiskStatus = probeFullDiskAccess();
-  const foldersStatus = probeDesktopDownloadsAccess();
+export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPermissionItemWithHint[] {
   const effectiveCache = cached ?? macProbeCache;
   if (!effectiveCache && process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1") {
     void refreshMacProbesAsync(false).catch(() => {});
   }
+
+  const fullDiskStatus: PermissionStatus = effectiveCache?.full_disk ?? probeFullDiskAccess();
+  const accessibilityStatus: PermissionStatus = effectiveCache?.accessibility ?? "not_granted";
+  const screenRecordingStatus: PermissionStatus = effectiveCache?.screen_recording ?? "prompt";
+  const automationStatus: PermissionStatus = effectiveCache?.automation ?? "not_granted";
+  const microphoneStatus: PermissionStatus = effectiveCache?.microphone ?? "prompt";
+  const foldersStatus: PermissionStatus = effectiveCache?.folders ?? probeDesktopDownloadsAccess();
 
   return [
     {
@@ -135,28 +206,31 @@ export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPerm
       status: fullDiskStatus,
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
       canPrompt: false,
+      ...(fullDiskStatus === "not_granted" ? { detail: UPGRADE_REBIND_HINT, hint: UPGRADE_REBIND_HINT } : {}),
     },
     {
       id: "accessibility",
       label: "辅助功能",
       description: "允许桌面自动化点击、键盘输入与窗口编排（高危操作仍需确认卡审批）",
-      status: effectiveCache?.accessibility ?? "not_granted",
+      status: accessibilityStatus,
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
       canPrompt: true,
+      ...(accessibilityStatus === "not_granted" ? { detail: UPGRADE_REBIND_HINT, hint: UPGRADE_REBIND_HINT } : {}),
     },
     {
       id: "screen_recording",
       label: "屏幕录制与截图",
       description: "支持采集屏幕或应用窗口快照，供多模态视觉排查与界面核对",
-      status: "prompt",
+      status: screenRecordingStatus,
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
       canPrompt: true,
+      ...(screenRecordingStatus === "not_granted" ? { detail: UPGRADE_REBIND_HINT, hint: UPGRADE_REBIND_HINT } : {}),
     },
     {
       id: "automation",
       label: "自动化 (Apple Events)",
       description: "通过 AppleScript 联动本地终端、浏览器与 macOS 原生应用",
-      status: effectiveCache?.automation ?? "not_granted",
+      status: automationStatus,
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
       canPrompt: true,
     },
@@ -164,7 +238,7 @@ export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPerm
       id: "microphone",
       label: "麦克风与语音",
       description: "用于本地 Whisper 语音转写与语音消息输入",
-      status: "prompt",
+      status: microphoneStatus,
       settingsUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
       canPrompt: true,
     },
@@ -188,9 +262,18 @@ export function probeMacPermissions(cached?: AsyncMacProbeCache | null): MacPerm
 }
 
 export function probeRuntimeEnvironments(): RuntimeEnvironmentStatus[] {
-  const containerBin =
-    resolveCliBinary("docker") || resolveCliBinary("orb") || resolveCliBinary("limactl");
-  const containerName = containerBin ? path.basename(containerBin) : null;
+  const sandbox = detectSandboxRuntimes();
+  const linuxSandboxAvailable = sandbox.containerAvailable || sandbox.worktreeAvailable;
+  const linuxSandboxDetail = sandbox.containerAvailable
+    ? `已就绪 · ${sandbox.preferredRuntime} Linux 容器 + Git Worktree 沙箱`
+    : sandbox.worktreeAvailable
+      ? "轻量 Git Worktree 沙箱已就绪；安装 OrbStack / Podman / Colima 可解锁完整 Linux 容器隔离"
+      : "未检测到容器引擎或 Git，安装 OrbStack / Podman / Colima 可解锁完整 Linux 容器隔离";
+  const linuxRuntimeName = sandbox.containerAvailable
+    ? sandbox.preferredRuntime
+    : sandbox.worktreeAvailable
+      ? "worktree_ephemeral"
+      : null;
 
   return [
     {
@@ -203,11 +286,9 @@ export function probeRuntimeEnvironments(): RuntimeEnvironmentStatus[] {
     {
       id: "linux_sandbox",
       label: "Linux 隔离沙盒",
-      available: Boolean(containerBin),
-      detail: containerBin
-        ? `已检测到本机容器引擎 (${containerName})，可隔离执行高危构建与脚本`
-        : "未检测到 Docker / OrbStack / Lima，安装后可启用 Linux 隔离沙盒",
-      runtimeName: containerName,
+      available: linuxSandboxAvailable,
+      detail: linuxSandboxDetail,
+      runtimeName: linuxRuntimeName,
     },
     {
       id: "background_mac",
@@ -221,7 +302,7 @@ export function probeRuntimeEnvironments(): RuntimeEnvironmentStatus[] {
 
 export function getSystemPermissionsStatus(): {
   ok: true;
-  permissions: MacPermissionItem[];
+  permissions: MacPermissionItemWithHint[];
   environments: RuntimeEnvironmentStatus[];
 } {
   return {
@@ -233,7 +314,7 @@ export function getSystemPermissionsStatus(): {
 
 export async function getSystemPermissionsStatusAsync(): Promise<{
   ok: true;
-  permissions: MacPermissionItem[];
+  permissions: MacPermissionItemWithHint[];
   environments: RuntimeEnvironmentStatus[];
 }> {
   const cached = await refreshMacProbesAsync(false);
@@ -247,7 +328,7 @@ export async function getSystemPermissionsStatusAsync(): Promise<{
 export async function requestMacPermission(
   permissionIdRaw: unknown,
 ): Promise<
-  | { ok: true; openedUrl: string; permissions: MacPermissionItem[] }
+  | { ok: true; openedUrl: string; permissions: MacPermissionItemWithHint[] }
   | { ok: false; error: string }
 > {
   const permissionId = String(permissionIdRaw ?? "").trim() as MacPermissionId;
@@ -258,31 +339,54 @@ export async function requestMacPermission(
   }
 
   if (process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1") {
-    if (permissionId === "accessibility") {
-      void execFileAsync(
-        "/usr/bin/osascript",
-        ["-e", 'tell application "System Events" to UI elements enabled'],
-        { timeout: 2_500 },
-      ).catch(() => {});
-    } else if (permissionId === "screen_recording") {
-      const tmpShot = path.join(os.tmpdir(), `3pace-perm-check-${process.pid}.png`);
-      void execFileAsync("/usr/sbin/screencapture", ["-x", "-t", "png", tmpShot], {
-        timeout: 2_500,
-      })
-        .then(() => {
-          try {
-            fs.rmSync(tmpShot, { force: true });
-          } catch {
-            // ignore
-          }
-        })
-        .catch(() => {});
+    let handledByBridge = false;
+    const bridge = getElectronBridgeConfig();
+    if (bridge) {
+      try {
+        const res = await fetch(`${bridge.url}/permissions/prompt`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bridge.token}`,
+          },
+          body: JSON.stringify({ permissionId }),
+          signal: AbortSignal.timeout(3_000),
+        });
+        if (res.ok) {
+          handledByBridge = true;
+        }
+      } catch {
+        handledByBridge = false;
+      }
     }
 
-    try {
-      await execFileAsync("/usr/bin/open", [item.settingsUrl], { timeout: 3_000 });
-    } catch {
-      // Ignore if headless macOS session cannot launch System Settings
+    if (!handledByBridge) {
+      if (permissionId === "accessibility") {
+        void execFileAsync(
+          "/usr/bin/osascript",
+          ["-e", 'tell application "System Events" to UI elements enabled'],
+          { timeout: 2_500 },
+        ).catch(() => {});
+      } else if (permissionId === "screen_recording") {
+        const tmpShot = path.join(os.tmpdir(), `3pace-perm-check-${process.pid}.png`);
+        void execFileAsync("/usr/sbin/screencapture", ["-x", "-t", "png", tmpShot], {
+          timeout: 2_500,
+        })
+          .then(() => {
+            try {
+              fs.rmSync(tmpShot, { force: true });
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => {});
+      }
+
+      try {
+        await execFileAsync("/usr/bin/open", [item.settingsUrl], { timeout: 3_000 });
+      } catch {
+        // Ignore if headless macOS session cannot launch System Settings
+      }
     }
   }
 

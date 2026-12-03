@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Coffee,
   CornerDownLeft,
   Keyboard,
   Lock,
@@ -10,8 +12,14 @@ import {
   Power,
   RefreshCw,
   Send,
+  X,
 } from "lucide-react";
-import { getAuthHeaders, getNativeConfig } from "../api.ts";
+import {
+  appendAuthTokenToUrl,
+  getAuthHeaders,
+  getNativeConfig,
+  type ThreePaceNativeConfig,
+} from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 
 interface RemoteControlStatus {
@@ -22,36 +30,122 @@ interface RemoteControlStatus {
   caffeinateActive: boolean;
 }
 
+interface ActionBannerError {
+  code: string;
+  message: string;
+  retryPayload?: Record<string, unknown>;
+}
+
 export interface RemoteControlSheetProps {
   apiBase: string;
   onClose: () => void;
 }
 
+const HOTKEY_SHORTCUTS: ReadonlyArray<{ label: string; keys: string }> = [
+  { label: "Esc", keys: "escape" },
+  { label: "退格", keys: "backspace" },
+  { label: "回车", keys: "return" },
+  { label: "空格", keys: "space" },
+  { label: "⌘C", keys: "cmd+c" },
+  { label: "⌘V", keys: "cmd+v" },
+  { label: "⌘Z", keys: "cmd+z" },
+  { label: "⌘W", keys: "cmd+w" },
+  { label: "⌘Tab", keys: "cmd+tab" },
+];
+
+function classifyErrorHint(code: string | undefined, fallbackMessage?: string): string {
+  switch (code) {
+    case "remote_control_disabled":
+      return fallbackMessage || "请先开启电脑端远程控制开关";
+    case "accessibility_denied":
+      return (
+        fallbackMessage ||
+        "需要授予 Mac「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能 → 允许 3pace"
+      );
+    case "screen_recording_denied":
+    case "screen_capture_failed":
+      return (
+        fallbackMessage ||
+        "截屏失败：请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」允许 3pace"
+      );
+    case "unauthorized":
+      return fallbackMessage || "配对令牌校验失败，请检查配对状态后重试";
+    default:
+      return fallbackMessage || "操作失败，请重试";
+  }
+}
+
 export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps) {
-  const resolvedBase = (getNativeConfig()?.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
+  const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onNativeConfig = (e: Event) => {
+      const detail = (e as CustomEvent<ThreePaceNativeConfig | undefined>).detail;
+      const latest = getNativeConfig();
+      setNativeConfig({
+        ...(latest ?? {}),
+        ...(detail && typeof detail === "object" ? detail : {}),
+      });
+    };
+    window.addEventListener("3pace:native-config", onNativeConfig);
+    return () => window.removeEventListener("3pace:native-config", onNativeConfig);
+  }, []);
+
+  const canUseRelativeOrigin =
+    typeof window !== "undefined" &&
+    (window.location.protocol === "http:" || window.location.protocol === "https:");
+  const resolvedBase = (nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
+
+  const buildUrl = useCallback(
+    (path: string, includeQueryToken = false): string | null => {
+      if (!resolvedBase && !canUseRelativeOrigin) return null;
+      const raw = resolvedBase ? `${resolvedBase}${path}` : path;
+      return includeQueryToken ? appendAuthTokenToUrl(raw) : raw;
+    },
+    [resolvedBase, canUseRelativeOrigin],
+  );
 
   const [status, setStatus] = useState<RemoteControlStatus | null>(null);
+  const [statusError, setStatusError] = useState<{ code: string; message: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [enabling, setEnabling] = useState(false);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const [actionError, setActionError] = useState<ActionBannerError | null>(null);
 
   const [screenBlobUrl, setScreenBlobUrl] = useState<string | null>(null);
-  const [screenError, setScreenError] = useState<string | null>(null);
+  const [screenError, setScreenError] = useState<{ code: string; message: string } | null>(null);
   const [screenLoading, setScreenLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [clickMode, setClickMode] = useState<"left" | "double" | "right">("left");
 
-  // Normalized virtual cursor (0..1, 0..1) controlled by direct screen tap OR bottom touchpad drag
+  // Exact display/image aspect ratio so tap coordinates map 1:1 with zero letterboxing drift
+  const [displayAspect, setDisplayAspect] = useState<number>(16 / 10);
+  const screenStageRef = useRef<HTMLDivElement | null>(null);
+
+  // Normalized virtual cursor (0..1, 0..1)
   const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [clickPulse, setClickPulse] = useState(false);
   const padDragRef = useRef<{ lastX: number; lastY: number; moved: boolean } | null>(null);
+  const lastTouchTapAtRef = useRef<number>(0);
 
-  // Native keyboard input bar
+  // Keyboard & hotkeys bar
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+  const screenInFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  const updateCursor = useCallback((next: { x: number; y: number }) => {
+    const clamped = {
+      x: Math.max(0, Math.min(1, next.x)),
+      y: Math.max(0, Math.min(1, next.y)),
+    };
+    cursorRef.current = clamped;
+    setCursor(clamped);
+  }, []);
 
   const showToast = useCallback((text: string, ok = true) => {
     setToast({ ok, text });
@@ -67,61 +161,128 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
   }, []);
 
   const fetchStatus = useCallback(async () => {
-    if (!resolvedBase) {
+    const url = buildUrl("/api/remote-control/status");
+    if (!url) {
+      setStatusError({ code: "no_host", message: "未连接到电脑宿主机" });
       setLoading(false);
       return;
     }
     try {
-      const res = await fetch(`${resolvedBase}/api/remote-control/status`, {
+      const res = await fetch(url, {
         headers: { ...getAuthHeaders() },
       });
-      if (res.status === 403) {
-        setStatus({
-          ok: true,
-          enabled: false,
-          hostname: "Mac",
-          frontmostApp: null,
-          caffeinateActive: false,
+      const body = (await res.json().catch(() => null)) as
+        | (RemoteControlStatus & { error?: string; message?: string })
+        | null;
+
+      if (res.status === 401) {
+        setStatusError({
+          code: "unauthorized",
+          message: classifyErrorHint("unauthorized", body?.message),
         });
         return;
       }
-      if (!res.ok) return;
-      const data = (await res.json()) as RemoteControlStatus;
-      setStatus(data);
+      if (res.status === 403) {
+        const code = body?.error || "remote_control_disabled";
+        if (code === "remote_control_disabled") {
+          setStatusError(null);
+          setStatus({
+            ok: true,
+            enabled: false,
+            hostname: "Mac",
+            frontmostApp: null,
+            caffeinateActive: false,
+          });
+          return;
+        }
+        setStatusError({ code, message: classifyErrorHint(code, body?.message) });
+        return;
+      }
+      if (!res.ok || !body) {
+        setStatusError({
+          code: body?.error || `http_${res.status}`,
+          message: classifyErrorHint(body?.error, body?.message || "无法读取电脑远程控制状态"),
+        });
+        return;
+      }
+      setStatusError(null);
+      setStatus(body);
     } catch {
-      // keep existing status
+      setStatusError({
+        code: "network_error",
+        message: "无法连接到电脑宿主机，请检查局域网或 Tailscale 连接",
+      });
     } finally {
       setLoading(false);
     }
-  }, [resolvedBase]);
+  }, [buildUrl]);
 
   const fetchScreen = useCallback(async () => {
-    if (!resolvedBase) return;
+    const url = buildUrl(`/api/remote-control/screen?width=960&t=${Date.now()}`, true);
+    if (!url || screenInFlightRef.current) return;
+    screenInFlightRef.current = true;
     setScreenLoading(true);
     try {
-      const res = await fetch(`${resolvedBase}/api/remote-control/screen?width=960&t=${Date.now()}`, {
+      const res = await fetch(url, {
         headers: { ...getAuthHeaders() },
+        cache: "no-store",
       });
       if (!res.ok) {
-        setScreenError(
-          res.status === 401
-            ? "配对令牌校验失败，请重新配对"
-            : "截屏失败，请确认 Mac 已授予 3pace「屏幕录制」权限",
-        );
+        const errBody = (await res.json().catch(() => null)) as
+          | { error?: string; message?: string }
+          | null;
+        if (res.status === 401) {
+          setScreenError({
+            code: "unauthorized",
+            message: classifyErrorHint("unauthorized", errBody?.message),
+          });
+          return;
+        }
+        if (res.status === 403 && errBody?.error === "remote_control_disabled") {
+          setStatus((prev) => (prev ? { ...prev, enabled: false } : prev));
+          setScreenError(null);
+          return;
+        }
+        const errCode =
+          errBody?.error ||
+          (res.status === 403 ? "screen_recording_denied" : "screen_capture_failed");
+        setScreenError({
+          code: errCode,
+          message: classifyErrorHint(errCode, errBody?.message),
+        });
         return;
       }
+
+      // Check optional display/image dimension headers for exact aspect ratio
+      const dispW = Number(res.headers.get("X-Display-Width") || res.headers.get("X-Image-Width") || "0");
+      const dispH = Number(res.headers.get("X-Display-Height") || res.headers.get("X-Image-Height") || "0");
+      if (Number.isFinite(dispW) && Number.isFinite(dispH) && dispW > 0 && dispH > 0) {
+        setDisplayAspect(dispW / dispH);
+      }
+
       const blob = await res.blob();
+      if (blob.size === 0) {
+        setScreenError({
+          code: "screen_recording_denied",
+          message: classifyErrorHint("screen_recording_denied"),
+        });
+        return;
+      }
       const nextUrl = URL.createObjectURL(blob);
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
       blobUrlRef.current = nextUrl;
       setScreenBlobUrl(nextUrl);
       setScreenError(null);
     } catch {
-      setScreenError("无法获取 Mac 屏幕画面，请检查连接");
+      setScreenError({
+        code: "network_error",
+        message: "无法获取 Mac 屏幕画面，请检查连接后重试",
+      });
     } finally {
+      screenInFlightRef.current = false;
       setScreenLoading(false);
     }
-  }, [resolvedBase]);
+  }, [buildUrl]);
 
   useEffect(() => {
     void fetchStatus();
@@ -133,27 +294,31 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
     if (!autoRefresh) return;
     const timer = window.setInterval(() => {
       void fetchScreen();
-    }, 2200);
+    }, 2000);
     return () => window.clearInterval(timer);
   }, [status?.enabled, autoRefresh, fetchScreen]);
 
   const handleToggleEnabled = async (next: boolean) => {
-    if (!resolvedBase) {
+    const url = buildUrl("/api/connect/mobile/config");
+    if (!url) {
       showToast("未连接到电脑宿主机", false);
       return;
     }
     setEnabling(true);
     try {
-      const res = await fetch(`${resolvedBase}/api/connect/mobile/config`, {
+      const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ remoteControlEnabled: next }),
       });
       if (res.ok) {
         showToast(next ? "已开启远程控制" : "已关闭远程控制");
+        setActionError(null);
+        setScreenError(null);
         await fetchStatus();
       } else {
-        showToast("开启失败，请检查电脑端连接", false);
+        const body = (await res.json().catch(() => null)) as { message?: string } | null;
+        showToast(body?.message || "开启失败，请检查电脑端连接", false);
       }
     } catch {
       showToast("无法连接电脑端", false);
@@ -164,49 +329,95 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
 
   const runAction = useCallback(
     async (payload: Record<string, unknown>, refreshAfter = false) => {
-      if (!resolvedBase) return;
+      const url = buildUrl("/api/remote-control/action");
+      if (!url) {
+        showToast("未连接到电脑宿主机", false);
+        return;
+      }
       try {
-        const res = await fetch(`${resolvedBase}/api/remote-control/action`, {
+        const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...getAuthHeaders() },
           body: JSON.stringify(payload),
         });
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          error?: string;
           message?: string;
+          detail?: string;
+          caffeinateActive?: boolean;
         };
-        if (!res.ok || !data.ok) {
-          showToast(data.message || "操作失败", false);
+
+        if (res.status === 401) {
+          const msg = classifyErrorHint("unauthorized", data.message);
+          setActionError({ code: "unauthorized", message: msg, retryPayload: payload });
+          showToast(msg, false);
           return;
         }
+        if (res.status === 403 && data.error === "remote_control_disabled") {
+          setStatus((prev) => (prev ? { ...prev, enabled: false } : prev));
+          setActionError(null);
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          const code = data.error || `http_${res.status}`;
+          const msg = classifyErrorHint(code, data.message);
+          if (
+            code === "accessibility_denied" ||
+            code === "screen_recording_denied" ||
+            code === "remote_control_disabled"
+          ) {
+            setActionError({ code, message: msg, retryPayload: payload });
+          } else {
+            showToast(msg, false);
+          }
+          return;
+        }
+
+        setActionError(null);
+        if (typeof data.caffeinateActive === "boolean") {
+          setStatus((prev) =>
+            prev ? { ...prev, caffeinateActive: data.caffeinateActive! } : prev,
+          );
+          showToast(data.caffeinateActive ? "已开启防休眠" : "已关闭防休眠");
+        }
         if (refreshAfter) {
-          window.setTimeout(() => void fetchScreen(), 280);
+          window.setTimeout(() => void fetchScreen(), 260);
         }
       } catch {
         showToast("网络异常，操作未送达", false);
       }
     },
-    [resolvedBase, fetchScreen, showToast],
+    [buildUrl, fetchScreen, showToast],
   );
 
-  const triggerClickAt = (x: number, y: number) => {
-    setClickPulse(true);
-    window.setTimeout(() => setClickPulse(false), 320);
-    void runAction({ action: "click", x, y, button: clickMode }, true);
-  };
+  const triggerClickAt = useCallback(
+    (x: number, y: number, modeOverride?: "left" | "double" | "right") => {
+      const btn = modeOverride ?? clickMode;
+      setClickPulse(true);
+      window.setTimeout(() => setClickPulse(false), 280);
+      void runAction({ action: "click", x, y, button: btn }, true);
+    },
+    [clickMode, runAction],
+  );
 
-  const handleScreenTap = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  const handleScreenStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const stageEl = screenStageRef.current;
+    if (!stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    setCursor({ x, y });
+    updateCursor({ x, y });
     triggerClickAt(x, y);
   };
 
   const openKeyboard = () => {
-    setKeyboardOpen(true);
-    window.setTimeout(() => keyboardInputRef.current?.focus(), 40);
+    setKeyboardOpen((prev) => {
+      const next = !prev;
+      if (next) window.setTimeout(() => keyboardInputRef.current?.focus(), 40);
+      return next;
+    });
   };
 
   const sendDraftText = () => {
@@ -214,6 +425,10 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
     if (!val) return;
     setTextDraft("");
     void runAction({ action: "type_text", text: val }, true);
+  };
+
+  const sendHotkey = (keys: string) => {
+    void runAction({ action: "hotkey", keys }, true);
   };
 
   return (
@@ -246,7 +461,9 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 className="tp-tap"
                 style={{
                   width: 34,
+                  minWidth: 34,
                   height: 34,
+                  minHeight: 34,
                   borderRadius: 999,
                   border: "none",
                   background: "transparent",
@@ -256,9 +473,17 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 <ArrowLeft size={19} strokeWidth={2.1} />
               </button>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 15.5, fontWeight: 700, color: "var(--m-ink)" }}>远程控制 Mac</div>
+                <div style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)" }}>远程控制 Mac</div>
                 {status?.hostname && (
-                  <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: "var(--m-ink-3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
                     {status.hostname}
                     {status.frontmostApp ? ` · ${status.frontmostApp}` : ""}
                   </div>
@@ -267,23 +492,47 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
             </div>
 
             {status?.enabled && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
                   onClick={() => setAutoRefresh((v) => !v)}
                   className="tp-tap"
                   style={{
                     height: 28,
+                    minHeight: 28,
                     padding: "0 10px",
                     borderRadius: 999,
                     border: "none",
                     background: autoRefresh ? "rgba(22,163,74,0.12)" : "var(--m-subtle)",
                     color: autoRefresh ? "#16A34A" : "var(--m-ink-3)",
                     fontSize: 11.5,
-                    fontWeight: 600,
+                    fontWeight: 500,
                   }}
                 >
                   {autoRefresh ? "实时" : "暂停"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction({
+                      action: "toggle_caffeinate",
+                      active: !status.caffeinateActive,
+                    })
+                  }
+                  aria-label="防休眠"
+                  className="tp-tap"
+                  style={{
+                    width: 30,
+                    minWidth: 30,
+                    height: 30,
+                    minHeight: 30,
+                    borderRadius: 999,
+                    border: "none",
+                    background: status.caffeinateActive ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: status.caffeinateActive ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                  }}
+                >
+                  <Coffee size={13.5} />
                 </button>
                 <button
                   type="button"
@@ -292,14 +541,16 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                   className="tp-tap"
                   style={{
                     width: 30,
+                    minWidth: 30,
                     height: 30,
+                    minHeight: 30,
                     borderRadius: 999,
                     border: "none",
                     background: "var(--m-subtle)",
                     color: "var(--m-ink-2)",
                   }}
                 >
-                  <RefreshCw size={14} className={screenLoading ? "animate-spin" : undefined} />
+                  <RefreshCw size={13.5} className={screenLoading ? "animate-spin" : undefined} />
                 </button>
                 <button
                   type="button"
@@ -308,21 +559,23 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                   className="tp-tap"
                   style={{
                     width: 30,
+                    minWidth: 30,
                     height: 30,
+                    minHeight: 30,
                     borderRadius: 999,
                     border: "none",
                     background: "var(--m-subtle)",
                     color: "var(--m-ink-2)",
                   }}
                 >
-                  <Lock size={14} />
+                  <Lock size={13.5} />
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Toast */}
+        {/* Transient Toast */}
         {toast && (
           <div
             style={{
@@ -331,14 +584,15 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
               left: "50%",
               transform: "translateX(-50%)",
               zIndex: 95,
+              maxWidth: "88vw",
               padding: "6px 14px",
               borderRadius: 999,
               background: toast.ok ? "var(--m-capsule-bg)" : "#DC2626",
               color: toast.ok ? "var(--m-capsule-ink)" : "#FFFFFF",
               fontSize: 12,
-              fontWeight: 600,
+              fontWeight: 500,
               boxShadow: "0 8px 24px rgba(0,0,0,0.18)",
-              whiteSpace: "nowrap",
+              textAlign: "center",
             }}
           >
             {toast.text}
@@ -352,13 +606,65 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            padding: "12px 14px calc(14px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))",
-            gap: 12,
+            padding:
+              "12px 14px calc(14px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px))",
+            gap: 10,
           }}
         >
           {loading ? (
-            <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13.5, color: "var(--m-ink-3)" }}>
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 13.5,
+                color: "var(--m-ink-3)",
+              }}
+            >
               正在连接 Mac…
+            </div>
+          ) : statusError ? (
+            <div
+              style={{
+                marginTop: 28,
+                borderRadius: 20,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                padding: "24px 20px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 12,
+                textAlign: "center",
+              }}
+            >
+              <AlertCircle size={22} style={{ color: "var(--m-ink-2)" }} />
+              <div style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)" }}>无法连接远程控制</div>
+              <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
+                {statusError.message}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  void fetchStatus();
+                }}
+                className="tp-tap"
+                style={{
+                  marginTop: 4,
+                  height: 38,
+                  padding: "0 22px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 13.5,
+                  fontWeight: 500,
+                }}
+              >
+                重新连接
+              </button>
             </div>
           ) : !status?.enabled ? (
             <div
@@ -376,7 +682,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
               }}
             >
               <Power size={24} style={{ color: "var(--m-ink-2)" }} />
-              <div style={{ fontSize: 15.5, fontWeight: 700, color: "var(--m-ink)" }}>
+              <div style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)" }}>
                 电脑端远程控制未开启
               </div>
               <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
@@ -396,7 +702,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                   background: "var(--m-capsule-bg)",
                   color: "var(--m-capsule-ink)",
                   fontSize: 14,
-                  fontWeight: 620,
+                  fontWeight: 500,
                 }}
               >
                 {enabling ? "正在开启…" : "一键开启"}
@@ -404,33 +710,147 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
             </div>
           ) : (
             <>
-              {/* 1. Live Mac Screen with Virtual Cursor */}
+              {/* Actionable Permission / Error Banner (accessibility_denied / screen_recording_denied / unauthorized) */}
+              {(actionError || (screenError && screenBlobUrl)) && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 13,
+                    border: "0.5px solid var(--m-border-strong)",
+                    background: "var(--m-surface)",
+                    display: "flex",
+                    alignItems: "flex-start",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0, flex: 1 }}>
+                    <AlertCircle size={15} style={{ color: "#D97706", marginTop: 1, flexShrink: 0 }} />
+                    <div style={{ fontSize: 12, color: "var(--m-ink-2)", lineHeight: 1.5 }}>
+                      {actionError?.message || screenError?.message}
+                    </div>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (actionError?.retryPayload) {
+                          void runAction(actionError.retryPayload, true);
+                        } else {
+                          void fetchScreen();
+                        }
+                      }}
+                      style={{
+                        height: 26,
+                        padding: "0 9px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-card-soft)",
+                        color: "var(--m-ink)",
+                        fontSize: 11.5,
+                        fontWeight: 500,
+                        cursor: "pointer",
+                      }}
+                    >
+                      重试
+                    </button>
+                    {actionError && (
+                      <button
+                        type="button"
+                        aria-label="关闭提示"
+                        onClick={() => setActionError(null)}
+                        style={{
+                          width: 24,
+                          height: 24,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink-3)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* 1. Live Mac Screen with 1:1 Aspect-Ratio Stage & Virtual Cursor */}
               <div
-                onClick={handleScreenTap}
                 style={{
-                  position: "relative",
                   width: "100%",
-                  aspectRatio: "16 / 10",
                   borderRadius: 16,
                   background: "#0B0D0E",
                   border: "0.5px solid var(--m-border)",
                   overflow: "hidden",
                   flexShrink: 0,
-                  cursor: "crosshair",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  maxHeight: "34vh",
                 }}
               >
                 {screenBlobUrl ? (
-                  <img
-                    src={screenBlobUrl}
-                    alt="Mac 屏幕"
-                    draggable={false}
-                    style={{ width: "100%", height: "100%", objectFit: "contain", display: "block", userSelect: "none" }}
-                  />
+                  <div
+                    ref={screenStageRef}
+                    onClick={handleScreenStageClick}
+                    style={{
+                      position: "relative",
+                      width: "100%",
+                      aspectRatio: String(displayAspect),
+                      maxHeight: "34vh",
+                      maxWidth: `calc(34vh * ${displayAspect})`,
+                      cursor: "crosshair",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <img
+                      src={screenBlobUrl}
+                      alt="Mac 屏幕"
+                      draggable={false}
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          const nextAspect = img.naturalWidth / img.naturalHeight;
+                          if (Math.abs(nextAspect - displayAspect) > 0.01) {
+                            setDisplayAspect(nextAspect);
+                          }
+                        }
+                      }}
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "fill",
+                        display: "block",
+                        userSelect: "none",
+                      }}
+                    />
+
+                    {/* Virtual Cursor Overlay (aligned 1:1 to screenStageRef) */}
+                    <div
+                      style={{
+                        position: "absolute",
+                        left: `${cursor.x * 100}%`,
+                        top: `${cursor.y * 100}%`,
+                        transform: `translate(-2px, -2px) scale(${clickPulse ? 1.25 : 1})`,
+                        transition: "transform 120ms ease",
+                        pointerEvents: "none",
+                        filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.65))",
+                      }}
+                    >
+                      <MousePointer2 size={18} fill="#FFFFFF" color="#111315" strokeWidth={1.8} />
+                    </div>
+                  </div>
                 ) : (
                   <div
                     style={{
-                      position: "absolute",
-                      inset: 0,
+                      width: "100%",
+                      aspectRatio: "16 / 10",
                       display: "flex",
                       flexDirection: "column",
                       alignItems: "center",
@@ -438,50 +858,34 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                       gap: 10,
                       padding: 20,
                       textAlign: "center",
-                      color: "rgba(255,255,255,0.75)",
+                      color: "rgba(255,255,255,0.8)",
                       fontSize: 12.5,
+                      lineHeight: 1.5,
                     }}
                   >
-                    <span>{screenError || "正在加载 Mac 屏幕画面…"}</span>
+                    <span>{screenError?.message || "正在加载 Mac 屏幕画面…"}</span>
                     {screenError && (
                       <button
                         type="button"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          void fetchScreen();
-                        }}
+                        onClick={() => void fetchScreen()}
                         style={{
                           padding: "6px 14px",
                           borderRadius: 999,
-                          border: "1px solid rgba(255,255,255,0.28)",
+                          border: "1px solid rgba(255,255,255,0.32)",
                           background: "transparent",
                           color: "#fff",
                           fontSize: 12,
+                          cursor: "pointer",
                         }}
                       >
-                        重试
+                        重试截屏
                       </button>
                     )}
                   </div>
                 )}
-
-                {/* Virtual Cursor Overlay */}
-                <div
-                  style={{
-                    position: "absolute",
-                    left: `${cursor.x * 100}%`,
-                    top: `${cursor.y * 100}%`,
-                    transform: `translate(-2px, -2px) scale(${clickPulse ? 1.25 : 1})`,
-                    transition: "transform 120ms ease",
-                    pointerEvents: "none",
-                    filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.65))",
-                  }}
-                >
-                  <MousePointer2 size={18} fill="#FFFFFF" color="#111315" strokeWidth={1.8} />
-                </div>
               </div>
 
-              {/* 2. Precision Trackpad (slide to move cursor, tap to click) */}
+              {/* 2. Precision Trackpad (slide to move cursor, tap to click without duplicate synthetic click) */}
               <div
                 onTouchStart={(e) => {
                   const t = e.touches[0];
@@ -497,22 +901,27 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                   if (Math.abs(dx) > 2 || Math.abs(dy) > 2) state.moved = true;
                   state.lastX = t.clientX;
                   state.lastY = t.clientY;
-                  setCursor((prev) => ({
-                    x: Math.max(0, Math.min(1, prev.x + dx / 260)),
-                    y: Math.max(0, Math.min(1, prev.y + dy / 170)),
-                  }));
+                  updateCursor({
+                    x: cursorRef.current.x + dx / 260,
+                    y: cursorRef.current.y + dy / 170,
+                  });
                 }}
                 onTouchEnd={() => {
                   const state = padDragRef.current;
                   padDragRef.current = null;
+                  lastTouchTapAtRef.current = Date.now();
                   if (state && !state.moved) {
-                    triggerClickAt(cursor.x, cursor.y);
+                    triggerClickAt(cursorRef.current.x, cursorRef.current.y);
                   }
                 }}
-                onClick={() => triggerClickAt(cursor.x, cursor.y)}
+                onClick={() => {
+                  // Prevent double-firing from synthetic click following touchEnd on iOS
+                  if (Date.now() - lastTouchTapAtRef.current < 450) return;
+                  triggerClickAt(cursorRef.current.x, cursorRef.current.y);
+                }}
                 style={{
                   flex: 1,
-                  minHeight: 140,
+                  minHeight: 120,
                   borderRadius: 20,
                   border: "0.5px solid var(--m-border)",
                   background: "var(--m-card-soft)",
@@ -531,8 +940,44 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 </span>
               </div>
 
-              {/* 3. Minimal Bottom Bar: Click Mode + Scroll + Keyboard Trigger */}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              {/* 3. Quick Hotkeys Row */}
+              <div
+                className="tp-no-scrollbar"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  overflowX: "auto",
+                  flexShrink: 0,
+                }}
+              >
+                {HOTKEY_SHORTCUTS.map((hk) => (
+                  <button
+                    key={hk.keys}
+                    type="button"
+                    onClick={() => sendHotkey(hk.keys)}
+                    className="tp-tap"
+                    style={{
+                      height: 30,
+                      minHeight: 30,
+                      padding: "0 10px",
+                      borderRadius: 9,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink-2)",
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {hk.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* 4. Minimal Bottom Bar: Click Mode + Scroll + Keyboard Trigger */}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   {(["left", "double", "right"] as const).map((m) => (
                     <button
@@ -547,7 +992,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                         background: clickMode === m ? "var(--m-capsule-bg)" : "var(--m-subtle)",
                         color: clickMode === m ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
                         fontSize: 12,
-                        fontWeight: 600,
+                        fontWeight: 500,
                         cursor: "pointer",
                       }}
                     >
@@ -564,7 +1009,9 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                     className="tp-tap"
                     style={{
                       width: 34,
+                      minWidth: 34,
                       height: 34,
+                      minHeight: 34,
                       borderRadius: 11,
                       border: "none",
                       background: "var(--m-subtle)",
@@ -580,7 +1027,9 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                     className="tp-tap"
                     style={{
                       width: 34,
+                      minWidth: 34,
                       height: 34,
+                      minHeight: 34,
                       borderRadius: 11,
                       border: "none",
                       background: "var(--m-subtle)",
@@ -595,13 +1044,14 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                     className="tp-tap"
                     style={{
                       height: 34,
+                      minHeight: 34,
                       padding: "0 13px",
                       borderRadius: 11,
                       border: "none",
                       background: keyboardOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
                       color: keyboardOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
                       fontSize: 12.5,
-                      fontWeight: 620,
+                      fontWeight: 500,
                       gap: 5,
                     }}
                   >
@@ -611,9 +1061,9 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 </div>
               </div>
 
-              {/* 4. Native Keyboard Input Row (shown when user taps 键盘) */}
+              {/* 5. Native Keyboard Input Row */}
               {keyboardOpen && (
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   <input
                     ref={keyboardInputRef}
                     value={textDraft}
@@ -622,7 +1072,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                       if (e.key === "Enter") {
                         e.preventDefault();
                         if (textDraft) sendDraftText();
-                        else void runAction({ action: "hotkey", key: "return" }, true);
+                        else sendHotkey("return");
                       }
                     }}
                     placeholder="输入内容直接发送到 Mac…"
@@ -642,11 +1092,13 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                   <button
                     type="button"
                     aria-label="发送回车"
-                    onClick={() => void runAction({ action: "hotkey", key: "return" }, true)}
+                    onClick={() => sendHotkey("return")}
                     className="tp-tap"
                     style={{
                       width: 40,
+                      minWidth: 40,
                       height: 40,
+                      minHeight: 40,
                       borderRadius: 12,
                       border: "none",
                       background: "var(--m-subtle)",
@@ -662,7 +1114,9 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                     className="tp-tap"
                     style={{
                       width: 40,
+                      minWidth: 40,
                       height: 40,
+                      minHeight: 40,
                       borderRadius: 12,
                       border: "none",
                       background: textDraft ? "var(--m-capsule-bg)" : "var(--m-subtle)",

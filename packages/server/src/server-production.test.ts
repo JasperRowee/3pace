@@ -34,7 +34,19 @@ describe("@3pace/server production subsystems", () => {
   it("discovers AI engines, saves masked API config with 0600 permissions, and supports stop endpoint", async () => {
     const statusRes = await api<{ ok: boolean; engines: EngineAccountStatus[] }>("/api/engines/status");
     expect(statusRes.status).toBe(200);
-    expect(statusRes.body.engines.map((e) => e.engine)).toEqual(["codex", "claude", "gemini", "openai", "antigravity", "antigravity-acp"]);
+    expect(statusRes.body.engines.map((e) => e.engine)).toEqual([
+      "codex",
+      "claude",
+      "gemini",
+      "openai",
+      "antigravity",
+      "antigravity-acp",
+      "grok",
+      "deepseek",
+      "kimi",
+      "qwen",
+      "glm",
+    ]);
 
     const saveRes = await api<{ ok: boolean; engines: EngineAccountStatus[] }>("/api/engines/config", {
       method: "POST",

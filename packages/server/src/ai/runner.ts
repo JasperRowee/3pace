@@ -47,7 +47,13 @@ import {
   resolveApiCredentials,
   resolveCliBinary,
 } from "./engines.ts";
-import { type CliEngineId, type StreamRunHandle, runCliEngine, runOpenAiStream } from "./stream-exec.ts";
+import {
+  type CliEngineId,
+  type StreamRunHandle,
+  isOpenAiCompatibleEngine,
+  runCliEngine,
+  runOpenAiStream,
+} from "./stream-exec.ts";
 
 export interface RecordedToolCall {
   id: string;
@@ -318,7 +324,19 @@ export interface ParsedWorkflowPlan {
   steps: Array<{ title: string; prompt: string }>;
 }
 
-const VALID_PLAN_ENGINES = new Set<string>(["codex", "claude", "antigravity", "antigravity-acp", "gemini", "openai"]);
+const VALID_PLAN_ENGINES = new Set<string>([
+  "codex",
+  "claude",
+  "antigravity",
+  "antigravity-acp",
+  "gemini",
+  "openai",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+]);
 
 function extractJsonObjectFromText(rawText: string): Record<string, unknown> | null {
   const text = (rawText ?? "").trim();
@@ -1389,22 +1407,35 @@ export function buildSystemContext(
   return parts.filter(Boolean).join("\n\n");
 }
 
+function toCliEngineOrUndefined(eng: AiEngineId): CliEngineId | undefined {
+  if (isOpenAiCompatibleEngine(eng)) return undefined;
+  return eng === "antigravity" ? "antigravity-acp" : eng;
+}
+
 function parseFallbackSpec(spec: string): { engine?: AiEngineId; cliEngine?: CliEngineId; model?: string } {
   const raw = spec.trim();
   if (!raw) return {};
-  const knownEngines = new Set<string>(["codex", "claude", "gemini", "openai", "antigravity", "antigravity-acp"]);
+  const knownEngines = new Set<string>([
+    "codex",
+    "claude",
+    "gemini",
+    "openai",
+    "antigravity",
+    "antigravity-acp",
+    "grok",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "glm",
+  ]);
   if (knownEngines.has(raw)) {
     const eng = raw as AiEngineId;
-    const cliEng: CliEngineId | undefined =
-      eng === "openai" ? undefined : eng === "antigravity" ? "antigravity-acp" : eng;
-    return { engine: eng, cliEngine: cliEng };
+    return { engine: eng, cliEngine: toCliEngineOrUndefined(eng) };
   }
   const sepMatch = raw.match(/^([a-z0-9_-]+)[:/](.+)$/i);
   if (sepMatch && knownEngines.has(sepMatch[1]!.toLowerCase())) {
     const eng = sepMatch[1]!.toLowerCase() as AiEngineId;
-    const cliEng: CliEngineId | undefined =
-      eng === "openai" ? undefined : eng === "antigravity" ? "antigravity-acp" : eng;
-    return { engine: eng, cliEngine: cliEng, model: sepMatch[2]!.trim() };
+    return { engine: eng, cliEngine: toCliEngineOrUndefined(eng), model: sepMatch[2]!.trim() };
   }
   const lower = raw.toLowerCase();
   if (lower.startsWith("claude")) return { engine: "claude", cliEngine: "claude", model: raw };
@@ -1412,6 +1443,11 @@ function parseFallbackSpec(spec: string): { engine?: AiEngineId; cliEngine?: Cli
   if (lower.startsWith("gpt-") || lower.startsWith("o3") || lower.startsWith("o4")) {
     return { engine: "openai", cliEngine: "codex", model: raw };
   }
+  if (lower.startsWith("grok")) return { engine: "grok", model: raw };
+  if (lower.startsWith("deepseek")) return { engine: "deepseek", model: raw };
+  if (lower.startsWith("kimi")) return { engine: "kimi", model: raw };
+  if (lower.startsWith("qwen")) return { engine: "qwen", model: raw };
+  if (lower.startsWith("glm")) return { engine: "glm", model: raw };
   return { model: raw };
 }
 
@@ -1493,8 +1529,9 @@ export async function runSinglePrompt(
     : prepareCollabMcpBridge(store.dataDir, opts.threadId, opts.bot.id);
 
   const errors: string[] = [];
-  if (opts.bot.engine === "openai") {
-    const creds = primaryAccountCtx.apiCreds ?? resolveApiCredentials(store.dataDir, "openai");
+  if (isOpenAiCompatibleEngine(opts.bot.engine)) {
+    const compatEngine = opts.bot.engine;
+    const creds = primaryAccountCtx.apiCreds ?? resolveApiCredentials(store.dataDir, compatEngine);
     if (creds) {
       const primaryModel = opts.bot.model || creds.model;
       try {
@@ -1505,7 +1542,7 @@ export async function runSinglePrompt(
           run.controller.signal,
           onDelta,
           opts.onActivity,
-          { effortLevel: opts.bot.effortLevel },
+          { effortLevel: opts.bot.effortLevel, engine: compatEngine },
         );
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -1518,7 +1555,7 @@ export async function runSinglePrompt(
               run.controller.signal,
               onDelta,
               opts.onActivity,
-              { effortLevel: opts.bot.effortLevel },
+              { effortLevel: opts.bot.effortLevel, engine: compatEngine },
             );
           } catch (fbErr) {
             errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));

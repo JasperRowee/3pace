@@ -47,7 +47,40 @@ export const ENGINE_META: EngineMeta[] = [
   { engine: "openai", label: "OpenAI API", cliName: null, defaultModel: "gpt-6.2-sol", defaultBaseUrl: "https://api.openai.com/v1" },
   { engine: "antigravity", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
   { engine: "antigravity-acp", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null },
+  { engine: "grok", label: "Grok (xAI)", cliName: null, defaultModel: "grok-4-7", defaultBaseUrl: "https://api.x.ai/v1" },
+  { engine: "deepseek", label: "DeepSeek", cliName: null, defaultModel: "deepseek-v4-pro", defaultBaseUrl: "https://api.deepseek.com/v1" },
+  { engine: "kimi", label: "Kimi (Moonshot)", cliName: null, defaultModel: "kimi-k3-1-pro", defaultBaseUrl: "https://api.moonshot.cn/v1" },
+  { engine: "qwen", label: "Qwen (通义千问)", cliName: null, defaultModel: "qwen4-max", defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+  { engine: "glm", label: "GLM (智谱)", cliName: null, defaultModel: "glm-5-3", defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4" },
 ];
+
+export const OPENAI_COMPAT_ENGINES = new Set<AiEngineId>([
+  "openai",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+]);
+
+function resolveEnvApiKeyForEngine(engine: AiEngineId): string | undefined {
+  switch (engine) {
+    case "openai":
+      return process.env.OPENAI_API_KEY;
+    case "grok":
+      return process.env.XAI_API_KEY || process.env.GROK_API_KEY;
+    case "deepseek":
+      return process.env.DEEPSEEK_API_KEY;
+    case "kimi":
+      return process.env.MOONSHOT_API_KEY || process.env.KIMI_API_KEY;
+    case "qwen":
+      return process.env.DASHSCOPE_API_KEY || process.env.QWEN_API_KEY;
+    case "glm":
+      return process.env.ZHIPU_API_KEY || process.env.GLM_API_KEY;
+    default:
+      return undefined;
+  }
+}
 
 function formatModelWordTokens(raw: string): string {
   const tokens = raw.split(/[-_]+/).filter(Boolean);
@@ -56,6 +89,8 @@ function formatModelWordTokens(raw: string): string {
       const lower = tok.toLowerCase();
       if (lower === "gpt") return "GPT";
       if (lower === "pro") return "Pro";
+      if (lower === "max") return "Max";
+      if (lower === "plus") return "Plus";
       if (lower === "mini") return "Mini";
       if (lower === "flash") return "Flash";
       if (lower === "lite") return "Lite";
@@ -64,6 +99,10 @@ function formatModelWordTokens(raw: string): string {
       if (lower === "glm") return "GLM";
       if (lower === "deepseek") return "DeepSeek";
       if (lower === "minimax") return "MiniMax";
+      if (lower === "grok") return "Grok";
+      if (lower === "kimi") return "Kimi";
+      if (/^qwen\d*$/i.test(lower)) return `Qwen${lower.slice(4)}`;
+      if (/^[vkr]\d+$/i.test(lower)) return tok.toUpperCase();
       if (/^\d/.test(tok)) return tok;
       return tok[0]!.toUpperCase() + tok.slice(1).toLowerCase();
     })
@@ -87,6 +126,27 @@ export function formatModelDisplayName(rawId: string): string {
     const ver = gptMatch[2] ? `${gptMatch[1]}.${gptMatch[2]}` : gptMatch[1]!;
     const extra = gptMatch[3] ? ` ${formatModelWordTokens(gptMatch[3])}` : "";
     return `GPT-${ver}${extra}`.trim();
+  }
+  // Grok models: grok-4-7 -> Grok 4.7, grok-4-7-mini -> Grok 4.7 Mini
+  const grokMatch = s.match(/^grok-(\d+)(?:[.-](\d{1,2})(?=$|[-_]))?(?:[-_](.+))?$/i);
+  if (grokMatch) {
+    const ver = grokMatch[2] ? `${grokMatch[1]}.${grokMatch[2]}` : grokMatch[1]!;
+    const extra = grokMatch[3] ? ` ${formatModelWordTokens(grokMatch[3])}` : "";
+    return `Grok ${ver}${extra}`.trim();
+  }
+  // Kimi models: kimi-k3-1-pro -> Kimi K3.1 Pro, kimi-k3-flash -> Kimi K3 Flash
+  const kimiMatch = s.match(/^kimi-k(\d+)(?:[.-](\d{1,2})(?=$|[-_]))?(?:[-_](.+))?$/i);
+  if (kimiMatch) {
+    const ver = kimiMatch[2] ? `K${kimiMatch[1]}.${kimiMatch[2]}` : `K${kimiMatch[1]}`;
+    const extra = kimiMatch[3] ? ` ${formatModelWordTokens(kimiMatch[3])}` : "";
+    return `Kimi ${ver}${extra}`.trim();
+  }
+  // GLM models: glm-5-3 -> GLM-5.3, glm-5-3-flash -> GLM-5.3 Flash
+  const glmMatch = s.match(/^glm-(\d+)(?:[.-](\d{1,2})(?=$|[-_]))?(?:[-_](.+))?$/i);
+  if (glmMatch) {
+    const ver = glmMatch[2] ? `${glmMatch[1]}.${glmMatch[2]}` : glmMatch[1]!;
+    const extra = glmMatch[3] ? ` ${formatModelWordTokens(glmMatch[3])}` : "";
+    return `GLM-${ver}${extra}`.trim();
   }
   return formatModelWordTokens(s);
 }
@@ -140,6 +200,36 @@ export function discoverModelsForEngine(engine: AiEngineId): EngineModelOption[]
       { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
       { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
       { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    ];
+  }
+  if (engine === "grok") {
+    return [
+      { id: "grok-4-7", label: "Grok 4.7" },
+      { id: "grok-4-7-mini", label: "Grok 4.7 Mini" },
+    ];
+  }
+  if (engine === "deepseek") {
+    return [
+      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+      { id: "deepseek-v4-lite", label: "DeepSeek V4 Lite" },
+    ];
+  }
+  if (engine === "kimi") {
+    return [
+      { id: "kimi-k3-1-pro", label: "Kimi K3.1 Pro" },
+      { id: "kimi-k3-flash", label: "Kimi K3 Flash" },
+    ];
+  }
+  if (engine === "qwen") {
+    return [
+      { id: "qwen4-max", label: "Qwen4 Max" },
+      { id: "qwen4-flash", label: "Qwen4 Flash" },
+    ];
+  }
+  if (engine === "glm") {
+    return [
+      { id: "glm-5-3", label: "GLM-5.3" },
+      { id: "glm-5-3-flash", label: "GLM-5.3 Flash" },
     ];
   }
   return [
@@ -260,7 +350,68 @@ export function loadStoredEngines(dataDir: string): StoredEnginesFile {
   }
 }
 
-export interface SaveEngineConfigInput {
+export interface AccountBillingMetadata {
+  renewalDay?: number | null;
+  monthlyCostUsd?: number | null;
+  currency?: string | null;
+  billingCycle?: "monthly" | "yearly" | "payg" | null;
+}
+
+export function sanitizeAccountBillingPatch(input?: AccountBillingMetadata | null): AccountBillingMetadata {
+  if (!input || typeof input !== "object") return {};
+  const out: AccountBillingMetadata = {};
+  if (input.renewalDay !== undefined) {
+    if (input.renewalDay === null) {
+      out.renewalDay = null;
+    } else {
+      const n = Number(input.renewalDay);
+      if (Number.isFinite(n) && n >= 1 && n <= 31) {
+        out.renewalDay = Math.round(n);
+      } else {
+        out.renewalDay = null;
+      }
+    }
+  }
+  if (input.monthlyCostUsd !== undefined) {
+    if (input.monthlyCostUsd === null) {
+      out.monthlyCostUsd = null;
+    } else {
+      const n = Number(input.monthlyCostUsd);
+      if (Number.isFinite(n) && n >= 0) {
+        out.monthlyCostUsd = Number(n.toFixed(2));
+      } else {
+        out.monthlyCostUsd = null;
+      }
+    }
+  }
+  if (input.currency !== undefined) {
+    if (input.currency === null || String(input.currency).trim() === "") {
+      out.currency = null;
+    } else {
+      out.currency = String(input.currency).trim().toUpperCase().slice(0, 8);
+    }
+  }
+  if (input.billingCycle !== undefined) {
+    if (input.billingCycle === "monthly" || input.billingCycle === "yearly" || input.billingCycle === "payg") {
+      out.billingCycle = input.billingCycle;
+    } else {
+      out.billingCycle = null;
+    }
+  }
+  return out;
+}
+
+function hasAnyBillingField(input?: AccountBillingMetadata | null): boolean {
+  if (!input || typeof input !== "object") return false;
+  return (
+    input.renewalDay !== undefined ||
+    input.monthlyCostUsd !== undefined ||
+    input.currency !== undefined ||
+    input.billingCycle !== undefined
+  );
+}
+
+export interface SaveEngineConfigInput extends AccountBillingMetadata {
   engine?: AiEngineId;
   apiKey?: string;
   baseUrl?: string;
@@ -288,6 +439,17 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
       next.defaultModel = input.defaultModel.trim();
     }
     current.engines[input.engine] = next;
+
+    if (hasAnyBillingField(input)) {
+      const storedAccounts = loadStoredEngineAccounts(dataDir);
+      const billingPatch = sanitizeAccountBillingPatch(input);
+      const prevBilling = storedAccounts.defaultBilling?.[input.engine] ?? {};
+      storedAccounts.defaultBilling = {
+        ...(storedAccounts.defaultBilling ?? {}),
+        [input.engine]: { ...prevBilling, ...billingPatch },
+      };
+      writeStoredEngineAccounts(dataDir, storedAccounts);
+    }
   }
   if (typeof input.telegramBotToken === "string") {
     current.telegramBotToken = input.telegramBotToken.trim() || undefined;
@@ -328,6 +490,7 @@ export interface StoredEngineAccountsFile {
   accounts: StoredEngineAccountRecord[];
   activeByEngine: Partial<Record<AiEngineId, string>>;
   defaultLabels?: Partial<Record<AiEngineId, string>>;
+  defaultBilling?: Partial<Record<AiEngineId, AccountBillingMetadata>>;
 }
 
 export function getEngineAccountsPath(dataDir: string): string {
@@ -336,7 +499,7 @@ export function getEngineAccountsPath(dataDir: string): string {
 
 export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsFile {
   const filePath = getEngineAccountsPath(dataDir);
-  if (!fs.existsSync(filePath)) return { accounts: [], activeByEngine: {}, defaultLabels: {} };
+  if (!fs.existsSync(filePath)) return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<StoredEngineAccountsFile>;
     const accounts = Array.isArray(raw.accounts)
@@ -346,9 +509,11 @@ export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsF
       raw.activeByEngine && typeof raw.activeByEngine === "object" ? raw.activeByEngine : {};
     const defaultLabels =
       raw.defaultLabels && typeof raw.defaultLabels === "object" ? raw.defaultLabels : {};
-    return { accounts, activeByEngine, defaultLabels };
+    const defaultBilling =
+      raw.defaultBilling && typeof raw.defaultBilling === "object" ? raw.defaultBilling : {};
+    return { accounts, activeByEngine, defaultLabels, defaultBilling };
   } catch {
-    return { accounts: [], activeByEngine: {}, defaultLabels: {} };
+    return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {} };
   }
 }
 
@@ -378,6 +543,16 @@ export function getDefaultAccountFallbackLabel(engine: AiEngineId): string {
       return "Gemini 默认账号";
     case "openai":
       return "OpenAI 默认账号";
+    case "grok":
+      return "Grok 默认账号";
+    case "deepseek":
+      return "DeepSeek 默认账号";
+    case "kimi":
+      return "Kimi 默认账号";
+    case "qwen":
+      return "Qwen 默认账号";
+    case "glm":
+      return "GLM 默认账号";
     default: {
       const meta = ENGINE_META.find((m) => m.engine === engine);
       return `${meta?.label ?? String(engine)} 默认账号`;
@@ -450,6 +625,10 @@ function toPublicAccountProfile(rec: StoredEngineAccountRecord): EngineAccountPr
     defaultModel: rec.defaultModel ?? null,
     isDefault: Boolean(rec.isDefault),
     authenticated,
+    renewalDay: rec.renewalDay ?? null,
+    monthlyCostUsd: rec.monthlyCostUsd ?? null,
+    currency: rec.currency ?? null,
+    billingCycle: rec.billingCycle ?? null,
     createdAt: rec.createdAt,
   };
 }
@@ -459,6 +638,7 @@ function shellSingleQuote(val: string): string {
 }
 
 export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, isDefault: boolean): string {
+  const meta = ENGINE_META.find((m) => m.engine === engine);
   const baseCmd =
     engine === "codex"
       ? "codex login"
@@ -468,8 +648,8 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
           ? "gemini"
           : engine === "antigravity" || engine === "antigravity-acp"
             ? "agy auth login"
-            : "echo 'OpenAI API 模式请在设置中填入 API Key'";
-  if (isDefault) return baseCmd;
+            : `echo '${meta?.label ?? engine} API 模式请在设置中填入 API Key'`;
+  if (isDefault || OPENAI_COMPAT_ENGINES.has(engine)) return baseCmd;
   const xdgDir = path.join(profileDir, ".config");
   const envPrefix =
     engine === "codex"
@@ -482,7 +662,7 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
   return `${envPrefix} ${baseCmd}`;
 }
 
-export interface AddEngineAccountInput {
+export interface AddEngineAccountInput extends AccountBillingMetadata {
   engine: AiEngineId;
   label: string;
   apiKey?: string;
@@ -520,6 +700,7 @@ export function addEngineAccount(
     typeof input.defaultModel === "string" && input.defaultModel.trim()
       ? input.defaultModel.trim()
       : null;
+  const billing = sanitizeAccountBillingPatch(input);
 
   const record: StoredEngineAccountRecord = {
     id,
@@ -532,6 +713,10 @@ export function addEngineAccount(
     defaultModel,
     isDefault: false,
     authenticated: Boolean(apiKey),
+    renewalDay: billing.renewalDay ?? null,
+    monthlyCostUsd: billing.monthlyCostUsd ?? null,
+    currency: billing.currency ?? null,
+    billingCycle: billing.billingCycle ?? null,
     createdAt: Date.now(),
   };
   stored.accounts.push(record);
@@ -580,39 +765,130 @@ export function deleteEngineAccount(
   return { ok: true, deletedId: accountId, engines: getEngineStatuses(dataDir) };
 }
 
+export interface UpdateEngineAccountInput extends AccountBillingMetadata {
+  label?: string;
+  apiKey?: string;
+  baseUrl?: string | null;
+  defaultModel?: string | null;
+}
+
+export function updateEngineAccount(
+  dataDir: string,
+  accountId: string,
+  patch: UpdateEngineAccountInput,
+  store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
+): { ok: true; accountId: string; label: string; account?: EngineAccountProfile; engines: EngineAccountStatus[] } {
+  const stored = loadStoredEngineAccounts(dataDir);
+  const billingPatch = sanitizeAccountBillingPatch(patch);
+  const defaultEngine = parseDefaultAccountEngine(accountId);
+  if (defaultEngine) {
+    if (patch.label !== undefined) {
+      const trimmed = String(patch.label ?? "").trim();
+      if (!trimmed) {
+        throw new Error("账号名称不能为空");
+      }
+      stored.defaultLabels = { ...(stored.defaultLabels ?? {}), [defaultEngine]: trimmed };
+    }
+    if (hasAnyBillingField(patch)) {
+      const prevBilling = stored.defaultBilling?.[defaultEngine] ?? {};
+      stored.defaultBilling = {
+        ...(stored.defaultBilling ?? {}),
+        [defaultEngine]: { ...prevBilling, ...billingPatch },
+      };
+    }
+    writeStoredEngineAccounts(dataDir, stored);
+    const engines = getEngineStatuses(dataDir, store);
+    const defaultId = `default_${defaultEngine}`;
+    const account = engines
+      .find((e) => e.engine === defaultEngine)
+      ?.accounts?.find((a) => a.id === defaultId);
+    return {
+      ok: true,
+      accountId: defaultId,
+      label: getDefaultAccountLabel(defaultEngine, stored),
+      ...(account ? { account } : {}),
+      engines,
+    };
+  }
+
+  const target = stored.accounts.find((a) => a.id === accountId);
+  if (!target) {
+    throw new Error(`Engine account not found: ${accountId}`);
+  }
+  if (patch.label !== undefined) {
+    const trimmed = String(patch.label ?? "").trim();
+    if (!trimmed) {
+      throw new Error("账号名称不能为空");
+    }
+    target.label = trimmed;
+  }
+  if (typeof patch.apiKey === "string") {
+    if (patch.apiKey.trim() === "") {
+      delete target.apiKey;
+      target.apiKeyConfigured = false;
+    } else {
+      target.apiKey = patch.apiKey.trim();
+      target.apiKeyConfigured = true;
+      target.authenticated = true;
+    }
+  }
+  if (patch.baseUrl !== undefined) {
+    target.baseUrl =
+      typeof patch.baseUrl === "string" && patch.baseUrl.trim()
+        ? patch.baseUrl.trim().replace(/\/+$/, "")
+        : null;
+  }
+  if (patch.defaultModel !== undefined) {
+    target.defaultModel =
+      typeof patch.defaultModel === "string" && patch.defaultModel.trim()
+        ? patch.defaultModel.trim()
+        : null;
+  }
+  if (billingPatch.renewalDay !== undefined) target.renewalDay = billingPatch.renewalDay;
+  if (billingPatch.monthlyCostUsd !== undefined) target.monthlyCostUsd = billingPatch.monthlyCostUsd;
+  if (billingPatch.currency !== undefined) target.currency = billingPatch.currency;
+  if (billingPatch.billingCycle !== undefined) target.billingCycle = billingPatch.billingCycle;
+
+  writeStoredEngineAccounts(dataDir, stored);
+  const engines = getEngineStatuses(dataDir, store);
+  const account = engines
+    .find((e) => e.engine === target.engine)
+    ?.accounts?.find((a) => a.id === target.id);
+  return {
+    ok: true,
+    accountId: target.id,
+    label: target.label,
+    ...(account ? { account } : {}),
+    engines,
+  };
+}
+
 export function renameEngineAccount(
   dataDir: string,
   accountId: string,
   label: string,
   store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
+  billingPatch?: AccountBillingMetadata,
 ): { ok: true; accountId: string; label: string; engines: EngineAccountStatus[] } {
   const trimmed = String(label ?? "").trim();
-  if (!trimmed) {
+  const hasBilling = hasAnyBillingField(billingPatch);
+  if (!trimmed && !hasBilling) {
     throw new Error("账号名称不能为空");
   }
-  const stored = loadStoredEngineAccounts(dataDir);
-  const defaultEngine = parseDefaultAccountEngine(accountId);
-  if (defaultEngine) {
-    stored.defaultLabels = { ...(stored.defaultLabels ?? {}), [defaultEngine]: trimmed };
-    writeStoredEngineAccounts(dataDir, stored);
-    return {
-      ok: true,
-      accountId: `default_${defaultEngine}`,
-      label: trimmed,
-      engines: getEngineStatuses(dataDir, store),
-    };
-  }
-  const target = stored.accounts.find((a) => a.id === accountId);
-  if (!target) {
-    throw new Error(`Engine account not found: ${accountId}`);
-  }
-  target.label = trimmed;
-  writeStoredEngineAccounts(dataDir, stored);
+  const res = updateEngineAccount(
+    dataDir,
+    accountId,
+    {
+      ...(trimmed ? { label: trimmed } : {}),
+      ...(billingPatch ?? {}),
+    },
+    store,
+  );
   return {
     ok: true,
-    accountId: target.id,
-    label: trimmed,
-    engines: getEngineStatuses(dataDir, store),
+    accountId: res.accountId,
+    label: res.label,
+    engines: res.engines,
   };
 }
 
@@ -714,6 +990,7 @@ export function resolveAccountExecutionContext(
   const enrichedPath = resolveUserShellPath();
 
   if (!customRecord) {
+    const defBilling = storedAccounts.defaultBilling?.[engine];
     return {
       profile: {
         id: defaultId,
@@ -722,6 +999,10 @@ export function resolveAccountExecutionContext(
         profileDir: os.homedir(),
         isDefault: true,
         active: true,
+        renewalDay: defBilling?.renewalDay ?? null,
+        monthlyCostUsd: defBilling?.monthlyCostUsd ?? null,
+        currency: defBilling?.currency ?? null,
+        billingCycle: defBilling?.billingCycle ?? null,
         createdAt: 0,
       },
       env: { PATH: enrichedPath },
@@ -746,6 +1027,16 @@ export function resolveAccountExecutionContext(
     } else if (engine === "claude") {
       env.ANTHROPIC_API_KEY = customRecord.apiKey;
       if (customRecord.baseUrl) env.ANTHROPIC_BASE_URL = customRecord.baseUrl;
+    } else if (engine === "grok") {
+      env.XAI_API_KEY = customRecord.apiKey;
+    } else if (engine === "deepseek") {
+      env.DEEPSEEK_API_KEY = customRecord.apiKey;
+    } else if (engine === "kimi") {
+      env.MOONSHOT_API_KEY = customRecord.apiKey;
+    } else if (engine === "qwen") {
+      env.DASHSCOPE_API_KEY = customRecord.apiKey;
+    } else if (engine === "glm") {
+      env.ZHIPU_API_KEY = customRecord.apiKey;
     } else {
       env.GEMINI_API_KEY = customRecord.apiKey;
       env.GOOGLE_API_KEY = customRecord.apiKey;
@@ -813,7 +1104,14 @@ function computeQuotaForEngine(
   }
 
   const tokensToday = Math.ceil((charsDay * 2.4) / 3.2);
-  const ratePer1k = engine === "claude" ? 0.012 : engine === "codex" || engine === "openai" ? 0.008 : 0.004;
+  const ratePer1k =
+    engine === "claude"
+      ? 0.012
+      : engine === "codex" || engine === "openai" || engine === "grok"
+        ? 0.008
+        : engine === "deepseek" || engine === "kimi" || engine === "qwen" || engine === "glm"
+          ? 0.002
+          : 0.004;
   const estimatedCostUsd = Number(((tokensToday / 1000) * ratePer1k).toFixed(3));
 
   const fiveHourAvailable = Boolean(live?.fiveHourAvailable);
@@ -876,7 +1174,7 @@ export function getEngineStatuses(
   return ENGINE_META.map((meta) => {
     const cliPath = resolveEngineCliBinary(meta);
     const saved = stored.engines[meta.engine];
-    const envKey = meta.engine === "openai" ? process.env.OPENAI_API_KEY : undefined;
+    const envKey = resolveEnvApiKeyForEngine(meta.engine);
     const customForEngine = storedAccounts.accounts.filter((a) => a.engine === meta.engine);
     const anyCustomKey = customForEngine.some((a) => Boolean(a.apiKey && a.apiKey.length > 0));
     const sysApiKeyConfigured = Boolean((saved?.apiKey && saved.apiKey.length > 0) || (envKey && envKey.length > 0));
@@ -891,6 +1189,7 @@ export function getEngineStatuses(
 
     const defaultId = `default_${meta.engine}`;
     const homeDir = os.homedir();
+    const defBilling = storedAccounts.defaultBilling?.[meta.engine];
     const defaultAccount: EngineAccountProfile = {
       id: defaultId,
       engine: meta.engine,
@@ -902,6 +1201,10 @@ export function getEngineStatuses(
       isDefault: true,
       authenticated: cliInstalled || sysApiKeyConfigured,
       quota: computeQuotaForEngine(meta.engine, homeDir, defaultId, true, cliInstalled || sysApiKeyConfigured, store),
+      renewalDay: defBilling?.renewalDay ?? null,
+      monthlyCostUsd: defBilling?.monthlyCostUsd ?? null,
+      currency: defBilling?.currency ?? null,
+      billingCycle: defBilling?.billingCycle ?? null,
       createdAt: 0,
     };
     const rawAccounts: EngineAccountProfile[] = [
@@ -942,10 +1245,23 @@ export function getEngineStatuses(
 
 export function resolveApiCredentials(dataDir: string, engine: AiEngineId): { apiKey: string; baseUrl: string; model: string } | null {
   const stored = loadStoredEngines(dataDir);
-  const entry = stored.engines[engine] ?? stored.engines.openai;
-  const apiKey = entry?.apiKey || (engine === "openai" ? process.env.OPENAI_API_KEY : undefined);
+  const isDedicatedCompat =
+    engine === "grok" ||
+    engine === "deepseek" ||
+    engine === "kimi" ||
+    engine === "qwen" ||
+    engine === "glm";
+  const entry = isDedicatedCompat
+    ? stored.engines[engine]
+    : (stored.engines[engine] ?? stored.engines.openai);
+  const apiKey =
+    entry?.apiKey ||
+    resolveEnvApiKeyForEngine(engine) ||
+    (!isDedicatedCompat ? process.env.OPENAI_API_KEY : undefined);
   if (!apiKey) return null;
-  const meta = ENGINE_META.find((m) => m.engine === engine) ?? ENGINE_META[3]!;
+  const meta =
+    ENGINE_META.find((m) => m.engine === engine) ??
+    ENGINE_META.find((m) => m.engine === "openai")!;
   const baseUrl = (entry?.baseUrl || meta.defaultBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
   const model = entry?.defaultModel || meta.defaultModel;
   return { apiKey, baseUrl, model };

@@ -7,13 +7,15 @@ import type {
   Friend,
   Message,
   SkillItem,
+  SkillSharePayload,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
-import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Square, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Loader2, Sparkles, Square, Wrench, X } from "lucide-react";
 import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import { MobileActionCard } from "./MobileActionCard.tsx";
+import { isTaskCardConfirmed, MobileLiveTaskCard } from "./MobileLiveTaskCard.tsx";
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -341,11 +343,15 @@ export interface ChatMessageItemProps {
   isStreaming?: boolean;
   isPinned?: boolean;
   onReply?: (msg: Message) => void;
+  onForward?: (msg: Message) => void;
   onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
   onToggleSpeak?: (msg: Message) => void;
   onTogglePin?: (msgId: string) => void;
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
+  onApproveTaskCard?: (taskLineId: string) => Promise<void> | void;
+  onCancelTaskCard?: (taskLineId: string) => Promise<void> | void;
   onInstallSkill: (skillId: string) => void;
+  onImportSharedSkill?: (skillShare: SkillSharePayload, msg: Message) => Promise<boolean> | void;
   onOpenCapsule: (capsule: FileContextCapsule) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
 }
@@ -425,11 +431,15 @@ export function ChatMessageItem({
   isStreaming = false,
   isPinned = false,
   onReply,
+  onForward,
   onPickBot,
   onToggleSpeak,
   onTogglePin,
   onResolveCard,
+  onApproveTaskCard,
+  onCancelTaskCard,
   onInstallSkill,
+  onImportSharedSkill,
   onOpenCapsule,
   onOpenAttachment,
 }: ChatMessageItemProps) {
@@ -437,6 +447,8 @@ export function ChatMessageItem({
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [pickedHint, setPickedHint] = useState<string | null>(null);
+  const [installingSkill, setInstallingSkill] = useState(false);
+  const [skillInstallError, setSkillInstallError] = useState<string | null>(null);
 
   const isRemoteHuman = Boolean(
     msg.isRemoteFriend ||
@@ -486,6 +498,139 @@ export function ChatMessageItem({
     fontSize: 11.5,
     cursor: "pointer",
   });
+
+  const skill = msg.skillShare;
+  const isSkillInstalled = skill
+    ? (installedSkillOverrides[skill.skillId] ??
+      skills.some((s) => (s.id === skill.skillId || s.slug === skill.slug) && s.installed))
+    : false;
+
+  const handleInstallSharedSkillClick = async () => {
+    if (!skill || isSkillInstalled || installingSkill) return;
+    setInstallingSkill(true);
+    setSkillInstallError(null);
+    try {
+      if (onImportSharedSkill) {
+        const res = await onImportSharedSkill(skill, msg);
+        if (res === false) {
+          setSkillInstallError("安装失败，请重试");
+        }
+      } else {
+        onInstallSkill(skill.skillId);
+      }
+    } finally {
+      setInstallingSkill(false);
+    }
+  };
+
+  const renderSkillShareCard = () => {
+    if (!skill) return null;
+    return (
+      <div
+        className="tp-action-card"
+        style={{
+          width: "100%",
+          maxWidth: 320,
+          border: "0.5px solid var(--m-border)",
+          borderRadius: 14,
+          padding: "11px 12px",
+          background: "var(--m-surface)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 7,
+          textAlign: "left",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <Sparkles size={13} strokeWidth={1.8} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+            <span
+              style={{
+                fontSize: 13.5,
+                fontWeight: 500,
+                color: "var(--m-ink)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {skill.name}
+            </span>
+          </div>
+          <span
+            className="tp-tabular"
+            style={{
+              fontSize: 10.5,
+              fontWeight: 500,
+              padding: "1.5px 7px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              color: "var(--m-ink-2)",
+              flexShrink: 0,
+            }}
+          >
+            v{skill.version || "1.0.0"}
+          </span>
+        </div>
+        {skill.description && (
+          <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.5 }}>{skill.description}</div>
+        )}
+        {skillInstallError && (
+          <div style={{ fontSize: 11.5, color: "var(--status-danger, #DC2626)" }}>{skillInstallError}</div>
+        )}
+        <div
+          className="tp-hairline-t"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingTop: 7,
+            gap: 8,
+          }}
+        >
+          <span
+            style={{
+              fontSize: 11.5,
+              color: "var(--m-ink-3)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            @{skill.author || "P2P"} · {skill.slug}
+          </span>
+          <button
+            type="button"
+            disabled={isSkillInstalled || installingSkill}
+            onClick={() => void handleInstallSharedSkillClick()}
+            className="tp-tap"
+            style={{
+              height: 30,
+              minHeight: 30,
+              padding: "0 12px",
+              borderRadius: 9,
+              border: isSkillInstalled ? "0.5px solid var(--m-border)" : "none",
+              background: isSkillInstalled ? "var(--m-surface)" : "var(--m-capsule-bg)",
+              color: isSkillInstalled ? "var(--m-ink-3)" : "var(--m-capsule-ink)",
+              fontSize: 12,
+              fontWeight: 500,
+              gap: 4,
+              flexShrink: 0,
+            }}
+          >
+            {installingSkill ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : isSkillInstalled ? (
+              <Check size={12} />
+            ) : (
+              <Download size={12} />
+            )}
+            <span>{installingSkill ? "安装中…" : isSkillInstalled ? "已安装" : "一键安装"}</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   if (msg.role === "system") {
     return (
@@ -538,9 +683,13 @@ export function ChatMessageItem({
             />
           </div>
         )}
-        {msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>}
+        {msg.kind === "skill_share" && skill ? (
+          renderSkillShareCard()
+        ) : (
+          msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>
+        )}
 
-        {(onReply || canPickBot || msg.text) && (
+        {(onReply || onForward || canPickBot || msg.text) && (
           <div
             style={{
               display: "flex",
@@ -557,9 +706,17 @@ export function ChatMessageItem({
                 回复
               </button>
             )}
-            {canPickBot && (
+            {onForward && (
               <>
                 {onReply && <span>·</span>}
+                <button type="button" onClick={() => onForward(msg)} style={actionBtnStyle()}>
+                  转发
+                </button>
+              </>
+            )}
+            {canPickBot && (
+              <>
+                {(onReply || onForward) && <span>·</span>}
                 <button
                   type="button"
                   onClick={() => setPickOpen((v) => !v)}
@@ -571,7 +728,7 @@ export function ChatMessageItem({
             )}
             {msg.text && (
               <>
-                {(onReply || canPickBot) && <span>·</span>}
+                {(onReply || onForward || canPickBot) && <span>·</span>}
                 <button type="button" onClick={() => void handleCopy()} style={actionBtnStyle(copied)}>
                   {copied ? "已复制" : "复制"}
                 </button>
@@ -636,12 +793,31 @@ export function ChatMessageItem({
   const card: ActionCardPayload | null = msg.actionCard
     ? { ...msg.actionCard, status: cardStatusOverrides[msg.actionCard.id] ?? msg.actionCard.status }
     : null;
-  const skill = msg.skillShare;
-  const isSkillInstalled = skill
-    ? (installedSkillOverrides[skill.skillId] ??
-      skills.some((s) => (s.id === skill.skillId || s.slug === skill.slug) && s.installed))
-    : false;
   const effectivePinned = isPinned || Boolean(msg.pinned);
+
+  // Confirm-Before-Render: don't prematurely render an empty planning card or avatar before backend confirms steps/workers/text
+  const isUnconfirmedTaskCard =
+    msg.kind === "task_card" && !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
+  const isUnconfirmedEmptyStream =
+    !isRemoteHuman &&
+    isStreaming &&
+    !presentation.bodyText.trim() &&
+    presentation.toolCalls.length === 0 &&
+    !card &&
+    !msg.liveTaskCard &&
+    !skill &&
+    !(msg.attachments && msg.attachments.length > 0);
+
+  if (isUnconfirmedTaskCard || isUnconfirmedEmptyStream) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 7, padding: "2px 2px" }}>
+        <Loader2 size={12.5} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+        <span style={{ fontSize: 12.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+          正在规划与确认方案…
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className="tp-msg-row-bot">
@@ -798,59 +974,23 @@ export function ChatMessageItem({
           </div>
         )}
 
+        {/* Live Task Card (confirmed steps / workers / approval) */}
+        {msg.liveTaskCard && (
+          <MobileLiveTaskCard
+            card={msg.liveTaskCard}
+            onApprove={onApproveTaskCard}
+            onCancel={onCancelTaskCard}
+          />
+        )}
+
         {/* Action Card */}
         {card && <MobileActionCard card={card} onResolve={(decision) => onResolveCard(card.id, decision)} />}
 
         {/* Skill Share Card */}
-        {skill && (
-          <div className="tp-action-card">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>{skill.name}</span>
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  padding: "1px 7px",
-                  borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                v{skill.version}
-              </span>
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.5 }}>{skill.description}</div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
-              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
-                @{skill.author} · {skill.slug}
-              </span>
-              <button
-                type="button"
-                disabled={isSkillInstalled}
-                onClick={() => onInstallSkill(skill.skillId)}
-                className="tp-tap"
-                style={{
-                  height: 30,
-                  minHeight: 30,
-                  padding: "0 12px",
-                  borderRadius: 9,
-                  border: isSkillInstalled ? "1px solid var(--m-border)" : "none",
-                  background: isSkillInstalled ? "var(--m-surface)" : "var(--m-capsule-bg)",
-                  color: isSkillInstalled ? "var(--m-ink-2)" : "var(--m-capsule-ink)",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  gap: 4,
-                }}
-              >
-                {isSkillInstalled ? <Check size={12} /> : <Download size={12} />}
-                <span>{isSkillInstalled ? "已安装" : "一键安装"}</span>
-              </button>
-            </div>
-          </div>
-        )}
+        {skill && renderSkillShareCard()}
 
-        {/* Clean Action Strip: 回复 · 选 AI · 复制 · 置顶 · 朗读 */}
-        {!isStreaming && (msg.text || onReply || canPickBot) && (
+        {/* Clean Action Strip: 回复 · 转发 · 选 AI · 复制 · 置顶 · 朗读 */}
+        {!isStreaming && (msg.text || onReply || onForward || canPickBot) && (
           <>
             <div
               style={{
@@ -867,6 +1007,15 @@ export function ChatMessageItem({
                 <>
                   <button type="button" onClick={() => onReply(msg)} style={actionBtnStyle()}>
                     回复
+                  </button>
+                  <span>·</span>
+                </>
+              )}
+
+              {onForward && (
+                <>
+                  <button type="button" onClick={() => onForward(msg)} style={actionBtnStyle()}>
+                    转发
                   </button>
                   <span>·</span>
                 </>
@@ -904,7 +1053,9 @@ export function ChatMessageItem({
                   <span>·</span>
                   <button
                     type="button"
-                    onClick={() => (onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text))}
+                    onClick={() =>
+                      onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text, { apiBase })
+                    }
                     style={actionBtnStyle(isSpeaking)}
                   >
                     {isSpeaking ? "停止朗读" : "朗读"}

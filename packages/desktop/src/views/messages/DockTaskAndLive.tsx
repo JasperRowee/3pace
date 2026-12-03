@@ -1,4 +1,4 @@
-import type { ActionCardPayload, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell } from "@3pace/shared";
+import type { ActionCardPayload, ArtifactItem, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell } from "@3pace/shared";
 import { Badge, BotAvatar, Button, IconButton } from "@3pace/ui";
 import {
   ArrowLeft,
@@ -7,10 +7,12 @@ import {
   ChevronDown,
   CornerDownLeft,
   ExternalLink,
+  Eye,
   FileCode2,
   FileSpreadsheet,
   FileText,
   Folder,
+  Forward,
   Globe,
   Maximize2,
   Pencil,
@@ -29,6 +31,8 @@ import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
+import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 
 export { DockTasksTab } from "./DockTasksTab.tsx";
 
@@ -175,6 +179,8 @@ export function DockFilesTab({
   const [savingDoc, setSavingDoc] = useState(false);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [editingCell, setEditingCell] = useState<{ r: number; c: number; val: string } | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
+  const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
 
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const prevThreadIdRef = useRef<string>(threadId);
@@ -449,7 +455,24 @@ export function DockFilesTab({
     await updateDocOptimistic(activeDoc.id, { sheets: nextSheets });
   };
 
-  if (threadDiffs.length === 0 && syncedDocs.length === 0 && syncedFolders.length === 0) {
+  const activeArtifact = useMemo<ArtifactItem | undefined>(() => {
+    if (activeDoc) {
+      const byDoc = artifacts.find((a) => a.docId === activeDoc.id);
+      if (byDoc) return byDoc;
+    }
+    if (activeDiff?.localFilePath) {
+      const byPath = artifacts.find((a) => a.localFilePath === activeDiff.localFilePath);
+      if (byPath) return byPath;
+    }
+    return undefined;
+  }, [artifacts, activeDoc, activeDiff]);
+
+  if (
+    threadDiffs.length === 0 &&
+    syncedDocs.length === 0 &&
+    syncedFolders.length === 0 &&
+    artifacts.length === 0
+  ) {
     return (
       <div
         className="flex h-full min-h-[160px] flex-col items-center justify-center gap-2 rounded-[13px] px-4 py-8 text-center"
@@ -929,6 +952,43 @@ export function DockFilesTab({
                 )
               ) : null}
 
+              {activeArtifact || activeDiff?.localFilePath ? (
+                <>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      setPreviewTarget(
+                        activeArtifact
+                          ? { artifact: activeArtifact, sourceThreadId: threadId }
+                          : {
+                              localPath: activeDiff?.localFilePath ?? undefined,
+                              name: activeDiff?.targetTitle,
+                              sourceThreadId: threadId,
+                            },
+                      )
+                    }
+                  >
+                    <Eye size={11} /> 预览
+                  </Button>
+                  {activeArtifact ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() =>
+                        setForwardTarget({
+                          artifactId: activeArtifact.id,
+                          sourceThreadId: threadId,
+                          title: activeArtifact.title,
+                        })
+                      }
+                    >
+                      <Forward size={11} /> 转发
+                    </Button>
+                  ) : null}
+                </>
+              ) : null}
+
               {(activeDoc || activeDiff?.docId || activeDiff?.localFilePath) ? (
                 <Button size="xs" variant="ghost" onClick={handleOpenFullscreen}>
                   <Maximize2 size={11} /> 全屏编辑
@@ -1149,6 +1209,103 @@ export function DockFilesTab({
           ) : null}
         </div>
       )}
+
+      {/* AI Artifacts List with Crisp 预览 & 转发 Actions */}
+      {artifacts.length > 0 ? (
+        <div
+          className="flex shrink-0 flex-col overflow-hidden rounded-[12px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div
+            className="flex items-center justify-between px-3 py-1.5"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+              AI 产物文件 ({artifacts.length})
+            </span>
+          </div>
+          <div
+            className="flex max-h-[180px] flex-col divide-y overflow-y-auto"
+            style={{ borderColor: "var(--edge-hairline)" }}
+          >
+            {artifacts.map((art) => (
+              <div
+                key={art.id}
+                className="flex items-center justify-between gap-2 px-3 py-2 transition-colors hover:bg-[var(--bg-hover)]/45"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setPreviewTarget({ artifact: art, sourceThreadId: threadId })}
+                  className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
+                >
+                  {art.kind === "sheet" ? (
+                    <FileSpreadsheet size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                  ) : art.kind === "code" ? (
+                    <FileCode2 size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                  ) : (
+                    <FileText size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                  )}
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                      {art.title}
+                    </span>
+                    <span className="truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                      {art.createdByName} · {art.kind.toUpperCase()}
+                    </span>
+                  </span>
+                </button>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTarget({ artifact: art, sourceThreadId: threadId })}
+                    className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "transparent",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <Eye size={11} />
+                    <span>预览</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForwardTarget({
+                        artifactId: art.id,
+                        sourceThreadId: threadId,
+                        title: art.title,
+                      })
+                    }
+                    className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "transparent",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <Forward size={11} />
+                    <span>转发</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <FilePreviewModal
+        target={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+      />
+      <ForwardMessageModal
+        target={forwardTarget}
+        currentThreadId={threadId}
+        onClose={() => setForwardTarget(null)}
+      />
     </div>
   );
 }

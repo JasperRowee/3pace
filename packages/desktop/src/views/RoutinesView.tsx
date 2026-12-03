@@ -1,13 +1,16 @@
-import type { RoutineItem } from "@3pace/shared";
+import type { EngineAccountStatus, RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
-import { Clock, ListChecks, Plus } from "lucide-react";
+import { Clock, CreditCard, ListChecks, Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
+import { QuotaResetStrip } from "./plans/QuotaResetStrip.tsx";
+import { SubscriptionsTab } from "./plans/SubscriptionsTab.tsx";
 import {
   LOCAL_TZ,
+  buildConnectedQuotaCards,
   fromDateKey,
   type PlanDraft,
   type PlanItem,
@@ -36,6 +39,10 @@ export function RoutinesView() {
   const [plansLoading, setPlansLoading] = useState(true);
   const [savingPlanModal, setSavingPlanModal] = useState(false);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
+
+  // Live engines & subscription state
+  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [enginesLoading, setEnginesLoading] = useState(true);
 
   // Plan editor modal state
   const [planModalOpen, setPlanModalOpen] = useState(false);
@@ -91,9 +98,22 @@ export function RoutinesView() {
     }
   }, []);
 
+  const loadEngines = useCallback(async () => {
+    setEnginesLoading(true);
+    try {
+      const res = await desktopApi.fetchEnginesStatus();
+      if (res?.engines) {
+        setEngines(res.engines);
+      }
+    } finally {
+      setEnginesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadPlans();
-  }, [loadPlans]);
+    void loadEngines();
+  }, [loadPlans, loadEngines]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -103,9 +123,12 @@ export function RoutinesView() {
   useEffect(() => {
     if (activeTab === "plans") {
       void loadPlans();
+    } else if (activeTab === "billing") {
+      void loadEngines();
     }
-  }, [activeTab, loadPlans]);
+  }, [activeTab, loadPlans, loadEngines]);
 
+  const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
   const pendingTodoCount = useMemo(() => plans.filter((p) => p.status !== "done").length, [plans]);
 
   // ── Plan Handlers ──────────────────────────────────────────────────────────
@@ -372,9 +395,9 @@ export function RoutinesView() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Centered Header (window-draggable top strip) */}
-      <header className="app-drag-region shrink-0 px-6 pt-7 pb-4">
-        <div className="mx-auto flex w-full max-w-[840px] flex-col gap-4">
+      {/* Centered Editorial Header */}
+      <header className="app-drag-region shrink-0 px-8 pt-7 pb-4">
+        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-4">
           <div className="flex items-end justify-between gap-4">
             <div className="min-w-0">
               <h1
@@ -383,14 +406,14 @@ export function RoutinesView() {
                   fontSize: 24,
                   fontWeight: 500,
                   lineHeight: 1.15,
-                  letterSpacing: "-0.02em",
+                  letterSpacing: "-0.025em",
                   color: "var(--ink-primary)",
                 }}
               >
                 计划
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                工作待办与 Bot 定时任务
+                待办提醒、Bot 定时任务与模型订阅周期
               </p>
             </div>
 
@@ -399,15 +422,27 @@ export function RoutinesView() {
                 <Button size="sm" variant="primary" onClick={() => openNewPlanModal()}>
                   <Plus size={14} /> 新建待办
                 </Button>
-              ) : hasBots ? (
-                <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
-                  <Plus size={14} /> 新建定时任务
+              ) : activeTab === "routines" ? (
+                hasBots ? (
+                  <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
+                    <Plus size={14} /> 新建定时任务
+                  </Button>
+                ) : null
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={enginesLoading}
+                  onClick={() => void loadEngines()}
+                >
+                  <RefreshCw size={13} className={enginesLoading ? "animate-spin" : ""} />
+                  {enginesLoading ? "刷新中…" : "刷新额度"}
                 </Button>
-              ) : null}
+              )}
             </div>
           </div>
 
-          {/* 2-Tab Segmented Control */}
+          {/* 3-Tab Swiss Segmented Switcher */}
           <div className="app-no-drag flex items-center justify-between gap-3">
             <div
               role="tablist"
@@ -419,6 +454,7 @@ export function RoutinesView() {
                 [
                   { id: "plans" as const, label: "待办与提醒", count: pendingTodoCount, Icon: ListChecks },
                   { id: "routines" as const, label: "定时任务", count: snapshot.routines.length, Icon: Clock },
+                  { id: "billing" as const, label: "订阅与重置", count: quotaCards.length, Icon: CreditCard },
                 ] as const
               ).map(({ id, label, count, Icon }) => {
                 const selected = activeTab === id;
@@ -442,7 +478,7 @@ export function RoutinesView() {
                       fontWeight: selected ? 500 : 400,
                     }}
                   >
-                    <Icon size={14} strokeWidth={selected ? 1.9 : 1.6} />
+                    <Icon size={13.5} strokeWidth={selected ? 1.85 : 1.55} />
                     <span>{label}</span>
                     {count > 0 ? (
                       <span
@@ -466,12 +502,24 @@ export function RoutinesView() {
       </header>
 
       {/* Centered Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-6 pb-12">
-        <div className="mx-auto flex w-full max-w-[840px] flex-col gap-5">
+      <div className="flex-1 overflow-y-auto px-8 pb-12">
+        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-5">
+          {/* Sleek 3-Metric Subscription & Reset Bar on Calendar Tabs */}
+          {activeTab !== "billing" ? (
+            <QuotaResetStrip
+              quotaCards={quotaCards}
+              nowMs={nowMs}
+              loading={enginesLoading}
+              onRefresh={() => void loadEngines()}
+              onOpenBillingTab={() => setActiveTab("billing")}
+            />
+          ) : null}
+
           {activeTab === "plans" ? (
             <WeekPlansTab
               plans={plans}
               plansLoading={plansLoading}
+              quotaCards={quotaCards}
               nowMs={nowMs}
               bots={snapshot.bots}
               defaultBotId={defaultBotId}
@@ -482,10 +530,12 @@ export function RoutinesView() {
               onTogglePlan={handleTogglePlan}
               onDeletePlan={handleDeletePlan}
               onDispatchPlan={handleDispatchPlan}
+              onOpenBillingTab={() => setActiveTab("billing")}
             />
-          ) : (
+          ) : activeTab === "routines" ? (
             <MonthRoutinesTab
               routines={snapshot.routines}
+              quotaCards={quotaCards}
               bots={snapshot.bots}
               groups={snapshot.groups}
               nowMs={nowMs}
@@ -499,6 +549,14 @@ export function RoutinesView() {
               onDeleteRoutine={handleDeleteRoutine}
               onOpenCreate={openCreateRoutineModal}
               onGoToMessages={() => setActiveSection("messages")}
+              onOpenBillingTab={() => setActiveTab("billing")}
+            />
+          ) : (
+            <SubscriptionsTab
+              quotaCards={quotaCards}
+              nowMs={nowMs}
+              loading={enginesLoading}
+              onRefresh={loadEngines}
             />
           )}
         </div>

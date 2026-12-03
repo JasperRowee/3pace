@@ -1,64 +1,84 @@
-import { cn } from "@3pace/ui";
-import { ChevronDown, ChevronUp, Gauge, RefreshCw, Settings2 } from "lucide-react";
-import { useState } from "react";
-import { ModelFamilyIcon } from "../messages/ComposerControls.tsx";
-import { clampPct, formatResetDisplay, parseResetTimestamp, type QuotaResetCardRow } from "./types.ts";
-
-function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number; resetsAt: string | null } | null {
-  if (row.modelQuotas.length === 0) return null;
-  const geminiQuotas =
-    row.engineTag === "Gemini"
-      ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
-      : row.modelQuotas;
-  const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
-
-  let earliestTs: number | null = null;
-  let earliestResetsAt: string | null = null;
-  let minLeftPct = 100;
-  for (const mq of pool) {
-    const pct = clampPct(mq.leftPct);
-    if (pct < minLeftPct) minLeftPct = pct;
-    const ts = parseResetTimestamp(mq.resetsAt);
-    if (ts && (earliestTs === null || ts < earliestTs)) {
-      earliestTs = ts;
-      earliestResetsAt = mq.resetsAt ?? null;
-    }
-  }
-  return { leftPct: minLeftPct, resetsAt: earliestResetsAt };
-}
+import { ArrowUpRight, RefreshCw } from "lucide-react";
+import { useMemo } from "react";
+import {
+  computeNextRenewal,
+  extractQuotaMilestones,
+  formatMoneyAmount,
+  formatResetDisplay,
+  summarizeBillingTotals,
+  type QuotaResetCardRow,
+} from "./types.ts";
 
 interface QuotaResetStripProps {
   quotaCards: QuotaResetCardRow[];
   nowMs: number;
   loading: boolean;
   onRefresh: () => void;
+  onOpenBillingTab: () => void;
 }
 
-export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: QuotaResetStripProps) {
-  const [expanded, setExpanded] = useState(false);
+export function QuotaResetStrip({
+  quotaCards,
+  nowMs,
+  loading,
+  onRefresh,
+  onOpenBillingTab,
+}: QuotaResetStripProps) {
+  const summary = useMemo(() => {
+    const totals = summarizeBillingTotals(quotaCards);
 
-  const openAiSettings = () => {
-    window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }));
-  };
+    let nearestRenewal: {
+      accountName: string;
+      dateLabel: string;
+      countdownLabel: string;
+      daysUntil: number;
+    } | null = null;
+    for (const row of quotaCards) {
+      if (row.billingCycle === "payg") continue;
+      const info = computeNextRenewal(row.renewalDay, nowMs);
+      if (!info) continue;
+      if (!nearestRenewal || info.daysUntil < nearestRenewal.daysUntil) {
+        nearestRenewal = {
+          accountName: row.accountName,
+          dateLabel: info.dateLabel,
+          countdownLabel: info.countdownLabel,
+          daysUntil: info.daysUntil,
+        };
+      }
+    }
 
-  if (quotaCards.length === 0) {
+    const milestones = extractQuotaMilestones(quotaCards, nowMs);
+    const nearestReset = milestones[0] ?? null;
+    const nearestResetDisplay = nearestReset ? formatResetDisplay(nearestReset.timestamp, nowMs, true) : null;
+
+    return { totals, nearestRenewal, nearestReset, nearestResetDisplay };
+  }, [quotaCards, nowMs]);
+
+  if (quotaCards.length === 0 && !loading) {
     return (
       <div
-        className="flex items-center justify-between gap-3 rounded-[14px] px-3.5 py-2"
+        className="flex items-center justify-between gap-4 rounded-[14px] px-4 py-3"
         style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex min-w-0 items-center gap-2" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-          <Gauge size={13.5} strokeWidth={1.7} style={{ color: "var(--ink-muted)" }} />
-          <span className="truncate">连接模型账号后，可在此与日历中实时追踪 7 天额度重置倒计时</span>
-        </div>
+        <span style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+          连接模型账号后，可在此查看本月预计订阅金额、续费日与额度重置倒计时
+        </span>
         <button
           type="button"
-          onClick={openAiSettings}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border-0 px-2.5 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-          style={{ background: "var(--bg-elevated)", fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}
+          onClick={() =>
+            window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
+          }
+          className="inline-flex shrink-0 items-center gap-1 rounded-full border-0 px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 12,
+            fontWeight: 500,
+            color: "var(--ink-primary)",
+          }}
         >
-          <Settings2 size={12} />
-          前往连接
+          连接账号
+          <ArrowUpRight size={12} />
         </button>
       </div>
     );
@@ -66,238 +86,110 @@ export function QuotaResetStrip({ quotaCards, nowMs, loading, onRefresh }: Quota
 
   return (
     <section
-      className="overflow-hidden rounded-[16px] transition-colors"
+      className="group relative flex items-stretch overflow-hidden rounded-[14px] transition-colors hover:border-[var(--edge-strong)]"
       style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
     >
-      {/* Compact single-line glanceable bar */}
-      <div className="flex items-center gap-2 px-3.5 py-2">
+      <button
+        type="button"
+        onClick={onOpenBillingTab}
+        title="查看订阅与额度重置详情"
+        className="grid min-w-0 flex-1 grid-cols-1 border-0 bg-transparent p-0 text-left cursor-pointer outline-none sm:grid-cols-3"
+      >
+        {/* Metric 1: Estimated Monthly Payment */}
+        <div
+          className="flex flex-col justify-center gap-0.5 px-4 py-3"
+          style={{ borderRight: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)", letterSpacing: "0.01em" }}>
+            本月预计付款
+          </span>
+          <div className="tp-tabular flex items-baseline gap-1.5">
+            <span style={{ fontSize: 15, fontWeight: 500, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}>
+              {summary.totals.totalUsd > 0 ? formatMoneyAmount(summary.totals.totalUsd, "USD") : "未设置"}
+            </span>
+            {summary.totals.totalUsd > 0 ? (
+              <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                约 {formatMoneyAmount(summary.totals.totalCny, "CNY")}
+              </span>
+            ) : (
+              <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>点击配置</span>
+            )}
+          </div>
+        </div>
+
+        {/* Metric 2: Nearest Renewal */}
+        <div
+          className="flex flex-col justify-center gap-0.5 px-4 py-3"
+          style={{ borderRight: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)", letterSpacing: "0.01em" }}>
+            最近续费
+          </span>
+          {summary.nearestRenewal ? (
+            <div className="tp-tabular flex items-baseline gap-1.5 truncate">
+              <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                {summary.nearestRenewal.dateLabel}
+              </span>
+              <span className="truncate" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                {summary.nearestRenewal.accountName} · {summary.nearestRenewal.countdownLabel}
+              </span>
+            </div>
+          ) : (
+            <span style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-muted)" }}>未设续费日</span>
+          )}
+        </div>
+
+        {/* Metric 3: Nearest Quota Reset */}
+        <div className="flex flex-col justify-center gap-0.5 px-4 py-3">
+          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)", letterSpacing: "0.01em" }}>
+            最近额度重置
+          </span>
+          {summary.nearestReset && summary.nearestResetDisplay ? (
+            <div className="tp-tabular flex items-baseline gap-1.5 truncate">
+              <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                {summary.nearestResetDisplay.countdown === "即将重置"
+                  ? "即将重置"
+                  : `${summary.nearestResetDisplay.countdown}后`}
+              </span>
+              <span className="truncate" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                {summary.nearestReset.accountName} · {summary.nearestResetDisplay.exact}
+              </span>
+            </div>
+          ) : (
+            <span style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-muted)" }}>
+              {loading ? "读取中…" : `${quotaCards.length} 个账号已连接`}
+            </span>
+          )}
+        </div>
+      </button>
+
+      {/* Right Quiet Actions */}
+      <div
+        className="flex shrink-0 items-center gap-0.5 px-2"
+        style={{ borderLeft: "0.5px solid var(--edge-hairline)" }}
+      >
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer outline-none"
-          aria-expanded={expanded}
+          aria-label="刷新额度状态"
+          title="刷新额度与订阅"
+          disabled={loading}
+          onClick={onRefresh}
+          className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+          style={{ color: "var(--ink-tertiary)" }}
         >
-          <span
-            className="inline-flex shrink-0 items-center gap-1"
-            style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-muted)", letterSpacing: "0.01em" }}
-          >
-            <Gauge size={13} strokeWidth={1.8} />
-            额度
-          </span>
-
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {quotaCards.map((row) => {
-              const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
-              const unifiedModel = getUnifiedModelQuota(row);
-              const primaryPct =
-                row.sevenDayLeft !== null
-                  ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
-                  : unifiedModel
-                    ? {
-                        label: "池",
-                        pct: unifiedModel.leftPct,
-                        reset: formatResetDisplay(unifiedModel.resetsAt, nowMs, true),
-                      }
-                    : null;
-
-              const isLow = primaryPct !== null && primaryPct.pct < 20;
-
-              return (
-                <span
-                  key={row.id}
-                  className="tp-tabular inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1"
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    fontSize: 12,
-                    color: "var(--ink-secondary)",
-                  }}
-                >
-                  <ModelFamilyIcon family={row.family} size={12} />
-                  <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>{row.engineTag}</span>
-                  {primaryPct ? (
-                    <>
-                      <span style={{ color: "var(--ink-muted)" }}>·</span>
-                      <span style={{ color: isLow ? "var(--status-warning)" : "var(--ink-secondary)" }}>
-                        {primaryPct.label} 剩 {primaryPct.pct}%
-                      </span>
-                      {primaryPct.reset ? (
-                        <>
-                          <span style={{ color: "var(--ink-muted)" }}>·</span>
-                          <span style={{ color: "var(--ink-tertiary)" }}>{primaryPct.reset.countdown}后重置</span>
-                        </>
-                      ) : null}
-                    </>
-                  ) : (
-                    <>
-                      <span style={{ color: "var(--ink-muted)" }}>·</span>
-                      <span style={{ color: "var(--ink-tertiary)" }}>已连接</span>
-                    </>
-                  )}
-                </span>
-              );
-            })}
-          </div>
+          <RefreshCw size={12.5} className={loading ? "animate-spin" : ""} />
         </button>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            aria-label="刷新额度状态"
-            disabled={loading}
-            onClick={onRefresh}
-            className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            <RefreshCw size={12.5} className={loading ? "animate-spin" : ""} />
-          </button>
-          <button
-            type="button"
-            aria-label={expanded ? "收起额度详情" : "展开额度详情"}
-            onClick={() => setExpanded((v) => !v)}
-            className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </button>
-        </div>
-      </div>
-
-      {/* Expanded full detail panel */}
-      {expanded ? (
-        <div
-          className="grid grid-cols-1 gap-2.5 px-3.5 pt-2.5 pb-3.5 md:grid-cols-2"
-          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        <button
+          type="button"
+          aria-label="打开订阅与重置详情"
+          title="展开全部订阅与重置"
+          onClick={onOpenBillingTab}
+          className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+          style={{ color: "var(--ink-tertiary)" }}
         >
-          {quotaCards.map((row) => {
-            const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
-            const hasWindows = row.sevenDayLeft !== null;
-            const unifiedModel = getUnifiedModelQuota(row);
-
-            return (
-              <div
-                key={row.id}
-                className="flex flex-col gap-2.5 rounded-[12px] px-3.5 py-3"
-                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{
-                        background: !row.available
-                          ? "var(--edge-strong)"
-                          : row.isLow
-                            ? "var(--status-warning)"
-                            : "var(--status-online)",
-                      }}
-                    />
-                    <ModelFamilyIcon family={row.family} size={13} />
-                    <span
-                      className="truncate"
-                      style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                    >
-                      {row.accountName}
-                    </span>
-                    {row.accountName.toLowerCase() !== row.engineTag.toLowerCase() ? (
-                      <span
-                        className="shrink-0 rounded-[5px] px-1.5 py-0.5"
-                        style={{ fontSize: 10.5, background: "var(--bg-subtle)", color: "var(--ink-tertiary)" }}
-                      >
-                        {row.engineTag}
-                      </span>
-                    ) : null}
-                  </div>
-                  {row.tokensToday > 0 ? (
-                    <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                      今日{" "}
-                      {row.tokensToday >= 1000
-                        ? `${(row.tokensToday / 1000).toFixed(1)}k`
-                        : `${row.tokensToday}`}
-                    </span>
-                  ) : null}
-                </div>
-
-                {hasWindows && row.sevenDayLeft !== null ? (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-baseline justify-between gap-2" style={{ fontSize: 11.5 }}>
-                        <span style={{ color: "var(--ink-secondary)" }}>7 天窗口</span>
-                        <span
-                          className="tp-tabular"
-                          style={{
-                            fontWeight: 500,
-                            color: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-primary)",
-                          }}
-                        >
-                          剩 {row.sevenDayLeft}%
-                          {sevenReset ? (
-                            <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                              {" "}
-                              · {sevenReset.exact || sevenReset.countdown}
-                            </span>
-                          ) : null}
-                        </span>
-                      </div>
-                      <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
-                        <div
-                          className="h-full rounded-full transition-all duration-300"
-                          style={{
-                            width: `${row.sevenDayLeft}%`,
-                            background: row.sevenDayLeft < 20 ? "var(--status-warning)" : "var(--ink-secondary)",
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-
-                {!hasWindows && unifiedModel ? (
-                  <div className={cn("flex flex-col gap-1.5")}>
-                    {(() => {
-                      const pct = unifiedModel.leftPct;
-                      const mqReset = formatResetDisplay(unifiedModel.resetsAt, nowMs, false);
-                      return (
-                        <div className="flex flex-col gap-1">
-                          <div className="flex items-center justify-between gap-2" style={{ fontSize: 11.5 }}>
-                            <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
-                              额度池
-                            </span>
-                            <span className="tp-tabular shrink-0" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-                              余 {pct}%
-                              {mqReset ? (
-                                <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                                  {" "}
-                                  · {mqReset.exact || mqReset.countdown}
-                                </span>
-                              ) : null}
-                            </span>
-                          </div>
-                          <div className="h-[3.5px] w-full overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
-                            <div
-                              className="h-full rounded-full transition-all duration-300"
-                              style={{
-                                width: `${pct}%`,
-                                background: pct < 20 ? "var(--status-warning)" : "var(--ink-primary)",
-                              }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                ) : null}
-
-                {!hasWindows && !unifiedModel ? (
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    {row.resetLabel || "已连接就绪 · 按量计费或无固定重置窗口"}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
+          <ArrowUpRight size={13.5} />
+        </button>
+      </div>
     </section>
   );
 }

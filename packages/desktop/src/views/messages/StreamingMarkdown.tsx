@@ -91,12 +91,12 @@ function InlineMemberChip({
     <>
       <span
         className="inline-flex shrink-0 items-center justify-center leading-none"
-        style={{ verticalAlign: "-0.24em", marginInlineEnd: "0.24em" }}
+        style={{ verticalAlign: "-0.34em", marginInlineEnd: "0.28em" }}
       >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={18}
+            size={22}
             staticOnly
             bleed
             title={null}
@@ -105,7 +105,7 @@ function InlineMemberChip({
           <PersonAvatar
             name={member.name}
             avatarUrl={member.avatarUrl ?? undefined}
-            size={16}
+            size={18}
           />
         )}
       </span>

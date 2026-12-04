@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc } from "@3pace/shared";
+import { getEngineStatuses } from "../ai/engines.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -138,6 +139,7 @@ export interface P2pBotProfile {
   avatarColor?: string | null;
   avatarUrl?: string | null;
   mascotExpression?: Bot["mascotExpression"];
+  ownerAvailableModels?: Bot["ownerAvailableModels"];
 }
 
 export interface P2pMessageEnvelope {
@@ -623,10 +625,45 @@ function extractHttpUrl(candidate?: string | null): string | null {
   return match ? match[0].replace(/\/+$/, "") : null;
 }
 
+function collectOwnerAvailableModels(
+  store: ThreePaceStore,
+): NonNullable<Bot["ownerAvailableModels"]> {
+  try {
+    const engines = getEngineStatuses(store.dataDir, store);
+    const seen = new Set<string>();
+    const out: NonNullable<Bot["ownerAvailableModels"]> = [];
+    for (const eng of engines) {
+      const connected =
+        eng.available ||
+        eng.apiKeyConfigured ||
+        Boolean(eng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured));
+      if (!connected) continue;
+      const list =
+        eng.models && eng.models.length > 0
+          ? eng.models
+          : eng.defaultModel
+            ? [{ id: eng.defaultModel, label: eng.defaultModelLabel ?? eng.defaultModel }]
+            : [];
+      for (const m of list) {
+        const modelId = m.id?.trim();
+        if (!modelId) continue;
+        const key = `${eng.engine}:${modelId.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ engine: eng.engine, model: modelId, label: m.label || modelId });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function toBotProfile(
   bot: Bot,
   fallbackOwnerNodeId?: string | null,
   fallbackOwnerName?: string,
+  ownerAvailableModels?: Bot["ownerAvailableModels"],
 ): P2pBotProfile {
   const existingOwnerNode =
     typeof bot.ownerNodeId === "string" && bot.ownerNodeId.trim() ? normalizeRawNodeId(bot.ownerNodeId) || bot.ownerNodeId.trim() : null;
@@ -638,6 +675,10 @@ function toBotProfile(
   const resolvedOwnerName =
     (typeof bot.ownerName === "string" && bot.ownerName.trim() ? bot.ownerName.trim() : "") ||
     (typeof fallbackOwnerName === "string" ? fallbackOwnerName.trim() : "");
+  const effectiveAvailableModels =
+    !bot.isRemoteFriendBot && Array.isArray(ownerAvailableModels) && ownerAvailableModels.length > 0
+      ? ownerAvailableModels
+      : bot.ownerAvailableModels;
   return {
     id: bot.id,
     name: bot.name,
@@ -652,6 +693,9 @@ function toBotProfile(
     avatarColor: bot.avatarColor ?? null,
     avatarUrl: bot.avatarUrl ?? null,
     mascotExpression: bot.mascotExpression ?? null,
+    ...(effectiveAvailableModels && effectiveAvailableModels.length > 0
+      ? { ownerAvailableModels: effectiveAvailableModels }
+      : {}),
   };
 }
 
@@ -1237,7 +1281,9 @@ export class P2pSyncCoordinator {
     const shareCard = status?.shareCard || nodeId;
     const publicIds = Array.isArray(snap.me.publicBotIds) ? new Set(snap.me.publicBotIds) : null;
     const publicBots = publicIds
-      ? snap.bots.filter((b) => publicIds.has(b.id)).map((b) => toBotProfile(b, nodeId, snap.me.name))
+      ? snap.bots
+          .filter((b) => publicIds.has(b.id))
+          .map((b) => toBotProfile(b, nodeId, snap.me.name, collectOwnerAvailableModels(this.store)))
       : [];
     return {
       ok: true,
@@ -2003,7 +2049,9 @@ export class P2pSyncCoordinator {
         : null,
       botProfiles: snap.bots
         .filter((b) => group.memberBotIds.includes(b.id))
-        .map((b) => toBotProfile(b, snap.me.irohNodeId || status?.nodeId, snap.me.name)),
+        .map((b) =>
+          toBotProfile(b, snap.me.irohNodeId || status?.nodeId, snap.me.name, collectOwnerAvailableModels(this.store)),
+        ),
       ...(sharedDocs.length > 0 ? { docs: sharedDocs } : {}),
       ...(sharedMiniApps.length > 0 ? { miniApps: sharedMiniApps } : {}),
     };
@@ -2658,7 +2706,7 @@ export class P2pSyncCoordinator {
       groups: [],
       botProfiles: snap.bots
         .filter((b) => sharedBotIdSet.has(b.id))
-        .map((b) => toBotProfile(b, myNodeId, snap.me.name)),
+        .map((b) => toBotProfile(b, myNodeId, snap.me.name, collectOwnerAvailableModels(this.store))),
       ...(sharedDocs.length > 0 ? { docs: sharedDocs } : {}),
       ...(sharedMiniApps.length > 0 ? { miniApps: sharedMiniApps } : {}),
     };
@@ -4307,7 +4355,9 @@ export class P2pSyncCoordinator {
       threadKind,
       groupId: groupId ?? null,
       message: outboundMessage,
-      botProfile: senderBot ? toBotProfile(senderBot, fromNodeId, snap.me.name) : null,
+      botProfile: senderBot
+        ? toBotProfile(senderBot, fromNodeId, snap.me.name, collectOwnerAvailableModels(this.store))
+        : null,
       ...(peerRunContext ? { peerRunContext } : {}),
       sentAt: Date.now(),
     };
@@ -4719,6 +4769,10 @@ export class P2pSyncCoordinator {
           existing.ownerName = resolvedOwnerName;
           changed = true;
         }
+        if (Array.isArray(profile.ownerAvailableModels) && profile.ownerAvailableModels.length > 0) {
+          existing.ownerAvailableModels = profile.ownerAvailableModels;
+          changed = true;
+        }
         if (typeof profile.ownerDeviceName === "string" && existing.ownerDeviceName !== profile.ownerDeviceName) {
           existing.ownerDeviceName = profile.ownerDeviceName;
           changed = true;
@@ -4774,6 +4828,9 @@ export class P2pSyncCoordinator {
           : `${resolvedOwnerName} 的设备`,
       isRemoteFriendBot: true,
       ownerNodeId: resolvedOwnerNodeId || null,
+      ...(Array.isArray(profile.ownerAvailableModels) && profile.ownerAvailableModels.length > 0
+        ? { ownerAvailableModels: profile.ownerAvailableModels }
+        : {}),
       avatarShape: initialShape,
       avatarColor: initialColor,
       avatarCrop: "mascot",
@@ -4880,7 +4937,7 @@ export class P2pSyncCoordinator {
     const envelopes = sliced.map((item) => this.buildSignedEnvelope(item.threadId, item.msg, item.groupId));
     const botProfiles = snap.bots
       .filter((b) => permittedBotIds.has(b.id))
-      .map((b) => toBotProfile(b, myNodeId, snap.me.name));
+      .map((b) => toBotProfile(b, myNodeId, snap.me.name, collectOwnerAvailableModels(this.store)));
 
     return {
       ok: true,

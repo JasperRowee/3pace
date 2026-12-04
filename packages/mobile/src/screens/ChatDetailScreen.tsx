@@ -143,8 +143,11 @@ export function ChatDetailScreen({
   }, [api, cachedEngines]);
 
   const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
-  const allCatalogBrands = useMemo(
-    () => buildUnifiedBrandGroups(engines, { includeDisconnected: true }),
+  const primaryCatalogBrands = useMemo(
+    () =>
+      buildUnifiedBrandGroups(engines, { includeDisconnected: true }).filter((g) =>
+        g.brand === "chatgpt" || g.brand === "claude" || g.brand === "gemini" || g.brand === "grok",
+      ),
     [engines],
   );
 
@@ -1093,10 +1096,32 @@ export function ChatDetailScreen({
 
             {/* Integrated Downward-Growing Compact Member Drawer (grows seamlessly from the top nav bar) */}
             {selectedHeaderBot && (() => {
-              const effectiveBrands =
-                selectedHeaderBot.isRemoteFriendBot && allCatalogBrands.length > 0
-                  ? allCatalogBrands
-                  : unifiedBrands;
+              const remoteOwnerBrands =
+                selectedHeaderBot.isRemoteFriendBot &&
+                Array.isArray(selectedHeaderBot.ownerAvailableModels) &&
+                selectedHeaderBot.ownerAvailableModels.length > 0
+                  ? buildUnifiedBrandGroups(
+                      Array.from(
+                        selectedHeaderBot.ownerAvailableModels.reduce((acc, item) => {
+                          const list = acc.get(item.engine) ?? [];
+                          list.push({ id: item.model, label: item.label || item.model });
+                          acc.set(item.engine, list);
+                          return acc;
+                        }, new Map<string, Array<{ id: string; label: string }>>()),
+                      ).map(([engId, models]) => ({
+                        engine: engId as Bot["engine"],
+                        label: engId,
+                        available: true,
+                        defaultModel: models[0]?.id ?? "",
+                        models,
+                      })) as EngineAccountStatus[],
+                    )
+                  : null;
+              const effectiveBrands = selectedHeaderBot.isRemoteFriendBot
+                ? (remoteOwnerBrands && remoteOwnerBrands.length > 0
+                    ? remoteOwnerBrands
+                    : primaryCatalogBrands)
+                : unifiedBrands;
               const activeBrandId: UnifiedBrandId | null =
                 modelBrandTab && effectiveBrands.some((b) => b.brand === modelBrandTab)
                   ? modelBrandTab

@@ -440,20 +440,20 @@ function InlineMemberChip({
           display: "inline-flex",
           alignItems: "center",
           justifyContent: "center",
-          verticalAlign: "-0.22em",
-          marginRight: 4,
+          verticalAlign: "-0.32em",
+          marginRight: 5,
           lineHeight: 0,
         }}
       >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={18}
+            size={22}
             staticOnly
             bleed
           />
         ) : (
-          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={16} />
+          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={18} />
         )}
       </span>
       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{member.name}</span>

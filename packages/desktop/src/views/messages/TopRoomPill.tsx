@@ -523,7 +523,21 @@ export function TopRoomPill({
   const visibleHoverPlatformTabs = useMemo(() => {
     if (!hoveredBot) return [];
     if (hoveredBot.isRemoteFriendBot) {
-      return ALL_PLATFORM_TABS;
+      const ownerModels = hoveredBot.ownerAvailableModels;
+      if (Array.isArray(ownerModels) && ownerModels.length > 0) {
+        const ownerPlatforms = new Set<QuickPlatformId>();
+        for (const m of ownerModels) {
+          ownerPlatforms.add(resolveQuickPlatformId(m.model, m.engine));
+        }
+        return ALL_PLATFORM_TABS.filter(
+          (tab) => ownerPlatforms.has(tab.id) || tab.id === hoveredBotPlatform,
+        );
+      }
+      // Fallback before first P2P profile sync: only primary 4 platforms (never GLM/DeepSeek/etc.)
+      const PRIMARY_4: ReadonlySet<QuickPlatformId> = new Set<QuickPlatformId>(["openai", "claude", "gemini", "grok"]);
+      return ALL_PLATFORM_TABS.filter(
+        (tab) => PRIMARY_4.has(tab.id) || tab.id === hoveredBotPlatform,
+      );
     }
     return ALL_PLATFORM_TABS.filter(
       (tab) => connectedPlatforms.has(tab.id) || tab.id === hoveredBotPlatform,
@@ -541,7 +555,12 @@ export function TopRoomPill({
     const seen = new Set<string>();
     const list: QuickModelOption[] = [];
 
-    const allowCatalogFallback = Boolean(hoveredBot.isRemoteFriendBot);
+    const ownerModels = hoveredBot.isRemoteFriendBot ? hoveredBot.ownerAvailableModels : undefined;
+    const hasOwnerModelSnapshot = Array.isArray(ownerModels) && ownerModels.length > 0;
+    const PRIMARY_4: ReadonlySet<QuickPlatformId> = new Set<QuickPlatformId>(["openai", "claude", "gemini", "grok"]);
+    const allowCatalogFallback =
+      Boolean(hoveredBot.isRemoteFriendBot) && !hasOwnerModelSnapshot && PRIMARY_4.has(effectiveHoverPlatform);
+
     const pushIfMatching = (opt: QuickModelOption) => {
       if (resolveQuickPlatformId(opt.model, opt.engine) !== effectiveHoverPlatform) return;
       const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
@@ -552,31 +571,47 @@ export function TopRoomPill({
       list.push(opt);
     };
 
-    for (const opt of modelOptions) {
-      pushIfMatching(opt);
-    }
-
-    // Include models directly from connected liveEngines (or all catalog engines for remote friend bots)
-    for (const eng of liveEngines) {
-      if (!allowCatalogFallback && !eng.available) continue;
-      const candidates =
-        eng.models && eng.models.length > 0
-          ? eng.models
-          : eng.defaultModel
-            ? [{ id: eng.defaultModel, label: eng.defaultModelLabel ?? formatModelLabel(eng.defaultModel) }]
-            : [];
-      for (const m of candidates) {
-        const modelId = m.id.trim();
+    if (hasOwnerModelSnapshot) {
+      for (const m of ownerModels) {
+        const modelId = m.model.trim();
         if (!modelId) continue;
         pushIfMatching({
-          key: `${eng.engine}:${modelId}`,
-          engine: eng.engine,
-          family: detectModelFamily(modelId, eng.engine),
+          key: `${m.engine}:${modelId}`,
+          engine: m.engine,
+          family: detectModelFamily(modelId, m.engine),
           model: modelId,
           label: formatModelLabel(modelId, m.label),
-          engineLabel: eng.label,
+          engineLabel: m.engine,
           available: true,
         });
+      }
+    } else {
+      for (const opt of modelOptions) {
+        pushIfMatching(opt);
+      }
+
+      // Include models directly from connected liveEngines (or primary 4 fallback before first sync)
+      for (const eng of liveEngines) {
+        if (!allowCatalogFallback && !eng.available) continue;
+        const candidates =
+          eng.models && eng.models.length > 0
+            ? eng.models
+            : eng.defaultModel
+              ? [{ id: eng.defaultModel, label: eng.defaultModelLabel ?? formatModelLabel(eng.defaultModel) }]
+              : [];
+        for (const m of candidates) {
+          const modelId = m.id.trim();
+          if (!modelId) continue;
+          pushIfMatching({
+            key: `${eng.engine}:${modelId}`,
+            engine: eng.engine,
+            family: detectModelFamily(modelId, eng.engine),
+            model: modelId,
+            label: formatModelLabel(modelId, m.label),
+            engineLabel: eng.label,
+            available: true,
+          });
+        }
       }
     }
 

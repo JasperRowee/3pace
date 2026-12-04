@@ -284,6 +284,8 @@ export interface Bot {
   isRemoteFriendBot?: boolean;
   /** True when the local user explicitly overrode a remote friend bot's engine/model/reasoningEffort for their turns */
   localModelOverride?: boolean;
+  /** Snapshot of the remote bot owner's currently connected/available models (synced over P2P) */
+  ownerAvailableModels?: Array<{ engine: AiEngineId; model: string; label?: string }>;
   /** Raw Iroh NodeId of the remote owner when isRemoteFriendBot is true */
   ownerNodeId?: string | null;
   avatarShape?: string | null;

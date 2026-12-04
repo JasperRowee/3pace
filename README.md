@@ -2,9 +2,9 @@
 
 The official site of [3pace](https://github.com/JasperRowee/3pace), served at **https://jasperrowee.github.io/3pace/**.
 
-- `index.html` — home page (WebGL planet horizon, product showcase, live GitHub stars and latest release)
+- `index.html` — home page: an exploded 3D view of the app that closes as you scroll and plays a chat, a scroll story, live bot mascots, live GitHub stars and the latest release
 - `privacy.html`, `terms.html`, `support.html` — the pages the App Store listing links to (Chinese and English)
-- `public/avatars/` — bot mascots pre-rendered from 3pace's own self-hosted avatar engine (`npm run avatars` with 3pace running on :19300)
+- `vendor/grok-avatar-engine/` — the same self-hosted avatar engine 3pace ships (MIT); the mascots on the page are drawn live by it
 
 ```bash
 npm install

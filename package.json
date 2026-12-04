@@ -5,8 +5,7 @@
   "scripts": {
     "dev": "vite --port 15400",
     "build": "vite build",
-    "preview": "vite preview --port 15400",
-    "avatars": "node scripts/render-avatars.mjs"
+    "preview": "vite preview --port 15400"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

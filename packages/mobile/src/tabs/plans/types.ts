@@ -356,8 +356,8 @@ function normalizeQuotaAccountName(
   isDefault?: boolean,
 ): string {
   const trimmed = rawName.trim();
+  const lower = trimmed.toLowerCase();
   if (isGeminiEngine(engine)) {
-    const lower = trimmed.toLowerCase();
     if (
       !trimmed ||
       lower === "gemini" ||
@@ -373,6 +373,47 @@ function normalizeQuotaAccountName(
       return "Gemini";
     }
   }
+  if (engine === "codex" || engine === "openai") {
+    if (
+      !trimmed ||
+      lower === "codex" ||
+      lower === "openai" ||
+      lower === "chatgpt" ||
+      lower === "chatgpt (openai)" ||
+      lower === "codex cli" ||
+      lower.includes("codex 默认") ||
+      trimmed === "默认本机账号" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "ChatGPT";
+    }
+  }
+  if (engine === "claude") {
+    if (
+      !trimmed ||
+      lower === "claude" ||
+      lower === "claude code" ||
+      lower.includes("claude 默认") ||
+      trimmed === "默认本机账号" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "Claude";
+    }
+  }
+  if (engine === "grok") {
+    if (
+      !trimmed ||
+      lower === "grok" ||
+      lower === "grok (xai)" ||
+      lower === "xai" ||
+      lower.includes("grok 默认") ||
+      trimmed === "默认本机账号" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "Grok";
+    }
+    return trimmed.replace(/\s*\(xAI\)\s*$/i, "").trim() || "Grok";
+  }
   return trimmed;
 }
 
@@ -381,15 +422,14 @@ function getEngineTag(engine: AiEngineId): string {
     case "claude":
       return "Claude";
     case "codex":
-      return "Codex";
+    case "openai":
+      return "ChatGPT";
     case "antigravity":
     case "antigravity-acp":
     case "gemini":
       return "Gemini";
     case "grok":
       return "Grok";
-    case "openai":
-      return "OpenAI";
     case "deepseek":
       return "DeepSeek";
     case "kimi":
@@ -620,7 +660,9 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         accountName,
         engineTag,
         available: isConnected,
-        planLabel: q?.planLabel ?? null,
+        planLabel:
+          q?.planLabel ??
+          (eng.engine === "antigravity" || eng.engine === "antigravity-acp" ? "Antigravity" : null),
         fiveHourLeft,
         fiveHourResetsAt,
         sevenDayLeft,

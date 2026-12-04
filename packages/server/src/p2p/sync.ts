@@ -2601,12 +2601,20 @@ export class P2pSyncCoordinator {
     const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
 
     // Project/team invite only shares project-level bots (plus project-exclusive bots) as a read-only roster;
-    // it NEVER bundles or force-joins project groups.
-    const sharedBotIdSet = new Set<string>([
+    // it NEVER bundles or force-joins project groups, and NEVER leaks bots exclusive to other projects.
+    const botById = new Map(snap.bots.map((b) => [b.id, b]));
+    const rawCandidateIds = new Set<string>([
       ...(project.botIds ?? []),
       ...(project.memberBotIds ?? []),
       ...snap.bots.filter((b) => b.exclusiveProjectId === project.id).map((b) => b.id),
     ]);
+    const sharedBotIdSet = new Set<string>();
+    for (const botId of rawCandidateIds) {
+      const bot = botById.get(botId);
+      if (!bot) continue;
+      if (bot.exclusiveProjectId && bot.exclusiveProjectId !== project.id) continue;
+      sharedBotIdSet.add(botId);
+    }
 
     const sharedDocs = snap.docs
       .filter(
@@ -2863,7 +2871,13 @@ export class P2pSyncCoordinator {
         if (!project.memberFriendIds.includes(friend.id)) {
           project.memberFriendIds.push(friend.id);
         }
-        const mergedBots = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? []), ...incomingBotIds])];
+        const botById = new Map(snap.bots.map((b) => [b.id, b]));
+        const mergedBots = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? []), ...incomingBotIds])].filter(
+          (bid) => {
+            const bot = botById.get(bid);
+            return !bot?.exclusiveProjectId || bot.exclusiveProjectId === projId;
+          },
+        );
         project.botIds = mergedBots;
         project.memberBotIds = mergedBots;
         project.updatedAt = now;

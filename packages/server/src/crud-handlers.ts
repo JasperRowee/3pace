@@ -13,6 +13,7 @@ import type {
   TeamRole,
   UserProfile,
 } from "@3pace/shared";
+import { getEngineStatuses } from "./ai/engines.ts";
 import { handleAssetAndStudioMutations } from "./crud-studio.ts";
 import { type ThreePaceStore, buildDefaultProjectNormDocs } from "./db.ts";
 import {
@@ -408,8 +409,13 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("project_permissions_patched", (snap) => {
         const project = snap.projects.find((p) => p.id === projectId);
         if (!project) throw new Error(`Project not found: ${projectId}`);
+        const isExplicitLocalOwner =
+          !project.ownerNodeId ||
+          project.ownerNodeId === "me" ||
+          project.ownerNodeId === snap.me.id ||
+          project.permissions?.memberRoles?.me === "owner";
         const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
-        if (!canManageTeamMember(actorRole, null, "edit_permissions")) {
+        if (!isExplicitLocalOwner && !canManageTeamMember(actorRole, null, "edit_permissions")) {
           throw makeHttpError(403, "仅团队主人或管理员可修改团队权限配置");
         }
         const now = Date.now();
@@ -424,7 +430,10 @@ export function handleEntityMutations(store: ThreePaceStore) {
             ];
           }
         }
-        const nextMultisig: TeamPermissionsConfig["multisigRules"] = { ...(current.multisigRules ?? {}) };
+        const nextMultisig: TeamPermissionsConfig["multisigRules"] =
+          incoming.multisigRules !== undefined && incoming.multisigRules && typeof incoming.multisigRules === "object"
+            ? {}
+            : { ...(current.multisigRules ?? {}) };
         if (incoming.multisigRules && typeof incoming.multisigRules === "object") {
           for (const [domain, rule] of Object.entries(incoming.multisigRules)) {
             if (!VALID_TEAM_DOMAINS.has(domain as TeamPermissionDomain)) continue;
@@ -804,6 +813,15 @@ export function handleEntityMutations(store: ThreePaceStore) {
 
     createBot(body: Partial<Bot>) {
       const sec = loadUserSettings(store).security;
+      const connectedEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+      const preferredEngine = body.engine
+        ? connectedEngines.find((e) => e.engine === body.engine)
+        : connectedEngines[0];
+      const resolvedEngine = body.engine ?? preferredEngine?.engine ?? "codex";
+      const resolvedModel =
+        typeof body.model === "string"
+          ? body.model
+          : (preferredEngine?.defaultModel ?? "");
       return store.mutate("bot_created", (snap) => {
         const now = Date.now();
         const id = body.id ?? makeId("bot");
@@ -831,8 +849,8 @@ export function handleEntityMutations(store: ThreePaceStore) {
           avatarCrop: body.avatarCrop ?? "mascot",
           avatarUrl: body.avatarUrl ?? null,
           mascotExpression: body.mascotExpression ?? "idle",
-          engine: body.engine ?? "codex",
-          model: body.model ?? "gpt-5.4",
+          engine: resolvedEngine,
+          model: resolvedModel,
           accountProfileId: body.accountProfileId ?? null,
           exclusiveProjectId: typeof body.exclusiveProjectId === "string" && body.exclusiveProjectId.trim() ? body.exclusiveProjectId.trim() : null,
           ...(body.runtimeTarget ? { runtimeTarget: body.runtimeTarget } : {}),
@@ -850,7 +868,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         snap.bots.push(bot);
         enforceExclusiveBotProjectInvariant(snap);
         snap.threads.push({
-          id: dmThreadId, kind: "bot_dm", targetId: id, title: bot.name, subtitle: `${bot.title} · ${bot.model}`,
+          id: dmThreadId, kind: "bot_dm", targetId: id, title: bot.name, subtitle: bot.model ? `${bot.title} · ${bot.model}` : bot.title,
           pinned: false, hidden: false, unreadCount: 0, lastMessagePreview: "Bot 已就绪", lastMessageAt: now,
         });
         snap.messagesByThread[dmThreadId] = [];
@@ -868,8 +886,12 @@ export function handleEntityMutations(store: ThreePaceStore) {
       store.mutate("me_named", (snap) => {
         snap.me.name = myName;
       });
+      const connectedEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+      const primaryEngine = connectedEngines[0];
       const created = this.createBot({
         ...a,
+        engine: a.engine ?? primaryEngine?.engine ?? "codex",
+        model: typeof a.model === "string" ? a.model : (primaryEngine?.defaultModel ?? ""),
         name: assistantName,
         title: a.title ?? "我的助理",
         systemPrompt:

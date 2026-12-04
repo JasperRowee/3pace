@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   AppBootstrapSnapshot,
   Bot,
@@ -424,10 +427,10 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
     },
 
     deleteSkill(skillId: string) {
-      return store.mutate("skill_deleted", (snap) => {
+      const removed = store.mutate("skill_deleted", (snap) => {
         const idx = snap.skills.findIndex((s) => s.id === skillId);
         if (idx < 0) throw new Error(`Skill not found: ${skillId}`);
-        snap.skills.splice(idx, 1);
+        const [removedSkill] = snap.skills.splice(idx, 1);
         for (const bot of snap.bots) {
           if (Array.isArray(bot.skillIds)) {
             bot.skillIds = bot.skillIds.filter((id) => id !== skillId);
@@ -442,8 +445,42 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
             }
           }
         }
-        return { ok: true, deletedId: skillId };
+        return { ok: true, deletedId: skillId, slug: removedSkill?.slug };
       });
+
+      const skillDirs = [
+        path.join(os.homedir(), ".3pace", "skills"),
+        path.join(store.dataDir, "skills"),
+      ];
+      const segments = [skillId, removed.slug].filter(
+        (seg): seg is string =>
+          typeof seg === "string" &&
+          seg.trim().length > 0 &&
+          !seg.includes("/") &&
+          !seg.includes("\\") &&
+          !seg.includes("..") &&
+          seg !== "." &&
+          seg !== "..",
+      );
+      for (const baseDir of skillDirs) {
+        const resolvedBase = path.resolve(baseDir);
+        if (!fs.existsSync(resolvedBase)) continue;
+        for (const seg of segments) {
+          for (const candidateName of [seg, `${seg}.md`]) {
+            const candidatePath = path.resolve(resolvedBase, candidateName);
+            if (!candidatePath.startsWith(resolvedBase + path.sep)) continue;
+            try {
+              if (fs.existsSync(candidatePath)) {
+                fs.rmSync(candidatePath, { recursive: true, force: true });
+              }
+            } catch {
+              // ignore local cleanup errors
+            }
+          }
+        }
+      }
+
+      return { ok: true, deletedId: skillId };
     },
 
     installSkill(skillId: string, installed?: boolean) {

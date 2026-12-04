@@ -532,9 +532,9 @@ export function ModelFamilyIcon({
         className={cn("shrink-0", className)}
       >
         <defs>
-          <linearGradient id={gradId} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#1A73E8" />
-            <stop offset="52%" stopColor="#8E75FF" />
+          <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="52%" stopColor="#9B72CB" />
             <stop offset="100%" stopColor="#D96570" />
           </linearGradient>
         </defs>
@@ -827,10 +827,20 @@ export interface SimpleModelMenuProps {
   onClose: () => void;
 }
 
+export function hasAnyConnectedEngine(
+  liveEngines: EngineAccountStatus[],
+  modelOptions: QuickModelOption[],
+): boolean {
+  if (liveEngines.length > 0) {
+    return liveEngines.some((eng) => isEngineConnected(eng));
+  }
+  return modelOptions.some((opt) => opt.available);
+}
+
 const FAMILY_TABS: Array<{ id: ModelFamily; label: string }> = [
+  { id: "gpt", label: "ChatGPT" },
   { id: "claude", label: "Claude" },
-  { id: "gpt", label: "GPT" },
-  { id: "gemini", label: "Antigravity" },
+  { id: "gemini", label: "Gemini" },
 ];
 
 const EFFORT_ITEMS: Array<{ value: NonNullable<Bot["effortLevel"]>; label: string }> = [
@@ -854,7 +864,10 @@ export function SimpleModelMenu({
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
   const connectedFamilies = useMemo(() => resolveConnectedFamilies(liveEngines), [liveEngines]);
-  const noEnginesConnected = connectedFamilies.size === 0;
+  const noEnginesConnected = useMemo(
+    () => !hasAnyConnectedEngine(liveEngines, modelOptions),
+    [liveEngines, modelOptions],
+  );
   const botFamily = useMemo<ModelFamily | null>(
     () => (bot ? detectModelFamily(bot.model, bot.engine) : null),
     [bot?.model, bot?.engine],
@@ -862,7 +875,7 @@ export function SimpleModelMenu({
 
   const visibleTabs = useMemo(() => {
     if (noEnginesConnected) {
-      return FAMILY_TABS.map((tab) => ({ ...tab, connected: false }));
+      return [];
     }
     return FAMILY_TABS.filter((tab) => connectedFamilies.has(tab.id) || tab.id === botFamily).map(
       (tab) => ({
@@ -965,158 +978,175 @@ export function SimpleModelMenu({
         boxShadow: "var(--shadow-popover)",
       }}
     >
-      {/* Dynamic brand header bar — hidden when only 1 family is connected */}
-      {showTabBar ? (
-        <div
-          className={cn(
-            "grid gap-0.5 border-b border-[#EBECEF] px-0.5 [.dark_&]:border-[var(--edge-hairline)]",
-            visibleTabs.length === 2 ? "grid-cols-2" : "grid-cols-3",
-          )}
-        >
-          {visibleTabs.map((tab) => {
-            const active = effectiveFamily === tab.id;
-            const showDisconnectedTag = !noEnginesConnected && !tab.connected;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSelectedFamily(tab.id)}
-                className={cn(
-                  "inline-flex h-8 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-1.5 text-[12px] cursor-pointer outline-none focus:outline-none transition-colors -mb-[1px]",
-                  active
-                    ? "border-[#111315] font-semibold text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
-                    : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <ModelFamilyIcon family={tab.id} size={12} />
-                <span className="truncate">{tab.label}</span>
-                {showDisconnectedTag ? (
-                  <span
-                    className="shrink-0 rounded-full border border-[#EBECEF] px-1 text-[9.5px] leading-[1.35] font-normal text-[var(--ink-muted)] [.dark_&]:border-[var(--edge-hairline)]"
-                  >
-                    未连
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {/* Clean 1-line note when 0 engines are connected locally */}
       {noEnginesConnected ? (
-        <div className="px-2 py-1 text-[11px] text-[var(--ink-tertiary)]">
-          未检测到本机已连接引擎，请前往设置登录
-        </div>
-      ) : !activeFamilyConnected ? (
-        <div className="px-2 py-1 text-[11px] text-[var(--ink-tertiary)]">
-          当前所选模型所属引擎本机未连接
-        </div>
-      ) : null}
-
-      {/* Optional subtle 1-line quota strip ONLY when real live window exists */}
-      {activeFamilyConnected && quotaState.windowSummaryText ? (
-        <div
-          className="flex items-center justify-between rounded-[8px] border px-2.5 py-1 text-[11px]"
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }));
+          }}
+          className="tp-press flex w-full flex-col items-center justify-center gap-1 rounded-[10px] border px-3 py-4 text-center cursor-pointer outline-none transition-colors hover:bg-[var(--bg-hover)]"
           style={{
-            background: quotaState.isWarning
-              ? "color-mix(in srgb, var(--status-warning) 10%, transparent)"
-              : "transparent",
-            borderColor: quotaState.isWarning
-              ? "color-mix(in srgb, var(--status-warning) 28%, transparent)"
-              : "var(--edge-hairline)",
-            color: quotaState.isWarning ? "var(--status-warning)" : "var(--ink-tertiary)",
+            background: "var(--bg-subtle)",
+            borderColor: "var(--edge-hairline)",
           }}
         >
-          <span>实时额度</span>
-          <span className="tp-tabular font-medium">{quotaState.windowSummaryText}</span>
-        </div>
-      ) : activeFamilyConnected && effectiveFamily === "gemini" && quotaState.antigravityConnected ? (
-        <div className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] text-[var(--ink-tertiary)]">
-          <span
-            className="h-1.5 w-1.5 shrink-0 rounded-full"
-            style={{ background: "var(--status-online)" }}
-          />
-          <span>本机 Antigravity 已连接</span>
-        </div>
-      ) : null}
-
-      {/* Clean 34px deduplicated model rows */}
-      <div className="flex max-h-[204px] flex-col gap-0.5 overflow-y-auto py-0.5">
-        {familyModels.map((opt) => {
-          const isSelected = bot.model.toLowerCase() === opt.model.toLowerCase();
-          const modelLeftPct = activeFamilyConnected
-            ? matchPerModelQuotaPct(opt, quotaState.modelQuotas)
-            : null;
-
-          return (
-            <button
-              key={opt.key}
-              type="button"
-              onClick={() => {
-                void onUpdateBot(bot.id, { engine: opt.engine, model: opt.model });
-                onClose();
-              }}
+          <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">未绑定模型</span>
+          <span className="text-[11px] font-normal text-[var(--ink-tertiary)]">
+            尚未连接任何模型账号 · 点击前往设置绑定
+          </span>
+        </button>
+      ) : (
+        <>
+          {/* Dynamic brand header bar — hidden when only 1 family is connected */}
+          {showTabBar ? (
+            <div
               className={cn(
-                "flex min-h-[34px] w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[13px] cursor-pointer outline-none focus:outline-none transition-colors",
-                isSelected
-                  ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
-                  : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                "grid gap-0.5 border-b border-[#EBECEF] px-0.5 [.dark_&]:border-[var(--edge-hairline)]",
+                visibleTabs.length === 2 ? "grid-cols-2" : "grid-cols-3",
               )}
             >
-              <span className="flex min-w-0 items-center gap-2">
-                <ModelFamilyIcon family={opt.family} size={13} />
-                <span className="truncate">{opt.label}</span>
-              </span>
-
-              <span className="flex shrink-0 items-center gap-1.5">
-                {modelLeftPct !== null ? (
-                  <span
-                    className="tp-tabular text-[11px]"
-                    style={{
-                      color: modelLeftPct < 20 ? "var(--status-warning)" : "var(--ink-tertiary)",
-                    }}
+              {visibleTabs.map((tab) => {
+                const active = effectiveFamily === tab.id;
+                const showDisconnectedTag = !tab.connected;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSelectedFamily(tab.id)}
+                    className={cn(
+                      "inline-flex h-8 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-1.5 text-[12px] cursor-pointer outline-none focus:outline-none transition-colors -mb-[1px]",
+                      active
+                        ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
+                        : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
                   >
-                    {modelLeftPct}%
-                  </span>
-                ) : !opt.available ? (
-                  <span className="text-[11px] text-[var(--ink-muted)]">未连接</span>
-                ) : null}
-                <span className="inline-flex w-3.5 items-center justify-center">
-                  {isSelected ? <Check size={13.5} strokeWidth={2.3} /> : null}
-                </span>
-              </span>
-            </button>
-          );
-        })}
-      </div>
+                    <ModelFamilyIcon family={tab.id} size={12} />
+                    <span className="truncate">{tab.label}</span>
+                    {showDisconnectedTag ? (
+                      <span
+                        className="shrink-0 rounded-full border border-[#EBECEF] px-1 text-[9.5px] leading-[1.35] font-normal text-[var(--ink-muted)] [.dark_&]:border-[var(--edge-hairline)]"
+                      >
+                        未连
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
-      {/* Footer Row: Thinking Effort Segmented Control */}
-      <div
-        className="flex items-center justify-between gap-2 border-t border-[#EBECEF] px-1 pt-2 [.dark_&]:border-[var(--edge-hairline)]"
-      >
-        <span className="text-[11.5px] text-[var(--ink-tertiary)]">思考强度</span>
-        <div className="inline-flex items-center gap-0.5 rounded-[8px] border border-[#EBECEF] bg-white p-0.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-canvas)]">
-          {EFFORT_ITEMS.map((item) => {
-            const active = currentEffort === item.value;
-            return (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => void onUpdateBot(bot.id, { effortLevel: item.value })}
-                className={cn(
-                  "h-6 rounded-[6px] border-0 px-2.5 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
-                  active
-                    ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+          {!activeFamilyConnected ? (
+            <div className="px-2 py-1 text-[11px] text-[var(--ink-tertiary)]">
+              当前所选模型所属引擎本机未连接
+            </div>
+          ) : null}
+
+          {/* Optional subtle 1-line quota strip ONLY when real live window exists */}
+          {activeFamilyConnected && quotaState.windowSummaryText ? (
+            <div
+              className="flex items-center justify-between rounded-[8px] border px-2.5 py-1 text-[11px]"
+              style={{
+                background: quotaState.isWarning
+                  ? "color-mix(in srgb, var(--status-warning) 10%, transparent)"
+                  : "transparent",
+                borderColor: quotaState.isWarning
+                  ? "color-mix(in srgb, var(--status-warning) 28%, transparent)"
+                  : "var(--edge-hairline)",
+                color: quotaState.isWarning ? "var(--status-warning)" : "var(--ink-tertiary)",
+              }}
+            >
+              <span>实时额度</span>
+              <span className="tp-tabular font-medium">{quotaState.windowSummaryText}</span>
+            </div>
+          ) : activeFamilyConnected && effectiveFamily === "gemini" && quotaState.antigravityConnected ? (
+            <div className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] text-[var(--ink-tertiary)]">
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ background: "var(--status-online)" }}
+              />
+              <span>Gemini · Antigravity 已连接</span>
+            </div>
+          ) : null}
+
+          {/* Clean 34px deduplicated model rows */}
+          <div className="flex max-h-[204px] flex-col gap-0.5 overflow-y-auto py-0.5">
+            {familyModels.map((opt) => {
+              const isSelected = bot.model.toLowerCase() === opt.model.toLowerCase();
+              const modelLeftPct = activeFamilyConnected
+                ? matchPerModelQuotaPct(opt, quotaState.modelQuotas)
+                : null;
+
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => {
+                    void onUpdateBot(bot.id, { engine: opt.engine, model: opt.model });
+                    onClose();
+                  }}
+                  className={cn(
+                    "flex min-h-[34px] w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[13px] cursor-pointer outline-none focus:outline-none transition-colors",
+                    isSelected
+                      ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                      : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ModelFamilyIcon family={opt.family} size={13} />
+                    <span className="truncate">{opt.label}</span>
+                  </span>
+
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {modelLeftPct !== null ? (
+                      <span
+                        className="tp-tabular text-[11px]"
+                        style={{
+                          color: modelLeftPct < 20 ? "var(--status-warning)" : "var(--ink-tertiary)",
+                        }}
+                      >
+                        {modelLeftPct}%
+                      </span>
+                    ) : !opt.available ? (
+                      <span className="text-[11px] text-[var(--ink-muted)]">未连接</span>
+                    ) : null}
+                    <span className="inline-flex w-3.5 items-center justify-center">
+                      {isSelected ? <Check size={13.5} strokeWidth={2.3} /> : null}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Footer Row: Thinking Effort Segmented Control */}
+          <div
+            className="flex items-center justify-between gap-2 border-t border-[#EBECEF] px-1 pt-2 [.dark_&]:border-[var(--edge-hairline)]"
+          >
+            <span className="text-[11.5px] text-[var(--ink-tertiary)]">思考强度</span>
+            <div className="inline-flex items-center gap-0.5 rounded-[8px] border border-[#EBECEF] bg-white p-0.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-canvas)]">
+              {EFFORT_ITEMS.map((item) => {
+                const active = currentEffort === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => void onUpdateBot(bot.id, { effortLevel: item.value })}
+                    className={cn(
+                      "h-6 rounded-[6px] border-0 px-2.5 text-[11.5px] cursor-pointer outline-none focus:outline-none transition-colors",
+                      active
+                        ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
     </div>,
     document.body,
   );
@@ -1338,6 +1368,7 @@ export function ComposerControls({
   coreWorkflows,
   armedRhythmId,
   discussion,
+  thinkingPresets = [],
   activeThinkingPreset,
   onChangeArmedRhythm,
   onChangeDiscussion,
@@ -1730,17 +1761,17 @@ export function ComposerControls({
         <ChevronDown size={11} className="opacity-65" />
       </button>
 
-      {/* Subtle Removable Active Skill Scheme Tag (hidden when 无; selected via + menu) */}
+      {/* Subtle Removable Active Thinking Module Tag (hidden when 无) */}
       {activeThinkingPreset ? (
         <div
           className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--bg-subtle)] pr-1 pl-2 text-[11.5px] text-[var(--ink-secondary)] select-none"
-          title="当前已启用技能方案（点击 × 切回无，或在 + 菜单切换）"
+          title="当前已启用思考模块（点击 × 切回无，或在工作流菜单切换）"
         >
-          <span className="max-w-[128px] truncate">技能方案: {activeThinkingPreset.name}</span>
+          <span className="max-w-[128px] truncate">思考模块: {activeThinkingPreset.name}</span>
           <button
             type="button"
-            aria-label="关闭技能方案"
-            title="关闭技能方案"
+            aria-label="关闭思考模块"
+            title="关闭思考模块"
             onClick={(e) => {
               e.stopPropagation();
               void onSelectThinkingPreset(null);
@@ -2080,11 +2111,91 @@ export function ComposerControls({
           </div>
         ) : (
           <div className="flex flex-col gap-1.5 p-2">
-            <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-              工作流
+            {/* Primary Section: 思考模块 (Thinking Module / Preset — distinct from / single skills) */}
+            <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">思考模块</span>
+              <span className="text-[10px] text-[var(--ink-muted)]">区别于 / 单项技能</span>
             </div>
 
-            <div className="flex max-h-[300px] flex-col gap-0.5 overflow-y-auto">
+            <div className="flex max-h-[140px] flex-col gap-0.5 overflow-y-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  void onSelectThinkingPreset(null);
+                  closeWorkflowPopover();
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                  !activeThinkingPreset
+                    ? "bg-[var(--bg-raised)]"
+                    : "bg-transparent hover:bg-[var(--bg-hover)]",
+                )}
+              >
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={cn(
+                      "truncate text-[12.5px] text-[var(--ink-primary)]",
+                      !activeThinkingPreset && "font-medium",
+                    )}
+                  >
+                    默认（无思考模块）
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                    按模型默认思考方式响应
+                  </div>
+                </div>
+                <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                  {!activeThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
+                </span>
+              </button>
+
+              {thinkingPresets.map((preset) => {
+                const selected = activeThinkingPreset?.id === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      void onSelectThinkingPreset(preset.id);
+                      closeWorkflowPopover();
+                    }}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                      selected
+                        ? "bg-[var(--bg-raised)]"
+                        : "bg-transparent hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={cn(
+                          "truncate text-[12.5px] text-[var(--ink-primary)]",
+                          selected && "font-medium",
+                        )}
+                      >
+                        {preset.name}
+                      </div>
+                      {preset.description ? (
+                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {preset.description}
+                        </div>
+                      ) : null}
+                    </div>
+                    <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                      {selected ? <Check size={13} strokeWidth={2.25} /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
+
+            <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
+              工作流节奏
+            </div>
+
+            <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto">
               {builtInRhythms.map((r) => renderPresetRow(r))}
 
               {customRhythms.length > 0 ? (
@@ -2202,25 +2313,56 @@ export function ComposerControls({
   /* BOT DM COMPOSER CONTROLS                                                 */
   /* ======================================================================== */
   if (!group && dmBot) {
+    const hasConnected = hasAnyConnectedEngine(liveEngines, modelOptions);
     const family = detectModelFamily(dmBot.model, dmBot.engine);
     const effortText = formatEffortLabel(dmBot.effortLevel);
     return (
       <>
-        <button
-          type="button"
-          title={`切换 ${dmBot.name} 模型与思考强度`}
-          className={BORDERLESS_CONTROL_CLS}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setDmModelAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-          }}
-        >
-          <ModelFamilyIcon family={family} size={12.5} />
-          <span className="max-w-[180px] truncate">
-            {dmModelLabel} · {effortText}
-          </span>
-          <ChevronDown size={11} className="opacity-65" />
-        </button>
+        {!hasConnected ? (
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              title="尚未连接任何模型账号，点击前往设置绑定"
+              className={BORDERLESS_CONTROL_CLS}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                setDmModelAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+              }}
+            >
+              <span className="text-[var(--ink-muted)]">未绑定模型</span>
+              <ChevronDown size={11} className="opacity-65" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
+              }
+              className="tp-press h-6 rounded-md border px-2 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none transition-colors"
+              style={{
+                background: "var(--bg-subtle)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              前往连接
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            title={`切换 ${dmBot.name} 模型与思考强度`}
+            className={BORDERLESS_CONTROL_CLS}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setDmModelAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+            }}
+          >
+            <ModelFamilyIcon family={family} size={12.5} />
+            <span className="max-w-[180px] truncate">
+              {dmModelLabel} · {effortText}
+            </span>
+            <ChevronDown size={11} className="opacity-65" />
+          </button>
+        )}
 
         {renderSharedControls()}
 

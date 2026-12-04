@@ -182,7 +182,8 @@ export function ProjectInspector({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Team permissions state
+  // Team permissions state (with immediate local optimistic state)
+  const [optimisticPerms, setOptimisticPerms] = useState<TeamPermissionsConfig | null>(null);
   const [permSaving, setPermSaving] = useState(false);
   const [roleBusyKey, setRoleBusyKey] = useState<string | null>(null);
   const [permError, setPermError] = useState<string | null>(null);
@@ -195,9 +196,12 @@ export function ProjectInspector({
   const [newGroupName, setNewGroupName] = useState("");
   const [creatingGroup, setCreatingGroup] = useState(false);
 
-  // Project Logo modal state
+  // Project Logo & Bot modal state
   const [logoModalOpen, setLogoModalOpen] = useState(false);
   const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
+  const [addBotsOpen, setAddBotsOpen] = useState(false);
+  const [selectedAddBotIds, setSelectedAddBotIds] = useState<string[]>([]);
+  const [addBotsBusy, setAddBotsBusy] = useState(false);
 
   // Formal Friend invite / remove confirmation modal state
   const [inviteFriendsOpen, setInviteFriendsOpen] = useState(false);
@@ -215,9 +219,12 @@ export function ProjectInspector({
     setConfirmDelete(false);
     setDeleting(false);
     setLogoModalOpen(false);
+    setAddBotsOpen(false);
+    setSelectedAddBotIds([]);
     setInviteFriendsOpen(false);
     setSelectedInviteIds([]);
     setRemoveFriendTarget(null);
+    setOptimisticPerms(null);
     setPermError(null);
     setAddingCustomRule(false);
     setCustomRuleText("");
@@ -229,21 +236,40 @@ export function ProjectInspector({
     [snapshot.groups, project.id],
   );
 
-  // Strictly hide any Bot that is exclusive to ANOTHER project!
-  const eligibleBots = useMemo(
-    () => snapshot.bots.filter((b) => !b.exclusiveProjectId || b.exclusiveProjectId === project.id),
+  // Strictly isolate bots to ONLY those belonging to THIS team (project.botIds / memberBotIds / exclusiveProjectId === project.id)
+  const teamBotIdSet = useMemo(
+    () => new Set<string>([...(project.botIds ?? []), ...(project.memberBotIds ?? [])]),
+    [project.botIds, project.memberBotIds],
+  );
+
+  const teamExclusiveBots = useMemo(
+    () => snapshot.bots.filter((b) => b.exclusiveProjectId === project.id),
     [snapshot.bots, project.id],
   );
 
-  const selectedResidentBotIds = useMemo(() => {
-    const rawSet = new Set<string>([...(project.botIds ?? []), ...(project.memberBotIds ?? [])]);
-    return eligibleBots.filter((b) => !b.exclusiveProjectId && rawSet.has(b.id)).map((b) => b.id);
-  }, [project.botIds, project.memberBotIds, eligibleBots]);
+  const teamResidentBots = useMemo(
+    () => snapshot.bots.filter((b) => !b.exclusiveProjectId && teamBotIdSet.has(b.id)),
+    [snapshot.bots, teamBotIdSet],
+  );
+
+  // Only locally owned resident bots not yet in this team can be added via the "+ 添加机器人" modal
+  const availableLocalResidentBots = useMemo(
+    () =>
+      snapshot.bots.filter(
+        (b) => !b.isRemoteFriendBot && !b.exclusiveProjectId && !teamBotIdSet.has(b.id),
+      ),
+    [snapshot.bots, teamBotIdSet],
+  );
+
+  const selectedResidentBotIds = useMemo(
+    () => teamResidentBots.map((b) => b.id),
+    [teamResidentBots],
+  );
 
   const effectiveProjectBotIds = useMemo(() => {
-    const exclusiveIds = eligibleBots.filter((b) => b.exclusiveProjectId === project.id).map((b) => b.id);
+    const exclusiveIds = teamExclusiveBots.map((b) => b.id);
     return Array.from(new Set<string>([...exclusiveIds, ...selectedResidentBotIds]));
-  }, [eligibleBots, project.id, selectedResidentBotIds]);
+  }, [teamExclusiveBots, selectedResidentBotIds]);
 
   const memberFriendIds = project.memberFriendIds ?? [];
 
@@ -252,24 +278,20 @@ export function ProjectInspector({
 
   const visibleExclusiveBots = useMemo(
     () =>
-      eligibleBots.filter(
-        (b) =>
-          b.exclusiveProjectId === project.id &&
-          (!mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model)),
+      teamExclusiveBots.filter(
+        (b) => !mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [eligibleBots, project.id, mq],
+    [teamExclusiveBots, mq],
   );
 
   const visibleResidentBots = useMemo(
     () =>
-      eligibleBots.filter(
-        (b) =>
-          !b.exclusiveProjectId &&
-          (!mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model)),
+      teamResidentBots.filter(
+        (b) => !mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [eligibleBots, mq],
+    [teamResidentBots, mq],
   );
 
   const projectFriends = useMemo(
@@ -292,19 +314,33 @@ export function ProjectInspector({
 
   const toggleProjectBot = (botId: string) => {
     const targetBot = snapshot.bots.find((b) => b.id === botId);
-    if (!targetBot || targetBot.exclusiveProjectId) return;
+    if (!targetBot || targetBot.exclusiveProjectId || targetBot.isRemoteFriendBot) return;
     const exists = selectedResidentBotIds.includes(botId);
     const nextResidentIds = exists
       ? selectedResidentBotIds.filter((id) => id !== botId)
       : [...selectedResidentBotIds, botId];
-    const exclusiveIds = eligibleBots.filter((b) => b.exclusiveProjectId === project.id).map((b) => b.id);
+    const exclusiveIds = teamExclusiveBots.map((b) => b.id);
     const nextAllIds = Array.from(new Set<string>([...exclusiveIds, ...nextResidentIds]));
     void updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
   };
 
+  const handleConfirmAddBots = async () => {
+    if (selectedAddBotIds.length === 0 || addBotsBusy) return;
+    setAddBotsBusy(true);
+    try {
+      const nextAllIds = Array.from(new Set<string>([...effectiveProjectBotIds, ...selectedAddBotIds]));
+      await updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
+      setSelectedAddBotIds([]);
+      setAddBotsOpen(false);
+    } finally {
+      setAddBotsBusy(false);
+    }
+  };
+
   const handleSetExclusive = async (botId: string, exclusiveProjectId: string | null) => {
     const targetBot = snapshot.bots.find((b) => b.id === botId);
-    if (exclusiveProjectId && targetBot && isPersonalAssistantBot(targetBot, snapshot.me.assistantBotId)) {
+    if (!targetBot || targetBot.isRemoteFriendBot) return;
+    if (exclusiveProjectId && isPersonalAssistantBot(targetBot, snapshot.me.assistantBotId)) {
       return;
     }
     setAffiliationBusyId(botId);
@@ -323,8 +359,26 @@ export function ProjectInspector({
     }
   };
 
-  // Team members & permissions calculations
-  const normalizedPerms = useMemo(() => buildNormalizedPermissions(project), [project]);
+  // Team members & permissions calculations (uses immediate optimistic state to prevent snap-back)
+  const normalizedPerms = useMemo(
+    () => optimisticPerms ?? buildNormalizedPermissions(project),
+    [optimisticPerms, project],
+  );
+
+  const cloneCurrentPermissions = useCallback((): TeamPermissionsConfig => {
+    const base = optimisticPerms ?? buildNormalizedPermissions(project);
+    return {
+      memberRoles: { ...base.memberRoles },
+      memberGrants: Object.fromEntries(
+        Object.entries(base.memberGrants).map(([k, v]) => [k, [...v]]),
+      ),
+      multisigRules: Object.fromEntries(
+        Object.entries(base.multisigRules).map(([k, v]) => [k, { ...v }]),
+      ),
+      customRules: [...(base.customRules ?? [])],
+      updatedAt: base.updatedAt,
+    };
+  }, [optimisticPerms, project]);
 
   const teamMembers = useMemo(() => {
     const list: Array<{
@@ -387,18 +441,25 @@ export function ProjectInspector({
 
   const savePermissionsConfig = async (nextConfig: TeamPermissionsConfig) => {
     if (!canEditPermissions || permSaving) return;
+    const stamped: TeamPermissionsConfig = {
+      ...nextConfig,
+      updatedAt: Date.now(),
+    };
+    setOptimisticPerms(stamped);
     setPermSaving(true);
     setPermError(null);
     try {
-      const res = await desktopApi.updateProjectPermissions(project.id, {
-        ...nextConfig,
-        updatedAt: Date.now(),
-      });
+      const res = await desktopApi.updateProjectPermissions(project.id, stamped);
       if (!res.ok) {
+        setOptimisticPerms(null);
         setPermError(res.error || "保存团队权限失败");
       } else {
         await refreshSnapshot();
+        setOptimisticPerms(null);
       }
+    } catch {
+      setOptimisticPerms(null);
+      setPermError("保存团队权限失败");
     } finally {
       setPermSaving(false);
     }
@@ -406,7 +467,7 @@ export function ProjectInspector({
 
   const handleToggleMemberGrant = (memberKey: string, domain: TeamPermissionDomain) => {
     if (!canEditPermissions || domain === "read_chat") return;
-    const next = buildNormalizedPermissions(project);
+    const next = cloneCurrentPermissions();
     const current = new Set<TeamPermissionDomain>(next.memberGrants[memberKey] ?? []);
     if (current.has(domain)) {
       current.delete(domain);
@@ -420,7 +481,7 @@ export function ProjectInspector({
 
   const handleChangeMultisig = (domain: TeamPermissionDomain, requiredApprovals: number) => {
     if (!canEditPermissions) return;
-    const next = buildNormalizedPermissions(project);
+    const next = cloneCurrentPermissions();
     if (requiredApprovals <= 1) {
       delete next.multisigRules[domain];
     } else {
@@ -435,7 +496,7 @@ export function ProjectInspector({
   const handleAddCustomRule = () => {
     const cleanText = customRuleText.trim();
     if (!canEditPermissions || !cleanText) return;
-    const next = buildNormalizedPermissions(project);
+    const next = cloneCurrentPermissions();
     const newRule: TeamCustomPermissionRule = {
       id: `rule_${Date.now().toString(36)}`,
       text: cleanText,
@@ -450,7 +511,7 @@ export function ProjectInspector({
 
   const handleDeleteCustomRule = (ruleId: string) => {
     if (!canEditPermissions) return;
-    const next = buildNormalizedPermissions(project);
+    const next = cloneCurrentPermissions();
     next.customRules = (next.customRules ?? []).filter((r) => r.id !== ruleId);
     void savePermissionsConfig(next);
   };
@@ -492,7 +553,7 @@ export function ProjectInspector({
         memberBotIds:
           effectiveProjectBotIds.length > 0
             ? effectiveProjectBotIds
-            : eligibleBots.slice(0, 1).map((b) => b.id),
+            : availableLocalResidentBots.slice(0, 1).map((b) => b.id),
       });
       await refreshSnapshot();
       setNewGroupName("");
@@ -806,52 +867,109 @@ export function ProjectInspector({
           )}
         </div>
 
-        {/* Section 2 (MIDDLE): 全局常驻成员 */}
+        {/* Section 2 (MIDDLE): 团队常驻机器人 (Strictly ONLY bots belonging to THIS team) */}
         <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              全局常驻成员 ({selectedResidentBotIds.length}/{eligibleBots.filter((b) => !b.exclusiveProjectId).length})
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+              团队常驻机器人 ({teamResidentBots.length})
             </span>
-            <div className="flex items-center gap-2">
-              <span className="hidden sm:inline" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                轻点勾选加入本项目，或设为本项目专属
-              </span>
+            <div className="flex items-center gap-1.5">
+              {availableLocalResidentBots.length > 0 ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    setSelectedAddBotIds([]);
+                    setAddBotsOpen(true);
+                  }}
+                >
+                  <Plus size={11.5} />
+                  <span>添加已有机器人</span>
+                </Button>
+              ) : null}
               <Button size="xs" variant="secondary" onClick={() => setQuickCreateBotOpen(true)}>
                 <Plus size={11.5} />
-                <span>+ 快捷新建机器人</span>
+                <span>快捷新建机器人</span>
               </Button>
             </div>
           </div>
 
-          {visibleResidentBots.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {mq ? "没有匹配的全局常驻成员" : "当前没有可调配的全局常驻成员"}
+          {teamResidentBots.length === 0 ? (
+            <div
+              className="rounded-[12px] px-3.5 py-2.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px dashed var(--edge-hairline)",
+                fontSize: 12,
+                fontWeight: 400,
+                color: "var(--ink-muted)",
+              }}
+            >
+              本团队暂无常驻机器人，可点击右上角添加已有机器人或快捷新建。
+            </div>
+          ) : visibleResidentBots.length === 0 ? (
+            <div style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+              没有匹配的团队常驻机器人
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {visibleResidentBots.map((bot) => {
-                const selected = selectedResidentBotIds.includes(bot.id);
+                const isRemote = Boolean(bot.isRemoteFriendBot);
                 const isBusy = affiliationBusyId === bot.id;
+
+                if (isRemote) {
+                  return (
+                    <div
+                      key={bot.id}
+                      className="flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <BotAvatar bot={bot} size={28} />
+                        <div className="min-w-0">
+                          <div
+                            className="truncate"
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 500,
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {bot.name}
+                          </div>
+                          <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                            {bot.title || bot.model}
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 400,
+                          background: "var(--bg-card)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        来自 {bot.ownerName || "好友"} · 只读
+                      </span>
+                    </div>
+                  );
+                }
+
                 return (
                   <div
                     key={bot.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={selected}
-                    onClick={() => toggleProjectBot(bot.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        toggleProjectBot(bot.id);
-                      }
-                    }}
-                    className="tp-press group flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5 text-left transition-colors"
+                    className="group flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5 text-left transition-colors"
                     style={{
-                      background: selected ? "var(--bg-elevated)" : "var(--bg-subtle)",
-                      border: selected ? "0.5px solid var(--edge-hairline)" : "0.5px solid transparent",
-                      boxShadow: selected ? "var(--shadow-xs)" : "none",
-                      opacity: selected ? 1 : 0.86,
-                      cursor: "pointer",
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      boxShadow: "var(--shadow-xs)",
                     }}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
@@ -861,53 +979,55 @@ export function ProjectInspector({
                           className="truncate"
                           style={{
                             fontSize: 13,
-                            fontWeight: selected ? 600 : 500,
+                            fontWeight: 500,
                             color: "var(--ink-primary)",
                           }}
                         >
                           {bot.name}
                         </div>
-                        <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                           {bot.title || bot.model}
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {!isPersonalAssistantBot(bot, snapshot.me.assistantBotId) ? (
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleSetExclusive(bot.id, project.id);
-                          }}
-                          onKeyDown={(e) => e.stopPropagation()}
-                          title="设为仅属于本项目的专属成员，并自动从其他项目中移出"
+                          onClick={() => void handleSetExclusive(bot.id, project.id)}
+                          title="设为仅属于本团队的专属成员，并自动从其他团队中移出"
                           className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
                           style={{
                             background: "var(--bg-card)",
                             border: "0.5px solid var(--edge-hairline)",
                             fontSize: 10.5,
-                            fontWeight: 500,
+                            fontWeight: 400,
                             color: "var(--ink-secondary)",
                           }}
                         >
                           <Lock size={10} />
-                          <span>设为本项目专属</span>
+                          <span>设为专属</span>
                         </button>
                       ) : null}
 
-                      <span
-                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => toggleProjectBot(bot.id)}
+                        title="从本团队移出该常驻机器人"
+                        className="tp-press inline-flex h-[23px] items-center rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
-                          background: selected ? "var(--status-online)" : "transparent",
-                          border: selected ? "none" : "1px solid var(--edge-strong)",
-                          color: selected ? "#ffffff" : "transparent",
+                          background: "var(--bg-card)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 10.5,
+                          fontWeight: 400,
+                          color: "var(--ink-secondary)",
                         }}
                       >
-                        {selected ? <Check size={10} strokeWidth={2.8} /> : null}
-                      </span>
+                        移出
+                      </button>
                     </div>
                   </div>
                 );
@@ -919,11 +1039,11 @@ export function ProjectInspector({
         {/* Section 3 (BOTTOM): 本项目专属成员 */}
         <div className="flex flex-col gap-2 pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
           <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
+            <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
               <Lock size={11.5} />
               <span>本项目专属成员 ({visibleExclusiveBots.length})</span>
             </span>
-            <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+            <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
               仅归属「{project.name}」，不出现在其他项目
             </span>
           </div>
@@ -935,16 +1055,59 @@ export function ProjectInspector({
                 background: "var(--bg-subtle)",
                 border: "0.5px dashed var(--edge-hairline)",
                 fontSize: 12,
+                fontWeight: 400,
                 color: "var(--ink-muted)",
               }}
             >
-              暂无专属成员。可在上方任意全局常驻成员右侧点击「设为本项目专属」将其唯一绑定到此项目。
+              暂无专属成员。可在上方任意本地常驻机器人右侧点击「设为专属」将其唯一绑定到此项目。
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {visibleExclusiveBots.map((bot) => {
+                const isRemote = Boolean(bot.isRemoteFriendBot);
                 const isBusy = affiliationBusyId === bot.id;
                 const boundGroup = projectGroups.find((g) => (g.memberBotIds ?? []).includes(bot.id));
+
+                if (isRemote) {
+                  return (
+                    <div
+                      key={bot.id}
+                      className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <BotAvatar bot={bot} size={28} />
+                        <div className="min-w-0">
+                          <div
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {bot.name}
+                          </div>
+                          <div className="mt-0.5 truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                            {bot.title || bot.model}
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 400,
+                          background: "var(--bg-card)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        来自 {bot.ownerName || "好友"} · 只读
+                      </span>
+                    </div>
+                  );
+                }
 
                 return (
                   <div
@@ -962,7 +1125,7 @@ export function ProjectInspector({
                         <div className="flex items-center gap-1.5">
                           <span
                             className="truncate"
-                            style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
                           >
                             {bot.name}
                           </span>
@@ -970,7 +1133,7 @@ export function ProjectInspector({
                             className="shrink-0 rounded-full px-1.5 py-0.5"
                             style={{
                               fontSize: 10,
-                              fontWeight: 600,
+                              fontWeight: 500,
                               background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
                               color: "var(--status-online)",
                             }}
@@ -978,7 +1141,7 @@ export function ProjectInspector({
                             项目专属
                           </span>
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        <div className="mt-0.5 flex items-center gap-1.5 truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                           <span className="truncate">{bot.title || bot.model}</span>
                           {boundGroup ? (
                             <>
@@ -1007,6 +1170,7 @@ export function ProjectInspector({
                         className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
                           fontSize: 11,
+                          fontWeight: 400,
                           color: "var(--ink-muted)",
                           border: "0.5px solid var(--edge-hairline)",
                         }}
@@ -1031,7 +1195,7 @@ export function ProjectInspector({
                           background: "var(--bg-card)",
                           border: "0.5px solid var(--edge-hairline)",
                           fontSize: 11,
-                          fontWeight: 550,
+                          fontWeight: 500,
                           color: "var(--ink-primary)",
                         }}
                       >
@@ -1682,12 +1846,98 @@ export function ProjectInspector({
       <QuickCreateBotModal
         open={quickCreateBotOpen}
         onClose={() => setQuickCreateBotOpen(false)}
-        subtitle={`创建后将自动加入「${project.name}」项目成员。`}
+        subtitle={`创建后将自动加入「${project.name}」团队成员。`}
         onCreated={async (newBot) => {
           const nextAllIds = Array.from(new Set<string>([...effectiveProjectBotIds, newBot.id]));
           await updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
         }}
       />
+
+      {/* Add Existing Local Resident Bots Modal */}
+      <Modal
+        open={addBotsOpen}
+        onClose={() => {
+          if (!addBotsBusy) setAddBotsOpen(false);
+        }}
+        title={`添加常驻机器人到「${project.name}」`}
+        subtitle="仅可添加你名下的本地全局常驻机器人，不会影响其他团队专属成员。"
+        footer={
+          <>
+            <Button variant="ghost" disabled={addBotsBusy} onClick={() => setAddBotsOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={selectedAddBotIds.length === 0 || addBotsBusy}
+              onClick={() => void handleConfirmAddBots()}
+            >
+              {addBotsBusy
+                ? "添加中…"
+                : selectedAddBotIds.length > 0
+                  ? `确认添加 (${selectedAddBotIds.length})`
+                  : "确认添加"}
+            </Button>
+          </>
+        }
+      >
+        {availableLocalResidentBots.length === 0 ? (
+          <div
+            className="rounded-[12px] px-4 py-6 text-center"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px dashed var(--edge-hairline)",
+              fontSize: 12.5,
+              color: "var(--ink-muted)",
+            }}
+          >
+            所有本地全局常驻机器人均已加入此团队。
+          </div>
+        ) : (
+          <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
+            {availableLocalResidentBots.map((bot) => {
+              const checked = selectedAddBotIds.includes(bot.id);
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedAddBotIds((prev) =>
+                      prev.includes(bot.id) ? prev.filter((id) => id !== bot.id) : [...prev, bot.id],
+                    )
+                  }
+                  className="flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: checked ? "var(--bg-subtle)" : "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BotAvatar bot={bot} size={28} />
+                    <div className="min-w-0">
+                      <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {bot.name}
+                      </div>
+                      <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                        {bot.title || bot.model}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      background: checked ? "var(--ink-primary)" : "transparent",
+                      border: checked ? "none" : "1px solid var(--edge-strong)",
+                      color: checked ? "var(--bg-canvas)" : "transparent",
+                    }}
+                  >
+                    {checked ? <Check size={10} strokeWidth={2.5} /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
 
       {/* Invite Friends Modal */}
       <Modal

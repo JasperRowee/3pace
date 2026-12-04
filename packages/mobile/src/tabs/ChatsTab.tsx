@@ -711,6 +711,7 @@ export function ChatsTab({
       {needsYouOpen && (
         <NeedsYouSheet
           items={snapshot.needsYou}
+          snapshot={snapshot}
           onClose={() => setNeedsYouOpen(false)}
           onResolve={(item, dec) => void handleQuickResolveNeedsYou(item, dec)}
           onOpenThread={onOpenThread}

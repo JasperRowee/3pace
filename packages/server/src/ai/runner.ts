@@ -51,6 +51,7 @@ import {
 import { isCadencePreviewEnabled, runCadencePreview } from "./cadence-preview.ts";
 import {
   evaluateAccountQuotaGuard,
+  getEngineStatuses,
   resolveAccountExecutionContext,
   resolveAntigravityAcpBinary,
   resolveApiCredentials,
@@ -1951,6 +1952,12 @@ export async function runSinglePrompt(
     ? opts.userPrompt
     : `${effectiveSystemContext}\n\n[User Request]\n${opts.userPrompt}`;
 
+  // Zero-connected-model guard: never fabricate an active fallback model when 0 engines are connected
+  const connectedEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+  if (connectedEngines.length === 0) {
+    return "当前尚未连接任何 AI 模型账号。请前往「设置 → AI 引擎账号」登录本地 CLI（agy / codex / claude / gemini）或配置 API Key 后再试。";
+  }
+
   // Per-account Quota Guard enforcement before executing a turn
   let effectiveBot: Bot = opts.bot;
   let guardMaxSingleTurnTokens: number | null = null;
@@ -2847,9 +2854,16 @@ export function startThreadAiRun(
       : undefined);
 
   // Server-Enforced Blind Mode Orchestrator: immediately resolve 2-3 distinct contenders & gate or dispatch!
-  if (needsBlindOrchestration) {
+  const connectedEnginesForBlind =
+    params.customRunner || resolvedCustomWorkerRunner
+      ? null
+      : getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+  if (needsBlindOrchestration && (connectedEnginesForBlind === null || connectedEnginesForBlind.length > 0)) {
     const tierId = normalizeRhythmModelTierToId(effectiveWorkflowSnapshot.modelTier) ?? "sub_flagship";
     const resolvedContenders = resolveTopModelsForTier(store, effectiveDomain, tierId, 3);
+    const altConnectedEngine = connectedEnginesForBlind?.find(
+      (e) => e.engine !== (resolvedContenders[0]?.engine ?? params.bot.engine),
+    );
     const contenderSpecs =
       resolvedContenders.length >= 2
         ? resolvedContenders.map((slot, idx) => ({
@@ -2859,22 +2873,43 @@ export function startThreadAiRun(
             ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
             task: rawUserRequest,
           }))
-        : [
-            {
-              role: "候选 A",
-              engine: resolvedContenders[0]?.engine ?? params.bot.engine,
-              model: resolvedContenders[0]?.model ?? params.bot.model,
-              ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
-              task: rawUserRequest,
-            },
-            {
-              role: "候选 B",
-              engine: params.bot.engine === "claude" ? ("codex" as AiEngineId) : ("claude" as AiEngineId),
-              model: params.bot.engine === "claude" ? "gpt-6.2-sol" : "claude-opus-5-5",
-              ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
-              task: rawUserRequest,
-            },
-          ];
+        : connectedEnginesForBlind !== null
+          ? [
+              {
+                role: "候选 A",
+                engine: resolvedContenders[0]?.engine ?? connectedEnginesForBlind[0]!.engine,
+                model: resolvedContenders[0]?.model ?? connectedEnginesForBlind[0]!.defaultModel,
+                ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+                task: rawUserRequest,
+              },
+              ...(altConnectedEngine
+                ? [
+                    {
+                      role: "候选 B",
+                      engine: altConnectedEngine.engine,
+                      model: altConnectedEngine.defaultModel,
+                      ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+                      task: rawUserRequest,
+                    },
+                  ]
+                : []),
+            ]
+          : [
+              {
+                role: "候选 A",
+                engine: resolvedContenders[0]?.engine ?? params.bot.engine,
+                model: resolvedContenders[0]?.model ?? params.bot.model,
+                ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+                task: rawUserRequest,
+              },
+              {
+                role: "候选 B",
+                engine: params.bot.engine === "claude" ? ("codex" as AiEngineId) : ("claude" as AiEngineId),
+                model: params.bot.engine === "claude" ? "gpt-6.2-sol" : "claude-opus-5-5",
+                ...(effectiveEffort ? { effortLevel: effectiveEffort } : {}),
+                task: rawUserRequest,
+              },
+            ];
 
     const isApprovalOn = effectiveWorkflowSnapshot.approvalMode === "on";
     const shouldTriggerAsync =
@@ -2952,8 +2987,16 @@ export function startThreadAiRun(
     effectiveWorkflowSnapshot,
   );
 
-  const idleTimeoutMs = params.timeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-  const maxDurationMs = Math.max(MAX_RUN_DURATION_MS, idleTimeoutMs);
+  const configuredTurnTimeoutSec = loadUserSettings(store).ai.turnTimeoutSec;
+  const idleTimeoutMs =
+    params.timeoutMs !== undefined
+      ? params.timeoutMs
+      : configuredTurnTimeoutSec === 0
+        ? 0
+        : typeof configuredTurnTimeoutSec === "number" && configuredTurnTimeoutSec > 0
+          ? configuredTurnTimeoutSec * 1000
+          : DEFAULT_IDLE_TIMEOUT_MS;
+  const maxDurationMs = idleTimeoutMs > 0 ? Math.max(MAX_RUN_DURATION_MS, idleTimeoutMs) : 0;
   let timedOut = false;
   let forceUnblockTimeout: ((reason?: Error) => void) | null = null;
   const timeoutBarrier = new Promise<never>((_resolve, reject) => {
@@ -2988,7 +3031,7 @@ export function startThreadAiRun(
   };
 
   const resetIdleWatchdog = () => {
-    if (timedOut || run.controller.signal.aborted) return;
+    if (idleTimeoutMs <= 0 || timedOut || run.controller.signal.aborted) return;
     if (idleWatchdog) clearTimeout(idleWatchdog);
     idleWatchdog = setTimeout(() => {
       triggerTimeout(`AI run timed out after ${idleTimeoutMs}ms of inactivity`);
@@ -2997,10 +3040,12 @@ export function startThreadAiRun(
   };
 
   resetIdleWatchdog();
-  ceilingWatchdog = setTimeout(() => {
-    triggerTimeout(`AI run exceeded max duration of ${maxDurationMs}ms`);
-  }, maxDurationMs);
-  ceilingWatchdog.unref?.();
+  if (maxDurationMs > 0) {
+    ceilingWatchdog = setTimeout(() => {
+      triggerTimeout(`AI run exceeded max duration of ${maxDurationMs}ms`);
+    }, maxDurationMs);
+    ceilingWatchdog.unref?.();
+  }
 
   let lastStatusText = "";
   let lastStatusAt = 0;
@@ -3539,11 +3584,16 @@ export function startThreadAiRun(
             at: finishedAt,
           });
           if (!isFailure && !run.controller.signal.aborted) {
-            const myName = store.getSnapshot().me.name;
-            void notifyPairedMobiles(
-              { kind: classifyMessagePushKind(resolvedText, myName), threadId: params.threadId },
-              { baseDir: store.dataDir },
-            ).catch(() => {});
+            const snapNow = store.getSnapshot();
+            const pushKind = classifyMessagePushKind(resolvedText, snapNow.me.name);
+            const currentThread = snapNow.threads.find((t) => t.id === params.threadId);
+            const isGroupThread = params.isGroup || currentThread?.kind === "group";
+            if (!isGroupThread || pushKind === "mention") {
+              void notifyPairedMobiles(
+                { kind: pushKind, threadId: params.threadId },
+                { baseDir: store.dataDir },
+              ).catch(() => {});
+            }
           }
         }
         emitTurnCompleteOnce(run, {

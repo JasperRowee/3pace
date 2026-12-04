@@ -97,8 +97,8 @@ const VENDOR_TAB_META: ReadonlyArray<{
   label: string;
   logoSlug: string;
 }> = [
+  { id: "openai", label: "ChatGPT", logoSlug: "chatgpt" },
   { id: "claude", label: "Claude", logoSlug: "claude" },
-  { id: "openai", label: "OpenAI", logoSlug: "openai" },
   { id: "gemini", label: "Gemini", logoSlug: "gemini" },
   { id: "grok", label: "Grok", logoSlug: "grok" },
   { id: "deepseek", label: "DeepSeek", logoSlug: "deepseek" },
@@ -106,7 +106,7 @@ const VENDOR_TAB_META: ReadonlyArray<{
   { id: "qwen", label: "Qwen", logoSlug: "qwen" },
   { id: "glm", label: "GLM", logoSlug: "glm" },
   { id: "minimax", label: "MiniMax", logoSlug: "minimax" },
-  { id: "other", label: "其他", logoSlug: "openai" },
+  { id: "other", label: "其他", logoSlug: "chatgpt" },
 ];
 
 const DIFFICULTY_FILTERS: ReadonlyArray<{ id: PromptDifficultyFilter; label: string }> = [
@@ -411,13 +411,21 @@ function ArenaModelPicker({
     return map;
   }, [modelOptions]);
 
+  const hasConnectedEngine = useMemo(
+    () =>
+      engineStatuses.some(isEngineAccountConnected) ||
+      modelOptions.some((opt) => opt.available),
+    [engineStatuses, modelOptions],
+  );
+
   const visibleTabs = useMemo(() => {
+    if (!hasConnectedEngine) return [];
     const tabs = VENDOR_TAB_META.filter((tab) => {
       const list = groupedByVendor.get(tab.id);
-      return (list && list.length > 0) || tab.id === currentVendor;
+      return (list && list.length > 0) || (Boolean(model) && tab.id === currentVendor);
     });
-    return tabs.length > 0 ? tabs : VENDOR_TAB_META.slice(0, 3);
-  }, [groupedByVendor, currentVendor]);
+    return tabs;
+  }, [hasConnectedEngine, groupedByVendor, currentVendor, model]);
 
   const [selectedVendor, setSelectedVendor] = useState<VendorTabId>(currentVendor);
 
@@ -439,7 +447,38 @@ function ArenaModelPicker({
     [effectiveVendor, engineStatuses],
   );
 
-  const showTabBar = visibleTabs.length > 1;
+  const showTabBar = hasConnectedEngine && visibleTabs.length > 1;
+
+  if (!hasConnectedEngine) {
+    return (
+      <div
+        className="flex flex-col gap-2 overflow-hidden rounded-[13px] p-2.5"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <button
+          type="button"
+          onClick={() =>
+            window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
+          }
+          className="tp-press flex w-full flex-col items-center justify-center gap-1 rounded-[10px] border px-3 py-5 text-center cursor-pointer outline-none transition-colors hover:bg-[var(--bg-hover)]"
+          style={{
+            background: "var(--bg-subtle)",
+            borderColor: "var(--edge-hairline)",
+          }}
+        >
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+            未绑定模型
+          </span>
+          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+            尚未连接任何模型账号 · 点击前往设置绑定
+          </span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -507,7 +546,7 @@ function ArenaModelPicker({
             className="h-1.5 w-1.5 shrink-0 rounded-full"
             style={{ background: "var(--status-online)" }}
           />
-          <span>本机 Antigravity 已连接</span>
+          <span>Gemini · Antigravity 已连接</span>
         </div>
       ) : null}
 
@@ -1549,11 +1588,7 @@ export function ArenaV2Workspace({
 
     const all = Array.from(byCanonical.values());
     const connected = all.filter((m) => m.available);
-    const pool = connected.length > 0 ? connected : all;
-    return pool.sort((a, b) => {
-      if (a.available !== b.available) return a.available ? -1 : 1;
-      return a.label.localeCompare(b.label);
-    });
+    return connected.sort((a, b) => a.label.localeCompare(b.label));
   }, [engineStatuses, selectableModels]);
 
   // Sessions & history
@@ -1770,7 +1805,7 @@ export function ArenaV2Workspace({
         avatarColor: persona.avatarColor,
         avatarShape: persona.avatarShape,
         engine: defaultOpt?.engine ?? "openai",
-        model: defaultOpt?.model ?? "gpt-4o",
+        model: defaultOpt?.model ?? "",
         accountProfileId: defaultOpt?.accountProfileId ?? null,
         effortLevel: "medium",
         useSystemPrompt: false,
@@ -1855,7 +1890,7 @@ export function ArenaV2Workspace({
         avatarShape: persona.avatarShape,
         kind: "ai",
         engine: defaultOpt?.engine ?? "openai",
-        model: defaultOpt?.model ?? "gpt-4o",
+        model: defaultOpt?.model ?? "",
         accountProfileId: defaultOpt?.accountProfileId ?? null,
         effortLevel: "high",
       },

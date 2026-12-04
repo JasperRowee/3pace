@@ -2163,14 +2163,22 @@ export function postThreadMessage(
   });
 
   if ("actionCard" in tx.response && tx.response.actionCard) {
-    void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+    const snapNow = store.getSnapshot();
+    if (isLocalUserEligibleApprover(snapNow, tx.response.actionCard.eligibleApproverIds)) {
+      void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+    }
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    const snapNow = store.getSnapshot();
     const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
-    const myName = store.getSnapshot().me.name;
-    void notifyPairedMobiles(
-      { kind: classifyMessagePushKind(lastText, myName), threadId },
-      { baseDir: store.dataDir },
-    ).catch(() => {});
+    const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+    const currentThread = snapNow.threads.find((t) => t.id === threadId);
+    const isGroupThread = currentThread?.kind === "group";
+    if (!isGroupThread || pushKind === "mention") {
+      void notifyPairedMobiles(
+        { kind: pushKind, threadId },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
   }
 
   for (const deferred of tx.deferredAiList) {
@@ -2210,6 +2218,24 @@ export function postThreadMessage(
 function normalizeApproverNodeId(raw?: string | null): string {
   if (!raw || typeof raw !== "string") return "";
   return raw.trim().replace(/^iroh:\/\//i, "").split(/[?#/]/)[0]?.trim().toLowerCase() ?? "";
+}
+
+function isLocalUserEligibleApprover(
+  snap: ReturnType<ThreePaceStore["getSnapshot"]>,
+  eligibleApproverIds?: string[] | null,
+): boolean {
+  if (!Array.isArray(eligibleApproverIds) || eligibleApproverIds.length === 0) return true;
+  const localAliases = new Set<string>(["me"]);
+  if (snap.me.id) localAliases.add(snap.me.id);
+  const localNorm = normalizeApproverNodeId(snap.me.irohNodeId);
+  if (localNorm) localAliases.add(localNorm);
+  return eligibleApproverIds.some((id) => {
+    const clean = id.trim();
+    if (!clean) return false;
+    if (localAliases.has(clean)) return true;
+    const norm = normalizeApproverNodeId(clean);
+    return Boolean(norm && localAliases.has(norm));
+  });
 }
 
 export function resolveActionCard(
@@ -2806,14 +2832,22 @@ export function pickMessageForBot(
   });
 
   if ("actionCard" in tx.response && tx.response.actionCard) {
-    void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+    const snapNow = store.getSnapshot();
+    if (isLocalUserEligibleApprover(snapNow, tx.response.actionCard.eligibleApproverIds)) {
+      void notifyPairedMobiles({ kind: "approval", threadId }, { baseDir: store.dataDir }).catch(() => {});
+    }
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    const snapNow = store.getSnapshot();
     const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
-    const myName = store.getSnapshot().me.name;
-    void notifyPairedMobiles(
-      { kind: classifyMessagePushKind(lastText, myName), threadId },
-      { baseDir: store.dataDir },
-    ).catch(() => {});
+    const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+    const currentThread = snapNow.threads.find((t) => t.id === threadId);
+    const isGroupThread = currentThread?.kind === "group";
+    if (!isGroupThread || pushKind === "mention") {
+      void notifyPairedMobiles(
+        { kind: pushKind, threadId },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
   }
 
   if (tx.deferred) {

@@ -1,6 +1,7 @@
 import type { UsageHeatmapDay, UsageHeatmapResponse } from "@3pace/shared";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
+import { useI18n } from "../state/I18nContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
 
 export interface UsageHeatmapCardProps {
@@ -11,12 +12,67 @@ export interface UsageHeatmapCardProps {
   provider?: string | null;
 }
 
-function formatCompactTokens(n: number): string {
+type HeatmapLevel = 0 | 1 | 2 | 3 | 4 | 5;
+
+function formatCompactTokens(n: number, isEnglish: boolean): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 1 : 2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+  if (isEnglish) {
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 1 : 2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+    return String(Math.round(n));
+  }
+  if (n >= 100_000_000) {
+    const yi = n / 100_000_000;
+    return `${yi >= 10 ? yi.toFixed(1) : yi.toFixed(2)}亿`;
+  }
+  if (n >= 10_000) {
+    const wan = n / 10_000;
+    return `${wan >= 100 ? wan.toFixed(0) : wan.toFixed(1)}万`;
+  }
   return String(Math.round(n));
+}
+
+function resolveFixedTierLevel(tokens: number): HeatmapLevel {
+  if (!Number.isFinite(tokens) || tokens <= 0) return 0;
+  if (tokens <= 100_000) return 1;
+  if (tokens <= 1_000_000) return 2;
+  if (tokens <= 5_000_000) return 3;
+  if (tokens <= 20_000_000) return 4;
+  return 5;
+}
+
+function getLevelLegendLabel(level: HeatmapLevel, isEnglish: boolean): string {
+  if (isEnglish) {
+    switch (level) {
+      case 0:
+        return "0 tokens";
+      case 1:
+        return "1 – 100K tokens";
+      case 2:
+        return "100K – 1M tokens";
+      case 3:
+        return "1M – 5M tokens";
+      case 4:
+        return "5M – 20M tokens";
+      case 5:
+        return "> 20M tokens";
+    }
+  }
+  switch (level) {
+    case 0:
+      return "0 Token";
+    case 1:
+      return "< 10万 Token";
+    case 2:
+      return "10万 ~ 100万 Token";
+    case 3:
+      return "100万 ~ 500万 Token";
+    case 4:
+      return "500万 ~ 2000万 Token";
+    case 5:
+      return "> 2000万 Token";
+  }
 }
 
 function formatProviderMeta(raw: string): { label: string; slug: string } {
@@ -72,17 +128,19 @@ function resolveDayEffectiveTokens(day: UsageHeatmapDay): number {
   return Math.max(0, (day.totalTokens ?? 0) - (day.cacheReadTokens ?? 0));
 }
 
-function getLevelBackground(level: 0 | 1 | 2 | 3 | 4): string {
+function getLevelBackground(level: HeatmapLevel): string {
   switch (level) {
     case 0:
       return "var(--bg-subtle)";
     case 1:
-      return "color-mix(in srgb, var(--ink-primary) 18%, var(--bg-subtle))";
+      return "color-mix(in srgb, var(--ink-primary) 14%, var(--bg-subtle))";
     case 2:
-      return "color-mix(in srgb, var(--ink-primary) 38%, var(--bg-subtle))";
+      return "color-mix(in srgb, var(--ink-primary) 30%, var(--bg-subtle))";
     case 3:
-      return "color-mix(in srgb, var(--ink-primary) 64%, var(--bg-subtle))";
+      return "color-mix(in srgb, var(--ink-primary) 50%, var(--bg-subtle))";
     case 4:
+      return "color-mix(in srgb, var(--ink-primary) 74%, var(--bg-subtle))";
+    case 5:
       return "var(--ink-primary)";
   }
 }
@@ -176,6 +234,10 @@ export function UsageHeatmapCard({
   compact = false,
   provider = null,
 }: UsageHeatmapCardProps) {
+  const { locale } = useI18n();
+  const isEnglish = locale.toLowerCase().startsWith("en");
+  const fmtTokens = (n: number) => formatCompactTokens(n, isEnglish);
+
   const [scope, setScope] = useState<"all" | "3pace">(defaultScope);
   const [data, setData] = useState<UsageHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -337,7 +399,9 @@ export function UsageHeatmapCard({
                     const isHovered = hoveredDay?.date === cell.date;
                     const effTokens = resolveDayEffectiveTokens(cell);
                     const cacheTokens = cell.cacheReadTokens ?? 0;
-                    const tooltipText = `${cell.date} · 有效 ${formatCompactTokens(effTokens)} · 缓存复用 ${formatCompactTokens(cacheTokens)} · ${cell.turns} 轮 · 按 API 折算价值 $${cell.estimatedUsd.toFixed(2)}`;
+                    const tierTokens = effTokens > 0 ? effTokens : Math.max(0, cell.totalTokens ?? 0);
+                    const fixedLevel = resolveFixedTierLevel(tierTokens);
+                    const tooltipText = `${cell.date} · 有效 ${fmtTokens(effTokens)} · 缓存复用 ${fmtTokens(cacheTokens)} · ${cell.turns} 轮 · 按 API 折算价值 $${cell.estimatedUsd.toFixed(2)}`;
                     return (
                       <button
                         key={cell.date}
@@ -353,10 +417,10 @@ export function UsageHeatmapCard({
                           width: 9,
                           height: 9,
                           borderRadius: 2,
-                          background: getLevelBackground(cell.level),
+                          background: getLevelBackground(fixedLevel),
                           boxShadow: isHovered
                             ? "0 0 0 1px var(--ink-primary)"
-                            : cell.level === 0
+                            : fixedLevel === 0
                               ? "inset 0 0 0 0.5px var(--edge-hairline)"
                               : "none",
                         }}
@@ -380,30 +444,39 @@ export function UsageHeatmapCard({
             }}
           >
             {hoveredDay
-              ? `${hoveredDay.date} · 有效 ${formatCompactTokens(resolveDayEffectiveTokens(hoveredDay))} · 缓存复用 ${formatCompactTokens(hoveredDay.cacheReadTokens ?? 0)} · ${hoveredDay.turns} 轮 · 按 API 折算价值 $${hoveredDay.estimatedUsd.toFixed(2)}`
+              ? `${hoveredDay.date} · 有效 ${fmtTokens(resolveDayEffectiveTokens(hoveredDay))} · 缓存复用 ${fmtTokens(hoveredDay.cacheReadTokens ?? 0)} · ${hoveredDay.turns} 轮 · 按 API 折算价值 $${hoveredDay.estimatedUsd.toFixed(2)}`
               : summary && (summaryEffectiveTokens > 0 || summaryCacheReadTokens > 0)
-                ? `有效 ${formatCompactTokens(summaryEffectiveTokens)} · 缓存复用 ${formatCompactTokens(summaryCacheReadTokens)} · 按 API 折算价值 $${summary.estimatedTotalUsd.toFixed(2)}`
+                ? `有效 ${fmtTokens(summaryEffectiveTokens)} · 缓存复用 ${fmtTokens(summaryCacheReadTokens)} · 按 API 折算价值 $${summary.estimatedTotalUsd.toFixed(2)}`
                 : providerMeta
                   ? `暂无 ${providerMeta.label} 用量记录`
                   : "悬停任意日期方块查看单日用量"}
           </span>
 
-          <div className="flex shrink-0 items-center gap-1" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-            <span>少</span>
-            {([0, 1, 2, 3, 4] as const).map((lvl) => (
-              <span
-                key={lvl}
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 2,
-                  display: "inline-block",
-                  background: getLevelBackground(lvl),
-                  boxShadow: lvl === 0 ? "inset 0 0 0 0.5px var(--edge-hairline)" : "none",
-                }}
-              />
-            ))}
-            <span>多</span>
+          <div
+            className="flex shrink-0 items-center gap-1"
+            style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+            title={isEnglish ? "Fixed daily token tiers: 0 / <100K / 100K–1M / 1M–5M / 5M–20M / >20M" : "固定单日用量梯度：0 / <10万 / 10万~100万 / 100万~500万 / 500万~2000万 / >2000万"}
+          >
+            <span>{isEnglish ? "Less" : "少"}</span>
+            {([0, 1, 2, 3, 4, 5] as const).map((lvl) => {
+              const label = getLevelLegendLabel(lvl, isEnglish);
+              return (
+                <span
+                  key={lvl}
+                  title={label}
+                  aria-label={label}
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 2,
+                    display: "inline-block",
+                    background: getLevelBackground(lvl),
+                    boxShadow: lvl === 0 ? "inset 0 0 0 0.5px var(--edge-hairline)" : "none",
+                  }}
+                />
+              );
+            })}
+            <span>{isEnglish ? "More" : "多"}</span>
           </div>
         </div>
       </div>
@@ -416,16 +489,16 @@ export function UsageHeatmapCard({
         <div className="flex flex-col gap-0.5">
           <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>有效 Token（输入+输出）</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {formatCompactTokens(summaryEffectiveTokens)}
+            {fmtTokens(summaryEffectiveTokens)}
           </span>
           <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-            近 7 天 {formatCompactTokens(last7dEffective)}
+            近 7 天 {fmtTokens(last7dEffective)}
           </span>
         </div>
         <div className="flex flex-col gap-0.5">
           <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>缓存复用（Cache Read）</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {formatCompactTokens(summaryCacheReadTokens)}
+            {fmtTokens(summaryCacheReadTokens)}
           </span>
           <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
             命中率 {summary ? `${summary.cacheHitRate.toFixed(1)}%` : "0.0%"}
@@ -437,7 +510,7 @@ export function UsageHeatmapCard({
             ${(summary?.estimatedTotalUsd ?? 0).toFixed(2)}
           </span>
           <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-            近 30 天 {formatCompactTokens(last30dEffective)}
+            近 30 天 {fmtTokens(last30dEffective)}
           </span>
         </div>
         <div className="flex flex-col gap-0.5">
@@ -490,7 +563,7 @@ export function UsageHeatmapCard({
                     className="font-mono-code tp-tabular shrink-0 text-right"
                     style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 82 }}
                   >
-                    {formatCompactTokens(displayTok)} · {item.turns}轮
+                    {fmtTokens(displayTok)} · {item.turns}轮
                   </span>
                 </div>
               );
@@ -524,12 +597,12 @@ export function UsageHeatmapCard({
                     border: "0.5px solid var(--edge-hairline)",
                     fontSize: 11,
                   }}
-                  title={`${meta.label} · 有效 ${formatCompactTokens(provEff)} · 缓存复用 ${formatCompactTokens(prov.cacheReadTokens ?? 0)} · 按 API 折算价值 $${prov.estimatedUsd.toFixed(2)}`}
+                  title={`${meta.label} · 有效 ${fmtTokens(provEff)} · 缓存复用 ${fmtTokens(prov.cacheReadTokens ?? 0)} · 按 API 折算价值 $${prov.estimatedUsd.toFixed(2)}`}
                 >
                   <BrandLogo slug={meta.slug} name={meta.label} size={16} iconSize={10.5} />
                   <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>{meta.label}</span>
                   <span className="font-mono-code" style={{ color: "var(--ink-tertiary)" }}>
-                    {formatCompactTokens(provEff)}
+                    {fmtTokens(provEff)}
                   </span>
                   <span className="font-mono-code" style={{ color: "var(--ink-muted)" }}>
                     · ${prov.estimatedUsd.toFixed(2)}

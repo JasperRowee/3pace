@@ -3,7 +3,7 @@ import type { AiEngineId, AppBootstrapSnapshot, Bot, EngineAccountStatus } from 
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
-import { BrandLogoIcon, engineToBrand } from "../lib/brandModels.tsx";
+import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
 export type CreateSheetMode = "group" | "bot" | "friend";
 
@@ -909,13 +909,16 @@ export function CreateGroupOrBotSheet({
                       lineHeight: 1.5,
                     }}
                   >
-                    未检测到本地已连接的 AI 引擎。请先在桌面端登录或配置 Codex / Claude / Gemini API 后再新建机器人。
+                    未绑定模型：暂未检测到本地已连接的 AI 引擎。请先在桌面端登录或配置 ChatGPT / Claude / Gemini / Grok 后再新建机器人。
                   </div>
                 ) : (
                   <>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {connectedEngines.map((eng) => {
                         const isSelected = activeEngine?.engine === eng.engine;
+                        const engBrand = engineToBrand(eng.engine);
+                        const displayLabel = engBrand ? brandDisplayName(engBrand) : eng.label;
+                        const isAntigravity = eng.engine === "antigravity" || eng.engine === "antigravity-acp";
                         return (
                           <button
                             key={eng.engine}
@@ -934,19 +937,34 @@ export function CreateGroupOrBotSheet({
                               background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
                               color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
                               fontSize: 12.5,
-                              fontWeight: isSelected ? 650 : 500,
+                              fontWeight: isSelected ? 500 : 400,
                               gap: 5,
                             }}
                           >
-                            <span
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: 999,
-                                background: isSelected ? "#4ADE80" : "#16A34A",
-                              }}
-                            />
-                            <span>{eng.label}</span>
+                            {engBrand ? (
+                              <BrandLogoIcon brand={engBrand} size={13} />
+                            ) : (
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  background: isSelected ? "#4ADE80" : "#16A34A",
+                                }}
+                              />
+                            )}
+                            <span>{displayLabel}</span>
+                            {isAntigravity && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 400,
+                                  opacity: 0.72,
+                                }}
+                              >
+                                Antigravity
+                              </span>
+                            )}
                           </button>
                         );
                       })}

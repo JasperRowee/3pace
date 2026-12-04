@@ -53,10 +53,10 @@ type SupportedPlatformBucket = Exclude<ModelFamilyFilter, "all">;
 
 const MODEL_FAMILY_FILTERS: ReadonlyArray<{ id: ModelFamilyFilter; label: string }> = [
   { id: "all", label: "全部" },
-  { id: "openai", label: "OpenAI" },
-  { id: "anthropic", label: "Anthropic" },
-  { id: "google", label: "Google" },
-  { id: "xai", label: "xAI (Grok)" },
+  { id: "openai", label: "ChatGPT" },
+  { id: "anthropic", label: "Claude" },
+  { id: "google", label: "Gemini" },
+  { id: "xai", label: "Grok" },
   { id: "deepseek", label: "DeepSeek" },
   { id: "moonshot", label: "Moonshot (Kimi)" },
   { id: "alibaba", label: "Alibaba (Qwen)" },
@@ -796,7 +796,7 @@ function resolveAiBrandIdentity(
     return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: "Moonshot" };
   }
   if (/(grok|\bxai\b|x\.ai)/.test(mvHay)) {
-    return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "xAI" };
+    return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "Grok" };
   }
   if (/(zhipu|\bglm\b|glm[-_\s.]?\d|chatglm|\bz\.ai\b|\bzai\b|bigmodel)/.test(mvHay)) {
     return { kind: "zhipu", brandLogoSlug: "glm", vendorLabel: "Zhipu" };
@@ -842,27 +842,27 @@ function resolveAiBrandIdentity(
   }
 
   if (/(\banthropic\b|\bclaude\b|claude[-_\s]|fable|opus|sonnet|haiku)/.test(mvHay)) {
-    return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
+    return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Claude" };
   }
   if (/(\bopenai\b|\bchatgpt\b|\bgpt\b|gpt[-_\s.]?\d|\bo1\b|\bo3\b|\bo4\b|\bcodex\b)/.test(mvHay)) {
-    return { kind: "openai", brandLogoSlug: "openai", vendorLabel: "OpenAI" };
+    return { kind: "openai", brandLogoSlug: "chatgpt", vendorLabel: "ChatGPT" };
   }
   if (/(\bgemini\b|gemini[-_\s]|antigravity)/.test(mvHay)) {
-    return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Google" };
+    return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Gemini" };
   }
   if (/(\bgoogle\b|\bgemma\b|deepmind)/.test(mvHay)) {
-    return { kind: "google", brandLogoSlug: "gemini", vendorLabel: "Google" };
+    return { kind: "google", brandLogoSlug: "gemini", vendorLabel: "Gemini" };
   }
 
   const hasExplicitThirdPartyVendor =
     Boolean(vendorText) && !["other", "unknown", "official"].includes(vendorText);
   if (!hasExplicitThirdPartyVendor) {
-    if (engineText === "claude") return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
+    if (engineText === "claude") return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Claude" };
     if (engineText === "gemini" || engineText === "antigravity" || engineText === "antigravity-acp") {
-      return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Google" };
+      return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Gemini" };
     }
-    if (engineText === "codex") return { kind: "openai", brandLogoSlug: "openai", vendorLabel: "OpenAI" };
-    if (engineText === "grok") return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "xAI" };
+    if (engineText === "codex" || engineText === "openai") return { kind: "openai", brandLogoSlug: "chatgpt", vendorLabel: "ChatGPT" };
+    if (engineText === "grok") return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "Grok" };
     if (engineText === "deepseek") return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: "DeepSeek" };
     if (engineText === "kimi") return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: "Moonshot" };
     if (engineText === "qwen") return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: "Alibaba" };

@@ -43,6 +43,7 @@ export interface UserSettings {
     cadencePreview: boolean;
     groupTimeoutSec: number;
     maxConcurrency: number;
+    turnTimeoutSec?: number;
   };
 }
 
@@ -143,7 +144,8 @@ function defaultSettings(currentName: string, cadenceEnabled: boolean): UserSett
       fallbackModel: "",
       cadencePreview: cadenceEnabled,
       groupTimeoutSec: 90,
-      maxConcurrency: 3,
+      maxConcurrency: 6,
+      turnTimeoutSec: 600,
     },
   };
 }
@@ -293,7 +295,15 @@ export function saveUserSettings(
   // Clamp numeric settings
   next.voice.ttsRate = Math.max(0.6, Math.min(1.8, Number(next.voice.ttsRate) || 1.0));
   next.ai.groupTimeoutSec = Math.max(15, Math.min(600, Math.round(Number(next.ai.groupTimeoutSec) || 90)));
-  next.ai.maxConcurrency = Math.max(1, Math.min(10, Math.round(Number(next.ai.maxConcurrency) || 3)));
+  next.ai.maxConcurrency = Math.max(1, Math.min(20, Math.round(Number(next.ai.maxConcurrency) || 6)));
+  const rawTurnTimeout = next.ai.turnTimeoutSec === undefined ? 600 : Number(next.ai.turnTimeoutSec);
+  if (!Number.isFinite(rawTurnTimeout)) {
+    next.ai.turnTimeoutSec = 600;
+  } else if (rawTurnTimeout === 0) {
+    next.ai.turnTimeoutSec = 0;
+  } else {
+    next.ai.turnTimeoutSec = Math.max(300, Math.min(1800, Math.round(rawTurnTimeout)));
+  }
   if (next.appearance.fontSize !== "sm" && next.appearance.fontSize !== "md" && next.appearance.fontSize !== "lg") {
     next.appearance.fontSize = "md";
   }

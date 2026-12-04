@@ -549,6 +549,16 @@ export function InboxSheet({
                     const requiredApprovals = linkedCard?.requiredApprovals ?? 1;
                     const approvedCount = linkedCard?.approvals?.length ?? 0;
                     const showMultisig = requiredApprovals > 1;
+                    const localActorIds = new Set(
+                      [snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v)),
+                    );
+                    const isEligibleApprover =
+                      !linkedCard?.eligibleApproverIds ||
+                      linkedCard.eligibleApproverIds.length === 0 ||
+                      linkedCard.eligibleApproverIds.some((id) => localActorIds.has(id));
+                    const hasLocalApproved = Boolean(
+                      linkedCard?.approvals?.some((a) => localActorIds.has(a.actorId)),
+                    );
                     return (
                       <div
                         key={item.id}
@@ -585,7 +595,7 @@ export function InboxSheet({
                                   flexShrink: 0,
                                 }}
                               >
-                                {approvedCount}/{requiredApprovals}
+                                已同意 {approvedCount} / {requiredApprovals}
                               </span>
                             )}
                           </div>
@@ -600,7 +610,15 @@ export function InboxSheet({
                         </div>
 
                         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                          {(item.kind === "permission" || item.kind === "approval") && (
+                          {!isEligibleApprover ? (
+                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                              等待有权限成员审批
+                            </span>
+                          ) : showMultisig && hasLocalApproved ? (
+                            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                              你已同意（{approvedCount} / {requiredApprovals}），等待其他有权限成员审批
+                            </span>
+                          ) : (item.kind === "permission" || item.kind === "approval") && (
                             <>
                               <button
                                 type="button"
@@ -667,7 +685,7 @@ export function InboxSheet({
                             </>
                           )}
 
-                          {item.kind === "login" && (
+                          {isEligibleApprover && !(showMultisig && hasLocalApproved) && item.kind === "login" && (
                             <button
                               type="button"
                               disabled={isBusy}

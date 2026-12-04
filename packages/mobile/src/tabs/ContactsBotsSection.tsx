@@ -3,6 +3,7 @@ import type { Bot, BotCallPolicy, Project } from "@3pace/shared";
 import { BotAvatar, Switch } from "@3pace/ui";
 import { ChevronRight, Lock, MessageSquare, Shield, Trash2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
 export interface ContactsBotsSectionProps {
   bots: Bot[];
@@ -97,8 +98,20 @@ export function ContactsBotsSection({
     }
   };
 
+  const formatBotPlatform = (engine?: string | null): string => {
+    const brand = engine ? engineToBrand(engine) : null;
+    if (brand) return brandDisplayName(brand);
+    return engine?.trim() || "未绑定模型";
+  };
+
+  const formatBotModelLabel = (bot: Bot): string => {
+    const raw = bot.model?.trim() || "";
+    if (!raw || /^gpt-6\.2/i.test(raw)) return "未绑定模型";
+    return raw;
+  };
+
   const renderBotRow = (bot: Bot) => {
-    const pillText = bot.model || bot.engine;
+    const pillText = formatBotModelLabel(bot);
     const isRemote = bot.isRemoteFriendBot === true;
     return (
       <button
@@ -414,8 +427,8 @@ export function ContactsBotsSection({
                 }}
               >
                 {[
-                  { label: "执行引擎", value: selectedBot.engine },
-                  { label: "当前模型", value: selectedBot.model },
+                  { label: "执行平台", value: formatBotPlatform(selectedBot.engine) },
+                  { label: "当前模型", value: formatBotModelLabel(selectedBot) },
                   { label: "宿主机", value: selectedBot.ownerDeviceName },
                   { label: "归属人", value: selectedBot.ownerName },
                   ...(selectedBot.currentActivity

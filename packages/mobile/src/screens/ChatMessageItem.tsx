@@ -338,6 +338,7 @@ export interface ChatMessageItemProps {
   fallbackBot?: Bot;
   skills: SkillItem[];
   cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
+  localActorIds?: Set<string>;
   installedSkillOverrides: Record<string, boolean>;
   isSpeaking?: boolean;
   isStreaming?: boolean;
@@ -506,6 +507,7 @@ export function ChatMessageItem({
   fallbackBot,
   skills,
   cardStatusOverrides,
+  localActorIds,
   installedSkillOverrides,
   isSpeaking = false,
   isStreaming = false,
@@ -1129,7 +1131,13 @@ export function ChatMessageItem({
         )}
 
         {/* Action Card */}
-        {card && <MobileActionCard card={card} onResolve={(decision) => onResolveCard(card.id, decision)} />}
+        {card && (
+          <MobileActionCard
+            card={card}
+            localActorIds={localActorIds}
+            onResolve={(decision) => onResolveCard(card.id, decision)}
+          />
+        )}
 
         {/* Skill Share Card */}
         {skill && renderSkillShareCard()}

@@ -1156,6 +1156,7 @@ export function HubTab({
       {needsYouOpen && (
         <NeedsYouSheet
           items={activeNeedsYou}
+          snapshot={snapshot}
           onClose={() => setNeedsYouOpen(false)}
           onResolve={(item, dec) => void handleQuickResolveNeedsYou(item, dec)}
           onOpenThread={(tid) => {

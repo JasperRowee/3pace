@@ -3,6 +3,11 @@ import fs from "node:fs";
 import http2 from "node:http2";
 import os from "node:os";
 import path from "node:path";
+import {
+  ASSISTANT_HEARTBEAT_FILENAME,
+  isWithinQuietHours,
+  loadAssistantHeartbeatConfig,
+} from "./assistant-heartbeat.ts";
 
 export interface ApnsDirectConfig {
   keyId: string;
@@ -83,8 +88,25 @@ const STORE_FILENAME = "mobile-push.json";
 const PUSH_TIMEOUT_MS = 4_000;
 const APNS_JWT_TTL_MS = 45 * 60 * 1000;
 const DIRECT_APNS_GATEWAY = "direct://apns";
+const COALESCE_WINDOW_MS = 15_000;
 
 const apnsJwtCache = new Map<string, { token: string; expiresAt: number }>();
+const lastPushedByThread = new Map<string, number>();
+let lastDesktopActivityAt = 0;
+
+export function recordDesktopActivity(at = Date.now()): void {
+  if (!Number.isFinite(at) || at <= 0) {
+    lastDesktopActivityAt = 0;
+    return;
+  }
+  lastDesktopActivityAt = at;
+}
+
+export function isDesktopRecentlyActive(windowMs = 60_000): boolean {
+  if (lastDesktopActivityAt <= 0 || windowMs <= 0) return false;
+  const elapsed = Date.now() - lastDesktopActivityAt;
+  return elapsed >= 0 && elapsed < windowMs;
+}
 
 function getStorePath(baseDir = DEFAULT_BASE_DIR): string {
   return path.join(baseDir, STORE_FILENAME);
@@ -499,9 +521,61 @@ export async function notifyPairedMobiles(
 
   const baseDir = opts?.baseDir ?? DEFAULT_BASE_DIR;
   const fetchFn = opts?.fetchImpl ?? fetch;
+
+  // Quiet-hours check: skip non-urgent "message" / "inbox" during quiet hours;
+  // "approval" and "test" break through.
+  if (event.kind === "message" || event.kind === "inbox") {
+    const hasCustomHeartbeatConfig = fs.existsSync(
+      path.join(path.resolve(baseDir), ASSISTANT_HEARTBEAT_FILENAME),
+    );
+    if (!isTestMode || hasCustomHeartbeatConfig) {
+      const hbConfig = loadAssistantHeartbeatConfig(baseDir);
+      if (isWithinQuietHours(hbConfig)) {
+        return {
+          ok: true,
+          attempted: 0,
+          delivered: 0,
+          removedStale: 0,
+          skipped: true,
+        };
+      }
+    }
+  }
+
+  // Suppress plain "message" pushes while user is actively using desktop
+  if (event.kind === "message" && isDesktopRecentlyActive(60_000)) {
+    return {
+      ok: true,
+      attempted: 0,
+      delivered: 0,
+      removedStale: 0,
+      skipped: true,
+    };
+  }
+
+  // Per-thread 15s coalescing throttle for "message" / "mention" (never throttle "approval" or "test")
+  const nowMs = Date.now();
+  const threadKey = typeof event.threadId === "string" ? event.threadId.trim() : "";
+  if ((event.kind === "message" || event.kind === "mention") && threadKey) {
+    const prevPushedAt = lastPushedByThread.get(threadKey);
+    if (prevPushedAt !== undefined && nowMs - prevPushedAt < COALESCE_WINDOW_MS) {
+      return {
+        ok: true,
+        attempted: 0,
+        delivered: 0,
+        removedStale: 0,
+        skipped: true,
+      };
+    }
+  }
+
   const devices = listMobilePushDevices(baseDir);
   if (devices.length === 0) {
     return { ok: true, attempted: 0, delivered: 0, removedStale: 0 };
+  }
+
+  if ((event.kind === "message" || event.kind === "mention") && threadKey) {
+    lastPushedByThread.set(threadKey, nowMs);
   }
 
   const apnsConfig = loadApnsDirectConfig(baseDir);

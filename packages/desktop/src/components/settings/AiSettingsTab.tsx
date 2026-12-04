@@ -6,7 +6,7 @@ import type {
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
-import { Box, Check, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
+import { Box, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
@@ -16,6 +16,7 @@ import {
   hasLiveQuotaSignal,
   isGeminiFamilyEngine,
   normalizeAccountDisplayName,
+  resolveAccountPlanTag,
   resolveUnifiedEngineQuota,
 } from "../AccountDetailModal.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
@@ -64,8 +65,8 @@ interface OfficialApiPlatformSpec {
 const OFFICIAL_API_PLATFORMS: ReadonlyArray<OfficialApiPlatformSpec> = [
   {
     engine: "openai",
-    name: "OpenAI API",
-    logoSlug: "openai",
+    name: "ChatGPT",
+    logoSlug: "chatgpt",
     defaultBaseUrl: "https://api.openai.com/v1",
     defaultModel: "gpt-5.4",
     keyPlaceholder: "sk-...",
@@ -320,8 +321,7 @@ export function AiSettingsTab({
   const [openCodeBinaryPath, setOpenCodeBinaryPath] = useState<string | null>(null);
   const [openCodeInstalling, setOpenCodeInstalling] = useState(false);
   const [openCodeFeedback, setOpenCodeFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
-  const [fallbackModel, setFallbackModel] = useState(settings.ai.fallbackModel);
-  const [savedFallback, setSavedFallback] = useState(false);
+  const [concurrencyDraft, setConcurrencyDraft] = useState(String(settings.ai.maxConcurrency));
 
   // Add-account inline form state
   const [addingForPlatform, setAddingForPlatform] = useState<PlatformSection["id"] | null>(null);
@@ -344,8 +344,8 @@ export function AiSettingsTab({
   const [environments, setEnvironments] = useState<RuntimeEnvironmentStatus[]>([]);
 
   useEffect(() => {
-    setFallbackModel(settings.ai.fallbackModel);
-  }, [settings.ai.fallbackModel]);
+    setConcurrencyDraft(String(settings.ai.maxConcurrency));
+  }, [settings.ai.maxConcurrency]);
 
   useEffect(() => {
     let active = true;
@@ -467,11 +467,11 @@ export function AiSettingsTab({
 
     const sections: PlatformSection[] = [];
 
-    // 1. ChatGPT (OpenAI / codex)
-    const codexEng = byEngine.get("codex") ?? makeFallbackEngine("codex", "ChatGPT (OpenAI)");
+    // 1. ChatGPT (codex)
+    const codexEng = byEngine.get("codex") ?? makeFallbackEngine("codex", "ChatGPT");
     sections.push({
       id: "chatgpt",
-      name: "ChatGPT (OpenAI)",
+      name: "ChatGPT",
       logoSlug: "chatgpt",
       addEngineId: "codex",
       ready: codexEng.available,
@@ -479,11 +479,11 @@ export function AiSettingsTab({
       accounts: buildSingleEngineAccounts(codexEng),
     });
 
-    // 2. Claude (Anthropic)
-    const claudeEng = byEngine.get("claude") ?? makeFallbackEngine("claude", "Claude (Anthropic)");
+    // 2. Claude
+    const claudeEng = byEngine.get("claude") ?? makeFallbackEngine("claude", "Claude");
     sections.push({
       id: "claude",
-      name: "Claude (Anthropic)",
+      name: "Claude",
       logoSlug: "claude",
       addEngineId: "claude",
       ready: claudeEng.available,
@@ -491,7 +491,7 @@ export function AiSettingsTab({
       accounts: buildSingleEngineAccounts(claudeEng),
     });
 
-    // 3. Gemini (Google — unified antigravity / gemini / antigravity-acp, never duplicated)
+    // 3. Gemini (unified antigravity / gemini / antigravity-acp, never duplicated)
     const agEng = byEngine.get("antigravity");
     const geminiCliEng = byEngine.get("gemini");
     const agAcpEng = byEngine.get("antigravity-acp");
@@ -504,7 +504,7 @@ export function AiSettingsTab({
       agEng ??
       geminiCliEng ??
       agAcpEng ??
-      makeFallbackEngine("gemini", "Gemini (Google)");
+      makeFallbackEngine("gemini", "Gemini");
 
     const unifiedGeminiQuota =
       geminiCandidates.find((e) => hasLiveQuotaSignal(e.quota))?.quota ?? primaryGemini.quota;
@@ -559,7 +559,7 @@ export function AiSettingsTab({
 
     sections.push({
       id: "gemini",
-      name: "Gemini (Google)",
+      name: "Gemini",
       logoSlug: "gemini",
       addEngineId: primaryGemini.engine === "antigravity-acp" ? "antigravity" : primaryGemini.engine,
       ready: anyGeminiAvailable,
@@ -567,15 +567,15 @@ export function AiSettingsTab({
       accounts: geminiAccountItems,
     });
 
-    // 4. Grok (xAI — CLI or API key)
+    // 4. Grok (CLI or API key)
     const grokEng = byEngine.get("grok") ?? {
-      ...makeFallbackEngine("grok", "Grok (xAI)"),
+      ...makeFallbackEngine("grok", "Grok"),
       baseUrl: "https://api.x.ai/v1",
       defaultModel: "grok-4-7",
     };
     sections.push({
       id: "grok",
-      name: "Grok (xAI)",
+      name: "Grok",
       logoSlug: "grok",
       addEngineId: "grok",
       ready: grokEng.available,
@@ -648,12 +648,17 @@ export function AiSettingsTab({
     return { engine: eng, account: acc };
   }, [detailTarget, platformSections, officialApiItems, engines]);
 
-  const saveFallback = async () => {
-    const trimmed = fallbackModel.trim();
-    if (trimmed === settings.ai.fallbackModel) return;
-    await onPatchSettings({ ai: { fallbackModel: trimmed } });
-    setSavedFallback(true);
-    setTimeout(() => setSavedFallback(false), 1400);
+  const commitCustomConcurrency = () => {
+    const parsed = Math.floor(Number(concurrencyDraft));
+    if (!Number.isFinite(parsed)) {
+      setConcurrencyDraft(String(settings.ai.maxConcurrency));
+      return;
+    }
+    const clamped = Math.max(1, Math.min(20, parsed));
+    setConcurrencyDraft(String(clamped));
+    if (clamped !== settings.ai.maxConcurrency) {
+      void onPatchSettings({ ai: { maxConcurrency: clamped } });
+    }
   };
 
   const handleAddAccount = async (section: PlatformSection) => {
@@ -742,17 +747,19 @@ export function AiSettingsTab({
     }
   };
 
-  const timeoutKey = String(
-    [30, 90, 180].reduce((best, cur) =>
-      Math.abs(cur - settings.ai.groupTimeoutSec) < Math.abs(best - settings.ai.groupTimeoutSec) ? cur : best,
-    ),
+  const rawTurnTimeoutSec =
+    (settings.ai as { turnTimeoutSec?: number }).turnTimeoutSec ?? settings.ai.groupTimeoutSec;
+  const turnTimeoutKey = String(
+    rawTurnTimeoutSec === 0
+      ? 0
+      : [300, 600, 1200, 1800].reduce((best, cur) =>
+          Math.abs(cur - rawTurnTimeoutSec) < Math.abs(best - rawTurnTimeoutSec) ? cur : best,
+        ),
   );
 
-  const concurrencyKey = String(
-    [1, 3, 5].reduce((best, cur) =>
-      Math.abs(cur - settings.ai.maxConcurrency) < Math.abs(best - settings.ai.maxConcurrency) ? cur : best,
-    ),
-  );
+  const concurrencyKey = [3, 6, 10, 16].includes(settings.ai.maxConcurrency)
+    ? String(settings.ai.maxConcurrency)
+    : "";
 
   return (
     <div className="flex flex-col gap-6">
@@ -877,19 +884,22 @@ export function AiSettingsTab({
                             当前默认
                           </span>
                         ) : null}
-                        {item.quota?.planLabel ? (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 font-medium"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-tertiary)",
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                            }}
-                          >
-                            {item.quota.planLabel}
-                          </span>
-                        ) : null}
+                        {(() => {
+                          const planTag = resolveAccountPlanTag(item.engine, item.account, item.quota);
+                          return planTag ? (
+                            <span
+                              className="shrink-0 rounded-full px-1.5 py-0.5 font-medium"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-tertiary)",
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                              }}
+                            >
+                              {planTag}
+                            </span>
+                          ) : null;
+                        })()}
                         {billingBadge ? (
                           <span
                             className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
@@ -1601,12 +1611,12 @@ export function AiSettingsTab({
                     value={configEngine}
                     onChange={onSelectEngine}
                     options={[
-                      { value: "codex", label: "ChatGPT (Codex CLI)" },
-                      { value: "claude", label: "Claude (Claude Code)" },
-                      { value: "gemini", label: "Gemini" },
-                      { value: "openai", label: "OpenAI API" },
-                      { value: "antigravity", label: "Gemini (Antigravity)" },
-                      { value: "grok", label: "Grok (xAI)" },
+                      { value: "codex", label: "ChatGPT · CLI" },
+                      { value: "claude", label: "Claude · Claude Code" },
+                      { value: "gemini", label: "Gemini · CLI" },
+                      { value: "openai", label: "ChatGPT · API" },
+                      { value: "antigravity", label: "Gemini · Antigravity" },
+                      { value: "grok", label: "Grok" },
                       { value: "deepseek", label: "DeepSeek" },
                       { value: "kimi", label: "Kimi (Moonshot)" },
                       { value: "qwen", label: "Qwen (通义千问)" },
@@ -1722,55 +1732,54 @@ export function AiSettingsTab({
 
       <SettingsGroup title="运行策略">
         <SettingsRow
-          title="回退模型"
-          description="主引擎超时或限流时自动切换的备用模型"
-          control={
-            <div className="flex items-center gap-2">
-              {savedFallback ? (
-                <span className="flex items-center gap-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  <Check size={12} /> 已保存
-                </span>
-              ) : null}
-              <input
-                value={fallbackModel}
-                onChange={(e) => setFallbackModel(e.target.value)}
-                onBlur={() => void saveFallback()}
-                onKeyDown={(e) => e.key === "Enter" && void saveFallback()}
-                placeholder="如 gpt-4o-mini"
-                className="tp-input font-mono-code"
-                style={{ width: 184, height: 32, fontSize: 12 }}
-              />
-            </div>
-          }
-        />
-        <SettingsRow
-          title="群聊单轮超时（秒）"
+          title="单轮超时"
           description="单次 Bot 回复等待上限，超时后自动结束本轮"
           control={
             <SegmentedControl
-              value={timeoutKey}
-              onChange={(v) => void onPatchSettings({ ai: { groupTimeoutSec: Number(v) } })}
+              value={turnTimeoutKey}
+              onChange={(v) => void onPatchSettings({ ai: { turnTimeoutSec: Number(v) } })}
               options={[
-                { value: "30", label: "30s" },
-                { value: "90", label: "90s" },
-                { value: "180", label: "180s" },
+                { value: "300", label: "5 分钟" },
+                { value: "600", label: "10 分钟" },
+                { value: "1200", label: "20 分钟" },
+                { value: "1800", label: "30 分钟" },
+                { value: "0", label: "不限时" },
               ]}
             />
           }
         />
         <SettingsRow
-          title="最大并发 Bot 数"
-          description="群聊中同一时刻允许并行思考与回复的 Bot 上限"
+          title="最大并发"
+          description="同一时刻允许并行思考与回复的 Bot 上限（1–20）"
           control={
-            <SegmentedControl
-              value={concurrencyKey}
-              onChange={(v) => void onPatchSettings({ ai: { maxConcurrency: Number(v) } })}
-              options={[
-                { value: "1", label: "1" },
-                { value: "3", label: "3" },
-                { value: "5", label: "5" },
-              ]}
-            />
+            <div className="flex items-center gap-2">
+              <SegmentedControl
+                value={concurrencyKey}
+                onChange={(v) => {
+                  const next = Number(v);
+                  setConcurrencyDraft(String(next));
+                  void onPatchSettings({ ai: { maxConcurrency: next } });
+                }}
+                options={[
+                  { value: "3", label: "3" },
+                  { value: "6", label: "6" },
+                  { value: "10", label: "10" },
+                  { value: "16", label: "16" },
+                ]}
+              />
+              <input
+                type="number"
+                min={1}
+                max={20}
+                aria-label="自定义最大并发数（1 至 20）"
+                value={concurrencyDraft}
+                onChange={(e) => setConcurrencyDraft(e.target.value)}
+                onBlur={commitCustomConcurrency}
+                onKeyDown={(e) => e.key === "Enter" && commitCustomConcurrency()}
+                className="tp-input font-mono-code tp-tabular text-center"
+                style={{ width: 52, height: 30, fontSize: 12, padding: "0 6px" }}
+              />
+            </div>
           }
         />
       </SettingsGroup>

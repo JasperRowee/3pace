@@ -233,8 +233,10 @@ if (!fs.existsSync(tailnetBinSrc) && fs.existsSync(path.join(tailnetDir, "go.mod
   );
 }
 function resolveCodesignIdentity() {
-  if (process.env.THREEPACE_CODESIGN_IDENTITY) {
-    return process.env.THREEPACE_CODESIGN_IDENTITY.trim();
+  const envIdentity =
+    process.env.THREEPACE_CODESIGN_IDENTITY || process.env.THREE_PACE_CODESIGN_IDENTITY;
+  if (envIdentity) {
+    return envIdentity.trim();
   }
   try {
     const out = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], {
@@ -255,22 +257,95 @@ function resolveCodesignIdentity() {
   return "-";
 }
 
+function hasKeychainNotaryProfile(profile) {
+  try {
+    execFileSync(
+      "security",
+      ["find-generic-password", "-s", `com.apple.gke.notary.tool.saved-creds.${profile}`],
+      { stdio: "ignore" },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveNotaryArgs() {
+  if (process.env.THREE_PACE_SKIP_NOTARIZE === "1") {
+    return null;
+  }
+  const explicitProfile = process.env.THREE_PACE_NOTARY_PROFILE?.trim();
+  if (explicitProfile) {
+    return {
+      label: `keychain profile "${explicitProfile}"`,
+      args: ["--keychain-profile", explicitProfile],
+    };
+  }
+  const {
+    APPLE_ID,
+    APPLE_TEAM_ID,
+    APPLE_APP_SPECIFIC_PASSWORD,
+    APPLE_API_KEY,
+    APPLE_API_KEY_ID,
+    APPLE_API_ISSUER,
+  } = process.env;
+  if (APPLE_API_KEY && APPLE_API_KEY_ID && APPLE_API_ISSUER) {
+    return {
+      label: "App Store Connect API key env vars",
+      args: ["--key", APPLE_API_KEY, "--key-id", APPLE_API_KEY_ID, "--issuer", APPLE_API_ISSUER],
+    };
+  }
+  if (APPLE_ID && APPLE_TEAM_ID && APPLE_APP_SPECIFIC_PASSWORD) {
+    return {
+      label: `Apple ID (${APPLE_ID})`,
+      args: [
+        "--apple-id",
+        APPLE_ID,
+        "--team-id",
+        APPLE_TEAM_ID,
+        "--password",
+        APPLE_APP_SPECIFIC_PASSWORD,
+      ],
+    };
+  }
+  const defaultProfile = "3pace-notary";
+  if (hasKeychainNotaryProfile(defaultProfile)) {
+    return {
+      label: `keychain profile "${defaultProfile}"`,
+      args: ["--keychain-profile", defaultProfile],
+    };
+  }
+  return null;
+}
+
 const CODESIGN_IDENTITY = resolveCodesignIdentity();
-console.log(`[build-dmg] Using codesign identity: ${CODESIGN_IDENTITY}`);
+const IS_DEVELOPER_ID = CODESIGN_IDENTITY.includes("Developer ID Application");
+const RUNTIME_SIGN_FLAGS = IS_DEVELOPER_ID ? ["--options", "runtime", "--timestamp"] : [];
+console.log(
+  `[build-dmg] Using codesign identity: ${CODESIGN_IDENTITY}${IS_DEVELOPER_ID ? " (Hardened Runtime)" : ""}`,
+);
 
 if (fs.existsSync(tailnetBinSrc)) {
   const tailnetBinDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-tailnet");
   fs.mkdirSync(path.dirname(tailnetBinDest), { recursive: true });
   fs.copyFileSync(tailnetBinSrc, tailnetBinDest);
   fs.chmodSync(tailnetBinDest, 0o755);
-  execFileSync("codesign", ["--force", "--sign", CODESIGN_IDENTITY, tailnetBinDest], { stdio: "inherit" });
+  execFileSync(
+    "codesign",
+    ["--force", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, tailnetBinDest],
+    { stdio: "inherit" },
+  );
   console.log(`[build-dmg] Bundled & signed embedded sidecar at ${tailnetBinDest}`);
 } else {
   console.warn(`[build-dmg] Warning: embedded sidecar not found at ${tailnetBinSrc}; skipping bundle`);
 }
 
-// 6. Sign the app bundle (prefers real Apple signing identity so macOS TCC permissions persist across upgrades)
-execFileSync("codesign", ["--force", "--deep", "--sign", CODESIGN_IDENTITY, APP_DEST], { stdio: "inherit" });
+// 6. Sign the app bundle (prefers Developer ID Application w/ Hardened Runtime, falls back to Apple Development or ad-hoc)
+execFileSync(
+  "codesign",
+  ["--force", "--deep", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
+  { stdio: "inherit" },
+);
 
 // 6b. Mandatory pre-DMG verification of bundled @number0/iroh native addon
 const bundledPlatDir = path.join(irohDestDir, platPkgName);
@@ -331,6 +406,27 @@ try {
   );
 } finally {
   fs.rmSync(DMG_ROOT, { recursive: true, force: true });
+}
+
+// 8b. Sign & notarize DMG when signed with Developer ID Application and credentials are configured
+if (IS_DEVELOPER_ID) {
+  execFileSync("codesign", ["--force", "--timestamp", "--sign", CODESIGN_IDENTITY, DMG_PATH], {
+    stdio: "inherit",
+  });
+  const notary = resolveNotaryArgs();
+  if (notary) {
+    console.log(`[build-dmg] Submitting ${DMG_NAME} for Apple notarization (${notary.label})...`);
+    execFileSync("xcrun", ["notarytool", "submit", DMG_PATH, ...notary.args, "--wait"], {
+      stdio: "inherit",
+    });
+    console.log(`[build-dmg] Stapling notarization ticket to ${DMG_NAME}...`);
+    execFileSync("xcrun", ["stapler", "staple", DMG_PATH], { stdio: "inherit" });
+    console.log(`[build-dmg] Notarized & stapled ${DMG_NAME}`);
+  } else {
+    console.log(
+      `[build-dmg] Skipping notarization (set THREE_PACE_NOTARY_PROFILE, store keychain profile "3pace-notary", or set Apple notarization env vars to enable).`,
+    );
+  }
 }
 
 // 9. Compute SHA-256 checksum and write dist-release/SHA256SUMS.txt

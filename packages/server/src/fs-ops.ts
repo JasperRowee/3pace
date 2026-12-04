@@ -5,6 +5,29 @@ import type { AppBootstrapSnapshot, LocalFileNode, MountedFolder } from "@3pace/
 
 const IGNORED_NAMES = new Set(["node_modules", ".git", "dist", ".DS_Store", ".turbo", "coverage"]);
 
+function isIgnoredWorkspaceEntry(currentDir: string, rootAbs: string, entry: fs.Dirent): boolean {
+  if (IGNORED_NAMES.has(entry.name)) return true;
+  if (!entry.isDirectory() && entry.name.toLowerCase() === "skill.md") {
+    return true;
+  }
+  if (entry.isDirectory() && entry.name.toLowerCase() === "skills") {
+    const parentName = path.basename(currentDir).toLowerCase();
+    if (parentName === ".agents" || parentName === ".3pace") {
+      return true;
+    }
+    const rel = path.relative(rootAbs, path.join(currentDir, entry.name)).split(path.sep).join("/").toLowerCase();
+    if (
+      rel === ".agents/skills" ||
+      rel === ".3pace/skills" ||
+      rel.endsWith("/.agents/skills") ||
+      rel.endsWith("/.3pace/skills")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getFolderGitStatusMap(rootAbs: string): Map<string, "M" | "A" | "U"> {
   const map = new Map<string, "M" | "A" | "U">();
   try {
@@ -67,7 +90,7 @@ export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): Loca
     }
 
     const filtered = entries
-      .filter((e) => !IGNORED_NAMES.has(e.name))
+      .filter((e) => !isIgnoredWorkspaceEntry(currentDir, rootAbs, e))
       .sort((a, b) => {
         if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
         return a.name.localeCompare(b.name);

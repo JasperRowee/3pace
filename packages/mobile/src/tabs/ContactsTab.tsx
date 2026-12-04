@@ -6,7 +6,7 @@ import type {
   Project,
   ProjectContentPolicy,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
+import { BotAvatar, GroupAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   Check,
   ChevronRight,
@@ -31,7 +31,7 @@ export interface ContactsTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
   connectionState?: ConnectionState;
-  initialSection?: "friends" | "bots" | "projects";
+  initialSection?: "friends" | "bots" | "groups" | "projects";
   initialProjectId?: string | null;
   initialTargetNonce?: number;
   projectPolicyOverrides: Record<string, ProjectContentPolicy>;
@@ -129,7 +129,7 @@ export function ContactsTab({
   onOpenMe,
 }: ContactsTabProps) {
   const { t } = useMobileI18n();
-  const [section, setSection] = useState<"friends" | "bots" | "projects">(initialSection ?? "friends");
+  const [section, setSection] = useState<"friends" | "bots" | "groups" | "projects">(initialSection ?? "friends");
   const [addFriendOpen, setAddFriendOpen] = useState(false);
 
   // Friend Profile Sheet state
@@ -357,6 +357,26 @@ export function ContactsTab({
     [allFriends],
   );
 
+  const ownBots = useMemo(
+    () => snapshot.bots.filter((b) => !b.isRemoteFriendBot),
+    [snapshot.bots],
+  );
+
+  const visibleGroups = useMemo(
+    () => (snapshot.groups ?? []).filter((g) => !g.removedByPeer),
+    [snapshot.groups],
+  );
+
+  const botById = useMemo(
+    () => new Map(snapshot.bots.map((b) => [b.id, b])),
+    [snapshot.bots],
+  );
+
+  const projectNameById = useMemo(
+    () => new Map(snapshot.projects.map((p) => [p.id, p.name])),
+    [snapshot.projects],
+  );
+
   return (
     <div
       style={{
@@ -398,7 +418,7 @@ export function ContactsTab({
         }
       />
 
-      {/* Exact 3 Segments: 好友 · Bot · 项目 */}
+      {/* 4 Segments: 好友 · 机器人 · 群聊 · 项目 */}
       <div
         className="tp-hairline-b"
         style={{
@@ -410,12 +430,13 @@ export function ContactsTab({
       >
         <div
           className="tp-capsule-strip"
-          style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(3, 1fr)" }}
+          style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(4, 1fr)" }}
         >
           {(
             [
               { id: "friends", label: "好友", count: allFriends.length },
-              { id: "bots", label: "Bot", count: snapshot.bots.length },
+              { id: "bots", label: "机器人", count: ownBots.length },
+              { id: "groups", label: "群聊", count: visibleGroups.length },
               { id: "projects", label: "项目", count: snapshot.projects.length },
             ] as const
           ).map((seg) => (
@@ -597,16 +618,114 @@ export function ContactsTab({
           </div>
         )}
 
-        {/* 2. Bot — Persistent Global First, Project-Exclusive Second */}
+        {/* 2. 机器人 — Own Bots Only (Global First, Project-Exclusive Second) */}
         {section === "bots" && (
           <ContactsBotsSection
-            bots={snapshot.bots}
+            bots={ownBots}
             projects={snapshot.projects}
             api={api}
             botPolicyOverrides={botPolicyOverrides}
             onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
             onOpenThread={onOpenThread}
           />
+        )}
+
+        {/* 3. 群聊 — 1-tap jump into group chats */}
+        {section === "groups" && (
+          <div>
+            {visibleGroups.length === 0 ? (
+              <div
+                style={{
+                  padding: "48px 24px",
+                  textAlign: "center",
+                  fontSize: 13.5,
+                  fontWeight: 400,
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                暂无群聊
+              </div>
+            ) : (
+              visibleGroups.map((group) => {
+                const groupBots = group.memberBotIds
+                  .map((id) => botById.get(id))
+                  .filter((b): b is NonNullable<typeof b> => Boolean(b));
+                const projName = group.projectId ? projectNameById.get(group.projectId) : null;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => onOpenThread(group.threadId)}
+                    className="tp-hairline-b"
+                    style={{
+                      width: "100%",
+                      minHeight: 56,
+                      padding: "9px 16px",
+                      borderLeft: "none",
+                      borderRight: "none",
+                      borderTop: "none",
+                      background: "var(--m-canvas)",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 11,
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <GroupAvatar members={groupBots} size={36} label={group.name} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span
+                          style={{
+                            fontSize: 14.5,
+                            fontWeight: 500,
+                            letterSpacing: "-0.01em",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {group.name}
+                        </span>
+                        {projName && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 400,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-3)",
+                              flexShrink: 0,
+                              maxWidth: 100,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {projName}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="tp-tabular"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 400,
+                          color: "var(--m-ink-3)",
+                          marginTop: 2,
+                        }}
+                      >
+                        {group.memberFriendIds.length + 1} 人 · {group.memberBotIds.length} AI
+                      </div>
+                    </div>
+                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                  </button>
+                );
+              })
+            )}
+          </div>
         )}
 
         {/* 3. 项目 — Compact 56px hairline rows */}
@@ -877,74 +996,185 @@ export function ContactsTab({
                       )}
                     </div>
 
-                    {/* AI Bots selector */}
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontWeight: 550 }}>
-                        项目 AI 成员
-                      </div>
-                      {snapshot.bots.filter((bot) => !assistantBotId || bot.id !== assistantBotId).length === 0 ? (
-                        <div style={{ fontSize: 12, color: "var(--m-ink-3)" }}>暂无可用 Bot</div>
-                      ) : (
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
-                          {snapshot.bots
-                            .filter((bot) => !assistantBotId || bot.id !== assistantBotId)
-                            .map((bot) => {
-                            const exclusiveOther =
-                              Boolean(bot.exclusiveProjectId) &&
-                              bot.exclusiveProjectId !== selectedProject.id;
-                            const exclusiveThis = bot.exclusiveProjectId === selectedProject.id;
-                            const selected = exclusiveThis || members.botIds.includes(bot.id);
-                            return (
-                              <button
-                                key={bot.id}
-                                type="button"
-                                disabled={exclusiveOther || exclusiveThis}
-                                onClick={() => handleToggleProjectBot(selectedProject, bot.id)}
-                                className="tp-tap"
-                                style={{
-                                  height: 34,
-                                  minHeight: 34,
-                                  padding: "0 10px 0 6px",
-                                  borderRadius: 999,
-                                  border: selected
-                                    ? "1px solid var(--m-capsule-bg)"
-                                    : "1px solid var(--m-border)",
-                                  background: selected
-                                    ? "var(--m-capsule-bg)"
-                                    : "var(--m-surface)",
-                                  color: selected ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                                  fontSize: 12.5,
-                                  fontWeight: selected ? 600 : 500,
-                                  gap: 6,
-                                  opacity: exclusiveOther ? 0.42 : 1,
-                                }}
-                              >
-                                <BotAvatar bot={bot} size={22} staticOnly />
-                                <span>{bot.name}</span>
-                                {bot.isRemoteFriendBot === true && (
-                                  <span
+                    {/* AI Bots strictly belonging to this team */}
+                    {(() => {
+                      const teamBots = snapshot.bots.filter(
+                        (bot) =>
+                          (!assistantBotId || bot.id !== assistantBotId) &&
+                          (bot.exclusiveProjectId === selectedProject.id || members.botIds.includes(bot.id)),
+                      );
+                      const teamLocalBots = teamBots.filter((bot) => !bot.isRemoteFriendBot);
+                      const teamRemoteBots = teamBots.filter((bot) => bot.isRemoteFriendBot === true);
+                      const addableOwnBots = ownBots.filter(
+                        (bot) =>
+                          (!assistantBotId || bot.id !== assistantBotId) &&
+                          !members.botIds.includes(bot.id) &&
+                          bot.exclusiveProjectId !== selectedProject.id &&
+                          (!bot.exclusiveProjectId || bot.exclusiveProjectId === selectedProject.id),
+                      );
+
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontWeight: 500 }}>
+                              项目 AI 成员（{teamBots.length}）
+                            </div>
+                            {teamBots.length === 0 ? (
+                              <div style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                                当前项目暂无 AI 成员
+                              </div>
+                            ) : (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                {teamLocalBots.length > 0 && (
+                                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                                    {teamLocalBots.map((bot) => {
+                                      const exclusiveThis = bot.exclusiveProjectId === selectedProject.id;
+                                      return (
+                                        <button
+                                          key={bot.id}
+                                          type="button"
+                                          disabled={exclusiveThis}
+                                          onClick={() => handleToggleProjectBot(selectedProject, bot.id)}
+                                          className="tp-tap"
+                                          style={{
+                                            height: 34,
+                                            minHeight: 34,
+                                            padding: "0 10px 0 6px",
+                                            borderRadius: 999,
+                                            border: "1px solid var(--m-capsule-bg)",
+                                            background: "var(--m-capsule-bg)",
+                                            color: "var(--m-capsule-ink)",
+                                            fontSize: 12.5,
+                                            fontWeight: 500,
+                                            gap: 6,
+                                          }}
+                                        >
+                                          <BotAvatar bot={bot} size={22} staticOnly />
+                                          <span>{bot.name}</span>
+                                          {exclusiveThis ? (
+                                            <span style={{ fontSize: 10, opacity: 0.75 }}>专属</span>
+                                          ) : (
+                                            <Check size={12} strokeWidth={2.2} />
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {teamRemoteBots.length > 0 && (
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                                    {teamRemoteBots.map((bot) => (
+                                      <div
+                                        key={bot.id}
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          gap: 8,
+                                          padding: "7px 10px",
+                                          borderRadius: 12,
+                                          border: "0.5px solid var(--m-border)",
+                                          background: "var(--m-card-soft)",
+                                        }}
+                                      >
+                                        <BotAvatar bot={bot} size={24} staticOnly />
+                                        <div style={{ flex: 1, minWidth: 0 }}>
+                                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                            <span
+                                              style={{
+                                                fontSize: 12.5,
+                                                fontWeight: 500,
+                                                color: "var(--m-ink)",
+                                                overflow: "hidden",
+                                                textOverflow: "ellipsis",
+                                                whiteSpace: "nowrap",
+                                              }}
+                                            >
+                                              {bot.name}
+                                            </span>
+                                            <span
+                                              style={{
+                                                fontSize: 10,
+                                                fontWeight: 400,
+                                                padding: "1px 6px",
+                                                borderRadius: 999,
+                                                border: "0.5px solid var(--m-border)",
+                                                background: "var(--m-subtle)",
+                                                color: "var(--m-ink-2)",
+                                                flexShrink: 0,
+                                              }}
+                                            >
+                                              来自 {bot.ownerName || "好友"}
+                                            </span>
+                                          </div>
+                                          {bot.title && (
+                                            <div
+                                              style={{
+                                                fontSize: 11,
+                                                fontWeight: 400,
+                                                color: "var(--m-ink-3)",
+                                                overflow: "hidden",
+                                                textOverflow: "ellipsis",
+                                                whiteSpace: "nowrap",
+                                              }}
+                                            >
+                                              {bot.title}
+                                            </div>
+                                          )}
+                                        </div>
+                                        <span
+                                          style={{
+                                            fontSize: 10.5,
+                                            fontWeight: 400,
+                                            color: "var(--m-ink-3)",
+                                            flexShrink: 0,
+                                          }}
+                                        >
+                                          只读
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {addableOwnBots.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div style={{ fontSize: 11, color: "var(--m-ink-3)", fontWeight: 400 }}>
+                                添加我的机器人
+                              </div>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                                {addableOwnBots.map((bot) => (
+                                  <button
+                                    key={bot.id}
+                                    type="button"
+                                    onClick={() => handleToggleProjectBot(selectedProject, bot.id)}
+                                    className="tp-tap"
                                     style={{
-                                      fontSize: 10,
-                                      fontWeight: 400,
-                                      padding: "1px 5px",
+                                      height: 32,
+                                      minHeight: 32,
+                                      padding: "0 10px 0 6px",
                                       borderRadius: 999,
-                                      background: selected ? "rgba(255,255,255,0.18)" : "var(--m-subtle)",
-                                      color: selected ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                      border: "1px solid var(--m-border)",
+                                      background: "var(--m-surface)",
+                                      color: "var(--m-ink)",
+                                      fontSize: 12,
+                                      fontWeight: 400,
+                                      gap: 6,
                                     }}
                                   >
-                                    来自 {bot.ownerName || "好友"}
-                                  </span>
-                                )}
-                                {exclusiveThis && (
-                                  <span style={{ fontSize: 10, opacity: 0.75 }}>专属</span>
-                                )}
-                                {selected && !exclusiveThis && <Check size={12} strokeWidth={2.4} />}
-                              </button>
-                            );
-                          })}
+                                    <BotAvatar bot={bot} size={20} staticOnly />
+                                    <span>{bot.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
                   </div>
 
                   {/* 2. 项目共享 .md 规范 */}

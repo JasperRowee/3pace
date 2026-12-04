@@ -6,6 +6,7 @@ export type MobileCardDecision = Exclude<ActionCardPayload["status"], "pending">
 
 export interface MobileActionCardProps {
   card: ActionCardPayload;
+  localActorIds?: Set<string>;
   onResolve: (decision: MobileCardDecision) => void;
 }
 
@@ -25,11 +26,22 @@ const RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "pending">, st
   denied: "已拒绝本次操作",
 };
 
-export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
+export function MobileActionCard({ card, localActorIds, onResolve }: MobileActionCardProps) {
   const isExecutionPlan = card.kind === "execution_plan";
   const surface = SURFACE_LABEL[card.surface];
   const SurfaceIcon = isExecutionPlan ? ClipboardList : surface.Icon;
   const isPending = card.status === "pending";
+
+  const requiredApprovals = card.requiredApprovals ?? 0;
+  const isMultisig = requiredApprovals > 1;
+  const currentApprovals = card.approvals?.length ?? 0;
+  const isEligibleApprover =
+    !card.eligibleApproverIds ||
+    card.eligibleApproverIds.length === 0 ||
+    (localActorIds ? card.eligibleApproverIds.some((id) => localActorIds.has(id)) : true);
+  const hasLocalApproved = Boolean(
+    localActorIds && card.approvals?.some((a) => localActorIds.has(a.actorId)),
+  );
 
   const statusText = isExecutionPlan
     ? isPending
@@ -45,7 +57,7 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
 
   return (
     <div className="tp-action-card">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           <span
             style={{
@@ -59,13 +71,30 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
           <span
             style={{
               fontSize: 11.5,
-              fontWeight: 700,
+              fontWeight: 500,
               letterSpacing: "0.01em",
               color: isPending ? "var(--m-ink)" : "var(--m-ink-3)",
             }}
           >
             {statusText}
           </span>
+          {isMultisig && (
+            <span
+              className="tp-tabular"
+              style={{
+                fontSize: 10.5,
+                fontWeight: 500,
+                padding: "1px 7px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                border: "0.5px solid var(--m-border)",
+                color: "var(--m-ink-2)",
+                flexShrink: 0,
+              }}
+            >
+              已同意 {currentApprovals} / {requiredApprovals}
+            </span>
+          )}
         </div>
 
         <span
@@ -74,6 +103,7 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
             alignItems: "center",
             gap: 4,
             fontSize: 11,
+            fontWeight: 400,
             color: "var(--m-ink-3)",
           }}
         >
@@ -247,7 +277,15 @@ export function MobileActionCard({ card, onResolve }: MobileActionCardProps) {
 
       {isPending && (
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 3 }}>
-          {isExecutionPlan ? (
+          {!isEligibleApprover ? (
+            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+              等待有权限成员审批
+            </span>
+          ) : isMultisig && hasLocalApproved ? (
+            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+              你已同意（{currentApprovals} / {requiredApprovals}），等待其他有权限成员审批
+            </span>
+          ) : isExecutionPlan ? (
             <>
               <button
                 type="button"

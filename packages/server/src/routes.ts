@@ -43,6 +43,7 @@ import { controlRealProcess, execRealProcessCommand } from "./runtime/process-ru
 import {
   listMobilePushDevices,
   notifyPairedMobiles,
+  recordDesktopActivity,
   redactPushToken,
   registerMobilePushDevice,
   removeMobilePushDevice,
@@ -497,6 +498,11 @@ export function createRequestHandler(
       if (method === "DELETE" && (params = matchPath(pathname, "/api/mobile/push/:deviceId"))) {
         const removed = removeMobilePushDevice(params.deviceId!, store.dataDir);
         sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/desktop/presence") {
+        recordDesktopActivity();
+        sendJson(res, 200, { ok: true, at: Date.now() });
         return;
       }
 

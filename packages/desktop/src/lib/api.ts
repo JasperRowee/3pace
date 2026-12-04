@@ -1600,6 +1600,61 @@ export const desktopApi = {
     return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
 
+  async scanSkillSecurity(skillId: string): Promise<{
+    ok: boolean;
+    report?: {
+      score: number;
+      riskLevel: "safe" | "low" | "medium" | "high" | "critical";
+      scannedAt: number;
+      summary: string;
+      findings: Array<{ severity: string; category: string; title: string; evidence: string; line?: number }>;
+    };
+    error?: string;
+  }> {
+    const res = await reqJson<{ ok?: boolean; report?: any; error?: string }>(
+      `/api/skills/${encodeURIComponent(skillId)}/scan`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, report: res.data?.report, error: res.data?.error };
+  },
+
+  async installSkill(payload: {
+    url?: string;
+    name?: string;
+    description?: string;
+    prompt?: string;
+    presetId?: string;
+    force?: boolean;
+  }): Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    skill?: any;
+    report?: {
+      score: number;
+      riskLevel: "safe" | "low" | "medium" | "high" | "critical";
+      scannedAt: number;
+      summary: string;
+      findings: Array<{ severity: string; category: string; title: string; evidence: string; line?: number }>;
+    };
+    error?: string;
+  }> {
+    const res = await reqJson<{ ok?: boolean; blocked?: boolean; skill?: any; report?: any; error?: string }>(
+      "/api/skills/install",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      blocked: res.data?.blocked,
+      skill: res.data?.skill,
+      report: res.data?.report,
+      error: res.data?.error,
+    };
+  },
+
+  async pingDesktopPresence(): Promise<void> {
+    await reqJson("/api/desktop/presence", { method: "POST", body: "{}" }).catch(() => {});
+  },
+
   async toggleImPlugin(id: ImPluginId, enabled: boolean): Promise<{ ok: boolean; plugin?: ImPluginStatus }> {
     const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus }>(
       `/api/im-plugins/${encodeURIComponent(id)}/toggle`,

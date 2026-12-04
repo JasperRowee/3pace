@@ -2,137 +2,139 @@
 
 # 3pace
 
-**本地优先的多智能体协作桌面工作台**
-*Local-First Multi-Agent Collaboration Workspace*
+**Local-First Multi-Agent Collaboration OS for macOS & iOS**
 
-[![Release](https://img.shields.io/badge/release-v0.1.7-111827?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
+[English](./README.md) | [简体中文](./README.zh-CN.md)
+
+[![Latest Release](https://img.shields.io/github/v/release/JasperRowee/3pace?style=flat-square&color=111827&label=release)](https://github.com/JasperRowee/3pace/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%2B%20iOS-0f172a?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
+[![Sync](https://img.shields.io/badge/sync-Iroh%20P2P-0284c7?style=flat-square)](#2-local-first-end-to-end-encrypted-p2p-teams)
+[![Storage](https://img.shields.io/badge/storage-Local--First%20SQLite-16a34a?style=flat-square)](#local-first-privacy--security)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](./LICENSE)
-[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-0f172a?style=flat-square)](https://github.com/JasperRowee/3pace/releases/latest)
-[![Node.js](https://img.shields.io/badge/Node.js-22+-16a34a?style=flat-square)](https://nodejs.org/)
-[![Storage](https://img.shields.io/badge/SQLite-WAL%20Local--First-0284c7?style=flat-square)](#隐私与数据安全)
 
 </div>
 
 ---
 
-**3pace** 是一款面向开发者与重度 AI 用户的**本地优先（Local-First）多智能体协作桌面工作台**。它将多机器人群聊、实时终端与画面观察、三层安全权限护栏、文档/表格/白板/代码 IDE、应用自动化工作台以及模型实验室整合在同一个轻量原生桌面应用中——所有会话、知识库与凭证均安全存储在你的本机。
+## Why 3pace
 
-## 核心特性
+Today's AI tools trap people inside single-player chat boxes: fragmented model vendors, opaque rate limits, zero team governance, and endless copy-pasting between terminals, browsers, and messaging apps.
 
-### 1. 多机器人群聊与实时画面
-- 支持配置**常驻机器人**与**项目专属机器人**，在同一频道或项目空间内协同分工、并行执行任务。
-- 顶部状态栏实时展示每个 Bot 的运行状态，点击即可直看其**实时终端输出、文件改动流与网页操作画面**。
-- 右侧内置**任务常驻栏**，配合点击即出的**可移动/浮窗侧栏**，在不打断主对话流的前提下随时巡检进度与产物。
-
-### 2. 三层零死锁权限护栏
-- 采用**读/写/高危三层权限分级**：只读查询默认放行，保障智能体探索零摩擦。
-- 触发敏感文件写入、终端命令或外部操作时，自动弹出可交互的**「拍板确认卡」**，绝不静默返回 `403` 或卡死流程。
-- 支持**单次放行**、**按目录/工具永久授权**或**一键拒绝**，全程留痕可审计。
-
-### 3. 一体化文档、表格、白板与代码 IDE
-- 原生集成**协作文档**、**公式表格**、**自由白板**与轻量**代码 IDE**，人与多个智能体围绕同一份上下文直接协作。
-- 代码与文档修改提供**实时 Diff 对比**与**一键回滚**，让智能体的每一次编辑都清晰可控。
-
-### 4. 小程序与应用自动化工作台
-- 统一管理三类本地与云端应用：**网页应用**、**本地 IDE 程序**、**自动化程序**。
-- 每个应用内置**独立会话隔离**与**专属权限护栏**，支持配置**定时触发**或**一键自动化流水线**，将重复工作沉淀为随手可用的桌面小程序。
-
-### 5. 模型实验室与实时榜单
-- 直连 **Artificial Analysis** 实时模型榜单，随时对比主流大模型的能力、速度与性价比。
-- 支持 **6 大核心领域拖拽排序评分**与**无限选手多评委盲测（Blind Arena）**，用你自己的真实业务题库选出最优模型。
-- 内置 **Claude / Codex / Antigravity** 5 小时与 7 天实时额度监控面板，用量与限额一目了然。
-
-### 6. 自动检测更新
-- 内置 **GitHub Releases** 版本检测机制，发现新版本时在应用内提示更新。
-- 自动识别当前芯片架构（Apple Silicon `arm64` / Intel `x64`），支持应用内**带进度条直接下载 `.dmg` 安装包**并自动校验 **SHA-256** 完整性。
+**3pace** reimagines the workspace as a **local-first operating space where humans and specialized AI teammates work side by side**. Your data stays on your device, your compute runs on your own accounts, and every boundary — from file writes to financial actions — is governed by explicit permissions.
 
 ---
 
-## 下载与安装（v0.1.7）
+## What We Built
 
-前往 GitHub Releases 下载最新稳定版安装包：
+### 1. Unified Multi-Model Orchestration & Blind Benchmarking (BYO-Model, Zero Lock-In)
+- **Native CLIs + Multi-Platform Harness**: Orchestrate ChatGPT, Claude, Gemini, and Grok native CLIs alongside 10+ API platforms through an integrated OpenCode harness — no proprietary proxy or vendor lock-in.
+- **Quota Intelligence**: Track live 5-hour and 7-day rolling quotas, inspect fixed-tier usage heatmaps, and enforce quota guards before an agent exhausts your plan.
+- **Split-Screen Blind Benchmarking**: Pit models head-to-head on your own real-world prompt bank without brand bias, so model selection is backed by your own workload rather than generic leaderboards.
 
-👉 **[下载 3pace v0.1.7 (GitHub Releases)](https://github.com/JasperRowee/3pace/releases/latest)**
+### 2. Local-First, End-to-End Encrypted P2P Teams
+- **Zero-Relay Iroh P2P Sync**: Team rooms synchronize directly peer-to-peer over Iroh with end-to-end encryption — no central server holds your conversations, artifacts, or encryption keys.
+- **Bring-Your-Own-Bot Collaboration**: Teammates invite their own AI agents into shared rooms to collaborate on outcomes while keeping underlying model accounts, API credentials, and private bots strictly isolated on each member's machine.
 
-| 芯片架构 | 安装包文件 | 适用机型 |
-| --- | --- | --- |
-| **Apple Silicon (M1 / M2 / M3 / M4)** | `3pace-v0.1.7-mac-arm64.dmg` | ARM64 Mac（推荐） |
-| **Intel** | `3pace-v0.1.7-mac-x64.dmg` | x86_64 Mac |
+### 3. Enterprise-Grade AI Governance (Roles + 6 Permission Domains + Multisig)
+- **Decoupled Authority**: Organizational roles (`Owner` / `Admin` / `Member`) are cleanly separated from operational bypass rights — even workspace owners are not auto-granted unrestricted execution.
+- **Tool-Level Enforcement & `>= N` Multisig**: Granular guards span 6 permission domains — including content editing, code & system execution, external communications, finance & trading, and sensitive administrative actions — with configurable `>= N` multisig approval for high-impact operations.
 
-安装步骤：
-1. 打开下载的 `.dmg` 镜像，将 `3pace.app` 拖入 `Applications` 文件夹。
-2. 如需校验完整性，可对照 Release 附带的 `SHA256SUMS.txt` 执行 `shasum -a 256 3pace-v0.1.7-mac-*.dmg`。
+### 4. Shared-Screen Execution & Proactive Personal Assistant
+- **Beyond Text**: Agents operate directly inside shared sandboxes, browsers, and mini-apps — or take over terminals and control your live Mac screen via Computer Use with full real-time visibility.
+- **Autonomous Heartbeat Assistant**: A proactive personal assistant runs on an autonomous heartbeat across your mail and IM channels (**Feishu, Lark, WeChat, iMessage, WhatsApp, Telegram, Slack, Discord**), filtering noise and surfacing only what genuinely needs your attention.
 
-> **macOS Gatekeeper 说明（开源未公证构建）**
+### 5. Auditable Thinking Modules & Skill Security Scanning
+- **Structured Cognition vs. Atomic Skills**: Separates reusable thinking frameworks (how an agent reasons) from `/`-invoked single skills (what an agent executes), keeping workflows composable and transparent.
+- **1-Click Install with Static Security Auditing**: Every skill goes through static security scanning before execution to catch prompt injection, unauthorized credential access, and unsafe shell commands.
+
+### 6. Cross-Device macOS + iOS Continuity
+- **Dual-Link LAN / Tailnet Pairing**: Pair the native macOS desktop app with the companion iOS app ([`JasperRowee/3pace-mobile`](https://github.com/JasperRowee/3pace-mobile)) over low-latency LAN or encrypted Tailnet for seamless on-the-go continuity.
+- **Zero-Plaintext Smart Push & Silent Updates**: Receive smart APNs notifications without ever transmitting message plaintext through push servers, stay current with Chrome-style silent background auto-updates, switch between built-in English/Chinese UI or pluggable foreign language packs, and listen with 14-voice neural TTS.
+
+---
+
+## Download & Installation
+
+### macOS Desktop
+Download the latest release from GitHub Releases:
+
+- **[Download Latest Release (GitHub Releases)](https://github.com/JasperRowee/3pace/releases/latest)**
+  - **Apple Silicon (`arm64`)**: `3pace-v*-mac-arm64.dmg` (M1 / M2 / M3 / M4 — recommended)
+  - **Intel (`x64`)**: `3pace-v*-mac-x64.dmg`
+  - Verify integrity against the accompanying `SHA256SUMS.txt` via `shasum -a 256 3pace-v*-mac-*.dmg`.
+
+Open the `.dmg` image and drag `3pace.app` into `Applications`.
+
+> **macOS Gatekeeper Note**
 >
-> 当前开源版本采用 ad-hoc 签名，首次打开时若 macOS 提示“已损坏”或“无法验证开发者”，请在终端运行以下命令移除隔离属性后重新打开：
+> For non-notarized open-source or local builds, if macOS reports the app is damaged or from an unidentified developer, clear the quarantine attribute and relaunch:
 > ```bash
 > xattr -cr /Applications/3pace.app
 > ```
 
+### iOS Companion App
+The companion iOS client lives in **[`JasperRowee/3pace-mobile`](https://github.com/JasperRowee/3pace-mobile)**.
+
 ---
 
-## 本地开发与源码构建
+## Architecture & Local Development
 
-### 环境要求
-- **macOS** 13+（Apple Silicon 或 Intel）
+3pace is structured as a pnpm monorepo with clean boundaries between core domain types, UI primitives, local runtime, and native shells:
+
+```text
+3pace/
+├── packages/
+│   ├── shared/     # Shared TypeScript domain models, protocol contracts & Zod schemas
+│   ├── ui/         # Design tokens & reusable UI component library
+│   ├── server/     # Local orchestration runtime, governance engine, Iroh P2P & SQLite WAL
+│   ├── desktop/    # Electron macOS shell & React + Vite + Tailwind workspace
+│   ├── mobile/     # Mobile-adaptive views & companion interaction layer
+│   └── tailnet/    # Embedded Tailscale (tsnet) sidecar for zero-config remote pairing
+├── scripts/        # macOS DMG packaging, signing & auto-notarization (build-dmg.mjs)
+├── third_party/    # Third-party open-source engines & license notices
+└── .github/        # CI test & multi-architecture release workflows
+```
+
+### Prerequisites
+- **macOS** 13+ (Apple Silicon or Intel)
 - **Node.js** `>= 22.0.0`
 - **pnpm** `>= 9.0.0`
 
-### 常用命令
+### Commands
 
 ```bash
-# 1. 克隆仓库并安装依赖
+# Install dependencies
 git clone https://github.com/JasperRowee/3pace.git
 cd 3pace
 pnpm install
 
-# 2. 启动本地开发环境（同时启动 @3pace/server 与 @3pace/desktop）
+# Start local dev servers (@3pace/server + @3pace/desktop)
 pnpm dev
 
-# 3. 启动 Electron 桌面壳（在另一个终端窗口执行）
+# Launch the Electron desktop shell (in a second terminal)
 pnpm dev:electron
 
-# 4. 运行测试套件
+# Typecheck & run test suite
+pnpm typecheck
 pnpm test
 
-# 5. 构建前端生产产物
+# Build production bundle & package macOS .dmg + SHA256SUMS.txt into dist-release/
 pnpm build
-
-# 6. 打包当前架构的 macOS .dmg 安装包与 SHA256SUMS.txt（输出至 dist-release/）
 pnpm build:dmg
 ```
 
 ---
 
-## 项目架构
+## Local-First Privacy & Security
 
-3pace 采用 pnpm Monorepo 架构，各核心模块职责清晰解耦：
-
-```text
-3pace/
-├── packages/
-│   ├── desktop/      # Electron 桌面壳与 React + Vite + Tailwind 主应用工作台
-│   ├── server/       # 本地后端服务、多智能体调度引擎、权限护栏与 SQLite WAL 存储
-│   ├── shared/       # 前后端共享的 TypeScript 领域模型、协议类型与 Zod 校验 Schema
-│   ├── ui/           # 统一设计 Token 与可复用基础 UI 组件库
-│   └── mobile/       # 移动端自适应视图与远程陪伴交互组件
-├── scripts/          # macOS 应用安装（install-macos-app.mjs）与 DMG 打包脚本（build-dmg.mjs）
-├── third_party/      # 第三方开源引擎源码与协议声明
-└── .github/          # GitHub Actions 自动化测试与多架构 Release 发布工作流
-```
+- **SQLite WAL on Your Disk**: All conversations, workspaces, knowledge, and audit trails are stored locally in SQLite WAL (`~/.3pace/3pace.db`) — never trapped in a vendor cloud.
+- **`0600` Local Secrets**: API keys, provider sessions, and local credentials are stored strictly on-device with owner-only (`0600`) file permissions and never uploaded.
+- **Zero-Plaintext Push**: Mobile APNs notifications deliver wake signals only — message content is fetched directly over your encrypted LAN/Tailnet link.
+- **P2P Sovereignty & Zero Telemetry**: Team sync runs directly over end-to-end encrypted Iroh P2P connections. 3pace ships with zero analytics, zero tracking, and zero silent phone-home traffic.
 
 ---
 
-## 隐私与数据安全
+## License & Acknowledgments
 
-- **100% 本地优先存储**：所有对话记录、项目配置、文档与任务状态均持久化在本机 SQLite WAL 数据库（`~/.3pace/3pace.db`），无需依赖第三方云同步服务。
-- **本地加密凭证保险库**：API Key 与服务令牌仅保存在本机加密保险库中，绝不上传至任何外部服务器。
-- **零遥测与零追踪**：3pace 不内置任何埋点、行为分析或遥测上报；除你主动调用的模型 API、榜单刷新与 GitHub Releases 更新检查外，不发起任何静默外连。
-
----
-
-## 致谢与开源协议
-
-- 本项目基于 **[MIT License](./LICENSE)** 开源，欢迎提交 Issue 与 Pull Request。
-- 机器人动态形象引擎使用了第三方开源组件 [`third_party/grok-avatar-engine`](./third_party/grok-avatar-engine/LICENSE)（MIT License，Copyright © 2026 RongleCat），特此致谢。
+- Released under the **[MIT License](./LICENSE)**.
+- The animated bot avatar engine incorporates [`third_party/grok-avatar-engine`](./third_party/grok-avatar-engine/LICENSE) (MIT License, Copyright © 2026 RongleCat).

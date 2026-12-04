@@ -1,7 +1,7 @@
-import type { Bot } from "@3pace/shared";
+import type { Bot, Group } from "@3pace/shared";
 import { BotAvatar, Button, PersonAvatar, cn } from "@3pace/ui";
-import { Bot as BotIcon, FolderKanban, MessageSquare, Plus, Search, Users, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowUpRight, Bot as BotIcon, FolderKanban, Hash, MessageSquare, Plus, Search, Users, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ProjectLogo } from "../components/ProjectLogo.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreateModal.tsx";
@@ -10,7 +10,7 @@ import { BotInspector } from "./contacts/BotInspector.tsx";
 import { isExclusiveBot, resolveBotAffiliation } from "./contacts/botAffiliation.ts";
 import { FriendInspector, ProjectInspector } from "./contacts/ProjectAndFriendInspector.tsx";
 
-type DirectorySection = "projects" | "bots" | "friends";
+type DirectorySection = "projects" | "groups" | "bots" | "friends";
 
 function formatFriendLastSeen(ts?: number | null): string | null {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return null;
@@ -61,10 +61,44 @@ export function ContactsView() {
 
   const q = query.trim().toLowerCase();
 
+  const projectsById = useMemo(
+    () => new Map(snapshot.projects.map((p) => [p.id, p])),
+    [snapshot.projects],
+  );
+  const friendsById = useMemo(
+    () => new Map(snapshot.friends.map((f) => [f.id, f])),
+    [snapshot.friends],
+  );
+  const botsById = useMemo(
+    () => new Map(snapshot.bots.map((b) => [b.id, b])),
+    [snapshot.bots],
+  );
+
+  // Strictly locally owned bots ONLY — remote friends' bots never clutter personal Contacts -> Bots
+  const ownBots = useMemo(
+    () => snapshot.bots.filter((b) => !b.isRemoteFriendBot),
+    [snapshot.bots],
+  );
+
   const filteredProjects = snapshot.projects.filter(
     (p) => !q || (p.name ?? "").toLowerCase().includes(q) || (p.description ?? "").toLowerCase().includes(q),
   );
-  const filteredBots = snapshot.bots.filter((b) => {
+
+  const filteredGroups = snapshot.groups.filter((g) => {
+    if (!q) return true;
+    const projectName = g.projectId ? (projectsById.get(g.projectId)?.name ?? "") : "";
+    const memberNames = [
+      ...(g.memberFriendIds ?? []).map((id) => friendsById.get(id)?.name ?? ""),
+      ...(g.memberBotIds ?? []).map((id) => botsById.get(id)?.name ?? ""),
+    ];
+    return (
+      (g.name ?? "").toLowerCase().includes(q) ||
+      projectName.toLowerCase().includes(q) ||
+      memberNames.some((n) => n.toLowerCase().includes(q))
+    );
+  });
+
+  const filteredBots = ownBots.filter((b) => {
     if (!q) return true;
     const aff = resolveBotAffiliation(b, snapshot.projects, snapshot.groups);
     return (
@@ -76,11 +110,9 @@ export function ContactsView() {
       aff.joinedGroups.some((g) => (g.name ?? "").toLowerCase().includes(q))
     );
   });
-  const localBots = filteredBots.filter((b) => !b.isRemoteFriendBot);
-  const remoteFriendBots = filteredBots.filter((b) => Boolean(b.isRemoteFriendBot));
-  const residentBots = localBots.filter((b) => !isExclusiveBot(b));
-  const exclusiveBots = localBots.filter((b) => isExclusiveBot(b));
-  const orderedBots = [...residentBots, ...exclusiveBots, ...remoteFriendBots];
+  const residentBots = filteredBots.filter((b) => !isExclusiveBot(b));
+  const exclusiveBots = filteredBots.filter((b) => isExclusiveBot(b));
+  const orderedBots = [...residentBots, ...exclusiveBots];
 
   const filteredFriends = snapshot.friends.filter(
     (f) =>
@@ -92,12 +124,13 @@ export function ContactsView() {
 
   const activeProject =
     snapshot.projects.find((p) => p.id === selectedId) ?? filteredProjects[0] ?? snapshot.projects[0];
-  const activeBot = snapshot.bots.find((b) => b.id === selectedId) ?? orderedBots[0] ?? snapshot.bots[0];
+  const activeGroup =
+    snapshot.groups.find((g) => g.id === selectedId) ?? filteredGroups[0] ?? snapshot.groups[0];
+  const activeBot = ownBots.find((b) => b.id === selectedId) ?? orderedBots[0] ?? ownBots[0];
   const activeFriend =
     snapshot.friends.find((f) => f.id === selectedId) ?? filteredFriends[0] ?? snapshot.friends[0];
 
   const renderBotRow = (b: Bot) => {
-    const isRemote = Boolean(b.isRemoteFriendBot);
     const roleLabel = b.id === snapshot.me.assistantBotId ? "我的助理" : b.title || "AI 成员";
     const aff = resolveBotAffiliation(b, snapshot.projects, snapshot.groups);
     return (
@@ -120,21 +153,7 @@ export function ContactsView() {
             <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
               {b.name}
             </span>
-            {isRemote ? (
-              <span
-                className="shrink-0 truncate rounded-full px-1.5 py-0.5"
-                style={{
-                  maxWidth: 120,
-                  fontSize: 10,
-                  fontWeight: 500,
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  color: "var(--ink-secondary)",
-                }}
-              >
-                好友机器人 · 来自 {b.ownerName || "好友"}
-              </span>
-            ) : aff.isExclusive ? (
+            {aff.isExclusive ? (
               <span
                 className="shrink-0 truncate rounded-full px-1.5 py-0.5"
                 style={{
@@ -149,40 +168,113 @@ export function ContactsView() {
               </span>
             ) : null}
           </span>
-          <span className="mt-0.5 block truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-            {isRemote
-              ? `${roleLabel} · ${b.model}`
-              : aff.isExclusive
-                ? `${roleLabel} · ${b.model}`
-                : `${aff.compactLabel} · ${roleLabel}`}
+          <span className="mt-0.5 block truncate" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+            {aff.isExclusive ? `${roleLabel} · ${b.model}` : `${aff.compactLabel} · ${roleLabel}`}
           </span>
         </span>
-        {!isRemote ? (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              openThread(b.dmThreadId);
-            }}
-            className="tp-press shrink-0 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-            style={{
-              background: "var(--bg-elevated)",
-              border: "0.5px solid var(--edge-hairline)",
-              fontSize: 11,
-              fontWeight: 500,
-              color: "var(--ink-primary)",
-            }}
-            title={`给 ${b.name} 发私聊消息`}
-          >
-            发消息
-          </button>
-        ) : null}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openThread(b.dmThreadId);
+          }}
+          className="tp-press shrink-0 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 11,
+            fontWeight: 500,
+            color: "var(--ink-primary)",
+          }}
+          title={`给 ${b.name} 发私聊消息`}
+        >
+          发消息
+        </button>
+      </div>
+    );
+  };
+
+  const renderGroupRow = (g: Group) => {
+    const team = g.projectId ? projectsById.get(g.projectId) ?? null : null;
+    const humanCount = 1 + (g.memberFriendIds?.length ?? 0);
+    const botCount = (g.memberBotIds ?? []).length;
+    const totalMembers = humanCount + botCount;
+
+    return (
+      <div
+        key={g.id}
+        role="button"
+        tabIndex={0}
+        onClick={() => setSelectedId(g.id)}
+        onDoubleClick={() => openThread(g.threadId)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setSelectedId(g.id);
+          }
+        }}
+        className={cn("tp-list-item group", g.id === activeGroup?.id && "tp-is-active")}
+      >
+        <span
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <Hash size={15} strokeWidth={1.8} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5">
+            <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
+              {g.name}
+            </span>
+            {team ? (
+              <span
+                className="shrink-0 truncate rounded-full px-1.5 py-0.5"
+                style={{
+                  maxWidth: 88,
+                  fontSize: 10,
+                  fontWeight: 400,
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                {team.name}
+              </span>
+            ) : null}
+          </span>
+          <span className="tp-tabular mt-0.5 block truncate" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+            {totalMembers} 位成员 · {humanCount} 人 · {botCount} 机器人
+          </span>
+        </span>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openThread(g.threadId);
+          }}
+          className="tp-press shrink-0 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 11,
+            fontWeight: 500,
+            color: "var(--ink-primary)",
+          }}
+          title={`进入群聊「${g.name}」`}
+        >
+          进入
+        </button>
       </div>
     );
   };
 
   const createMeta: Record<DirectorySection, { label: string; mode: QuickCreateMode }> = {
-    projects: { label: "新建项目", mode: "project" },
+    projects: { label: "新建团队", mode: "project" },
+    groups: { label: "新建群聊", mode: "group" },
     bots: { label: "新建机器人", mode: "bot" },
     friends: { label: "添加好友", mode: "friend" },
   };
@@ -191,9 +283,11 @@ export function ContactsView() {
   const hasAny =
     section === "projects"
       ? snapshot.projects.length > 0
-      : section === "bots"
-        ? snapshot.bots.length > 0
-        : snapshot.friends.length > 0;
+      : section === "groups"
+        ? snapshot.groups.length > 0
+        : section === "bots"
+          ? ownBots.length > 0
+          : snapshot.friends.length > 0;
 
   return (
     <div className="flex h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
@@ -204,7 +298,7 @@ export function ContactsView() {
       >
         <div className="app-drag-region shrink-0 px-4 pt-6 pb-2.5">
           <div className="flex items-center justify-between gap-2">
-            <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 550 }}>
+            <h1 className="tp-title" style={{ fontSize: 20, fontWeight: 500 }}>
               通讯录
             </h1>
             <div className="app-no-drag flex items-center gap-1">
@@ -230,7 +324,7 @@ export function ContactsView() {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索项目、Bot 或好友…"
+              placeholder="搜索团队、群聊、机器人或好友…"
               className="min-w-0 flex-1 bg-transparent outline-none"
               style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
             />
@@ -254,8 +348,9 @@ export function ContactsView() {
           >
             {(
               [
-                ["projects", `项目 (${snapshot.projects.length})`],
-                ["bots", `Bot (${snapshot.bots.length})`],
+                ["projects", `团队 (${snapshot.projects.length})`],
+                ["groups", `群聊 (${snapshot.groups.length})`],
+                ["bots", `机器人 (${ownBots.length})`],
                 ["friends", `好友 (${snapshot.friends.length})`],
               ] as const
             ).map(([key, label]) => (
@@ -267,7 +362,7 @@ export function ContactsView() {
                   setSelectedId("");
                 }}
                 className={cn("tp-tab tp-tabular", section === key && "tp-is-active")}
-                style={{ fontSize: 12.5 }}
+                style={{ fontSize: 12, fontWeight: section === key ? 500 : 400 }}
               >
                 {label}
               </button>
@@ -288,7 +383,7 @@ export function ContactsView() {
                 const summaryParts: string[] = [];
                 if (exclusiveCount > 0) summaryParts.push(`${exclusiveCount} 专属`);
                 if (residentCount > 0) summaryParts.push(`${residentCount} 常驻`);
-                const fallbackMeta = summaryParts.length > 0 ? summaryParts.join(" · ") : "暂无成员 Bot";
+                const fallbackMeta = summaryParts.length > 0 ? summaryParts.join(" · ") : "暂无成员机器人";
 
                 return (
                   <button
@@ -302,7 +397,7 @@ export function ContactsView() {
                       <span className="block truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
                         {p.name}
                       </span>
-                      <span className="mt-0.5 block truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                      <span className="mt-0.5 block truncate" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                         {p.description || fallbackMeta}
                       </span>
                     </span>
@@ -311,68 +406,51 @@ export function ContactsView() {
               })
             ) : (
               <div className="px-3 py-8 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                {q ? "没有匹配的项目" : "暂无项目"}
+                {q ? "没有匹配的团队" : "暂无团队"}
+              </div>
+            )
+          ) : null}
+
+          {section === "groups" ? (
+            filteredGroups.length > 0 ? (
+              filteredGroups.map(renderGroupRow)
+            ) : (
+              <div className="px-3 py-8 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                {q ? "没有匹配的群聊" : "暂无群聊"}
               </div>
             )
           ) : null}
 
           {section === "bots" ? (
             orderedBots.length > 0 ? (
-              (residentBots.length > 0 && exclusiveBots.length > 0) || remoteFriendBots.length > 0 ? (
+              residentBots.length > 0 && exclusiveBots.length > 0 ? (
                 <>
-                  {residentBots.length > 0 ? (
-                    <>
-                      <div
-                        className="tp-tabular px-2.5 pt-1.5 pb-1"
-                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
-                      >
-                        全局常驻 ({residentBots.length})
-                      </div>
-                      {residentBots.map(renderBotRow)}
-                    </>
-                  ) : null}
-                  {exclusiveBots.length > 0 ? (
-                    <>
-                      <div
-                        className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 500,
-                          color: "var(--ink-tertiary)",
-                          borderTop: residentBots.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                        }}
-                      >
-                        项目专属 ({exclusiveBots.length})
-                      </div>
-                      {exclusiveBots.map(renderBotRow)}
-                    </>
-                  ) : null}
-                  {remoteFriendBots.length > 0 ? (
-                    <>
-                      <div
-                        className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 500,
-                          color: "var(--ink-tertiary)",
-                          borderTop:
-                            residentBots.length > 0 || exclusiveBots.length > 0
-                              ? "0.5px solid var(--edge-hairline)"
-                              : undefined,
-                        }}
-                      >
-                        好友机器人 ({remoteFriendBots.length})
-                      </div>
-                      {remoteFriendBots.map(renderBotRow)}
-                    </>
-                  ) : null}
+                  <div
+                    className="tp-tabular px-2.5 pt-1.5 pb-1"
+                    style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
+                  >
+                    全局常驻 ({residentBots.length})
+                  </div>
+                  {residentBots.map(renderBotRow)}
+                  <div
+                    className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      color: "var(--ink-tertiary)",
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    团队专属 ({exclusiveBots.length})
+                  </div>
+                  {exclusiveBots.map(renderBotRow)}
                 </>
               ) : (
                 orderedBots.map(renderBotRow)
               )
             ) : (
               <div className="px-3 py-8 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                {q ? "没有匹配的 Bot" : "暂无 Bot"}
+                {q ? "没有匹配的机器人" : "暂无本地机器人"}
               </div>
             )
           ) : null}
@@ -485,19 +563,31 @@ export function ContactsView() {
             icon={
               section === "projects" ? (
                 <FolderKanban size={24} strokeWidth={1.6} />
+              ) : section === "groups" ? (
+                <Hash size={24} strokeWidth={1.6} />
               ) : section === "bots" ? (
                 <BotIcon size={24} strokeWidth={1.6} />
               ) : (
                 <Users size={24} strokeWidth={1.6} />
               )
             }
-            title={section === "projects" ? "还没有项目" : section === "bots" ? "还没有机器人" : "还没有好友"}
+            title={
+              section === "projects"
+                ? "还没有团队"
+                : section === "groups"
+                  ? "还没有群聊"
+                  : section === "bots"
+                    ? "还没有本地机器人"
+                    : "还没有好友"
+            }
             body={
               section === "projects"
-                ? "项目把相关的群聊、常驻 Bot 和一份共享 3pace.md 规范放在一起，项目内的每个群都会自动继承这套上下文。"
-                : section === "bots"
-                  ? "创建一个专属你的 AI 成员，配置模型、本机权限护栏与双层记忆。"
-                  : "好友之间通过 Iroh 点对点直连，不经过中心化服务器。拿到对方的节点名片即可添加。"
+                ? "团队把相关的群聊、常驻机器人和一份共享 3pace.md 规范放在一起，团队内的每个群都会自动继承这套上下文。"
+                : section === "groups"
+                  ? "新建一个群聊，拉入好友与 AI 成员，在同一会话中协作推进任务。"
+                  : section === "bots"
+                    ? "创建一个专属你的 AI 成员，配置模型、本机权限护栏与双层记忆。"
+                    : "好友之间通过 Iroh 点对点直连，不经过中心化服务器。拿到对方的节点名片即可添加。"
             }
             action={
               <Button variant="primary" onClick={() => setCreateMode(currentCreate.mode)}>
@@ -511,11 +601,198 @@ export function ContactsView() {
           <ProjectInspector
             project={activeProject}
             onInspectBot={(botId) => {
+              if (!ownBots.some((b) => b.id === botId)) return;
               setSection("bots");
               setSelectedId(botId);
             }}
           />
         ) : null}
+
+        {section === "groups" && activeGroup ? (() => {
+          const linkedTeam = activeGroup.projectId ? projectsById.get(activeGroup.projectId) ?? null : null;
+          const groupFriends = (activeGroup.memberFriendIds ?? [])
+            .map((id) => friendsById.get(id))
+            .filter((f): f is NonNullable<typeof f> => Boolean(f));
+          const groupBots = (activeGroup.memberBotIds ?? [])
+            .map((id) => botsById.get(id))
+            .filter((b): b is Bot => Boolean(b));
+          const totalMembers = 1 + groupFriends.length + groupBots.length;
+
+          return (
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+              <div
+                className="flex flex-col gap-4 rounded-[16px] p-5"
+                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex min-w-0 items-center gap-3.5">
+                    <span
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[12px]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <Hash size={18} strokeWidth={1.8} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2
+                          className="truncate"
+                          style={{ fontSize: 18, fontWeight: 500, letterSpacing: "-0.015em", margin: 0 }}
+                        >
+                          {activeGroup.name}
+                        </h2>
+                        {linkedTeam ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSection("projects");
+                              setSelectedId(linkedTeam.id);
+                            }}
+                            className="tp-press inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              fontSize: 11,
+                              fontWeight: 400,
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            <span>{linkedTeam.name}</span>
+                            <ArrowUpRight size={10.5} />
+                          </button>
+                        ) : null}
+                      </div>
+                      <p
+                        className="tp-tabular mt-1"
+                        style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)", margin: 0 }}
+                      >
+                        共 {totalMembers} 位成员 · {1 + groupFriends.length} 位人类成员 · {groupBots.length} 个机器人
+                      </p>
+                    </div>
+                  </div>
+
+                  <Button size="sm" variant="primary" onClick={() => openThread(activeGroup.threadId)}>
+                    <MessageSquare size={13} />
+                    <span>进入群聊</span>
+                  </Button>
+                </div>
+              </div>
+
+              <div
+                className="flex flex-col gap-4 rounded-[16px] p-5"
+                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    群成员 ({1 + groupFriends.length})
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div
+                      className="flex items-center gap-2.5 rounded-[12px] px-3 py-2"
+                      style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <PersonAvatar name={snapshot.me.name || "我"} avatarUrl={snapshot.me.avatarUrl} size={28} />
+                      <div className="min-w-0">
+                        <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          {snapshot.me.name || "我"}
+                        </div>
+                        <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>我</div>
+                      </div>
+                    </div>
+                    {groupFriends.map((fr) => (
+                      <div
+                        key={fr.id}
+                        className="flex items-center gap-2.5 rounded-[12px] px-3 py-2"
+                        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} />
+                        <div className="min-w-0">
+                          <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            {fr.name}
+                          </div>
+                          <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                            {fr.note || "协作好友"}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    群内机器人 ({groupBots.length})
+                  </div>
+                  {groupBots.length === 0 ? (
+                    <div className="mt-2" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                      暂无机器人成员
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {groupBots.map((bot) => {
+                        const isRemote = Boolean(bot.isRemoteFriendBot);
+                        return (
+                          <div
+                            key={bot.id}
+                            className="flex items-center justify-between gap-2.5 rounded-[12px] px-3 py-2"
+                            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <BotAvatar bot={bot} size={28} />
+                              <div className="min-w-0">
+                                <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                  {bot.name}
+                                </div>
+                                <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                                  {bot.title || bot.model}
+                                </div>
+                              </div>
+                            </div>
+                            {isRemote ? (
+                              <span
+                                className="shrink-0 rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 400,
+                                  background: "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                来自 {bot.ownerName || "好友"} · 只读
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSection("bots");
+                                  setSelectedId(bot.id);
+                                }}
+                                className="tp-press shrink-0 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 400,
+                                  color: "var(--ink-secondary)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                查看
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })() : null}
+
         {section === "bots" && activeBot ? <BotInspector bot={activeBot} onDeleted={() => setSelectedId("")} /> : null}
         {section === "friends" && activeFriend ? (
           <FriendInspector

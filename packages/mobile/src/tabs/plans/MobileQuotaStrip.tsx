@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronUp, Gauge, RefreshCw } from "lucide-react";
+import { BrandLogoIcon, engineToBrand } from "../../lib/brandModels.tsx";
 import { clampPct, formatResetDisplay, parseResetTimestamp, type QuotaResetCardRow } from "./types.ts";
 
 function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number; resetsAt: string | null } | null {
@@ -229,7 +230,11 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                     color: "var(--m-ink-2)",
                   }}
                 >
-                  <span style={{ fontWeight: 600, color: "var(--m-ink)" }}>{row.engineTag}</span>
+                  {(() => {
+                    const brand = engineToBrand(row.engine);
+                    return brand ? <BrandLogoIcon brand={brand} size={12} /> : null;
+                  })()}
+                  <span style={{ fontWeight: 500, color: "var(--m-ink)" }}>{row.engineTag}</span>
                   {primary ? (
                     <>
                       <span style={{ color: "var(--m-ink-muted)" }}>·</span>

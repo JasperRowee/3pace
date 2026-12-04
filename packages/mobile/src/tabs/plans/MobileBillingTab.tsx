@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Calendar, Check, Pencil, RefreshCw, X } from "lucide-react";
+import { BrandLogoIcon, engineToBrand } from "../../lib/brandModels.tsx";
 import {
   daysUntilDate,
   formatResetDisplay,
@@ -249,6 +250,10 @@ export function MobileSubscriptionSheet({
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                        {(() => {
+                          const brand = engineToBrand(row.engine);
+                          return brand ? <BrandLogoIcon brand={brand} size={15} /> : null;
+                        })()}
                         <span
                           style={{
                             fontSize: 14,

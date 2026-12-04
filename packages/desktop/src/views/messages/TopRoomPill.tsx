@@ -87,7 +87,7 @@ type QuickPlatformId =
   | "glm";
 
 const ALL_PLATFORM_TABS: ReadonlyArray<{ id: QuickPlatformId; label: string; slug: string }> = [
-  { id: "openai", label: "OpenAI", slug: "openai" },
+  { id: "openai", label: "ChatGPT", slug: "chatgpt" },
   { id: "claude", label: "Claude", slug: "claude" },
   { id: "gemini", label: "Gemini", slug: "gemini" },
   { id: "grok", label: "Grok", slug: "grok" },
@@ -348,6 +348,23 @@ export function TopRoomPill({
     return { awaitingApprovalBotIds, runningTaskBotIds, badge };
   }, [snapshot.messagesByThread, snapshot.needsYou, snapshot.taskLines, snapshot.bots, thread.id, group, memberBots, dmBot]);
 
+  const hasConnectedEngine = useMemo(() => {
+    if (liveEngines.length > 0) {
+      return liveEngines.some(
+        (eng) =>
+          eng.available ||
+          eng.apiKeyConfigured ||
+          Boolean(eng.accounts?.some((a) => a.authenticated || a.apiKeyConfigured)),
+      );
+    }
+    return modelOptions.some((opt) => opt.available);
+  }, [liveEngines, modelOptions]);
+
+  const openAiSettings = () => {
+    closeHoverCardImmediately();
+    window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }));
+  };
+
   const renderBotAvatarUnit = (bot: Bot, isGroupStrip: boolean) => {
     const phase = deriveBotTurnPhase(bot, queuedBotIds.has(bot.id));
     const isRecipient = isGroupStrip && recipientBotIds.has(bot.id);
@@ -423,14 +440,16 @@ export function TopRoomPill({
 
           <BotAvatar bot={bot} size={28} state={mascotState} title={null} />
 
-          {/* Model Brand Corner Badge */}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--bg-elevated)] shadow-xs"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-          >
-            <BrandLogo slug={platformId} iconSize={9.5} bare />
-          </span>
+          {/* Model Brand Corner Badge — only when a real model is bound/connected */}
+          {(hasConnectedEngine || bot.isRemoteFriendBot) && bot.model?.trim() ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--bg-elevated)] shadow-xs"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <BrandLogo slug={platformId === "openai" ? "chatgpt" : platformId} iconSize={9.5} bare />
+            </span>
+          ) : null}
 
           {/* Subtle bottom recipient dot in group chat */}
           {isRecipient ? (
@@ -670,6 +689,23 @@ export function TopRoomPill({
                 >
                   来自 {dmBot.ownerName || "好友"}
                 </span>
+              ) : !hasConnectedEngine ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openAiSettings();
+                  }}
+                  title="尚未连接任何模型账号，点击前往设置绑定"
+                  className="tp-press inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer outline-none transition-colors"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span>未绑定模型</span>
+                  <span className="font-medium text-[var(--ink-primary)]">前往连接</span>
+                </button>
               ) : null}
             </div>
           </>
@@ -836,6 +872,21 @@ export function TopRoomPill({
                     好友的机器人 · 仅可在群聊中 @ 协作，无法修改模型或思考深度
                   </div>
                 </div>
+              ) : !hasConnectedEngine ? (
+                <button
+                  type="button"
+                  onClick={openAiSettings}
+                  className="tp-press flex w-full flex-col items-center justify-center gap-1 rounded-[10px] border px-3 py-3 text-center cursor-pointer outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    borderColor: "var(--edge-hairline)",
+                  }}
+                >
+                  <span className="text-[12px] font-medium text-[var(--ink-primary)]">未绑定模型</span>
+                  <span className="text-[11px] font-normal text-[var(--ink-tertiary)]">
+                    尚未连接任何模型账号 · 点击前往设置绑定
+                  </span>
+                </button>
               ) : (
                 <>
                   {/* Dynamic Connected Platform Segmented Tabs */}

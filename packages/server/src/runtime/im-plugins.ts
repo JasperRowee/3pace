@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ImPluginId, ImPluginStatus } from "@3pace/shared";
-import { resolveCliBinary, resolveUserShellPath } from "../ai/engines.ts";
+import { ensureOpenCodeHarnessOnDemand, resolveCliBinary, resolveUserShellPath } from "../ai/engines.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -180,6 +180,45 @@ export interface ImPluginMessagesResult {
 }
 
 const installingSet = new Set<ImPluginId>();
+let bundledToolingScheduled = false;
+let bundledToolingInFlight: Promise<void> | null = null;
+
+export function ensureBundledToolingBackground(dataDir: string): void {
+  if (
+    process.env.VITEST ||
+    process.env.NODE_ENV === "test" ||
+    process.env.THREE_PACE_TEST_MODE === "1"
+  ) {
+    return;
+  }
+  if (bundledToolingScheduled || bundledToolingInFlight) {
+    return;
+  }
+  bundledToolingScheduled = true;
+
+  const timer = setTimeout(() => {
+    if (bundledToolingInFlight) return;
+    bundledToolingInFlight = (async () => {
+      try {
+        if (!resolveBinaryAcrossCommonDirs("lark-cli")) {
+          await installImPlugin(dataDir, "feishu").catch(() => {});
+        }
+      } catch {
+        // best-effort background pre-install
+      }
+      try {
+        if (!resolveBinaryAcrossCommonDirs("opencode")) {
+          await ensureOpenCodeHarnessOnDemand().catch(() => {});
+        }
+      } catch {
+        // best-effort background pre-install
+      }
+    })().finally(() => {
+      bundledToolingInFlight = null;
+    });
+  }, 8_000);
+  timer.unref?.();
+}
 
 function getImPluginsFilePath(dataDir: string): string {
   return path.join(dataDir, "im-plugins.json");

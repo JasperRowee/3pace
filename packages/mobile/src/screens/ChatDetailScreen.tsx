@@ -140,6 +140,11 @@ export function ChatDetailScreen({
 
   const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
 
+  const localActorIds = useMemo(
+    () => new Set([snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v))),
+    [snapshot.me.id, snapshot.me.irohNodeId],
+  );
+
   const botMap = useMemo(() => {
     const base = api.baseUrl.replace(/\/+$/, "");
     return new Map<string, Bot>(
@@ -1026,7 +1031,12 @@ export function ChatDetailScreen({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {selectedHeaderBot.model || selectedHeaderBot.engine}
+                          {!selectedHeaderBot.isRemoteFriendBot &&
+                          (unifiedBrands.length === 0 ||
+                            !selectedHeaderBot.model?.trim() ||
+                            /^gpt-6\.2/i.test(selectedHeaderBot.model.trim()))
+                            ? "未绑定模型"
+                            : selectedHeaderBot.model || selectedHeaderBot.engine}
                         </div>
                       </div>
                     </div>
@@ -1059,117 +1069,138 @@ export function ChatDetailScreen({
                     )}
                   </div>
 
-                  {/* Unified Logged-In Brands (Claude / ChatGPT / Gemini) with Official SVG Logos */}
-                  {!selectedHeaderBot.isRemoteFriendBot && unifiedBrands.length > 0 && (
-                    <>
-                      <div style={{ padding: "0 12px 8px" }}>
+                  {/* Unified Logged-In Brands (ChatGPT / Claude / Gemini / Grok) or Zero-Connected Clean State */}
+                  {!selectedHeaderBot.isRemoteFriendBot &&
+                    (unifiedBrands.length > 0 ? (
+                      <>
+                        <div style={{ padding: "0 12px 8px" }}>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: `repeat(${unifiedBrands.length}, minmax(0, 1fr))`,
+                              gap: 4,
+                              padding: 3,
+                              borderRadius: 12,
+                              background: "var(--m-subtle)",
+                            }}
+                          >
+                            {unifiedBrands.map((group) => {
+                              const active = group.brand === activeBrandId;
+                              return (
+                                <button
+                                  key={group.brand}
+                                  type="button"
+                                  onClick={() => setModelBrandTab(group.brand)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 30,
+                                    minHeight: 30,
+                                    padding: "0 8px",
+                                    borderRadius: 9,
+                                    border: "none",
+                                    background: active ? "var(--m-surface)" : "transparent",
+                                    boxShadow: active ? "0 1px 4px rgba(0, 0, 0, 0.08)" : "none",
+                                    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                    fontSize: 12,
+                                    fontWeight: active ? 500 : 400,
+                                    gap: 5,
+                                    whiteSpace: "nowrap",
+                                    justifyContent: "center",
+                                  }}
+                                >
+                                  <BrandLogoIcon brand={group.brand} size={14} />
+                                  <span>{group.displayName}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Compact Scrollable Model List (3-4 rows visible) */}
                         <div
                           style={{
-                            display: "grid",
-                            gridTemplateColumns: `repeat(${unifiedBrands.length}, minmax(0, 1fr))`,
-                            gap: 4,
-                            padding: 3,
-                            borderRadius: 12,
-                            background: "var(--m-subtle)",
+                            maxHeight: 168,
+                            overflowY: "auto",
+                            overscrollBehavior: "contain",
+                            WebkitOverflowScrolling: "touch",
+                            padding: "0 10px 10px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
                           }}
                         >
-                          {unifiedBrands.map((group) => {
-                            const active = group.brand === activeBrandId;
+                          {modelOptions.map((opt) => {
+                            const isCurrent =
+                              engineToBrand(selectedHeaderBot.engine) === activeBrandId &&
+                              selectedHeaderBot.model === opt.id;
                             return (
                               <button
-                                key={group.brand}
+                                key={`${opt.engine}:${opt.id}`}
                                 type="button"
-                                onClick={() => setModelBrandTab(group.brand)}
+                                disabled={switchingModel}
+                                onClick={async () => {
+                                  setSwitchingModel(true);
+                                  try {
+                                    await api.updateBotModel(selectedHeaderBot.id, opt.id, opt.engine);
+                                    setSelectedHeaderBotId(null);
+                                  } finally {
+                                    setSwitchingModel(false);
+                                  }
+                                }}
                                 className="tp-tap"
                                 style={{
-                                  height: 30,
-                                  minHeight: 30,
-                                  padding: "0 8px",
-                                  borderRadius: 9,
+                                  width: "100%",
+                                  minHeight: 38,
+                                  padding: "7px 10px",
+                                  borderRadius: 10,
                                   border: "none",
-                                  background: active ? "var(--m-surface)" : "transparent",
-                                  boxShadow: active ? "0 1px 4px rgba(0, 0, 0, 0.08)" : "none",
-                                  color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                  fontSize: 12,
-                                  fontWeight: active ? 660 : 540,
-                                  gap: 5,
-                                  whiteSpace: "nowrap",
-                                  justifyContent: "center",
+                                  background: isCurrent ? "var(--m-subtle)" : "transparent",
+                                  color: "var(--m-ink)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  textAlign: "left",
                                 }}
                               >
-                                <BrandLogoIcon brand={group.brand} size={14} />
-                                <span>{group.displayName}</span>
+                                <span
+                                  style={{
+                                    fontSize: 13,
+                                    fontWeight: isCurrent ? 500 : 400,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {opt.label || opt.id}
+                                </span>
+                                {isCurrent && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
                               </button>
                             );
                           })}
                         </div>
-                      </div>
-
-                      {/* Compact Scrollable Model List (3-4 rows visible) */}
+                      </>
+                    ) : (
                       <div
                         style={{
-                          maxHeight: 168,
-                          overflowY: "auto",
-                          overscrollBehavior: "contain",
-                          WebkitOverflowScrolling: "touch",
-                          padding: "0 10px 10px",
+                          margin: "0 12px 12px",
+                          padding: "10px 12px",
+                          borderRadius: 12,
+                          background: "var(--m-subtle)",
+                          border: "0.5px solid var(--m-hairline)",
                           display: "flex",
                           flexDirection: "column",
-                          gap: 2,
+                          gap: 3,
                         }}
                       >
-                        {modelOptions.map((opt) => {
-                          const isCurrent =
-                            engineToBrand(selectedHeaderBot.engine) === activeBrandId &&
-                            selectedHeaderBot.model === opt.id;
-                          return (
-                            <button
-                              key={`${opt.engine}:${opt.id}`}
-                              type="button"
-                              disabled={switchingModel}
-                              onClick={async () => {
-                                setSwitchingModel(true);
-                                try {
-                                  await api.updateBotModel(selectedHeaderBot.id, opt.id, opt.engine);
-                                  setSelectedHeaderBotId(null);
-                                } finally {
-                                  setSwitchingModel(false);
-                                }
-                              }}
-                              className="tp-tap"
-                              style={{
-                                width: "100%",
-                                minHeight: 38,
-                                padding: "7px 10px",
-                                borderRadius: 10,
-                                border: "none",
-                                background: isCurrent ? "var(--m-subtle)" : "transparent",
-                                color: "var(--m-ink)",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                textAlign: "left",
-                              }}
-                            >
-                              <span
-                                style={{
-                                  fontSize: 13,
-                                  fontWeight: isCurrent ? 660 : 500,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {opt.label || opt.id}
-                              </span>
-                              {isCurrent && <Check size={14} strokeWidth={2.3} style={{ flexShrink: 0 }} />}
-                            </button>
-                          );
-                        })}
+                        <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                          未绑定模型
+                        </div>
+                        <div style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                          当前宿主机未连接任何模型账号，请先在桌面端登录或配置 ChatGPT / Claude / Gemini / Grok 后再切换模型。
+                        </div>
                       </div>
-                    </>
-                  )}
+                    ))}
                 </div>
               );
             })()}
@@ -1208,6 +1239,7 @@ export function ChatDetailScreen({
               friends={snapshot.friends}
               groupBots={targetGroup ? groupBots : []}
               fallbackBot={targetBot}
+              localActorIds={localActorIds}
               skills={snapshot.skills}
               cardStatusOverrides={cardStatusOverrides}
               installedSkillOverrides={installedSkillOverrides}

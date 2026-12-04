@@ -24,6 +24,7 @@ export function isGeminiFamilyEngine(engine: AiEngineId): boolean {
 export function getPlatformName(engine: AiEngineId): string {
   switch (engine) {
     case "codex":
+    case "openai":
       return "ChatGPT";
     case "claude":
       return "Claude";
@@ -31,10 +32,8 @@ export function getPlatformName(engine: AiEngineId): string {
     case "antigravity-acp":
     case "gemini":
       return "Gemini";
-    case "openai":
-      return "OpenAI API";
     case "grok":
-      return "Grok (xAI)";
+      return "Grok";
     case "deepseek":
       return "DeepSeek";
     case "kimi":
@@ -56,6 +55,42 @@ export function getPlatformName(engine: AiEngineId): string {
     default:
       return String(engine);
   }
+}
+
+export function resolveAccountPlanTag(
+  engine: EngineAccountStatus,
+  account: EngineAccountProfile,
+  quota?: EngineQuotaReading | null,
+): string | null {
+  const explicit = quota?.planLabel?.trim();
+  if (explicit) return explicit;
+  if (engine.engine === "antigravity" || engine.engine === "antigravity-acp") {
+    return "Antigravity";
+  }
+  if (engine.engine === "openai") {
+    return "API";
+  }
+  if (engine.engine === "claude") {
+    if (account.apiKeyConfigured && !engine.cliInstalled) return "API";
+    if (engine.cliInstalled) return "Claude Code";
+    return null;
+  }
+  if (engine.engine === "codex") {
+    if (account.apiKeyConfigured && !engine.cliInstalled) return "API";
+    if (engine.cliInstalled) return "CLI";
+    return null;
+  }
+  if (engine.engine === "gemini") {
+    if (account.apiKeyConfigured && !engine.cliInstalled) return "API";
+    if (engine.cliInstalled) return "CLI";
+    return null;
+  }
+  if (engine.engine === "grok") {
+    if (engine.cliInstalled) return "CLI";
+    if (account.apiKeyConfigured || engine.apiKeyConfigured) return "API";
+    return null;
+  }
+  return null;
 }
 
 export function getPlatformLogoSlug(engine: AiEngineId): string {
@@ -175,15 +210,26 @@ export function normalizeAccountDisplayName(
     if (
       lower === "openai" ||
       lower === "openai api" ||
+      lower === "chatgpt" ||
       lower === "openai api 默认账号" ||
       (isDefault && trimmed.includes("默认"))
     ) {
-      return "OpenAI API";
+      return "ChatGPT";
+    }
+  }
+
+  if (engine === "grok") {
+    if (
+      lower === "grok" ||
+      lower === "grok (xai)" ||
+      lower === "xai" ||
+      (isDefault && trimmed.includes("默认"))
+    ) {
+      return "Grok";
     }
   }
 
   if (
-    engine === "grok" ||
     engine === "deepseek" ||
     engine === "kimi" ||
     engine === "qwen" ||
@@ -925,19 +971,22 @@ export function AccountDetailModal({
                     当前默认
                   </span>
                 ) : null}
-                {effectiveQuota?.planLabel ? (
-                  <span
-                    className="inline-flex items-center rounded-full px-2 py-0.5 font-medium"
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: 500,
-                      background: "var(--bg-subtle)",
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    {effectiveQuota.planLabel}
-                  </span>
-                ) : null}
+                {(() => {
+                  const planTag = resolveAccountPlanTag(resolvedEngine, resolvedAccount, effectiveQuota);
+                  return planTag ? (
+                    <span
+                      className="inline-flex items-center rounded-full px-2 py-0.5 font-medium"
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 500,
+                        background: "var(--bg-subtle)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {planTag}
+                    </span>
+                  ) : null;
+                })()}
               </div>
             </div>
           </div>

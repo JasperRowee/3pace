@@ -239,6 +239,38 @@ function AppShell() {
     return () => window.clearInterval(timer);
   }, [serverConnected, isStandaloneMobile, pollIncomingRemoteSessions, snapshot.needsYou]);
 
+  // Throttled active presence ping (at most once every 30s) when window is focused and user is active
+  useEffect(() => {
+    if (!serverConnected || isStandaloneMobile) return;
+    let lastPingAt = 0;
+    const THROTTLE_MS = 30_000;
+
+    const maybePing = () => {
+      if (
+        typeof document !== "undefined" &&
+        (document.visibilityState !== "visible" || !document.hasFocus())
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastPingAt < THROTTLE_MS) return;
+      lastPingAt = now;
+      void desktopApi.pingDesktopPresence();
+    };
+
+    maybePing();
+
+    const events = ["pointermove", "pointerdown", "keydown", "focus"] as const;
+    for (const evt of events) {
+      window.addEventListener(evt, maybePing, { passive: true });
+    }
+    return () => {
+      for (const evt of events) {
+        window.removeEventListener(evt, maybePing);
+      }
+    };
+  }, [serverConnected, isStandaloneMobile]);
+
   const handleRespondIncomingSession = async (
     sessionId: string,
     action: "approve" | "deny" | "disconnect",

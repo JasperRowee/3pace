@@ -3,14 +3,49 @@ import type { UsageHeatmapDay, UsageHeatmapResponse } from "@3pace/shared";
 import { X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
+import { useMobileI18n } from "../lib/i18n.tsx";
 
-function formatCompactTokens(n: number): string {
+type HeatmapTierLevel = 0 | 1 | 2 | 3 | 4 | 5;
+
+function formatCompactTokens(n: number, isZh: boolean): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
+  if (isZh) {
+    if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(n >= 10_000_000_000 ? 1 : 2)}亿`;
+    if (n >= 10_000) return `${(n / 10_000).toFixed(n >= 1_000_000 ? 0 : 1)}万`;
+    return String(Math.round(n));
+  }
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
 }
+
+function getFixedTierLevel(effectiveTokens: number): HeatmapTierLevel {
+  if (!Number.isFinite(effectiveTokens) || effectiveTokens <= 0) return 0;
+  if (effectiveTokens < 100_000) return 1; // <10万
+  if (effectiveTokens < 1_000_000) return 2; // 10万~100万
+  if (effectiveTokens < 5_000_000) return 3; // 100万~500万
+  if (effectiveTokens < 20_000_000) return 4; // 500万~2000万
+  return 5; // >2000万
+}
+
+const TIER_LABELS_ZH: Record<HeatmapTierLevel, string> = {
+  0: "0",
+  1: "<10万",
+  2: "10万~100万",
+  3: "100万~500万",
+  4: "500万~2000万",
+  5: ">2000万",
+};
+
+const TIER_LABELS_EN: Record<HeatmapTierLevel, string> = {
+  0: "0",
+  1: "<100K",
+  2: "100K–1M",
+  3: "1M–5M",
+  4: "5M–20M",
+  5: ">20M",
+};
 
 function formatCacheRate(rate: number): string {
   if (!Number.isFinite(rate) || rate <= 0) return "0%";
@@ -39,17 +74,19 @@ function getProviderLabel(raw: string): string {
   return raw;
 }
 
-function getLevelFill(level: 0 | 1 | 2 | 3 | 4): string {
+function getLevelFill(level: HeatmapTierLevel): string {
   switch (level) {
     case 0:
       return "var(--m-subtle)";
     case 1:
-      return "color-mix(in srgb, var(--m-ink) 20%, var(--m-subtle))";
+      return "color-mix(in srgb, var(--m-ink) 16%, var(--m-subtle))";
     case 2:
-      return "color-mix(in srgb, var(--m-ink) 44%, var(--m-subtle))";
+      return "color-mix(in srgb, var(--m-ink) 34%, var(--m-subtle))";
     case 3:
-      return "color-mix(in srgb, var(--m-ink) 72%, var(--m-subtle))";
+      return "color-mix(in srgb, var(--m-ink) 54%, var(--m-subtle))";
     case 4:
+      return "color-mix(in srgb, var(--m-ink) 76%, var(--m-subtle))";
+    case 5:
       return "var(--m-ink)";
   }
 }
@@ -73,6 +110,9 @@ export function MobileUsageHeatmapCard({
   onSelectProvider,
   onClearProvider,
 }: MobileUsageHeatmapCardProps) {
+  const { locale } = useMobileI18n();
+  const isZh = locale.toLowerCase().startsWith("zh");
+  const tierLabels = isZh ? TIER_LABELS_ZH : TIER_LABELS_EN;
   const [scope, setScope] = useState<"all" | "3pace">("all");
   const [data, setData] = useState<UsageHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -323,11 +363,11 @@ export function MobileUsageHeatmapCard({
             有效 Token（输入+输出）
           </div>
           <div className="tp-tabular" style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)", marginTop: 2 }}>
-            {tokenMetrics ? formatCompactTokens(tokenMetrics.effectiveTokens) : "—"}
+            {tokenMetrics ? formatCompactTokens(tokenMetrics.effectiveTokens, isZh) : "—"}
           </div>
           <div className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 3 }}>
             {tokenMetrics
-              ? `7天 ${formatCompactTokens(tokenMetrics.last7dEffective)} · 30天 ${formatCompactTokens(tokenMetrics.last30dEffective)}`
+              ? `7天 ${formatCompactTokens(tokenMetrics.last7dEffective, isZh)} · 30天 ${formatCompactTokens(tokenMetrics.last30dEffective, isZh)}`
               : "7天 — · 30天 —"}
           </div>
         </div>
@@ -344,7 +384,7 @@ export function MobileUsageHeatmapCard({
             缓存复用（Cache Read）
           </div>
           <div className="tp-tabular" style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink-2)", marginTop: 2 }}>
-            {tokenMetrics ? formatCompactTokens(tokenMetrics.cacheReadTokens) : "—"}
+            {tokenMetrics ? formatCompactTokens(tokenMetrics.cacheReadTokens, isZh) : "—"}
           </div>
           <div className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 3 }}>
             {tokenMetrics
@@ -380,11 +420,12 @@ export function MobileUsageHeatmapCard({
                       }
                       const isSelected = selectedDay?.date === cell.date;
                       const dayEff = getEffectiveTokensForDay(cell);
+                      const tierLevel = getFixedTierLevel(dayEff);
                       return (
                         <button
                           key={cell.date}
                           type="button"
-                          aria-label={`${cell.date}: 有效 ${dayEff} tokens`}
+                          aria-label={`${cell.date}: 有效 ${formatCompactTokens(dayEff, isZh)} tokens`}
                           onClick={() => setSelectedDay((prev) => (prev?.date === cell.date ? null : cell))}
                           style={{
                             width: 10,
@@ -392,7 +433,7 @@ export function MobileUsageHeatmapCard({
                             padding: 0,
                             borderRadius: 2.5,
                             border: isSelected ? "1px solid var(--m-ink)" : "none",
-                            background: getLevelFill(cell.level),
+                            background: getLevelFill(tierLevel),
                             cursor: "pointer",
                             outline: "none",
                           }}
@@ -419,8 +460,8 @@ export function MobileUsageHeatmapCard({
             >
               {selectedDay ? (
                 <span className="tp-tabular" style={{ color: "var(--m-ink-2)", minWidth: 0 }}>
-                  {selectedDay.date} · 有效 {formatCompactTokens(getEffectiveTokensForDay(selectedDay))} · 缓存复用{" "}
-                  {formatCompactTokens(selectedDay.cacheReadTokens ?? 0)} · {selectedDay.turns} 轮 · 按 API 折算{" "}
+                  {selectedDay.date} · 有效 {formatCompactTokens(getEffectiveTokensForDay(selectedDay), isZh)} · 缓存复用{" "}
+                  {formatCompactTokens(selectedDay.cacheReadTokens ?? 0, isZh)} · {selectedDay.turns} 轮 · 按 API 折算{" "}
                   {formatUsdCost(selectedDay.estimatedUsd)}
                 </span>
               ) : (
@@ -429,9 +470,10 @@ export function MobileUsageHeatmapCard({
 
               <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
                 <span>少</span>
-                {([0, 1, 2, 3, 4] as const).map((lv) => (
+                {([0, 1, 2, 3, 4, 5] as const).map((lv) => (
                   <span
                     key={lv}
+                    title={tierLabels[lv]}
                     style={{
                       width: 8,
                       height: 8,
@@ -495,7 +537,7 @@ export function MobileUsageHeatmapCard({
                 >
                   {brand && <BrandLogoIcon brand={brand} size={12} />}
                   <span style={{ fontWeight: 500 }}>{label}</span>
-                  <span style={{ color: "var(--m-ink-3)" }}>{formatCompactTokens(eff)}</span>
+                  <span style={{ color: "var(--m-ink-3)" }}>{formatCompactTokens(eff, isZh)}</span>
                   <span style={{ color: "var(--m-ink-3)" }}>· {formatUsdCost(prov.estimatedUsd)}</span>
                 </button>
               );

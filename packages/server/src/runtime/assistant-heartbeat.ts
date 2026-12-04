@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AssistantHeartbeatConfig, InboxItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
+import { notifyPairedMobiles } from "./push-notify.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 
@@ -661,6 +662,10 @@ export async function runAssistantHeartbeatOnce(
       config: updatedConfig,
     };
   });
+
+  if (runOutcome.createdCount > 0) {
+    void notifyPairedMobiles({ kind: "inbox" }, { baseDir: dataDir }).catch(() => {});
+  }
 
   return {
     ok: true,

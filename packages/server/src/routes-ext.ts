@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type {
   AccountQuotaGuard,
@@ -10,6 +11,7 @@ import type {
   LiveTaskCardPayload,
   LiveTaskWorkerSlot,
   Message,
+  SkillItem,
   WorkflowExecutionMode,
 } from "@3pace/shared";
 import {
@@ -65,6 +67,7 @@ import {
   getThreadTerminalActivities,
   recordTerminalActivity,
 } from "./runtime/process-runner.ts";
+import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
@@ -1636,5 +1639,259 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: 200, payload: { ok: true, activity } };
   }
 
+  const scanSkillParams = method === "POST" ? matchPath(pathname, "/api/skills/:id/scan") : null;
+  if (scanSkillParams?.id) {
+    const skillId = scanSkillParams.id;
+    const skill = store.getSnapshot().skills.find((s) => s.id === skillId);
+    if (!skill) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Skill not found: ${skillId}` } };
+    }
+    const skillRec = skill as unknown as Record<string, unknown>;
+    const contentParts: string[] = [];
+    if (typeof skill.description === "string" && skill.description.trim()) contentParts.push(skill.description);
+    if (typeof skill.contentMd === "string" && skill.contentMd.trim()) contentParts.push(skill.contentMd);
+    if (typeof skillRec.prompt === "string" && skillRec.prompt.trim() && skillRec.prompt !== skill.contentMd) {
+      contentParts.push(skillRec.prompt);
+    }
+    if (typeof skillRec.content === "string" && skillRec.content.trim() && skillRec.content !== skill.contentMd) {
+      contentParts.push(skillRec.content);
+    }
+
+    const scripts: Array<{ path: string; content: string }> = [];
+    const candidateDiskPaths: string[] = [];
+    if (typeof skillRec.sourcePath === "string" && skillRec.sourcePath.trim()) {
+      candidateDiskPaths.push(skillRec.sourcePath.trim());
+    }
+    if (!skillId.includes("/") && !skillId.includes("\\") && !skillId.includes("..")) {
+      candidateDiskPaths.push(path.join(os.homedir(), ".3pace", "skills", skillId));
+      candidateDiskPaths.push(path.join(store.dataDir, "skills", skillId));
+    }
+
+    const SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".ts", ".mjs", ".cjs"]);
+    const visitedPaths = new Set<string>();
+    for (const rawDiskPath of candidateDiskPaths) {
+      const resolved = path.resolve(rawDiskPath);
+      if (visitedPaths.has(resolved) || !fs.existsSync(resolved)) continue;
+      visitedPaths.add(resolved);
+      try {
+        const stat = fs.statSync(resolved);
+        if (stat.isFile() && stat.size <= 256 * 1024) {
+          const text = fs.readFileSync(resolved, "utf8");
+          if (text.trim() && !contentParts.includes(text)) contentParts.push(text);
+        } else if (stat.isDirectory()) {
+          const skillMdPath = path.join(resolved, "SKILL.md");
+          if (fs.existsSync(skillMdPath) && fs.statSync(skillMdPath).isFile()) {
+            const mdText = fs.readFileSync(skillMdPath, "utf8");
+            if (mdText.trim() && !contentParts.includes(mdText)) contentParts.push(mdText);
+          }
+          const scriptDirs = [resolved, path.join(resolved, "scripts")];
+          for (const dir of scriptDirs) {
+            if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!entry.isFile() || scripts.length >= 20) continue;
+              const ext = path.extname(entry.name).toLowerCase();
+              if (!SCRIPT_EXTS.has(ext)) continue;
+              const scriptAbs = path.join(dir, entry.name);
+              try {
+                const sStat = fs.statSync(scriptAbs);
+                if (sStat.size > 64 * 1024) continue;
+                scripts.push({
+                  path: path.relative(resolved, scriptAbs).split(path.sep).join("/"),
+                  content: fs.readFileSync(scriptAbs, "utf8"),
+                });
+              } catch {
+                // ignore unreadable script
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore disk read errors
+      }
+    }
+
+    const report = scanSkillSecurity({
+      name: skill.name,
+      content: contentParts.join("\n\n"),
+      scripts,
+    });
+    return { handled: true, status: 200, payload: { ok: true, report } };
+  }
+
+  if (method === "POST" && pathname === "/api/skills/install") {
+    const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
+    const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
+    const force = body.force === true;
+
+    let fetchedMd = "";
+    let fetchedName = "";
+    let fetchedDesc = "";
+
+    if (rawUrl) {
+      if (!/^https?:\/\//i.test(rawUrl)) {
+        return { handled: true, status: 400, payload: { ok: false, error: "技能链接必须以 http:// 或 https:// 开头" } };
+      }
+      const normalizedUrl = normalizeSkillSourceUrl(rawUrl);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const res = await fetch(normalizedUrl, {
+          signal: controller.signal,
+          headers: { Accept: "text/plain, text/markdown, */*" },
+        });
+        if (!res.ok) {
+          return {
+            handled: true,
+            status: 400,
+            payload: { ok: false, error: `拉取技能内容失败 (HTTP ${res.status})` },
+          };
+        }
+        fetchedMd = await res.text();
+        if (!fetchedMd.trim()) {
+          return { handled: true, status: 400, payload: { ok: false, error: "远程技能内容为空" } };
+        }
+        const parsedMeta = extractSkillMetaFromMarkdown(fetchedMd);
+        fetchedName = parsedMeta.name;
+        fetchedDesc = parsedMeta.description;
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.name === "AbortError"
+            ? "拉取远程技能超时（超过 10 秒）"
+            : `拉取远程技能失败：${err instanceof Error ? err.message : String(err)}`;
+        return { handled: true, status: 400, payload: { ok: false, error: msg } };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    const existingPreset = presetId
+      ? store.getSnapshot().skills.find((s) => s.id === presetId || s.slug === presetId)
+      : undefined;
+
+    const explicitName = typeof body.name === "string" ? body.name.trim() : "";
+    const explicitDesc = typeof body.description === "string" ? body.description.trim() : "";
+    const explicitPrompt =
+      typeof body.prompt === "string"
+        ? body.prompt
+        : typeof body.contentMd === "string"
+          ? body.contentMd
+          : "";
+
+    const finalContentMd = fetchedMd || explicitPrompt || existingPreset?.contentMd || "";
+    const finalName =
+      explicitName ||
+      fetchedName ||
+      existingPreset?.name ||
+      (rawUrl ? deriveSkillNameFromUrl(rawUrl) : "未命名技能");
+    const finalDesc = explicitDesc || fetchedDesc || existingPreset?.description || "";
+
+    const report = scanSkillSecurity({
+      name: finalName,
+      content: [finalDesc, finalContentMd].filter(Boolean).join("\n\n"),
+    });
+
+    if (report.riskLevel === "critical" && !force) {
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: false,
+          blocked: true,
+          report,
+          error: "安全扫描拦截：检测到高危指令，如需强制安装请确认风险",
+        },
+      };
+    }
+
+    const savedSkill = store.mutate("skill_installed", (snap) => {
+      const now = Date.now();
+      if (presetId) {
+        const target = snap.skills.find((s) => s.id === presetId || s.slug === presetId);
+        if (target) {
+          target.installed = true;
+          if (explicitName) target.name = explicitName;
+          if (explicitDesc || fetchedDesc) target.description = finalDesc;
+          if (fetchedMd || explicitPrompt) target.contentMd = finalContentMd;
+          target.updatedAt = now;
+          return target;
+        }
+      }
+      const slug =
+        finalName
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") || makeId("skill").replace(/_/g, "-");
+      const rawCategory =
+        body.category === undefined || body.category === null
+          ? null
+          : String(body.category).trim() || null;
+      const skill: SkillItem = {
+        id: makeId("sk"),
+        name: finalName,
+        slug,
+        description: finalDesc,
+        version: "1.0.0",
+        author: rawUrl ? "Remote" : (snap.me.name || "Local"),
+        installed: true,
+        contentMd: finalContentMd,
+        category: rawCategory,
+        modelRules: [],
+        updatedAt: now,
+      };
+      snap.skills.unshift(skill);
+      return skill;
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, skill: savedSkill, report },
+    };
+  }
+
   return { handled: false };
+}
+
+function normalizeSkillSourceUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const ghBlobMatch = trimmed.match(
+    /^https?:\/\/(?:www\.)?github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i,
+  );
+  if (ghBlobMatch) {
+    return `https://raw.githubusercontent.com/${ghBlobMatch[1]}/${ghBlobMatch[2]}/${ghBlobMatch[3]}`;
+  }
+  return trimmed;
+}
+
+function deriveSkillNameFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const last = parts[parts.length - 1] ?? "";
+    if (last.toLowerCase() === "skill.md" && parts.length >= 2) {
+      return decodeURIComponent(parts[parts.length - 2]!);
+    }
+    return decodeURIComponent(last.replace(/\.md$/i, "")) || "远程技能";
+  } catch {
+    return "远程技能";
+  }
+}
+
+function extractSkillMetaFromMarkdown(md: string): { name: string; description: string } {
+  let name = "";
+  let description = "";
+  const fmMatch = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (fmMatch?.[1]) {
+    const fm = fmMatch[1];
+    const nameMatch = fm.match(/^name:\s*["']?(.+?)["']?\s*$/m);
+    const descMatch = fm.match(/^description:\s*["']?(.+?)["']?\s*$/m);
+    if (nameMatch?.[1]) name = nameMatch[1].trim();
+    if (descMatch?.[1]) description = descMatch[1].trim();
+  }
+  if (!name) {
+    const h1 = md.match(/^#\s+(.+)$/m);
+    if (h1?.[1]) name = h1[1].trim();
+  }
+  return { name, description };
 }

@@ -251,6 +251,16 @@ export interface UpdaterApplyResponse {
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
+export function normalizeNodeId(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/^iroh:\/\//i, "")
+    .split(/[?#]/)[0]!
+    .trim()
+    .toLowerCase();
+}
+
 async function reqJson<T = unknown>(path: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T | null }> {
   try {
     const res = await fetch(`${API_ORIGIN}${path}`, {
@@ -483,17 +493,10 @@ export const desktopApi = {
   },
 
   async resolveReview(reviewId: string, decision: "accepted" | "reverted"): Promise<boolean> {
-    let res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve`, {
+    const res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve`, {
       method: "POST",
       body: JSON.stringify({ decision, status: decision, action: decision === "reverted" ? "revert" : "accept" }),
     });
-    if (!res.ok) {
-      const fb = decision === "reverted" ? "revert" : "accept";
-      res = await reqJson(`/api/review-diffs/${encodeURIComponent(reviewId)}/${fb}`, {
-        method: "POST",
-        body: JSON.stringify({ decision, status: decision }),
-      });
-    }
     return res.ok;
   },
 
@@ -536,6 +539,17 @@ export const desktopApi = {
 
   deleteGroup: (groupId: string) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async leaveGroup(groupId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/groups/${encodeURIComponent(groupId)}/leave`,
+      { method: "POST", body: "{}" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `退出群聊失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 
   addFriend: (payload: {
     name: string;
@@ -639,22 +653,20 @@ export const desktopApi = {
   patchDoc: (docId: string, patch: Partial<DocItem>) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
+  deleteDoc: (docId: string) =>
+    reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "DELETE" }).then((r) => r.ok),
+
   async fetchFolderTree(folderId: string): Promise<LocalFileNode[]> {
-    let res = await reqJson<{ tree?: LocalFileNode[]; nodes?: LocalFileNode[] } | LocalFileNode[]>(
+    const res = await reqJson<{ tree?: LocalFileNode[]; nodes?: LocalFileNode[] } | LocalFileNode[]>(
       `/api/folders/${encodeURIComponent(folderId)}/tree`,
     );
-    if (!res.ok) res = await reqJson(`/api/mounted-folders/${encodeURIComponent(folderId)}/tree`);
     if (!res.ok || !res.data) return [];
     return Array.isArray(res.data) ? res.data : (res.data.tree ?? res.data.nodes ?? []);
   },
 
   async fetchFolderFile(folderId: string, relativePath: string): Promise<string> {
     const qs = new URLSearchParams({ path: relativePath });
-    let res = await reqJson<{ content?: string }>(`/api/folders/${encodeURIComponent(folderId)}/file?${qs}`);
-    if (!res.ok) {
-      qs.set("folderId", folderId);
-      res = await reqJson<{ content?: string }>(`/api/local-files?${qs}`);
-    }
+    const res = await reqJson<{ content?: string }>(`/api/folders/${encodeURIComponent(folderId)}/file?${qs}`);
     return res.data?.content ?? "";
   },
 
@@ -664,10 +676,65 @@ export const desktopApi = {
       body: JSON.stringify({ path: relativePath, content }),
     }).then((r) => r.ok),
 
+  async renameFolderFile(
+    folderId: string,
+    oldPath: string,
+    newPath: string,
+  ): Promise<{ ok: boolean; from?: string; to?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; from?: string; to?: string; error?: string }>(
+      `/api/folders/${encodeURIComponent(folderId)}/rename`,
+      {
+        method: "POST",
+        body: JSON.stringify({ oldPath, newPath, fromPath: oldPath, toPath: newPath }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      from: res.data?.from,
+      to: res.data?.to,
+      error: res.data?.error ?? (!res.ok ? `重命名失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async deleteFolderFile(
+    folderId: string,
+    relativePath: string,
+  ): Promise<{ ok: boolean; deletedPath?: string; error?: string }> {
+    const qs = new URLSearchParams({ path: relativePath });
+    const res = await reqJson<{ ok?: boolean; deletedPath?: string; error?: string }>(
+      `/api/folders/${encodeURIComponent(folderId)}/file?${qs.toString()}`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ path: relativePath }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      deletedPath: res.data?.deletedPath,
+      error: res.data?.error ?? (!res.ok ? `删除失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async mountFolder(payload: { name: string; rootPath: string; projectId?: string | null }): Promise<boolean> {
-    let res = await reqJson("/api/folders", { method: "POST", body: JSON.stringify(payload) });
-    if (!res.ok) res = await reqJson("/api/mounted-folders", { method: "POST", body: JSON.stringify(payload) });
+    const res = await reqJson("/api/folders", { method: "POST", body: JSON.stringify(payload) });
     return res.ok;
+  },
+
+  async unmountFolder(folderId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/folders/${encodeURIComponent(folderId)}`,
+      { method: "DELETE" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error:
+        res.data?.error ??
+        (!res.ok
+          ? res.status === 0
+            ? "取消挂载失败，无法连接本机服务"
+            : `取消挂载失败 (HTTP ${res.status})`
+          : undefined),
+    };
   },
 
   createMiniApp: (payload: Partial<MiniAppItem> & { name: string; kind: "url" | "html" }) =>
@@ -678,6 +745,70 @@ export const desktopApi = {
 
   deleteMiniApp: (appId: string) =>
     reqJson(`/api/mini-apps/${encodeURIComponent(appId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async launchMiniApp(
+    appId: string,
+    opts?: { command?: string; cwd?: string },
+  ): Promise<{
+    ok: boolean;
+    appId?: string;
+    processId?: string;
+    status?: string;
+    pid?: number | null;
+    url?: string | null;
+    output?: string;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      appId?: string;
+      processId?: string;
+      status?: string;
+      pid?: number | null;
+      url?: string | null;
+      output?: string;
+      error?: string;
+    }>(`/api/mini-apps/${encodeURIComponent(appId)}/launch`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      appId: res.data?.appId,
+      processId: res.data?.processId,
+      status: res.data?.status,
+      pid: res.data?.pid ?? null,
+      url: res.data?.url ?? null,
+      output: res.data?.output,
+      error: res.data?.error ?? (!res.ok ? `启动小程序失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async stopMiniApp(appId: string): Promise<{
+    ok: boolean;
+    appId?: string;
+    processId?: string;
+    status?: string;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      appId?: string;
+      processId?: string;
+      status?: string;
+      error?: string;
+    }>(`/api/mini-apps/${encodeURIComponent(appId)}/stop`, {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      appId: res.data?.appId,
+      processId: res.data?.processId,
+      status: res.data?.status,
+      error: res.data?.error ?? (!res.ok ? `停止小程序失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 
   async fetchMiniAppFavicon(appId: string, refresh = false): Promise<{ ok: boolean; dataUrl?: string }> {
     const qs = refresh ? "?refresh=1" : "";
@@ -973,11 +1104,15 @@ export const desktopApi = {
   patchMcpServer: (serverId: string, patch: Partial<McpServerItem>) =>
     reqJson(`/api/mcp-servers/${encodeURIComponent(serverId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
-  stopThread: (threadId: string) =>
-    reqJson(`/api/threads/${encodeURIComponent(threadId)}/stop`, { method: "POST", body: "{}" }).then((r) => r.ok),
+  stopThread: (threadId: string, botId?: string) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/stop`, {
+      method: "POST",
+      body: JSON.stringify(botId ? { botId } : {}),
+    }).then((r) => r.ok),
 
-  async fetchEnginesStatus(): Promise<EnginesStatusResponse | null> {
-    const res = await reqJson<EnginesStatusResponse | EngineAccountStatus[]>("/api/engines/status");
+  async fetchEnginesStatus(opts?: { force?: boolean }): Promise<EnginesStatusResponse | null> {
+    const qs = opts?.force ? "?force=1" : "";
+    const res = await reqJson<EnginesStatusResponse | EngineAccountStatus[]>(`/api/engines/status${qs}`);
     if (!res.ok || !res.data) return null;
     if (Array.isArray(res.data)) {
       return { engines: res.data };
@@ -1995,6 +2130,14 @@ export interface PeerProfileLookupResult {
   ok: boolean;
   online?: boolean;
   reachable?: boolean;
+  nodeId?: string;
+  irohNodeId?: string;
+  shareCard?: string;
+  name?: string;
+  bio?: string;
+  avatarUrl?: string | null;
+  presence?: UserPresence;
+  publicBots?: Array<{ id: string; name: string; title?: string; avatarUrl?: string | null }>;
   profile?: PeerProfileData | null;
   error?: string;
 }

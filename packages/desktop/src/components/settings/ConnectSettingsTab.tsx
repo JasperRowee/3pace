@@ -532,6 +532,29 @@ export function ConnectSettingsTab({
         </SettingsGroup>
       ) : null}
 
+      <SettingsGroup title="手机推送通知">
+        <SettingsRow
+          title="桌面活跃时仍推送手机"
+          description="开启后即使你正在使用桌面端，新消息与审批也会同步推送到已配对手机"
+          control={
+            <Switch
+              checked={Boolean((settings.appearance as Record<string, unknown>).pushWhenDesktopActive)}
+              onChange={(v) => void onPatchSettings({ appearance: { pushWhenDesktopActive: v } })}
+            />
+          }
+        />
+        <SettingsRow
+          title="遵守勿扰时段"
+          description="夜间勿扰期间静默普通消息推送（@提及与紧急审批仍优先送达）"
+          control={
+            <Switch
+              checked={(settings.appearance as Record<string, unknown>).respectQuietHours !== false}
+              onChange={(v) => void onPatchSettings({ appearance: { respectQuietHours: v } })}
+            />
+          }
+        />
+      </SettingsGroup>
+
       <SettingsGroup title="已连接设备" hint={pairedDevices.length > 0 ? `${pairedDevices.length} 台` : undefined}>
         {pairedDevices.length === 0 ? (
           <div className="py-3" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>

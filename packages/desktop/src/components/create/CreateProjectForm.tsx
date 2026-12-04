@@ -1,7 +1,7 @@
 import type { ProjectContentPolicy } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, Switch, cn } from "@3pace/ui";
 import { Check, ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { QuickCreateBotModal } from "../QuickCreateBotModal.tsx";
 import type { CreateFormProps } from "./CreateBotForm.tsx";
@@ -36,10 +36,15 @@ async function postProject(payload: {
 export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmittingChange }: CreateFormProps) {
   const { snapshot, refreshSnapshot } = useAppState();
 
+  const localBots = useMemo(
+    () => snapshot.bots.filter((b) => !b.isRemoteFriendBot),
+    [snapshot.bots],
+  );
+
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [memberFriendIds, setMemberFriendIds] = useState<string[]>([]);
-  const [memberBotIds, setMemberBotIds] = useState<string[]>(() => (snapshot.bots[0] ? [snapshot.bots[0].id] : []));
+  const [memberBotIds, setMemberBotIds] = useState<string[]>(() => (localBots[0] ? [localBots[0].id] : []));
   const [rulesExpanded, setRulesExpanded] = useState(false);
   const [sharedMarkdown, setSharedMarkdown] = useState("");
   const [allowMemberDocEdit, setAllowMemberDocEdit] = useState(true);
@@ -171,11 +176,11 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
             <span>+ 快捷新建机器人</span>
           </button>
         </div>
-        {snapshot.bots.length === 0 ? (
+        {localBots.length === 0 ? (
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无机器人</div>
         ) : (
           <div className="flex flex-wrap gap-1.5">
-            {snapshot.bots.map((b) => {
+            {localBots.map((b) => {
               const selected = memberBotIds.includes(b.id);
               return (
                 <button

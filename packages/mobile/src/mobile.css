@@ -178,13 +178,13 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-right {
-  /* 16px+ safe-area rail inset + 66px rail width + 18px clearance gap */
-  --tp-duo-pad-right: calc(max(16px, var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px)) + 84px);
+  /* Rail sits inside the Duo right toolbar strip (right: 12px, width: 66px); avoid double-adding safe-area-inset-right */
+  --tp-duo-pad-right: max(90px, env(safe-area-inset-right, 0px));
   padding-right: var(--tp-duo-pad-right);
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-left {
-  --tp-duo-pad-left: calc(max(16px, var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px)) + 84px);
+  --tp-duo-pad-left: max(90px, env(safe-area-inset-left, 0px));
   padding-left: var(--tp-duo-pad-left);
 }
 

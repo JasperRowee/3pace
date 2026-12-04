@@ -2,7 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AboutMeCategory, AboutMeMemoryItem } from "@3pace/shared";
+import type {
+  AboutMeCategory,
+  AboutMeMemoryItem,
+  AiEngineId,
+  Bot,
+  MiniAppItem,
+  Project,
+  RoutineItem,
+  SkillItem,
+  ThinkingModulePreset,
+} from "@3pace/shared";
 import QRCode from "qrcode";
 import type { ThreePaceStore } from "../db.ts";
 
@@ -21,6 +31,8 @@ export interface UserSettings {
     chatWidth: "normal" | "wide";
     fontSize: "sm" | "md" | "lg";
     density: "compact" | "comfortable";
+    respectQuietHours?: boolean;
+    pushWhenDesktopActive?: boolean;
   };
   p2p: {
     relayFallback: boolean;
@@ -492,6 +504,10 @@ export function getStorageAndUsageStats(store: ThreePaceStore): StorageAndUsageS
   };
 }
 
+function makeBackupId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(4).toString("hex")}`;
+}
+
 function mergeArrayById<T extends { id: string }>(target: T[], incoming: unknown): number {
   if (!Array.isArray(incoming)) return 0;
   const seen = new Set(target.map((item) => item.id));
@@ -533,26 +549,255 @@ export function importThreePaceBackup(
   };
 
   store.mutate("backup_imported", (snap) => {
+    const now = Date.now();
     imported.bots = mergeArrayById(snap.bots, source.bots);
+    if (Array.isArray(source.botTemplates)) {
+      const existingIds = new Set(snap.bots.map((b) => b.id));
+      const existingNames = new Set(snap.bots.map((b) => b.name.trim().toLowerCase()));
+      for (const raw of source.botTemplates) {
+        if (!raw || typeof raw !== "object") continue;
+        const tpl = raw as Partial<Bot>;
+        const name = String(tpl.name ?? "").trim();
+        if (!name) continue;
+        const explicitId = typeof tpl.id === "string" && tpl.id.trim() ? tpl.id.trim() : "";
+        if ((explicitId && existingIds.has(explicitId)) || (!explicitId && existingNames.has(name.toLowerCase()))) {
+          continue;
+        }
+        const id = explicitId || makeBackupId("bot");
+        const dmThreadId = typeof tpl.dmThreadId === "string" && tpl.dmThreadId.trim() ? tpl.dmThreadId.trim() : `thr_${id}`;
+        const bot: Bot = {
+          id,
+          name,
+          title: typeof tpl.title === "string" && tpl.title.trim() ? tpl.title.trim() : "通用智能助手",
+          ownerId: snap.me.id,
+          ownerName: snap.me.name,
+          ownerDeviceName: snap.me.deviceName,
+          avatarShape: tpl.avatarShape ?? "squircle",
+          avatarColor: tpl.avatarColor ?? "teal",
+          avatarCrop: tpl.avatarCrop ?? "mascot",
+          avatarUrl: tpl.avatarUrl ?? null,
+          mascotExpression: tpl.mascotExpression ?? "idle",
+          engine: (tpl.engine ?? "codex") as AiEngineId,
+          model: typeof tpl.model === "string" ? tpl.model : "",
+          memoryGeneral: typeof tpl.memoryGeneral === "string" ? tpl.memoryGeneral : "",
+          memoryOwnerPrivate: "",
+          systemPrompt: typeof tpl.systemPrompt === "string" ? tpl.systemPrompt : `你是 ${name}。`,
+          callPolicy: {
+            allowedCallers: ["*"],
+            allowChatAndRead: true,
+            allowDocAndSheetWrite: true,
+            allowShellExecution: false,
+            allowMiniAppWrite: false,
+            allowBrowserControl: false,
+            allowOsControl: false,
+            exposeOwnerPrivateMemoryInGroups: false,
+            ...(tpl.callPolicy ?? {}),
+          },
+          skillIds: Array.isArray(tpl.skillIds) ? [...new Set(tpl.skillIds)] : [],
+          busy: false,
+          currentActivity: null,
+          dmThreadId,
+          createdAt: typeof tpl.createdAt === "number" ? tpl.createdAt : now,
+        };
+        snap.bots.push(bot);
+        existingIds.add(id);
+        existingNames.add(name.toLowerCase());
+        imported.bots += 1;
+      }
+    }
+
     imported.friends = mergeArrayById(snap.friends, source.friends);
     imported.projects = mergeArrayById(snap.projects, source.projects);
+    if (Array.isArray(source.projectSpecs)) {
+      const existingIds = new Set(snap.projects.map((p) => p.id));
+      const existingNames = new Set(snap.projects.map((p) => p.name.trim().toLowerCase()));
+      for (const raw of source.projectSpecs) {
+        if (!raw || typeof raw !== "object") continue;
+        const spec = raw as Partial<Project>;
+        const name = String(spec.name ?? "").trim();
+        if (!name) continue;
+        const explicitId = typeof spec.id === "string" && spec.id.trim() ? spec.id.trim() : "";
+        if ((explicitId && existingIds.has(explicitId)) || (!explicitId && existingNames.has(name.toLowerCase()))) {
+          continue;
+        }
+        const id = explicitId || makeBackupId("proj");
+        const project: Project = {
+          id,
+          name,
+          description: typeof spec.description === "string" ? spec.description : "",
+          sharedMarkdown: typeof spec.sharedMarkdown === "string" ? spec.sharedMarkdown : `# ${name}\n`,
+          ...(Array.isArray(spec.normDocs) ? { normDocs: spec.normDocs } : {}),
+          memberFriendIds: Array.isArray(spec.memberFriendIds) ? [...new Set(spec.memberFriendIds)] : [],
+          botIds: Array.isArray(spec.botIds) ? [...new Set(spec.botIds)] : [],
+          memberBotIds: Array.isArray(spec.memberBotIds) ? [...new Set(spec.memberBotIds)] : [],
+          contentPolicy: {
+            allowMemberDocEdit: true,
+            allowMemberSheetWrite: true,
+            allowMemberMiniAppWrite: false,
+            allowMemberExport: false,
+            allowExternalShare: false,
+            ...(spec.contentPolicy ?? {}),
+          },
+          ownerNodeId: spec.ownerNodeId ?? (snap.me.irohNodeId || null),
+          createdAt: typeof spec.createdAt === "number" ? spec.createdAt : now,
+          updatedAt: typeof spec.updatedAt === "number" ? spec.updatedAt : now,
+        };
+        snap.projects.push(project);
+        existingIds.add(id);
+        existingNames.add(name.toLowerCase());
+        imported.projects += 1;
+      }
+    }
+
     imported.groups = mergeArrayById(snap.groups, source.groups);
     imported.docs = mergeArrayById(snap.docs, source.docs);
-    imported.miniApps = mergeArrayById(snap.miniApps, source.miniApps);
-    imported.routines = mergeArrayById(snap.routines, source.routines);
+
+    if (Array.isArray(source.miniApps)) {
+      const existingIds = new Set(snap.miniApps.map((a) => a.id));
+      const existingNames = new Set(snap.miniApps.map((a) => a.name.trim().toLowerCase()));
+      for (const raw of source.miniApps) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Partial<MiniAppItem>;
+        const explicitId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : "";
+        const name = String(item.name ?? "").trim();
+        if (!explicitId && !name) continue;
+        if ((explicitId && existingIds.has(explicitId)) || (!explicitId && existingNames.has(name.toLowerCase()))) {
+          continue;
+        }
+        const id = explicitId || makeBackupId("app");
+        const miniApp: MiniAppItem = {
+          ...(item as MiniAppItem),
+          id,
+          name: name || id,
+          description: typeof item.description === "string" ? item.description : "",
+          kind: item.kind === "html" ? "html" : "url",
+          readDefaultAllow: typeof item.readDefaultAllow === "boolean" ? item.readDefaultAllow : true,
+          writeRequiresConfirmCard:
+            typeof item.writeRequiresConfirmCard === "boolean" ? item.writeRequiresConfirmCard : true,
+          sessionSignedIn: typeof item.sessionSignedIn === "boolean" ? item.sessionSignedIn : false,
+          updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : now,
+        };
+        snap.miniApps.push(miniApp);
+        existingIds.add(id);
+        existingNames.add(miniApp.name.toLowerCase());
+        imported.miniApps += 1;
+      }
+    }
+
+    if (Array.isArray(source.routines)) {
+      const existingIds = new Set(snap.routines.map((r) => r.id));
+      const existingNames = new Set(snap.routines.map((r) => r.name.trim().toLowerCase()));
+      for (const raw of source.routines) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Partial<RoutineItem>;
+        const explicitId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : "";
+        const name = String(item.name ?? "").trim();
+        if (!explicitId && !name) continue;
+        if ((explicitId && existingIds.has(explicitId)) || (!explicitId && existingNames.has(name.toLowerCase()))) {
+          continue;
+        }
+        const id = explicitId || makeBackupId("rtn");
+        const routine: RoutineItem = {
+          id,
+          name: name || id,
+          botId: typeof item.botId === "string" && item.botId.trim() ? item.botId.trim() : (snap.bots[0]?.id ?? snap.me.assistantBotId ?? "bot_system"),
+          projectId: item.projectId ?? null,
+          targetGroupId: item.targetGroupId ?? null,
+          scheduleLabel: typeof item.scheduleLabel === "string" && item.scheduleLabel.trim() ? item.scheduleLabel.trim() : "每日 09:00",
+          cronExpr: typeof item.cronExpr === "string" && item.cronExpr.trim() ? item.cronExpr.trim() : "0 9 * * *",
+          timezone: typeof item.timezone === "string" && item.timezone.trim() ? item.timezone.trim() : "Asia/Singapore",
+          channel: item.channel === "telegram" || item.channel === "webhook" ? item.channel : "in_app",
+          prompt: typeof item.prompt === "string" ? item.prompt : "",
+          enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+          lastRunAt: item.lastRunAt ?? null,
+          lastStatus: item.lastStatus ?? null,
+          lastSummary: item.lastSummary ?? null,
+        };
+        snap.routines.push(routine);
+        existingIds.add(id);
+        existingNames.add(routine.name.toLowerCase());
+        imported.routines += 1;
+      }
+    }
+
     snap.skills ??= [];
-    imported.skills = mergeArrayById(snap.skills, source.skills);
+    if (Array.isArray(source.skills)) {
+      const existingIds = new Set(snap.skills.map((s) => s.id));
+      const existingSlugs = new Set(snap.skills.map((s) => (s.slug || "").trim().toLowerCase()).filter(Boolean));
+      for (const raw of source.skills) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Partial<SkillItem>;
+        const explicitId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : "";
+        const name = String(item.name ?? "").trim();
+        const slug = typeof item.slug === "string" && item.slug.trim() ? item.slug.trim() : "";
+        if (!explicitId && !name && !slug) continue;
+        if (
+          (explicitId && existingIds.has(explicitId)) ||
+          (!explicitId && slug && existingSlugs.has(slug.toLowerCase()))
+        ) {
+          continue;
+        }
+        const id = explicitId || makeBackupId("sk");
+        const resolvedSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || id;
+        const skill: SkillItem = {
+          id,
+          name: name || resolvedSlug,
+          slug: resolvedSlug,
+          description: typeof item.description === "string" ? item.description : "",
+          version: typeof item.version === "string" && item.version.trim() ? item.version.trim() : "1.0.0",
+          author: typeof item.author === "string" && item.author.trim() ? item.author.trim() : (snap.me.name || "Imported"),
+          installed: typeof item.installed === "boolean" ? item.installed : true,
+          contentMd: typeof item.contentMd === "string" ? item.contentMd : "",
+          category: item.category ?? null,
+          ...(Array.isArray(item.modelRules) ? { modelRules: item.modelRules } : {}),
+          ...(typeof item.isSuperpowerPreset === "boolean" ? { isSuperpowerPreset: item.isSuperpowerPreset } : {}),
+          updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : now,
+        };
+        snap.skills.push(skill);
+        existingIds.add(id);
+        existingSlugs.add(resolvedSlug.toLowerCase());
+        imported.skills += 1;
+      }
+    }
+
     snap.thinkingPresets ??= [];
-    imported.thinkingPresets = mergeArrayById(snap.thinkingPresets, source.thinkingPresets);
+    const rawThinkingPresets = source.thinkingPresets;
+    let wrappedActivePresetId: string | null | undefined;
+    let presetCandidates: unknown = rawThinkingPresets;
+    if (rawThinkingPresets && typeof rawThinkingPresets === "object" && !Array.isArray(rawThinkingPresets)) {
+      const wrapped = rawThinkingPresets as { presets?: unknown; activeThinkingPresetId?: unknown };
+      presetCandidates = wrapped.presets;
+      if (typeof wrapped.activeThinkingPresetId === "string" || wrapped.activeThinkingPresetId === null) {
+        wrappedActivePresetId = wrapped.activeThinkingPresetId;
+      }
+    }
+    if (Array.isArray(presetCandidates)) {
+      const normalizedPresets = presetCandidates
+        .filter((p): p is Partial<ThinkingModulePreset> => Boolean(p && typeof p === "object"))
+        .map((p) => ({
+          id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : makeBackupId("preset"),
+          name: typeof p.name === "string" && p.name.trim() ? p.name.trim() : "导入思维预设",
+          ...(typeof p.description === "string" ? { description: p.description } : {}),
+          slotSkillMap: p.slotSkillMap && typeof p.slotSkillMap === "object" ? p.slotSkillMap : {},
+          ...(typeof p.isBuiltIn === "boolean" ? { isBuiltIn: p.isBuiltIn } : {}),
+          updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : now,
+        }));
+      imported.thinkingPresets = mergeArrayById(snap.thinkingPresets, normalizedPresets);
+    }
+
     snap.workflows ??= [];
     imported.workflows = mergeArrayById(snap.workflows, source.workflows);
     snap.mcpServers ??= [];
     mergeArrayById(snap.mcpServers, source.mcpServers);
+    const incomingActivePresetId =
+      typeof source.activeThinkingPresetId === "string" || source.activeThinkingPresetId === null
+        ? source.activeThinkingPresetId
+        : wrappedActivePresetId;
     if (
-      (typeof source.activeThinkingPresetId === "string" || source.activeThinkingPresetId === null) &&
+      (typeof incomingActivePresetId === "string" || incomingActivePresetId === null) &&
       !snap.activeThinkingPresetId
     ) {
-      snap.activeThinkingPresetId = source.activeThinkingPresetId;
+      snap.activeThinkingPresetId = incomingActivePresetId;
     }
     mergeArrayById(snap.threads, source.threads);
 
@@ -565,6 +810,67 @@ export function importThreePaceBackup(
         mergeArrayById(snap.messagesByThread[threadId]!, list);
       }
     }
+
+    // Auto-create missing bot_dm / group / friend_dm threads for imported entities
+    for (const bot of snap.bots) {
+      const tid = bot.dmThreadId?.trim() || `thr_${bot.id}`;
+      bot.dmThreadId = tid;
+      if (!snap.threads.some((t) => t.id === tid || (t.kind === "bot_dm" && t.targetId === bot.id))) {
+        snap.threads.push({
+          id: tid,
+          kind: "bot_dm",
+          targetId: bot.id,
+          title: bot.name,
+          subtitle: bot.model ? `${bot.title} · ${bot.model}` : bot.title,
+          pinned: false,
+          hidden: false,
+          unreadCount: 0,
+          lastMessagePreview: "从备份导入",
+          lastMessageAt: now,
+        });
+      }
+      snap.messagesByThread[tid] ??= [];
+    }
+    for (const group of snap.groups) {
+      const tid = group.threadId?.trim() || `thr_${group.id}`;
+      group.threadId = tid;
+      if (!snap.threads.some((t) => t.id === tid || (t.kind === "group" && t.targetId === group.id))) {
+        const projName = group.projectId ? (snap.projects.find((p) => p.id === group.projectId)?.name ?? null) : null;
+        snap.threads.push({
+          id: tid,
+          kind: "group",
+          targetId: group.id,
+          title: group.name,
+          projectId: group.projectId ?? null,
+          projectName: projName,
+          pinned: false,
+          hidden: false,
+          unreadCount: 0,
+          lastMessagePreview: "从备份导入",
+          lastMessageAt: now,
+        });
+      }
+      snap.messagesByThread[tid] ??= [];
+    }
+    for (const friend of snap.friends) {
+      const tid = friend.dmThreadId?.trim() || `thr_dm_${friend.id}`;
+      friend.dmThreadId = tid;
+      if (!snap.threads.some((t) => t.id === tid || (t.kind === "friend_dm" && t.targetId === friend.id))) {
+        snap.threads.push({
+          id: tid,
+          kind: "friend_dm",
+          targetId: friend.id,
+          title: friend.name,
+          subtitle: friend.note ?? "",
+          pinned: false,
+          hidden: false,
+          unreadCount: 0,
+          lastMessagePreview: "从备份导入",
+          lastMessageAt: now,
+        });
+      }
+      snap.messagesByThread[tid] ??= [];
+    }
   });
 
   return { ok: true, imported };
@@ -574,6 +880,7 @@ export function resetLocalWorkspace(store: ThreePaceStore): { ok: true } {
   store.mutate("workspace_reset", (snap) => {
     snap.me.name = "";
     snap.me.assistantBotId = null;
+    snap.me.onboardedAt = null;
     snap.friends = [];
     snap.projects = [];
     snap.bots = [];
@@ -591,6 +898,7 @@ export function resetLocalWorkspace(store: ThreePaceStore): { ok: true } {
     snap.routines = [];
     snap.activeThinkingPresetId = null;
     snap.workflows = [];
+    snap.inbox = [];
   });
   try {
     fs.rmSync(cadencePath(store.dataDir), { force: true });

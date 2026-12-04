@@ -128,8 +128,26 @@ export function AddFriendForm({ formId, onClose, onValidityChange, onSubmittingC
       const res = await desktopApi.lookupPeerProfile(value);
       if (seq !== lookupSeqRef.current) return;
 
-      if (res.ok && res.profile && (res.profile.name || res.profile.avatarUrl || res.profile.bio)) {
-        setPeerProfile(res.profile);
+      const nested = res.profile ?? null;
+      const mergedProfile: PeerProfileData = {
+        nodeId: nested?.nodeId ?? res.nodeId,
+        irohNodeId: nested?.irohNodeId ?? res.irohNodeId ?? nested?.nodeId ?? res.nodeId,
+        name: nested?.name ?? res.name,
+        bio: nested?.bio ?? res.bio,
+        avatarUrl: nested?.avatarUrl ?? res.avatarUrl ?? null,
+        presence: nested?.presence ?? res.presence,
+        publicBots: nested?.publicBots ?? res.publicBots,
+      };
+      const hasProfileData = Boolean(
+        mergedProfile.name ||
+          mergedProfile.avatarUrl ||
+          mergedProfile.bio ||
+          mergedProfile.nodeId ||
+          (mergedProfile.publicBots && mergedProfile.publicBots.length > 0),
+      );
+
+      if (res.ok && hasProfileData) {
+        setPeerProfile(mergedProfile);
         setPeerOnline(res.online !== false && res.reachable !== false);
         setLookupState("found");
       } else {

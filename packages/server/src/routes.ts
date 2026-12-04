@@ -145,6 +145,7 @@ export function createRequestHandler(
   const p2pMiniApp = registerP2pAndMiniAppRoutes(null, { store, p2p: p2pEngine });
   const remoteAccessMgr = remoteAccess ?? new RemoteAccessManager(store.dataDir, getPort, { autoStart: false });
   const remoteControlMgr = new RemoteControlManager();
+  p2pMiniApp.sync.setRemoteControlManager(remoteControlMgr);
   remoteAccessMgr.onStop(() => remoteControlMgr.stop());
   p2pMiniApp.sync.startBackgroundPullSync();
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
@@ -342,7 +343,7 @@ export function createRequestHandler(
       }
 
       if (method === "GET") {
-        const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname);
+        const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname, url.searchParams);
         if (extGet.handled) return sendJson(res, extGet.status ?? 200, extGet.payload);
         const voiceUpdGet = await handleVoiceAndUpdaterGetRoute(pathname, {
           store,
@@ -386,6 +387,13 @@ export function createRequestHandler(
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
         const reqPath = url.searchParams.get("path") || "";
         const resolved = resolveSafeMountedFile(folder, reqPath);
+        if (!fs.existsSync(resolved.absolutePath)) {
+          return sendJson(res, 404, { ok: false, error: "File not found" });
+        }
+        const stat = fs.statSync(resolved.absolutePath);
+        if (stat.isDirectory()) {
+          return sendJson(res, 400, { ok: false, error: "Target path is a directory" });
+        }
         const content = fs.readFileSync(resolved.absolutePath, "utf8");
         const gitDiff = getFileGitDiff(folder, resolved.relativePath);
         sendJson(res, 200, { ok: true, ...resolved, content, gitDiff });
@@ -512,7 +520,14 @@ export function createRequestHandler(
       }
       if (method === "POST" && pathname === "/api/p2p/profile/lookup") {
         const rawInput = String(
-          body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.nodeId ?? body.shareCard ?? "",
+          body.uri ??
+            body.friendQrUri ??
+            body.card ??
+            body.nodeCard ??
+            body.irohNodeId ??
+            body.nodeId ??
+            body.shareCard ??
+            "",
         ).trim();
         const normalized = normalizeFriendInput(rawInput);
         const nodeCard = normalized.nodeCard || rawInput;
@@ -661,13 +676,21 @@ export function createRequestHandler(
         (method === "PATCH" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId")))
       ) {
         if (typeof body.text === "string" && params.threadId) {
-          store.mutate("message_edited", (snap) => {
+          const edited = store.mutate("message_edited", (snap) => {
             const m = (snap.messagesByThread[params!.threadId!] ?? []).find((x) => x.id === params!.messageId);
-            if (m) {
-              m.text = String(body.text);
-              m.editedAt = Date.now();
-            }
+            if (!m) return null;
+            m.text = String(body.text);
+            m.editedAt = Date.now();
+            return m;
           });
+          if (!edited) {
+            sendJson(res, 404, { ok: false, error: `Message not found: ${params.messageId}` });
+            return;
+          }
+          if (body.pinned === undefined) {
+            sendJson(res, 200, { ok: true, message: edited });
+            return;
+          }
         }
         sendJson(res, 200, crud.pinMessage(params.messageId!, body as { pinned?: boolean }));
         return;
@@ -710,19 +733,39 @@ export function createRequestHandler(
         const prevProject = store.getSnapshot().projects.find((p) => p.id === params!.projectId);
         const prevMemberFriendIds = prevProject ? [...prevProject.memberFriendIds] : [];
         const updated = crud.patchProject(params.projectId!, body);
-        const prevSet = new Set(prevMemberFriendIds);
         const nextSet = new Set(updated.project.memberFriendIds);
-        const addedFriendIds = updated.project.memberFriendIds.filter((id) => !prevSet.has(id));
         const removedFriendIds = prevMemberFriendIds.filter((id) => !nextSet.has(id));
-        if (addedFriendIds.length > 0) {
-          void p2pMiniApp.sync.sendProjectInvite(updated.project, addedFriendIds).catch(() => {});
+        const shouldBroadcastProjectSync =
+          "normDocs" in body ||
+          "sharedMarkdown" in body ||
+          "name" in body ||
+          "description" in body ||
+          "botIds" in body ||
+          "memberBotIds" in body ||
+          "contentPolicy" in body ||
+          "permissions" in body ||
+          "memberFriendIds" in body;
+        if (shouldBroadcastProjectSync && updated.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(updated.project).catch(() => {});
         }
         if (removedFriendIds.length > 0) {
           void p2pMiniApp.sync.sendProjectRemove(updated.project, removedFriendIds).catch(() => {});
         }
         return sendJson(res, 200, updated);
       }
-      if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId"))) return sendJson(res, 200, crud.deleteProject(params.projectId!));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId"))) {
+        const deleted = crud.deleteProject(params.projectId!);
+        if (deleted.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync
+            .sendProjectRemove(
+              { id: params.projectId!, name: deleted.projectName },
+              deleted.memberFriendIds,
+              { groupIds: deleted.groupIds },
+            )
+            .catch(() => {});
+        }
+        return sendJson(res, 200, deleted);
+      }
 
       if (method === "POST" && pathname === "/api/friends") {
         const rawFriendInput = String(
@@ -738,8 +781,9 @@ export function createRequestHandler(
         };
         const created = crud.createFriend(friendBody);
         const greeting = typeof body.greeting === "string" ? body.greeting : undefined;
+        const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
         const p2pDelivery = await p2pMiniApp.sync
-          .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting })
+          .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting, peerUrl })
           .catch((e) => ({ ok: false, error: String(e) }));
         return sendJson(res, 200, { ...created, p2pDelivery });
       }
@@ -751,7 +795,7 @@ export function createRequestHandler(
         }
         const deleted = crud.deleteFriend(params.friendId!);
         if (deleted.irohNodeId) {
-          p2pMiniApp.sync.forgetPeer(deleted.irohNodeId);
+          p2pMiniApp.sync.forgetPeer(deleted.irohNodeId, { keepFriendRemoveOutbox: true });
         }
         return sendJson(res, 200, deleted);
       }
@@ -763,6 +807,15 @@ export function createRequestHandler(
         }
         return sendJson(res, 200, created);
       }
+      if (method === "POST" && (params = matchPath(pathname, "/api/groups/:groupId/leave"))) {
+        const left = crud.leaveGroup(params.groupId!);
+        if (left.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync
+            .sendGroupRemove(params.groupId!, left.memberFriendIds, { selfLeave: true })
+            .catch(() => {});
+        }
+        return sendJson(res, 200, left);
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId/shared-screen"))) {
         return sendJson(res, 200, crud.patchGroupSharedScreen(params.groupId!, body));
       }
@@ -770,19 +823,29 @@ export function createRequestHandler(
         const prevGroup = store.getSnapshot().groups.find((g) => g.id === params!.groupId);
         const prevMemberFriendIds = prevGroup ? [...prevGroup.memberFriendIds] : [];
         const updated = crud.patchGroup(params.groupId!, body);
-        const prevSet = new Set(prevMemberFriendIds);
         const nextSet = new Set(updated.group.memberFriendIds);
-        const addedFriendIds = updated.group.memberFriendIds.filter((id) => !prevSet.has(id));
         const removedFriendIds = prevMemberFriendIds.filter((id) => !nextSet.has(id));
-        if (addedFriendIds.length > 0) {
-          void p2pMiniApp.sync.sendGroupInvite(updated.group, addedFriendIds).catch(() => {});
+        const shouldBroadcastGroupSync =
+          "memberBotIds" in body ||
+          "memberFriendIds" in body ||
+          "name" in body ||
+          "normDocs" in body ||
+          "projectId" in body;
+        if (shouldBroadcastGroupSync && updated.group.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendGroupInvite(updated.group).catch(() => {});
         }
         if (removedFriendIds.length > 0) {
           void p2pMiniApp.sync.sendGroupRemove(updated.group.id, removedFriendIds).catch(() => {});
         }
         return sendJson(res, 200, updated);
       }
-      if (method === "DELETE" && (params = matchPath(pathname, "/api/groups/:groupId"))) return sendJson(res, 200, crud.deleteGroup(params.groupId!));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/groups/:groupId"))) {
+        const deleted = crud.deleteGroup(params.groupId!);
+        if (deleted.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendGroupRemove(params.groupId!, deleted.memberFriendIds).catch(() => {});
+        }
+        return sendJson(res, 200, deleted);
+      }
 
       if (method === "POST" && pathname === "/api/onboarding") {
         const out = crud.completeOnboarding(body);
@@ -814,7 +877,13 @@ export function createRequestHandler(
       if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));
       if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.deleteBot(params.botId!));
 
-      if (method === "POST" && pathname === "/api/docs") return sendJson(res, 200, crud.createDoc(body));
+      if (method === "POST" && pathname === "/api/docs") {
+        const created = crud.createDoc(body);
+        if (created.ok && created.doc) {
+          void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
+        }
+        return sendJson(res, 200, created);
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/docs/:docId"))) {
         const patched = crud.patchDoc(params.docId!, body);
         if (patched.ok && "doc" in patched && patched.doc) {
@@ -835,6 +904,62 @@ export function createRequestHandler(
         store.mutate("folder_file_written", () => null);
         sendJson(res, 200, { ok: true, ...resolved });
         return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/folders/:folderId/rename"))) {
+        const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
+        if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
+        const rawFrom = String(body.fromPath ?? body.oldPath ?? body.path ?? "").trim();
+        const fromResolved = resolveSafeMountedFile(folder, rawFrom);
+        if (!fs.existsSync(fromResolved.absolutePath)) {
+          return sendJson(res, 404, { ok: false, error: "Source file not found" });
+        }
+        const rawTo = String(body.toPath ?? body.newPath ?? "").trim();
+        let targetRel = rawTo;
+        if (!targetRel && typeof body.newName === "string" && body.newName.trim()) {
+          const newName = body.newName.trim();
+          if (newName === "." || newName === ".." || newName.includes("/") || newName.includes("\\") || newName.includes("\0")) {
+            return sendJson(res, 400, { ok: false, error: "Invalid file name" });
+          }
+          const parentRel = path.posix.dirname(fromResolved.relativePath);
+          targetRel = parentRel === "." ? newName : `${parentRel}/${newName}`;
+        }
+        const toResolved = resolveSafeMountedFile(folder, targetRel);
+        if (toResolved.absolutePath !== fromResolved.absolutePath && fs.existsSync(toResolved.absolutePath)) {
+          return sendJson(res, 409, { ok: false, error: "Target path already exists" });
+        }
+        fs.mkdirSync(path.dirname(toResolved.absolutePath), { recursive: true });
+        if (toResolved.absolutePath !== fromResolved.absolutePath) {
+          fs.renameSync(fromResolved.absolutePath, toResolved.absolutePath);
+        }
+        store.mutate("folder_file_renamed", () => null);
+        sendJson(res, 200, {
+          ok: true,
+          from: fromResolved.relativePath,
+          to: toResolved.relativePath,
+          ...toResolved,
+        });
+        return;
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/folders/:folderId/file"))) {
+        const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
+        if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
+        const reqPath = String(body.path ?? url.searchParams.get("path") ?? "");
+        const resolved = resolveSafeMountedFile(folder, reqPath);
+        if (!fs.existsSync(resolved.absolutePath)) {
+          return sendJson(res, 404, { ok: false, error: "File not found" });
+        }
+        const stat = fs.statSync(resolved.absolutePath);
+        if (stat.isDirectory()) {
+          fs.rmSync(resolved.absolutePath, { recursive: true, force: true });
+        } else {
+          fs.unlinkSync(resolved.absolutePath);
+        }
+        store.mutate("folder_file_deleted", () => null);
+        sendJson(res, 200, { ok: true, deletedPath: resolved.relativePath, ...resolved });
+        return;
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/folders/:folderId"))) {
+        return sendJson(res, 200, crud.deleteFolder(params.folderId!));
       }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/reviews/:reviewId/resolve"))) {
@@ -871,6 +996,7 @@ export function createRequestHandler(
       if (method === "PATCH" && (params = matchPath(pathname, "/api/routines/:routineId"))) return sendJson(res, 200, crud.patchRoutine(params.routineId!, body));
       if (method === "POST" && pathname === "/api/mcp-servers") return sendJson(res, 200, crud.createMcpServer(body));
       if (method === "PATCH" && (params = matchPath(pathname, "/api/mcp-servers/:serverId"))) return sendJson(res, 200, crud.patchMcpServer(params.serverId!, body));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/mcp-servers/:serverId"))) return sendJson(res, 200, crud.deleteMcpServer(params.serverId!));
 
       if (method === "POST" && pathname === "/api/skills") {
         sendJson(res, 200, crud.createSkill(body));

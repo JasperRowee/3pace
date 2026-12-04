@@ -21,6 +21,7 @@ import {
   canDissolveGroup,
   canManageTeamMember,
   makeId,
+  normalizeNodeId,
   resolveTeamMemberRole,
 } from "./permissions.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
@@ -39,22 +40,29 @@ function isPersonalAssistantBot(snap: AppBootstrapSnapshot, bot: Bot): boolean {
   );
 }
 
-function assertOwnedBotChanges(snap: AppBootstrapSnapshot, prevBotIds: string[], nextBotIds: string[]): void {
+function assertOwnedBotChanges(
+  snap: AppBootstrapSnapshot,
+  prevBotIds: string[],
+  nextBotIds: string[],
+  opts?: { allowRemoveRemoteBots?: boolean },
+): void {
   const prevSet = new Set(prevBotIds);
   const nextSet = new Set(nextBotIds);
   for (const id of nextSet) {
     if (!prevSet.has(id)) {
       const bot = snap.bots.find((b) => b.id === id);
       if (bot?.isRemoteFriendBot === true) {
-        throw makeHttpError(403, "仅可添加或移除自己拥有的机器人");
+        throw makeHttpError(403, "仅可添加自己拥有的机器人");
       }
     }
   }
-  for (const id of prevSet) {
-    if (!nextSet.has(id)) {
-      const bot = snap.bots.find((b) => b.id === id);
-      if (bot?.isRemoteFriendBot === true) {
-        throw makeHttpError(403, "仅可添加或移除自己拥有的机器人");
+  if (!opts?.allowRemoveRemoteBots) {
+    for (const id of prevSet) {
+      if (!nextSet.has(id)) {
+        const bot = snap.bots.find((b) => b.id === id);
+        if (bot?.isRemoteFriendBot === true) {
+          throw makeHttpError(403, "仅可移除自己拥有的机器人或由群主移出");
+        }
       }
     }
   }
@@ -409,12 +417,14 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("project_permissions_patched", (snap) => {
         const project = snap.projects.find((p) => p.id === projectId);
         if (!project) throw new Error(`Project not found: ${projectId}`);
+        const normProjOwner = normalizeNodeId(project.ownerNodeId);
+        const normLocal = normalizeNodeId(snap.me.irohNodeId);
         const isExplicitLocalOwner =
-          !project.ownerNodeId ||
+          !normProjOwner ||
           project.ownerNodeId === "me" ||
           project.ownerNodeId === snap.me.id ||
-          project.permissions?.memberRoles?.me === "owner";
-        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+          (Boolean(normLocal) && normProjOwner === normLocal);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
         if (!isExplicitLocalOwner && !canManageTeamMember(actorRole, null, "edit_permissions")) {
           throw makeHttpError(403, "仅团队主人或管理员可修改团队权限配置");
         }
@@ -477,19 +487,36 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("project_roles_patched", (snap) => {
         const project = snap.projects.find((p) => p.id === projectId);
         if (!project) throw new Error(`Project not found: ${projectId}`);
-        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
         if (!canManageTeamMember(actorRole, null, "set_role")) {
           throw makeHttpError(403, "仅团队主人可以修改成员角色");
         }
         const now = Date.now();
+        const normLocal = normalizeNodeId(snap.me.irohNodeId);
         const current = project.permissions ?? DEFAULT_TEAM_PERMISSIONS("me");
         const nextRoles: Record<string, TeamRole> = { ...(current.memberRoles ?? { me: "owner" }) };
 
         const applyRole = (key: string, role: unknown) => {
           const cleanKey = key.trim();
           if (!cleanKey || cleanKey === "me") return;
+          const normKey = normalizeNodeId(cleanKey);
+          if (normLocal && normKey && normKey === normLocal) return;
+          // Canonicalize raw/iroh nodeId to local friend.id when matching a known friend
+          const matchedFriend = snap.friends.find(
+            (f) => f.id === cleanKey || (normKey && normalizeNodeId(f.irohNodeId) === normKey),
+          );
+          const resolvedKey = matchedFriend ? matchedFriend.id : (normKey || cleanKey);
           if (role === "admin" || role === "member") {
-            nextRoles[cleanKey] = role;
+            // Remove any stale duplicate nodeId key for the same friend
+            if (matchedFriend) {
+              const friendNorm = normalizeNodeId(matchedFriend.irohNodeId);
+              for (const existingKey of Object.keys(nextRoles)) {
+                if (existingKey !== resolvedKey && existingKey !== "me" && friendNorm && normalizeNodeId(existingKey) === friendNorm) {
+                  delete nextRoles[existingKey];
+                }
+              }
+            }
+            nextRoles[resolvedKey] = role;
           }
         };
 
@@ -518,10 +545,13 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("project_deleted", (snap) => {
         const project = snap.projects.find((p) => p.id === projectId);
         if (!project) throw new Error(`Project not found: ${projectId}`);
-        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
         if (!canManageTeamMember(actorRole, null, "dissolve")) {
           throw makeHttpError(403, "仅主人可以解散群聊或团队");
         }
+        const memberFriendIds = [...(project.memberFriendIds ?? [])];
+        const groupIds = (snap.groups ?? []).filter((g) => g.projectId === projectId).map((g) => g.id);
+        const projectName = project.name;
         snap.projects = snap.projects.filter((p) => p.id !== projectId);
 
         for (const group of snap.groups ?? []) {
@@ -564,13 +594,55 @@ export function handleEntityMutations(store: ThreePaceStore) {
           }
         }
 
-        return { ok: true, deletedId: projectId };
+        return { ok: true, deletedId: projectId, projectName, memberFriendIds, groupIds };
       });
     },
 
     createFriend(body: Partial<Friend>) {
       return store.mutate("friend_created", (snap) => {
         const now = Date.now();
+        const incomingNodeId = body.irohNodeId ?? `iroh://${makeId("node")}`;
+        const incomingRaw = normalizeNodeId(incomingNodeId);
+        if (incomingRaw) {
+          const existing = snap.friends.find((f) => normalizeNodeId(f.irohNodeId) === incomingRaw);
+          if (existing) {
+            existing.removedByPeer = false;
+            existing.removedAt = undefined;
+            if (incomingNodeId.length > (existing.irohNodeId?.length ?? 0)) {
+              existing.irohNodeId = incomingNodeId;
+            }
+            if (typeof body.name === "string" && body.name.trim() && (!existing.name || existing.name === "新联系人")) {
+              existing.name = body.name.trim();
+            }
+            if (typeof body.note === "string" && body.note.trim()) {
+              existing.note = body.note.trim();
+            }
+            if (typeof body.avatarUrl === "string" && body.avatarUrl.trim()) {
+              existing.avatarUrl = body.avatarUrl.trim();
+            }
+            let dm = snap.threads.find((t) => t.id === existing.dmThreadId);
+            if (!dm) {
+              dm = {
+                id: existing.dmThreadId,
+                kind: "friend_dm",
+                targetId: existing.id,
+                title: existing.name,
+                subtitle: existing.note,
+                pinned: false,
+                hidden: false,
+                unreadCount: 0,
+                lastMessagePreview: "已重新添加好友",
+                lastMessageAt: now,
+              };
+              snap.threads.push(dm);
+            } else {
+              dm.hidden = false;
+              dm.title = existing.name;
+            }
+            snap.messagesByThread[existing.dmThreadId] ??= [];
+            return { ok: true, friend: existing, alreadyExists: true };
+          }
+        }
         const id = body.id ?? makeId("fr");
         const dmThreadId = body.dmThreadId ?? `thr_dm_${id}`;
         const friend: Friend = {
@@ -578,7 +650,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           name: body.name ?? "新联系人",
           note: body.note ?? "",
           avatarUrl: body.avatarUrl ?? null,
-          irohNodeId: body.irohNodeId ?? `iroh://${makeId("node")}`,
+          irohNodeId: incomingNodeId,
           status: body.status ?? "online",
           dmThreadId,
           addedAt: now,
@@ -589,7 +661,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           pinned: false, hidden: false, unreadCount: 0, lastMessagePreview: "已添加好友", lastMessageAt: now,
         });
         snap.messagesByThread[dmThreadId] = [];
-        return { ok: true, friend };
+        return { ok: true, friend, alreadyExists: false };
       });
     },
 
@@ -699,7 +771,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const prevNormDocs = group.normDocs;
         const prevSharedScreen = group.sharedScreen;
         if (Array.isArray(body.memberBotIds)) {
-          assertOwnedBotChanges(snap, group.memberBotIds ?? [], body.memberBotIds);
+          const parentProj = group.projectId ? snap.projects.find((p) => p.id === group.projectId) : null;
+          const isGroupOwner = canDissolveGroup(group, parentProj, snap.me.irohNodeId, "me", snap.friends);
+          assertOwnedBotChanges(snap, group.memberBotIds ?? [], body.memberBotIds, {
+            allowRemoveRemoteBots: isGroupOwner,
+          });
         }
         Object.assign(group, body, { id: group.id });
         if (Array.isArray(body.memberFriendIds)) {
@@ -752,6 +828,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if ("workflowMode" in body && typeof body.workflowMode === "string" && body.workflowMode.trim()) {
           group.workflowMode = body.workflowMode.trim() as Group["workflowMode"];
         }
+        group.updatedAt = now;
         const thread = snap.threads.find((t) => t.id === group.threadId);
         if (thread) {
           if (body.name) thread.title = body.name;
@@ -781,9 +858,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const group = snap.groups.find((g) => g.id === groupId);
         if (!group) throw new Error(`Group not found: ${groupId}`);
         const parentProj = group.projectId ? snap.projects.find((p) => p.id === group.projectId) : null;
-        if (!canDissolveGroup(group, parentProj, snap.me.irohNodeId, "me")) {
+        if (!canDissolveGroup(group, parentProj, snap.me.irohNodeId, "me", snap.friends)) {
           throw makeHttpError(403, "仅主人可以解散群聊或团队");
         }
+        const memberFriendIds = [...(group.memberFriendIds ?? [])];
+        const groupName = group.name;
         snap.groups = snap.groups.filter((g) => g.id !== groupId);
         const removedThreadIds = new Set<string>();
         snap.threads = snap.threads.filter((t) => {
@@ -823,7 +902,56 @@ export function handleEntityMutations(store: ThreePaceStore) {
             rWithThread.targetThreadId = null;
           }
         }
-        return { ok: true, deletedId: groupId };
+        return { ok: true, deletedId: groupId, groupName, memberFriendIds };
+      });
+    },
+
+    leaveGroup(groupId: string) {
+      return store.mutate("group_left", (snap) => {
+        const group = snap.groups.find((g) => g.id === groupId);
+        if (!group) throw new Error(`Group not found: ${groupId}`);
+        const memberFriendIds = [...(group.memberFriendIds ?? [])];
+        const groupName = group.name;
+        snap.groups = snap.groups.filter((g) => g.id !== groupId);
+        const removedThreadIds = new Set<string>();
+        snap.threads = snap.threads.filter((t) => {
+          const isGroupThread = t.id === group.threadId || (t.kind === "group" && t.targetId === groupId);
+          if (isGroupThread) removedThreadIds.add(t.id);
+          return !isGroupThread;
+        });
+        for (const tid of removedThreadIds) {
+          delete snap.messagesByThread[tid];
+        }
+        snap.needsYou = snap.needsYou.filter((n) => !removedThreadIds.has(n.threadId));
+        snap.taskLines = (snap.taskLines ?? []).filter((t) => !removedThreadIds.has(t.threadId));
+        snap.reviewDiffs = (snap.reviewDiffs ?? []).filter((r) => !removedThreadIds.has(r.threadId));
+        for (const doc of snap.docs ?? []) {
+          if (doc.groupId === groupId) {
+            doc.groupId = null;
+          }
+          if (Array.isArray(doc.grants)) {
+            doc.grants = doc.grants.filter((g) => !((g.targetKind as string) === "group" && g.targetId === groupId));
+          }
+        }
+        for (const app of snap.miniApps ?? []) {
+          if (Array.isArray(app.automations)) {
+            for (const auto of app.automations) {
+              if (auto.targetThreadId && removedThreadIds.has(auto.targetThreadId)) {
+                auto.targetThreadId = undefined;
+              }
+            }
+          }
+        }
+        for (const routine of snap.routines ?? []) {
+          if (routine.targetGroupId === groupId) {
+            routine.targetGroupId = null;
+          }
+          const rWithThread = routine as typeof routine & { targetThreadId?: string | null };
+          if (rWithThread.targetThreadId && removedThreadIds.has(rWithThread.targetThreadId)) {
+            rWithThread.targetThreadId = null;
+          }
+        }
+        return { ok: true, leftId: groupId, groupName, memberFriendIds };
       });
     },
 

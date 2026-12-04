@@ -16,13 +16,14 @@ import type {
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import {
+  clearLiveQuotaCache,
   extractCodexJwtSubscriptionMeta,
   getCachedLiveQuota,
   hydrateLiveQuotaCache,
   refreshLiveEngineQuotas,
 } from "./quota-live.ts";
 
-export { refreshLiveEngineQuotas };
+export { clearLiveQuotaCache, refreshLiveEngineQuotas };
 
 export interface StoredEngineEntry {
   apiKey?: string;
@@ -723,6 +724,7 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
   const filePath = getEnginesConfigPath(dataDir);
   fs.writeFileSync(filePath, JSON.stringify(current, null, 2), { encoding: "utf8", mode: 0o600 });
   try { fs.chmodSync(filePath, 0o600); } catch { /* ignore on non-posix */ }
+  clearLiveQuotaCache();
   if (input.engine && typeof input.apiKey === "string" && input.apiKey.trim().length > 0) {
     void ensureOpenCodeHarnessOnDemand();
   }
@@ -854,36 +856,65 @@ function writeStoredEngineAccounts(dataDir: string, payload: StoredEngineAccount
   }
 }
 
+function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): string[] {
+  if (engine === "codex") {
+    return [path.join(profileDir, "auth.json"), path.join(profileDir, ".codex", "auth.json")];
+  }
+  if (engine === "claude") {
+    return [
+      path.join(profileDir, ".credentials.json"),
+      path.join(profileDir, ".claude", ".credentials.json"),
+      path.join(profileDir, "credentials.json"),
+      path.join(profileDir, ".claude.json"),
+    ];
+  }
+  if (engine === "gemini") {
+    return [
+      path.join(profileDir, "oauth_creds.json"),
+      path.join(profileDir, "google_accounts.json"),
+      path.join(profileDir, ".gemini", "oauth_creds.json"),
+    ];
+  }
+  if (engine === "grok") {
+    return [
+      path.join(profileDir, "auth.json"),
+      path.join(profileDir, ".grok", "auth.json"),
+      path.join(profileDir, "config.toml"),
+      path.join(profileDir, ".grok", "config.toml"),
+    ];
+  }
+  return [
+    path.join(profileDir, ".config"),
+    path.join(profileDir, "antigravity"),
+    path.join(profileDir, ".gemini", "antigravity"),
+    path.join(profileDir, ".gemini", "oauth_creds.json"),
+    path.join(profileDir, "oauth_creds.json"),
+  ];
+}
+
+function getProfileAuthFingerprint(engine: AiEngineId, profileDir: string): string {
+  const parts: string[] = [];
+  for (const p of getProfileAuthCandidates(engine, profileDir)) {
+    try {
+      if (!fs.existsSync(p)) continue;
+      const st = fs.statSync(p);
+      if (st.isFile()) {
+        parts.push(`${p}:f:${st.size}:${Math.floor(st.mtimeMs)}`);
+      } else if (st.isDirectory()) {
+        const entries = fs.readdirSync(p);
+        parts.push(`${p}:d:${entries.length}:${Math.floor(st.mtimeMs)}`);
+      }
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+  return parts.join("|");
+}
+
 function detectProfileDirAuthenticated(engine: AiEngineId, profileDir: string): boolean {
   try {
     if (!fs.existsSync(profileDir)) return false;
-    const candidates =
-      engine === "codex"
-        ? [path.join(profileDir, "auth.json"), path.join(profileDir, ".codex", "auth.json")]
-        : engine === "claude"
-          ? [
-              path.join(profileDir, ".credentials.json"),
-              path.join(profileDir, "credentials.json"),
-              path.join(profileDir, ".claude.json"),
-            ]
-          : engine === "gemini"
-            ? [
-                path.join(profileDir, "oauth_creds.json"),
-                path.join(profileDir, "google_accounts.json"),
-                path.join(profileDir, ".gemini", "oauth_creds.json"),
-              ]
-            : engine === "grok"
-              ? [
-                  path.join(profileDir, "auth.json"),
-                  path.join(profileDir, ".grok", "auth.json"),
-                  path.join(profileDir, "config.toml"),
-                  path.join(profileDir, ".grok", "config.toml"),
-                ]
-              : [
-                  path.join(profileDir, ".config"),
-                  path.join(profileDir, "antigravity"),
-                  path.join(profileDir, ".gemini", "antigravity"),
-                ];
+    const candidates = getProfileAuthCandidates(engine, profileDir);
     return candidates.some((p) => {
       if (!fs.existsSync(p)) return false;
       const st = fs.statSync(p);
@@ -1018,11 +1049,26 @@ export function addEngineAccount(
     quotaGuard,
     createdAt: Date.now(),
   };
+  const existingCustomForEngine = stored.accounts.filter((a) => a.engine === meta.engine);
+  const storedEngines = loadStoredEngines(dataDir);
+  const savedEngineEntry = storedEngines.engines[meta.engine];
+  const envKey = resolveEnvApiKeyForEngine(meta.engine);
+  const defaultAccountAuthenticated =
+    Boolean(resolveEngineCliBinary(meta)) ||
+    Boolean(savedEngineEntry?.apiKey && savedEngineEntry.apiKey.length > 0) ||
+    Boolean(envKey && envKey.length > 0);
+  const anyExistingCustomAuthenticated = existingCustomForEngine.some(
+    (a) => Boolean(a.apiKey && a.apiKey.length > 0) || Boolean(a.authenticated) || detectProfileDirAuthenticated(a.engine, a.profileDir),
+  );
+  const engineAlreadyHasAuthenticatedAccount =
+    defaultAccountAuthenticated || anyExistingCustomAuthenticated;
+
   stored.accounts.push(record);
-  if (input.setDefault) {
+  if (input.setDefault && (Boolean(apiKey) || !engineAlreadyHasAuthenticatedAccount)) {
     stored.activeByEngine[meta.engine] = id;
   }
   writeStoredEngineAccounts(dataDir, stored);
+  clearLiveQuotaCache();
 
   if (apiKey) {
     void ensureOpenCodeHarnessOnDemand();
@@ -1055,6 +1101,7 @@ export function deleteEngineAccount(
     stored.activeByEngine[target.engine] = `default_${target.engine}`;
   }
   writeStoredEngineAccounts(dataDir, stored);
+  clearLiveQuotaCache();
 
   const safeProfilesRoot = path.resolve(path.join(dataDir, "engine-profiles"));
   const resolvedProfileDir = path.resolve(target.profileDir);
@@ -1067,6 +1114,8 @@ export function deleteEngineAccount(
   }
   return { ok: true, deletedId: accountId, engines: getEngineStatuses(dataDir) };
 }
+
+export const removeEngineAccount = deleteEngineAccount;
 
 export interface UpdateEngineAccountInput extends AccountBillingMetadata {
   label?: string;
@@ -1108,6 +1157,7 @@ export function updateEngineAccount(
       };
     }
     writeStoredEngineAccounts(dataDir, stored);
+    clearLiveQuotaCache();
     const engines = getEngineStatuses(dataDir, store);
     const defaultId = `default_${defaultEngine}`;
     const account = engines
@@ -1162,6 +1212,7 @@ export function updateEngineAccount(
   if (guardPatch !== undefined) target.quotaGuard = guardPatch;
 
   writeStoredEngineAccounts(dataDir, stored);
+  clearLiveQuotaCache();
   if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
     void ensureOpenCodeHarnessOnDemand();
   }
@@ -1225,6 +1276,7 @@ export function setActiveEngineAccount(
   const normalizedId = isDefault ? defaultId : accountId;
   stored.activeByEngine[engine] = normalizedId;
   writeStoredEngineAccounts(dataDir, stored);
+  clearLiveQuotaCache();
   return { ok: true, engine, activeAccountId: normalizedId, engines: getEngineStatuses(dataDir) };
 }
 
@@ -1232,9 +1284,100 @@ function appleScriptQuote(raw: string): string {
   return `"${raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+const activeLoginWatchers = new Map<string, ReturnType<typeof setInterval>>();
+const LOGIN_POLL_INTERVAL_MS = 2_000;
+const LOGIN_POLL_TIMEOUT_MS = 180_000;
+
+interface LoginWatcherStoreLike {
+  getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot;
+  mutate?: (reason: string, fn: (snap: import("@3pace/shared").AppBootstrapSnapshot) => unknown) => unknown;
+  broadcast?: (event: import("@3pace/shared").ServerEvent) => void;
+}
+
+function startEngineLoginAuthWatcher(
+  dataDir: string,
+  accountId: string,
+  engine: AiEngineId,
+  profileDir: string,
+  isDefault: boolean,
+  baselineFingerprint: string,
+  store?: LoginWatcherStoreLike,
+): void {
+  const prevTimer = activeLoginWatchers.get(accountId);
+  if (prevTimer) {
+    clearInterval(prevTimer);
+    activeLoginWatchers.delete(accountId);
+  }
+
+  const startedAt = Date.now();
+  let refreshing = false;
+
+  const stopWatcher = () => {
+    const t = activeLoginWatchers.get(accountId);
+    if (t) {
+      clearInterval(t);
+      activeLoginWatchers.delete(accountId);
+    }
+  };
+
+  const timer = setInterval(() => {
+    if (refreshing) return;
+    if (Date.now() - startedAt >= LOGIN_POLL_TIMEOUT_MS) {
+      stopWatcher();
+      return;
+    }
+
+    const currentFingerprint = getProfileAuthFingerprint(engine, profileDir);
+    const hasAuthNow = detectProfileDirAuthenticated(engine, profileDir);
+    const detectedChange = isDefault
+      ? hasAuthNow && currentFingerprint !== baselineFingerprint
+      : hasAuthNow && (baselineFingerprint === "" || currentFingerprint !== baselineFingerprint);
+
+    if (!detectedChange) return;
+
+    refreshing = true;
+    stopWatcher();
+
+    try {
+      if (!isDefault) {
+        const latestAccounts = loadStoredEngineAccounts(dataDir);
+        const rec = latestAccounts.accounts.find((a) => a.id === accountId);
+        if (rec && !rec.authenticated) {
+          rec.authenticated = true;
+          writeStoredEngineAccounts(dataDir, latestAccounts);
+        }
+      }
+    } catch {
+      // ignore non-fatal persistence update
+    }
+
+    clearLiveQuotaCache();
+    void refreshLiveEngineQuotas(dataDir, { force: true })
+      .catch(() => {})
+      .finally(() => {
+        try {
+          getEngineStatuses(dataDir, store);
+          store?.mutate?.("engine_account_authenticated", () => null);
+          store?.broadcast?.({
+            type: "engine_account_authenticated",
+            engine,
+            accountId,
+            at: Date.now(),
+          });
+        } catch {
+          // ignore notification error
+        }
+      });
+  }, LOGIN_POLL_INTERVAL_MS);
+
+  timer.unref?.();
+  activeLoginWatchers.set(accountId, timer);
+}
+
 export function launchEngineAccountLogin(
   dataDir: string,
   accountId: string,
+  store?: LoginWatcherStoreLike,
 ): { ok: true; command: string; message: string } {
   const stored = loadStoredEngineAccounts(dataDir);
   let engine: AiEngineId;
@@ -1257,6 +1400,9 @@ export function launchEngineAccountLogin(
     fs.mkdirSync(path.join(profileDir, ".config"), { recursive: true, mode: 0o700 });
   }
 
+  clearLiveQuotaCache();
+  const baselineFingerprint = getProfileAuthFingerprint(engine, profileDir);
+
   const command = buildEngineLoginCommand(engine, profileDir, isDefault);
   let openedTerminal = false;
   if (process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1") {
@@ -1271,6 +1417,10 @@ export function launchEngineAccountLogin(
     } catch {
       openedTerminal = false;
     }
+  }
+
+  if (openedTerminal && process.env.THREE_PACE_TEST_MODE !== "1") {
+    startEngineLoginAuthWatcher(dataDir, accountId, engine, profileDir, isDefault, baselineFingerprint, store);
   }
 
   const message = openedTerminal
@@ -1335,6 +1485,7 @@ export function resolveAccountExecutionContext(
     CLAUDE_CONFIG_DIR: customRecord.profileDir,
     GEMINI_CLI_HOME: customRecord.profileDir,
     XDG_CONFIG_HOME: xdgConfig,
+    ...(engine === "grok" ? { HOME: customRecord.profileDir } : {}),
   };
 
   if (customRecord.apiKey) {

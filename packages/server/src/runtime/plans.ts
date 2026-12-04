@@ -30,7 +30,7 @@ export interface PlanItem {
 export interface CreatePlanInput {
   title: string;
   note?: string;
-  dueAt?: number | null;
+  dueAt?: number | string | null;
   remindBeforeMin?: number | null;
   repeatRule?: PlanRepeatRule;
   priority?: PlanPriority;
@@ -42,15 +42,15 @@ export interface CreatePlanInput {
 export interface UpdatePlanPatch {
   title?: string;
   note?: string | null;
-  dueAt?: number | null;
+  dueAt?: number | string | null;
   remindBeforeMin?: number | null;
-  lastRemindedAt?: number | null;
+  lastRemindedAt?: number | string | null;
   repeatRule?: PlanRepeatRule;
   priority?: PlanPriority;
   status?: PlanStatus;
   linkedBotId?: string | null;
   linkedThreadId?: string | null;
-  completedAt?: number | null;
+  completedAt?: number | string | null;
 }
 
 const VALID_REPEAT_RULES = new Set<PlanRepeatRule>(["none", "daily", "weekdays", "weekly"]);
@@ -88,8 +88,18 @@ function normalizeStatus(raw: unknown): PlanStatus {
 
 function normalizeOptionalTimestamp(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === "") return null;
-  const num = typeof raw === "number" ? raw : Number(raw);
-  return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const asNum = Number(trimmed);
+    if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum);
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+  }
+  return null;
 }
 
 function normalizeOptionalRemindBeforeMin(raw: unknown): number | null {
@@ -252,17 +262,20 @@ export function updatePlan(dataDir: string, id: string, patch: UpdatePlanPatch):
     patch.remindBeforeMin !== undefined
       ? normalizeOptionalRemindBeforeMin(patch.remindBeforeMin)
       : (current.remindBeforeMin ?? null);
-  const dueAtChanged = patch.dueAt !== undefined && nextDueAt !== (current.dueAt ?? null);
-  const nextLastRemindedAt =
-    patch.lastRemindedAt !== undefined
-      ? normalizeOptionalTimestamp(patch.lastRemindedAt)
-      : dueAtChanged
-        ? null
-        : (current.lastRemindedAt ?? null);
   const nextRepeatRule =
     patch.repeatRule !== undefined ? normalizeRepeatRule(patch.repeatRule) : (current.repeatRule ?? "none");
   const nextPriority = patch.priority !== undefined ? normalizePriority(patch.priority) : current.priority;
   const nextStatus = patch.status !== undefined ? normalizeStatus(patch.status) : current.status;
+  const dueAtChanged = patch.dueAt !== undefined && nextDueAt !== (current.dueAt ?? null);
+  const remindBeforeChanged =
+    patch.remindBeforeMin !== undefined && nextRemindBeforeMin !== (current.remindBeforeMin ?? null);
+  const returnedToTodo = nextStatus === "todo" && current.status !== "todo";
+  const nextLastRemindedAt =
+    patch.lastRemindedAt !== undefined
+      ? normalizeOptionalTimestamp(patch.lastRemindedAt)
+      : dueAtChanged || remindBeforeChanged || returnedToTodo
+        ? null
+        : (current.lastRemindedAt ?? null);
   const nextLinkedBotId =
     patch.linkedBotId !== undefined ? normalizeOptionalId(patch.linkedBotId) : (current.linkedBotId ?? null);
   const nextLinkedThreadId =

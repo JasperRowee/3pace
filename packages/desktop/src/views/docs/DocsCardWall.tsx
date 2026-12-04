@@ -1,12 +1,15 @@
 import type { DocItem, DocKind, MountedFolder } from "@3pace/shared";
-import { Button, cn } from "@3pace/ui";
-import { FileCode2, FileText, FolderGit2, Globe, Lock, PenTool, Plus, Presentation, Search, Table2 } from "lucide-react";
+import { Button, Modal, cn } from "@3pace/ui";
+import { FileCode2, FileText, FolderGit2, Globe, Lock, PenTool, Plus, Presentation, Search, Table2, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import type { DocsNavFilter } from "./DocsLeftTree.tsx";
+import { isDocSharedWithMe, type DocsNavFilter } from "./DocsLeftTree.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
 const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
@@ -377,6 +380,14 @@ export function DocsCardWall({
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [query, setQuery] = useState("");
+  const [mountModal, setMountModal] = useState(false);
+  const [mountName, setMountName] = useState("");
+  const [mountPath, setMountPath] = useState("");
+  const [mountError, setMountError] = useState<string | null>(null);
+  const [mounting, setMounting] = useState(false);
+  const [wallError, setWallError] = useState<string | null>(null);
+  const localNodeId =
+    snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
 
   const activeProject =
     navFilter.kind === "project"
@@ -403,16 +414,59 @@ export function DocsCardWall({
         : [];
 
   const handleMountFolder = async () => {
-    const picked = await window.threePace?.pickFolder?.();
-    if (picked) {
-      const name = picked.split("/").filter(Boolean).pop() || picked;
-      await desktopApi.mountFolder({
-        rootPath: picked,
-        name,
-        projectId: navFilter.kind === "project" ? navFilter.projectId : null,
-      });
-      await refreshSnapshot();
+    setWallError(null);
+    setMountError(null);
+    const picker = window.threePace?.pickFolder;
+    if (typeof picker === "function") {
+      try {
+        const picked = await picker();
+        if (!picked) return;
+        const normalized = picked.trim().replace(/\/+$/, "");
+        if (!normalized) return;
+        const name = normalized.split("/").filter(Boolean).pop() || normalized;
+        const ok = await desktopApi.mountFolder({
+          rootPath: normalized,
+          name,
+          projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+        });
+        if (!ok) {
+          setWallError(`挂载文件夹「${name}」失败，请检查路径权限或服务连接`);
+          return;
+        }
+        await refreshSnapshot();
+        return;
+      } catch {
+        // Fallback to manual path input modal
+      }
     }
+    setMountModal(true);
+  };
+
+  const handleDeleteDocCard = async (doc: DocItem) => {
+    if (!window.confirm(`确定删除文档「${doc.title}」吗？此操作无法撤销。`)) return;
+    setWallError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        setWallError(data?.error ?? `删除文档失败 (HTTP ${res.status})`);
+        return;
+      }
+      await refreshSnapshot();
+    } catch {
+      setWallError("删除文档失败，无法连接本机服务");
+    }
+  };
+
+  const handleUnmountFolderCard = async (folder: MountedFolder) => {
+    if (!window.confirm(`确定取消挂载「${folder.name}」吗？（不会删除磁盘上的本地文件）`)) return;
+    setWallError(null);
+    const res = await desktopApi.unmountFolder(folder.id);
+    if (!res.ok) {
+      setWallError(res.error ?? "取消挂载失败，请稍后重试");
+      return;
+    }
+    await refreshSnapshot();
   };
 
   const handleQuickCreate = async (kind: DocKind) => {
@@ -499,6 +553,22 @@ export function DocsCardWall({
 
       <div className="flex-1 overflow-y-auto px-8 pt-3 pb-12">
         <div className="mx-auto w-full max-w-[1040px]">
+          {wallError ? (
+            <div
+              className="mb-3 flex items-center justify-between gap-2 rounded-[10px] px-3 py-2"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                color: "var(--status-danger)",
+              }}
+            >
+              <span>{wallError}</span>
+              <button type="button" onClick={() => setWallError(null)} className="border-0 bg-transparent p-0 cursor-pointer">
+                <X size={13} />
+              </button>
+            </div>
+          ) : null}
           {docs.length === 0 && folders.length === 0 ? (
             <EmptyState
               icon={<FileText size={24} strokeWidth={1.6} />}
@@ -515,14 +585,42 @@ export function DocsCardWall({
             {docs.map((doc) => {
               const Icon = KIND_ICON[doc.kind] ?? FileText;
               const proj = snapshot.projects.find((p) => p.id === doc.projectId);
+              const isRemoteDoc = isDocSharedWithMe(doc, localNodeId);
               return (
-                <button
+                <div
                   key={doc.id}
-                  type="button"
                   onClick={() => onOpenDoc(doc)}
-                  className="tp-press flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)]"
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onOpenDoc(doc);
+                    }
+                  }}
+                  className="group tp-press relative flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)] cursor-pointer"
                   style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
                 >
+                  {!isRemoteDoc ? (
+                    <button
+                      type="button"
+                      aria-label={`删除文档 ${doc.title}`}
+                      title="删除文档"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteDocCard(doc);
+                      }}
+                      className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                        boxShadow: "var(--shadow-xs)",
+                      }}
+                    >
+                      <Trash2 size={11.5} />
+                    </button>
+                  ) : null}
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden"
                     style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
@@ -556,18 +654,43 @@ export function DocsCardWall({
                       <span className="tp-tabular shrink-0">{fmtTime(doc.updatedAt)}</span>
                     </div>
                   </div>
-                </button>
+                </div>
               );
             })}
 
             {folders.map((folder) => (
-              <button
+              <div
                 key={folder.id}
-                type="button"
                 onClick={() => onOpenFolder(folder)}
-                className="tp-press flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)]"
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenFolder(folder);
+                  }
+                }}
+                className="group tp-press relative flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)] cursor-pointer"
                 style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
               >
+                <button
+                  type="button"
+                  aria-label={`取消挂载 ${folder.name}`}
+                  title="取消挂载"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleUnmountFolderCard(folder);
+                  }}
+                  className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-secondary)",
+                    boxShadow: "var(--shadow-xs)",
+                  }}
+                >
+                  <X size={11.5} />
+                </button>
                 <div
                   className="relative flex h-[144px] w-full overflow-hidden"
                   style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
@@ -596,12 +719,85 @@ export function DocsCardWall({
                     {folder.rootPath}
                   </div>
                 </div>
-              </button>
+              </div>
             ))}
           </div>
           )}
         </div>
       </div>
+
+      <Modal
+        open={mountModal}
+        onClose={() => {
+          setMountModal(false);
+          setMountError(null);
+        }}
+        title="挂载本地文件夹"
+        subtitle="当前环境不支持系统目录选择器，请手动填写本地绝对路径。"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={mounting}
+              onClick={() => {
+                setMountModal(false);
+                setMountError(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={mounting || !mountPath.trim()}
+              onClick={async () => {
+                const trimmedPath = mountPath.trim().replace(/\/+$/, "");
+                if (!trimmedPath || mounting) return;
+                setMounting(true);
+                setMountError(null);
+                try {
+                  const ok = await desktopApi.mountFolder({
+                    name: mountName.trim() || trimmedPath.split("/").filter(Boolean).pop() || "repo",
+                    rootPath: trimmedPath,
+                    projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+                  });
+                  if (!ok) {
+                    setMountError("挂载失败，请确认路径存在且本机服务正常运行");
+                    return;
+                  }
+                  await refreshSnapshot();
+                  setMountName("");
+                  setMountPath("");
+                  setMountModal(false);
+                } finally {
+                  setMounting(false);
+                }
+              }}
+            >
+              {mounting ? "挂载中…" : "挂载"}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <input
+            type="text"
+            value={mountName}
+            onChange={(e) => setMountName(e.target.value)}
+            placeholder="显示名称（选填）"
+            className="tp-input w-full"
+          />
+          <input
+            type="text"
+            value={mountPath}
+            onChange={(e) => setMountPath(e.target.value)}
+            placeholder="/Users/yourname/project"
+            className="tp-input font-mono-code w-full"
+          />
+          {mountError ? (
+            <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{mountError}</div>
+          ) : null}
+        </div>
+      </Modal>
     </div>
   );
 }

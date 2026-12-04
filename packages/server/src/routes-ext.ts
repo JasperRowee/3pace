@@ -50,7 +50,7 @@ import {
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
 import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
-import { dispatchBotToThread } from "./chat-engine.ts";
+import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import type { IrohP2pEngine } from "./p2p/iroh.ts";
@@ -570,7 +570,8 @@ export async function handleExtendedGetRoute(
   const query = searchParams ?? (inlineQuery ? new URLSearchParams(inlineQuery) : undefined);
 
   if (cleanPath === "/api/engines/status") {
-    await refreshLiveEngineQuotas(store.dataDir);
+    const forceRefresh = query?.get("force") === "1" || query?.get("force") === "true";
+    await refreshLiveEngineQuotas(store.dataDir, forceRefresh ? { force: true } : undefined);
     return { handled: true, status: 200, payload: { ok: true, engines: getEngineStatuses(store.dataDir, store) } };
   }
   if (cleanPath === "/api/p2p/status") {
@@ -841,7 +842,7 @@ export async function handleExtendedMutationRoute(
 
   const loginAccParams = method === "POST" ? matchPath(pathname, "/api/engines/accounts/:accountId/login") : null;
   if (loginAccParams?.accountId) {
-    const res = launchEngineAccountLogin(store.dataDir, loginAccParams.accountId);
+    const res = launchEngineAccountLogin(store.dataDir, loginAccParams.accountId, store);
     return { handled: true, status: 200, payload: res };
   }
 
@@ -1362,14 +1363,40 @@ export async function handleExtendedMutationRoute(
       if (dispatches && dispatches.length > 0) {
         cardRes.card.planDispatches = dispatches;
       }
+      const now = Date.now();
+      const updatedTaskCardMessages: Message[] = [];
       for (const tl of snap.taskLines ?? []) {
         if (tl.threadId === threadId && tl.status === "running") {
           tl.status = "waiting_user";
-          tl.updatedAt = Date.now();
+          if (tl.liveTaskCard) {
+            tl.liveTaskCard.phase = "awaiting_approval";
+            tl.liveTaskCard.approvalRequired = true;
+            tl.liveTaskCard.updatedAt = now;
+            const tCardMsg = (snap.messagesByThread[threadId] ?? []).find(
+              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+            );
+            if (tCardMsg) {
+              tCardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+              updatedTaskCardMessages.push(structuredClone(tCardMsg));
+            }
+          }
+          tl.updatedAt = now;
         }
       }
-      return { ok: true, actionCard: cardRes.card, message: cardRes.message, needsYou: cardRes.needsYou, botId: bot.id };
+      return {
+        ok: true,
+        actionCard: cardRes.card,
+        message: cardRes.message,
+        needsYou: cardRes.needsYou,
+        botId: bot.id,
+        updatedTaskCardMessages,
+      };
     });
+
+    pushMessageToP2pIfRegistered(store, threadId, created.message);
+    for (const tcMsg of created.updatedTaskCardMessages) {
+      pushMessageToP2pIfRegistered(store, threadId, tcMsg);
+    }
 
     notifyAssignmentOutcome(store, {
       targetThreadId: threadId,

@@ -252,7 +252,15 @@ function parseHotkeySpec(rawKeys: string): {
   keyCode?: number;
   keyChar?: string;
 } | null {
-  const parts = rawKeys
+  const trimmed = rawKeys.trim();
+  if (!trimmed) return null;
+  if (trimmed === "+" || trimmed.toLowerCase() === "plus") {
+    return { modifiers: [], keyChar: "+" };
+  }
+
+  // Preserve trailing '+' key in specs like "cmd++", "cmd+shift++"
+  const normalized = trimmed.replace(/\+\s*\+$/, "+plus");
+  const parts = normalized
     .split("+")
     .map((p) => p.trim())
     .filter(Boolean);
@@ -275,6 +283,12 @@ function parseHotkeySpec(rawKeys: string): {
 
   if (!keyToken) return null;
   const lowerKey = keyToken.toLowerCase();
+  if (lowerKey === "plus") {
+    return { modifiers, keyChar: "+" };
+  }
+  if (lowerKey === "minus") {
+    return { modifiers, keyChar: "-" };
+  }
   if (lowerKey in SPECIAL_KEY_CODES) {
     return { modifiers, keyCode: SPECIAL_KEY_CODES[lowerKey] };
   }
@@ -859,7 +873,13 @@ export class RemoteControlManager {
       return bridged;
     }
 
+    const displayIndex =
+      typeof body.display === "number" && Number.isInteger(body.display) && body.display >= 1
+        ? body.display
+        : 0;
+
     const jxa = [
+      'ObjC.import("AppKit");',
       'ObjC.import("CoreGraphics");',
       'ObjC.import("ApplicationServices");',
       "function run(argv) {",
@@ -869,10 +889,23 @@ export class RemoteControlManager {
       "  const nx = parseFloat(argv[0]);",
       "  const ny = parseFloat(argv[1]);",
       "  const btn = argv[2];",
-      "  const mainId = $.CGMainDisplayID();",
-      "  const w = Number($.CGDisplayPixelsWide(mainId));",
-      "  const h = Number($.CGDisplayPixelsHigh(mainId));",
-      "  const pt = $.CGPointMake(Math.round(nx * w), Math.round(ny * h));",
+      "  const displayArg = parseInt(argv[3] || '0', 10);",
+      "  let targetDisplayId = $.CGMainDisplayID();",
+      "  try {",
+      "    const screens = $.NSScreen.screens;",
+      "    const count = Number(screens.count);",
+      "    if (displayArg >= 1 && displayArg <= count) {",
+      "      const scr = screens.objectAtIndex(displayArg - 1);",
+      '      const numObj = scr.deviceDescription.objectForKey($("NSScreenNumber"));',
+      "      if (numObj) targetDisplayId = Number(numObj.unsignedIntValue);",
+      "    }",
+      "  } catch (_e) {}",
+      "  const bounds = $.CGDisplayBounds(targetDisplayId);",
+      "  const originX = Number(bounds.origin.x);",
+      "  const originY = Number(bounds.origin.y);",
+      "  const width = Number(bounds.size.width);",
+      "  const height = Number(bounds.size.height);",
+      "  const pt = $.CGPointMake(Math.round(originX + nx * width), Math.round(originY + ny * height));",
       "  const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
       "  $.CGEventPost($.kCGHIDEventTap, moveEv);",
       '  if (btn === "right") {',
@@ -900,7 +933,7 @@ export class RemoteControlManager {
     try {
       await execFileAsync(
         BIN_OSASCRIPT(),
-        ["-l", "JavaScript", "-e", jxa, String(x), String(y), button],
+        ["-l", "JavaScript", "-e", jxa, String(x), String(y), button, String(displayIndex)],
         { timeout: ACTION_CMD_TIMEOUT_MS },
       );
       this.recordAction("click", `点击 ${coordLabel}`, true);
@@ -1033,6 +1066,8 @@ export class RemoteControlManager {
       } else {
         // Use clipboard paste for Unicode/Chinese/multiline text so macOS inputs it accurately
         let prevClipboard: string | null = null;
+        let clipboardModified = false;
+        let pasteSucceeded = false;
         try {
           const prev = await execFileAsync(BIN_PBPASTE(), [], { timeout: 1_500, encoding: "utf8" });
           prevClipboard = prev.stdout;
@@ -1040,32 +1075,41 @@ export class RemoteControlManager {
           prevClipboard = null;
         }
 
-        await new Promise<void>((resolve, reject) => {
-          const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
-          child.on("error", reject);
-          child.on("close", (code) =>
-            code === 0 ? resolve() : reject(new Error(`pbcopy exited with code ${code}`)),
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
+            child.on("error", reject);
+            child.on("close", (code) =>
+              code === 0 ? resolve() : reject(new Error(`pbcopy exited with code ${code}`)),
+            );
+            child.stdin.end(text, "utf8");
+          });
+          clipboardModified = true;
+
+          await execFileAsync(
+            BIN_OSASCRIPT(),
+            ["-e", 'tell application "System Events" to keystroke "v" using command down'],
+            { timeout: ACTION_CMD_TIMEOUT_MS },
           );
-          child.stdin.end(text, "utf8");
-        });
-
-        await execFileAsync(
-          BIN_OSASCRIPT(),
-          ["-e", 'tell application "System Events" to keystroke "v" using command down'],
-          { timeout: ACTION_CMD_TIMEOUT_MS },
-        );
-
-        if (prevClipboard !== null) {
-          const restoreText = prevClipboard;
-          const restoreTimer = setTimeout(() => {
-            try {
-              const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
-              child.stdin.end(restoreText, "utf8");
-            } catch {
-              // ignore
+          pasteSucceeded = true;
+        } finally {
+          if (clipboardModified && prevClipboard !== null) {
+            const restoreText = prevClipboard;
+            const doRestore = () => {
+              try {
+                const child = spawn(BIN_PBCOPY(), [], { stdio: ["pipe", "ignore", "ignore"] });
+                child.stdin.end(restoreText, "utf8");
+              } catch {
+                // ignore
+              }
+            };
+            if (pasteSucceeded) {
+              const restoreTimer = setTimeout(doRestore, 300);
+              restoreTimer.unref?.();
+            } else {
+              doRestore();
             }
-          }, 300);
-          restoreTimer.unref?.();
+          }
         }
       }
 

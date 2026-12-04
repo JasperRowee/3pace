@@ -31,6 +31,7 @@ import {
   clearBotCliSessionsForThread,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
+  resolveThreadExecutionWorkspace,
   resolveTurnWorkflowSnapshot,
   startThreadAiRun,
   stopThreadAiRun,
@@ -53,7 +54,11 @@ import {
 } from "./runtime/assignments.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
-import { applySheetCenterAndOps } from "./tool-doc-ops.ts";
+import {
+  applySheetCenterAndOps,
+  isPathInsideAnyRoot,
+  resolveCanonicalPathForBoundary,
+} from "./tool-doc-ops.ts";
 
 interface ParsedSlashInvocation {
   bot: Bot | null;
@@ -821,12 +826,18 @@ function runQueuedBotAiTurn(
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     let settled = false;
+    let turnCompleteCalled = false;
     let placeholderId: string | null = null;
     let unsubscribe: (() => void) | null = null;
+    let streamDoneFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = () => {
       if (settled) return;
       settled = true;
+      if (streamDoneFallbackTimer) {
+        clearTimeout(streamDoneFallbackTimer);
+        streamDoneFallbackTimer = null;
+      }
       unsubscribe?.();
       unsubscribe = null;
       resolve();
@@ -834,7 +845,15 @@ function runQueuedBotAiTurn(
 
     unsubscribe = store.subscribe((evt) => {
       if (evt.type === "stream_done" && placeholderId && evt.messageId === placeholderId) {
-        finish();
+        // Defer settlement slightly so onTurnComplete (and any handoffs it schedules) runs first;
+        // acts only as a safety fallback if stream_done was emitted without onTurnComplete.
+        if (!turnCompleteCalled && !settled && !streamDoneFallbackTimer) {
+          streamDoneFallbackTimer = setTimeout(() => {
+            streamDoneFallbackTimer = null;
+            if (!turnCompleteCalled) finish();
+          }, 25);
+          streamDoneFallbackTimer.unref?.();
+        }
       }
     });
 
@@ -843,6 +862,11 @@ function runQueuedBotAiTurn(
       const placeholder = startThreadAiRun(store, {
         ...params,
         onTurnComplete: (info) => {
+          turnCompleteCalled = true;
+          if (streamDoneFallbackTimer) {
+            clearTimeout(streamDoneFallbackTimer);
+            streamDoneFallbackTimer = null;
+          }
           try {
             pushCompletedBotMessageToP2p(store, info);
             origOnTurnComplete?.(info);
@@ -1011,6 +1035,8 @@ interface HandoffChainContext {
   contextCapsule?: FileContextCapsule | null;
   isDispatchMode: boolean;
   isWorkflowOrchestrated?: boolean;
+  legacyWorkflowId?: string | null;
+  legacyWorkflowStepIndex?: number;
   dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"];
   leadBotId: string;
   parentTaskLineId?: string | null;
@@ -1024,21 +1050,163 @@ export function registerP2pMessagePusher(store: ThreePaceStore, pusher: P2pMessa
   p2pMessagePushers.set(store, pusher);
 }
 
-function pushCompletedBotMessageToP2p(store: ThreePaceStore, info: TurnCompleteInfo): void {
+export function pushMessageToP2pIfRegistered(
+  store: ThreePaceStore,
+  threadId: string,
+  message: Message | null | undefined,
+): void {
+  if (!message || message.isRemoteFriend) return;
   const pusher = p2pMessagePushers.get(store);
   if (!pusher) return;
   const snap = store.getSnapshot();
-  const thread = snap.threads.find((t) => t.id === info.threadId);
-  if (!thread || thread.kind !== "group") return;
-  const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
-  if (!group || group.memberFriendIds.length === 0) return;
-  const botMsg = (snap.messagesByThread[info.threadId] ?? []).find((m) => m.id === info.botMessageId);
-  if (!botMsg || botMsg.role !== "bot" || !botMsg.senderBotId || botMsg.isRemoteFriend) return;
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return;
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+    if (!group || group.memberFriendIds.length === 0) return;
+  } else if (thread.kind !== "friend_dm") {
+    return;
+  }
   const hasContent = Boolean(
-    botMsg.text?.trim() || botMsg.attachments?.length || botMsg.liveTaskCard || botMsg.actionCard,
+    message.text?.trim() ||
+      message.attachments?.length ||
+      message.liveTaskCard ||
+      message.actionCard ||
+      message.blindResult ||
+      message.skillShare,
   );
   if (!hasContent) return;
-  void pusher(info.threadId, botMsg).catch(() => {});
+  void pusher(threadId, structuredClone(message)).catch(() => {});
+}
+
+function pushCompletedBotMessageToP2p(store: ThreePaceStore, info: TurnCompleteInfo): void {
+  const snap = store.getSnapshot();
+  const botMsg = (snap.messagesByThread[info.threadId] ?? []).find((m) => m.id === info.botMessageId);
+  if (!botMsg || botMsg.role !== "bot" || !botMsg.senderBotId || botMsg.isRemoteFriend) return;
+  pushMessageToP2pIfRegistered(store, info.threadId, botMsg);
+}
+
+const KNOWN_PEER_AI_ENGINES = new Set<string>([
+  "codex",
+  "claude",
+  "antigravity",
+  "antigravity-acp",
+  "gemini",
+  "openai",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
+]);
+
+function capPeerText(val: unknown, maxLen: number): string {
+  if (typeof val !== "string") return "";
+  return val.trim().slice(0, maxLen);
+}
+
+function sanitizePeerRunContext(raw?: P2pPeerRunContext | null): P2pPeerRunContext | null {
+  if (!raw || typeof raw !== "object") return null;
+  const clean: P2pPeerRunContext = {};
+
+  if (
+    raw.workflowMode === "chat" ||
+    raw.workflowMode === "orchestrated" ||
+    raw.workflowMode === "solo" ||
+    raw.workflowMode === "parallel" ||
+    raw.workflowMode === "self_claim" ||
+    raw.workflowMode === "blind"
+  ) {
+    clean.workflowMode = raw.workflowMode;
+  }
+
+  if (typeof raw.specEnabled === "boolean") clean.specEnabled = raw.specEnabled;
+  if (typeof raw.requirePlanApproval === "boolean") clean.requirePlanApproval = raw.requirePlanApproval;
+  if (typeof raw.thinkingPresetId === "string") {
+    clean.thinkingPresetId = raw.thinkingPresetId.trim().slice(0, 80) || null;
+  } else if (raw.thinkingPresetId === null) {
+    clean.thinkingPresetId = null;
+  }
+
+  if (Array.isArray(raw.activeSkillIds)) {
+    clean.activeSkillIds = raw.activeSkillIds
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .slice(0, 20)
+      .map((id) => id.trim().slice(0, 80));
+  }
+
+  if (raw.botModelOverrides && typeof raw.botModelOverrides === "object") {
+    const overrides: Record<string, P2pPeerBotModelOverride> = {};
+    for (const [botId, ov] of Object.entries(raw.botModelOverrides).slice(0, 32)) {
+      if (!ov || typeof ov !== "object") continue;
+      const entry: P2pPeerBotModelOverride = {};
+      if (typeof ov.engine === "string" && KNOWN_PEER_AI_ENGINES.has(ov.engine.trim())) {
+        entry.engine = ov.engine.trim() as Bot["engine"];
+      }
+      if (typeof ov.model === "string" && ov.model.trim()) {
+        entry.model = ov.model.trim().slice(0, 120);
+      }
+      if (
+        ov.effortLevel === "low" ||
+        ov.effortLevel === "medium" ||
+        ov.effortLevel === "high" ||
+        ov.effortLevel === "max" ||
+        ov.effortLevel === "xhigh" ||
+        ov.effortLevel === null
+      ) {
+        entry.effortLevel = ov.effortLevel;
+      }
+      if (entry.engine || entry.model || entry.effortLevel !== undefined) {
+        overrides[botId.slice(0, 80)] = entry;
+      }
+    }
+    if (Object.keys(overrides).length > 0) {
+      clean.botModelOverrides = overrides;
+    }
+  }
+
+  if (raw.rhythm && typeof raw.rhythm === "object") {
+    clean.rhythm = {
+      ...raw.rhythm,
+      id: capPeerText(raw.rhythm.id, 80),
+      name: capPeerText(raw.rhythm.name, 80) || "工作流",
+      description: capPeerText(raw.rhythm.description, 240),
+      ...(raw.rhythm.verifierModel ? { verifierModel: capPeerText(raw.rhythm.verifierModel, 80) } : {}),
+    };
+  } else if (raw.rhythm === null) {
+    clean.rhythm = null;
+  }
+
+  if (raw.thinkingPreset && typeof raw.thinkingPreset === "object") {
+    const cleanSlotMap: Record<string, string | null> = {};
+    if (raw.thinkingPreset.slotSkillMap && typeof raw.thinkingPreset.slotSkillMap === "object") {
+      for (const [k, v] of Object.entries(raw.thinkingPreset.slotSkillMap).slice(0, 20)) {
+        const cleanKey = capPeerText(k, 80);
+        if (!cleanKey) continue;
+        cleanSlotMap[cleanKey] = typeof v === "string" && v.trim() ? capPeerText(v, 80) : null;
+      }
+    }
+    clean.thinkingPreset = {
+      ...raw.thinkingPreset,
+      id: capPeerText(raw.thinkingPreset.id, 80),
+      name: capPeerText(raw.thinkingPreset.name, 80) || "思维方案",
+      description: capPeerText(raw.thinkingPreset.description, 240),
+      slotSkillMap: cleanSlotMap,
+    };
+  } else if (raw.thinkingPreset === null) {
+    clean.thinkingPreset = null;
+  }
+
+  if (raw.discussionState !== undefined) {
+    clean.discussionState = raw.discussionState;
+  }
+
+  return clean;
 }
 
 export interface DispatchIncomingPeerBotsResult {
@@ -1150,27 +1318,28 @@ export function dispatchIncomingPeerMessageToLocalBots(
     return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
   }
 
+  const safePeerRunContext = sanitizePeerRunContext(peerRunContext);
   const slashInv = parseSlashCommandInvocation(snap, threadId, rawText);
   const invokedSkills = extractInvokedSkills(snap, rawText);
   const effectiveDiscussion =
-    peerRunContext?.discussionState !== undefined
-      ? peerRunContext.discussionState
+    safePeerRunContext?.discussionState !== undefined
+      ? safePeerRunContext.discussionState
       : (group.discussionState ?? null);
   const discussionDirective = effectiveDiscussion?.enabled
     ? buildDiscussionDirective(effectiveDiscussion)
     : "";
-  const rhythmDirective = peerRunContext?.rhythm
-    ? buildCoreRhythmDirective(peerRunContext.rhythm)
+  const rhythmDirective = safePeerRunContext?.rhythm
+    ? buildCoreRhythmDirective(safePeerRunContext.rhythm)
     : "";
-  const turnWorkflowSnapshot: TurnWorkflowSnapshot | undefined = peerRunContext
+  const turnWorkflowSnapshot: TurnWorkflowSnapshot | undefined = safePeerRunContext
     ? resolveTurnWorkflowSnapshot(snap, threadId, {
-        workflowMode: peerRunContext.workflowMode,
-        rhythm: peerRunContext.rhythm,
-        specEnabled: peerRunContext.specEnabled,
-        requirePlanApproval: peerRunContext.requirePlanApproval,
-        thinkingPresetId: peerRunContext.thinkingPresetId,
-        thinkingPreset: peerRunContext.thinkingPreset,
-        activeSkillIds: peerRunContext.activeSkillIds,
+        workflowMode: safePeerRunContext.workflowMode,
+        rhythm: safePeerRunContext.rhythm,
+        specEnabled: safePeerRunContext.specEnabled,
+        requirePlanApproval: safePeerRunContext.requirePlanApproval,
+        thinkingPresetId: safePeerRunContext.thinkingPresetId,
+        thinkingPreset: safePeerRunContext.thinkingPreset,
+        activeSkillIds: safePeerRunContext.activeSkillIds,
       })
     : undefined;
   const useRealAsyncRun = Boolean(execOpts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
@@ -1191,11 +1360,13 @@ export function dispatchIncomingPeerMessageToLocalBots(
         effectivePrompt = `${prefixParts.join("\n\n")}\n\n${effectivePrompt}`;
       }
       const effectiveBot = structuredClone(bot);
-      const modelOverride = peerRunContext?.botModelOverrides?.[bot.id];
+      const modelOverride = safePeerRunContext?.botModelOverrides?.[bot.id];
       if (modelOverride) {
-        if (modelOverride.engine) effectiveBot.engine = modelOverride.engine;
+        if (modelOverride.engine && KNOWN_PEER_AI_ENGINES.has(modelOverride.engine)) {
+          effectiveBot.engine = modelOverride.engine;
+        }
         if (typeof modelOverride.model === "string" && modelOverride.model.trim()) {
-          effectiveBot.model = modelOverride.model.trim();
+          effectiveBot.model = modelOverride.model.trim().slice(0, 120);
         }
         if (modelOverride.effortLevel !== undefined) {
           effectiveBot.effortLevel = modelOverride.effortLevel;
@@ -1260,11 +1431,8 @@ export function dispatchIncomingPeerMessageToLocalBots(
     return replies;
   });
 
-  const pusher = p2pMessagePushers.get(store);
-  if (pusher && group.memberFriendIds.length > 0) {
-    for (const replyMsg of createdReplies) {
-      void pusher(threadId, replyMsg).catch(() => {});
-    }
+  for (const replyMsg of createdReplies) {
+    pushMessageToP2pIfRegistered(store, threadId, replyMsg);
   }
 
   return { dispatchedBotIds, dispatchedBotNames, botMessages: createdReplies };
@@ -1294,6 +1462,7 @@ export function extractCrossGroupDirectives(replyText: string): CrossGroupDirect
 
 export interface DispatchBotToThreadOptions {
   fromBotId: string;
+  senderUserId?: string;
   targetThreadId?: string;
   targetGroupId?: string;
   targetGroupName?: string;
@@ -1451,12 +1620,13 @@ export function dispatchBotToThread(
       if (dmBot) candidateBots = [dmBot];
     }
 
+    const effectiveSenderUserId = opts.senderUserId?.trim() || snap.me.id;
     const wokenBots: Bot[] = [];
     for (const candidate of candidateBots) {
       if (candidate.id === fromBot.id || candidate.isRemoteFriendBot === true) continue;
       const perm = checkBotCallPermission({
         bot: candidate,
-        callerUserId: snap.me.id,
+        callerUserId: effectiveSenderUserId,
         projectId: targetThread.projectId,
         surface: "chat",
         isMultiPersonGroup: isGroup,
@@ -1517,7 +1687,7 @@ export function dispatchBotToThread(
               promptText,
               isGroup,
               leadBotId: wokenBots[0]!.id,
-              senderUserId: snap.me.id,
+              senderUserId: effectiveSenderUserId,
               isDispatchMode,
               dispatchStrategy,
               initialVisitedIds: [fromBot.id, ...wokenBotIds],
@@ -1545,10 +1715,7 @@ export function dispatchBotToThread(
   });
 
   if (tx.result.ok && tx.result.threadId && tx.result.message && tx.pushP2p) {
-    const pusher = p2pMessagePushers.get(store);
-    if (pusher) {
-      void pusher(tx.result.threadId, tx.result.message).catch(() => {});
-    }
+    pushMessageToP2pIfRegistered(store, tx.result.threadId, tx.result.message);
   }
 
   if (tx.deferred && tx.result.threadId) {
@@ -1647,6 +1814,120 @@ function handleBotTurnCompleteHandoff(
   if (info.aborted) return;
   if (chain.handoffDepth >= MAX_BOT_HANDOFF_HOPS) return;
 
+  // Legacy multi-step orchestrated workflow handoff: advance tl.steps cleanly step-by-step
+  if (chain.legacyWorkflowId) {
+    const wfSnap = store.getSnapshot();
+    const wf = (wfSnap.workflows ?? []).find((w) => w.id === chain.legacyWorkflowId);
+    const nextIdx = (chain.legacyWorkflowStepIndex ?? 0) + 1;
+    const parentTlId = chain.parentTaskLineId ?? info.taskLineId ?? null;
+    if (wf && nextIdx < wf.steps.length) {
+      const nextStep = wf.steps[nextIdx]!;
+      const nextBot = wfSnap.bots.find((b) => b.id === nextStep.botId);
+      if (nextBot && nextBot.isRemoteFriendBot !== true) {
+        const now = Date.now();
+        let nextStepId: string | null = nextStep.id || null;
+        let approvalCardMsg: Message | null = null;
+        store.mutate("orchestrated_workflow_step_advanced", (draft, helpers) => {
+          const tl = parentTlId ? (draft.taskLines ?? []).find((t) => t.id === parentTlId) : undefined;
+          if (tl) {
+            const prevIdx = chain.legacyWorkflowStepIndex ?? 0;
+            if (tl.steps[prevIdx] && tl.steps[prevIdx]!.status !== "done") {
+              tl.steps[prevIdx]!.status = "done";
+            }
+            const tlStep = tl.steps[nextIdx];
+            if (tlStep) {
+              nextStepId = tlStep.id;
+              tlStep.status = nextStep.requireApproval ? "blocked" : "running";
+            }
+            if (!nextStep.requireApproval) {
+              tl.subagents.push({
+                id: makeId("sub"),
+                role: nextStep.title,
+                botId: nextBot.id,
+                status: "running",
+                summary: (nextStep.instruction || info.finalText).replace(/\s+/g, " ").slice(0, 80),
+                startedAt: now,
+              });
+            }
+            const doneCount = tl.steps.filter((s) => s.status === "done").length;
+            tl.status = nextStep.requireApproval ? "waiting_user" : "running";
+            tl.completedAt = null;
+            tl.progressPct = tl.steps.length > 0 ? Math.round((doneCount / tl.steps.length) * 100) : 0;
+            tl.updatedAt = now;
+          }
+          if (nextStep.requireApproval) {
+            const cardRes = createActionCardAndNeedsYou(draft, helpers, {
+              threadId: info.threadId,
+              bot: nextBot,
+              kind: "execution_plan",
+              surface: "file_share",
+              targetName: `${wf.name} · 第 ${nextIdx + 1} 步「${nextStep.title}」`,
+              actionSummary: nextStep.instruction || `请确认后由 ${nextBot.name} 执行「${nextStep.title}」`,
+              pendingOp: {
+                kind: "execution_plan_resume",
+                botId: nextBot.id,
+                legacyWorkflowId: wf.id,
+                legacyWorkflowStepIndex: nextIdx,
+                parentTaskLineId: parentTlId,
+                taskStepId: nextStepId,
+                handoffDepth: chain.handoffDepth + 1,
+                senderUserId: chain.senderUserId,
+                summary: nextStep.instruction || `继续工作流「${wf.name}」第 ${nextIdx + 1} 步`,
+              },
+            });
+            cardRes.card.planSteps = wf.steps.slice(nextIdx).map((st) => st.title);
+            approvalCardMsg = cardRes.message;
+          }
+        });
+        if (approvalCardMsg) {
+          pushMessageToP2pIfRegistered(store, info.threadId, approvalCardMsg);
+          return;
+        }
+        const remainingStep = wf.steps[nextIdx + 1];
+        const remainingBotName = remainingStep
+          ? (wfSnap.bots.find((b) => b.id === remainingStep.botId)?.name ?? remainingStep.botId)
+          : null;
+        const handoffNote = remainingStep
+          ? `请在完成第 ${nextIdx + 1} 步（${nextStep.title}）后输出结构化交接结论给 @${remainingBotName} 执行第 ${nextIdx + 2} 步（${remainingStep.title}）。`
+          : "你是该工作流的最终执行步骤，请输出完整结论。";
+        const handoffMsg: Message = {
+          id: info.botMessageId,
+          threadId: info.threadId,
+          role: "user",
+          senderUserId: chain.senderUserId,
+          senderName: info.bot.name,
+          kind: "text",
+          text: `[Orchestrated Workflow: ${wf.name} · 第 ${nextIdx + 1} 步：${nextStep.title}]\n当前步骤指令：${nextStep.instruction}\n${handoffNote}\n\n[上一步 @${info.bot.name} 交接结果]\n${info.finalText}`,
+          replyToId: info.botMessageId,
+          contextCapsule: chain.contextCapsule ?? null,
+          createdAt: now,
+        };
+        scheduleBotTurnWithHandoff(
+          store,
+          info.threadId,
+          structuredClone(nextBot),
+          handoffMsg,
+          {
+            isGroup: true,
+            allowConcurrentInThread: true,
+            taskLineId: parentTlId,
+            taskStepId: nextStepId,
+          },
+          {
+            ...chain,
+            handoffDepth: chain.handoffDepth + 1,
+            visitedBotIds: new Set([...chain.visitedBotIds, info.bot.id, nextBot.id]),
+            legacyWorkflowId: wf.id,
+            legacyWorkflowStepIndex: nextIdx,
+            parentTaskLineId: parentTlId,
+          },
+        );
+        return;
+      }
+    }
+    return;
+  }
+
   // Server-controlled workflow turns NEVER trigger legacy Bot-to-Bot @Teammate text handoffs!
   // All workflow tasks run exclusively via ephemeral workers orchestrated by the server.
   if (chain.isWorkflowOrchestrated) return;
@@ -1657,6 +1938,7 @@ function handleBotTurnCompleteHandoff(
     for (const dir of crossGroupDirectives) {
       const dispatchRes = dispatchBotToThread(store, {
         fromBotId: info.bot.id,
+        senderUserId: chain.senderUserId,
         targetGroupName: dir.target,
         text: dir.text,
         workMode: dir.kind === "dispatch" ? "dispatch" : "chat",
@@ -2145,24 +2427,6 @@ export function postThreadMessage(
       return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: createdReview }, deferredAiList: [] };
     }
 
-    const targetApp = snap.miniApps[0];
-    if (!isReadOnlyDiscussion && targetApp && (body.text.includes("高危") || body.text.includes("写后台") || body.text.includes("结算写入"))) {
-      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
-        threadId, bot, kind: "permission_confirm", surface: "mini_app", targetName: targetApp.name,
-        actionSummary: `${bot.name} 请求在「${targetApp.name}」执行后台写入：${body.text.slice(0, 60)}`,
-        pendingOp: {
-          kind: "mini_app_write",
-          appId: targetApp.id,
-          botId: bot.id,
-          callerUserId: senderUserId,
-          projectId: thread.projectId ?? null,
-          summary: body.text.slice(0, 80),
-        },
-      });
-      botMessages.push(cardRes.message);
-      return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
-    }
-
     let createdTaskLine: TaskLineItem | null = null;
     if (activeWorkflow) {
       const firstStep = activeWorkflow.steps[0]!;
@@ -2181,14 +2445,7 @@ export function postThreadMessage(
             assigneeName: stBot?.name ?? st.botId,
           };
         }),
-        subagents: activeWorkflow.steps.slice(1).map((st) => ({
-          id: makeId("sub"),
-          role: st.title,
-          botId: st.botId,
-          status: "running" as const,
-          summary: st.instruction.slice(0, 80) || "等待前序步骤交接",
-          startedAt: now,
-        })),
+        subagents: [],
         updatedAt: now,
       };
       snap.taskLines.unshift(createdTaskLine);
@@ -2199,6 +2456,43 @@ export function postThreadMessage(
           return `${idx + 1}. [${stBotName}] ${st.title}${st.instruction ? `：${st.instruction}` : ""}${st.requireApproval ? "（需人工审批）" : ""}`;
         })
         .join("\n");
+
+      if (firstStep.requireApproval) {
+        const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+          threadId,
+          bot,
+          kind: "execution_plan",
+          surface: "file_share",
+          targetName: `${activeWorkflow.name} · 第 1 步「${firstStep.title}」`,
+          actionSummary: firstStep.instruction || `请确认后由 ${bot.name} 启动「${activeWorkflow.name}」`,
+          pendingOp: {
+            kind: "execution_plan_resume",
+            botId: bot.id,
+            legacyWorkflowId: activeWorkflow.id,
+            legacyWorkflowStepIndex: 0,
+            parentTaskLineId: createdTaskLine.id,
+            taskStepId: createdTaskLine.steps[0]?.id ?? null,
+            handoffDepth: 0,
+            senderUserId: body.senderUserId ?? snap.me.id,
+            summary: firstStep.instruction || `启动工作流「${activeWorkflow.name}」第 1 步`,
+          },
+        });
+        cardRes.card.planSteps = activeWorkflow.steps.map((st) => st.title);
+        botMessages.push(cardRes.message);
+        return {
+          response: {
+            ok: true,
+            message: userMsg,
+            botMessages,
+            thread,
+            reviewDiff: null,
+            actionCard: cardRes.card,
+            taskLine: createdTaskLine,
+          },
+          deferredAiList: [],
+        };
+      }
+
       const secondStep = activeWorkflow.steps[1];
       const nextBotName = secondStep
         ? (snap.bots.find((b) => b.id === secondStep.botId)?.name ?? secondStep.botId)
@@ -2366,6 +2660,8 @@ export function postThreadMessage(
             senderUserId,
             isDispatchMode,
             isWorkflowOrchestrated,
+            legacyWorkflowId: activeWorkflow?.id ?? null,
+            legacyWorkflowStepIndex: activeWorkflow ? 0 : undefined,
             dispatchStrategy,
             leadBotId: bot.id,
             initialVisitedIds,
@@ -2429,6 +2725,12 @@ export function postThreadMessage(
     };
   });
 
+  if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    for (const syncBotMsg of tx.response.botMessages) {
+      pushMessageToP2pIfRegistered(store, threadId, syncBotMsg);
+    }
+  }
+
   if ("actionCard" in tx.response && tx.response.actionCard) {
     const snapNow = store.getSnapshot();
     if (isLocalUserEligibleApprover(snapNow, tx.response.actionCard.eligibleApproverIds)) {
@@ -2469,6 +2771,8 @@ export function postThreadMessage(
         contextCapsule: body.contextCapsule ?? null,
         isDispatchMode: deferred.isDispatchMode,
         isWorkflowOrchestrated: deferred.isWorkflowOrchestrated,
+        legacyWorkflowId: deferred.legacyWorkflowId ?? null,
+        legacyWorkflowStepIndex: deferred.legacyWorkflowStepIndex,
         dispatchStrategy: deferred.dispatchStrategy,
         leadBotId: deferred.leadBotId,
         parentTaskLineId: deferred.taskLineId,
@@ -2517,7 +2821,34 @@ export function resolveActionCard(
       const found = msgs.find((m) => m.actionCard?.id === cardId);
       if (found) { targetMsg = found; break; }
     }
-    if (!targetMsg || !targetMsg.actionCard) throw new Error(`ActionCard not found: ${cardId}`);
+    if (!targetMsg || !targetMsg.actionCard) {
+      const orphanNow = Date.now();
+      snap.needsYou = (snap.needsYou ?? []).filter(
+        (n) => n.actionCardId !== cardId && n.id !== cardId,
+      );
+      const orphanCard: ActionCardPayload = {
+        id: cardId,
+        kind: "permission_confirm",
+        status: resolution,
+        botId: "",
+        botName: "",
+        surface: "file_share",
+        targetName: "",
+        actionSummary: "已清理失效的待办审批项",
+        resolvedAt: orphanNow,
+      };
+      return {
+        result: {
+          ok: true,
+          cleanedOrphan: true,
+          actionCard: orphanCard,
+          continuationMessage: null as Message | null,
+          reviewDiff: null as ReviewDiffItem | null,
+        },
+        silentResume: null,
+        p2pMessages: [] as Array<{ threadId: string; message: Message }>,
+      };
+    }
 
     const now = Date.now();
     const card = targetMsg.actionCard;
@@ -2601,13 +2932,14 @@ export function resolveActionCard(
             requiredApprovals,
           },
           silentResume: null,
+          p2pMessages: [{ threadId: targetMsg.threadId, message: structuredClone(targetMsg) }],
         };
       }
     }
 
     card.status = resolution;
     card.resolvedAt = now;
-    snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+    snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId && n.id !== cardId);
     const pendingOp = helpers.popCardOp(cardId);
     if (pendingOp?.botId && pendingOp.botId !== card.botId) {
       bot = snap.bots.find((b) => b.id === pendingOp.botId) ?? bot;
@@ -2620,8 +2952,15 @@ export function resolveActionCard(
         resolution === "approved_session" ||
         resolution === "approved_always";
 
+      const p2pMessages: Array<{ threadId: string; message: Message }> = [
+        { threadId: targetMsg.threadId, message: structuredClone(targetMsg) },
+      ];
+
       for (const tl of snap.taskLines) {
-        if (tl.threadId === targetMsg.threadId) {
+        const matchesTaskLine = pendingOp?.parentTaskLineId
+          ? tl.id === pendingOp.parentTaskLineId
+          : tl.threadId === targetMsg.threadId;
+        if (matchesTaskLine && (tl.status === "waiting_user" || tl.status === "running")) {
           for (const st of tl.steps) {
             if (st.status === "blocked") {
               st.status = isApproved ? "running" : "pending";
@@ -2632,6 +2971,24 @@ export function resolveActionCard(
           } else if (resolution === "denied") {
             tl.status = "failed";
             tl.completedAt = now;
+          }
+          if (tl.liveTaskCard) {
+            if (isApproved) {
+              tl.liveTaskCard.phase = "running";
+              tl.liveTaskCard.approvalRequired = false;
+            } else if (resolution === "denied") {
+              tl.liveTaskCard.phase = "cancelled";
+              tl.liveTaskCard.approvalRequired = false;
+            }
+            tl.liveTaskCard.updatedAt = now;
+            const tCardMsg = (snap.messagesByThread[targetMsg.threadId] ?? []).find(
+              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+            );
+            if (tCardMsg) {
+              tCardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+              helpers.emitMessage(tCardMsg);
+              p2pMessages.push({ threadId: targetMsg.threadId, message: structuredClone(tCardMsg) });
+            }
           }
           tl.updatedAt = now;
         }
@@ -2666,7 +3023,14 @@ export function resolveActionCard(
             userMsg: structuredClone(targetMsg),
             promptText: resumeInstruction,
             isGroup: cardThread?.kind === "group",
+            legacyWorkflowId: pendingOp?.legacyWorkflowId ?? null,
+            legacyWorkflowStepIndex: pendingOp?.legacyWorkflowStepIndex,
+            parentTaskLineId: pendingOp?.parentTaskLineId ?? null,
+            taskStepId: pendingOp?.taskStepId ?? null,
+            handoffDepth: pendingOp?.handoffDepth ?? 0,
+            senderUserId: pendingOp?.senderUserId ?? snap.me.id,
           },
+          p2pMessages,
         };
       }
 
@@ -2679,6 +3043,7 @@ export function resolveActionCard(
           silentResumeTriggered: false,
         },
         silentResume: null,
+        p2pMessages,
       };
     }
 
@@ -2800,7 +3165,10 @@ export function resolveActionCard(
 
     const activeStream = isThreadAiRunActive(targetMsg.threadId);
     for (const tl of snap.taskLines) {
-      if (tl.threadId === targetMsg.threadId) {
+      if (
+        tl.threadId === targetMsg.threadId &&
+        (tl.status === "waiting_user" || tl.status === "running")
+      ) {
         for (const st of tl.steps) {
           if (st.status === "blocked") {
             st.status = resolution === "denied" ? "pending" : "done";
@@ -2840,11 +3208,33 @@ export function resolveActionCard(
     return {
       result: { ok: true, actionCard: card, continuationMessage: contMsg, reviewDiff: createdReview },
       silentResume: null,
+      p2pMessages: [
+        { threadId: targetMsg.threadId, message: structuredClone(targetMsg) },
+        { threadId: targetMsg.threadId, message: structuredClone(contMsg) },
+      ],
     };
   });
 
+  if (Array.isArray(tx.p2pMessages)) {
+    for (const item of tx.p2pMessages) {
+      pushMessageToP2pIfRegistered(store, item.threadId, item.message);
+    }
+  }
+
   if (tx.silentResume && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
-    const { threadId, bot, userMsg, promptText, isGroup } = tx.silentResume;
+    const {
+      threadId,
+      bot,
+      userMsg,
+      promptText,
+      isGroup,
+      legacyWorkflowId,
+      legacyWorkflowStepIndex,
+      parentTaskLineId,
+      taskStepId,
+      handoffDepth,
+      senderUserId,
+    } = tx.silentResume;
     enqueueBotTurn(store, bot.id, threadId, () =>
       runQueuedBotAiTurn(store, {
         threadId,
@@ -2853,6 +3243,25 @@ export function resolveActionCard(
         promptText,
         isGroup,
         allowConcurrentInThread: true,
+        taskLineId: parentTaskLineId ?? null,
+        taskStepId: taskStepId ?? null,
+        ...(legacyWorkflowId
+          ? {
+              onTurnComplete: (info: TurnCompleteInfo) => {
+                handleBotTurnCompleteHandoff(store, info, {
+                  handoffDepth: handoffDepth ?? 0,
+                  visitedBotIds: new Set([bot.id]),
+                  senderUserId: senderUserId || store.getSnapshot().me.id,
+                  isDispatchMode: true,
+                  legacyWorkflowId,
+                  legacyWorkflowStepIndex,
+                  dispatchStrategy: "parallel",
+                  leadBotId: bot.id,
+                  parentTaskLineId: parentTaskLineId ?? null,
+                });
+              },
+            }
+          : {}),
       }),
     );
   }
@@ -2881,10 +3290,49 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
         if (updatedDoc) { updatedDoc.content = review.beforeText; updatedDoc.updatedAt = Date.now(); }
         if (review.localFilePath) {
           const resolved = path.resolve(review.localFilePath);
-          const allowedRoots = [path.resolve(store.dataDir), ...snap.mountedFolders.map((f) => path.resolve(f.rootPath))];
-          if (allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep))) {
-            fs.mkdirSync(path.dirname(resolved), { recursive: true });
-            fs.writeFileSync(resolved, review.beforeText, "utf8");
+          // Never allow writing/reverting directly inside store.dataDir (contains 3pace.db & secrets);
+          // allow mounted folders, bot/group/thread workspace roots (cwd/addDirs), and the dedicated sandbox subdir.
+          const workspace = resolveThreadExecutionWorkspace(snap, review.threadId);
+          const reviewBot = snap.bots.find((b) => b.id === review.botId) as
+            | (Bot & { workingDir?: string | null })
+            | undefined;
+          const reviewGroup = snap.groups.find((g) => g.threadId === review.threadId) as
+            | (Group & { workingDir?: string | null })
+            | undefined;
+          const sandboxRoot = resolveCanonicalPathForBoundary(path.resolve(store.dataDir, "sandbox"));
+          const canonicalDataDir = resolveCanonicalPathForBoundary(store.dataDir);
+          const allowedRoots = Array.from(
+            new Set(
+              [
+                ...(snap.mountedFolders ?? []).map((f) => f.rootPath),
+                sandboxRoot,
+                reviewBot?.workingDir,
+                reviewGroup?.workingDir,
+                review.workspaceRoot,
+                ...workspace.addDirs,
+                workspace.cwd,
+              ]
+                .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+                .map((p) => resolveCanonicalPathForBoundary(path.resolve(p))),
+            ),
+          );
+          const canonicalTarget = resolveCanonicalPathForBoundary(resolved);
+          const isInsideProtectedDataDir =
+            (canonicalTarget === canonicalDataDir || canonicalTarget.startsWith(canonicalDataDir + path.sep)) &&
+            !(canonicalTarget === sandboxRoot || canonicalTarget.startsWith(sandboxRoot + path.sep));
+          if (!isInsideProtectedDataDir && isPathInsideAnyRoot(canonicalTarget, allowedRoots)) {
+            if (review.existedBefore === false) {
+              try {
+                if (fs.existsSync(canonicalTarget) && fs.statSync(canonicalTarget).isFile()) {
+                  fs.unlinkSync(canonicalTarget);
+                }
+              } catch {
+                // ignore unlink failure
+              }
+            } else {
+              fs.mkdirSync(path.dirname(canonicalTarget), { recursive: true });
+              fs.writeFileSync(canonicalTarget, review.beforeText, "utf8");
+            }
           }
         }
       }
@@ -2893,10 +3341,32 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
   });
 }
 
+function cleanNeedsYouForRemovedMessages(snap: AppBootstrapSnapshot, removed: Message[]): void {
+  if (!Array.isArray(snap.needsYou) || removed.length === 0) return;
+  const removedCardIds = new Set<string>();
+  const removedTaskLineIds = new Set<string>();
+  for (const m of removed) {
+    if (m.actionCard?.id) removedCardIds.add(m.actionCard.id);
+    if (m.liveTaskCard?.taskLineId) removedTaskLineIds.add(m.liveTaskCard.taskLineId);
+  }
+  if (removedCardIds.size === 0 && removedTaskLineIds.size === 0) return;
+  snap.needsYou = snap.needsYou.filter((n) => {
+    if (n.actionCardId && removedCardIds.has(n.actionCardId)) return false;
+    if (removedCardIds.has(n.id)) return false;
+    if (n.taskLineId && removedTaskLineIds.has(n.taskLineId)) return false;
+    for (const tlId of removedTaskLineIds) {
+      if (n.id === `ny_task_${tlId}`) return false;
+    }
+    return true;
+  });
+}
+
 export function deleteThreadMessage(store: ThreePaceStore, threadId: string, messageId: string) {
   return store.mutate("message_deleted", (snap) => {
     const list = snap.messagesByThread[threadId] ?? [];
+    const removed = list.filter((m) => m.id === messageId);
     snap.messagesByThread[threadId] = list.filter((m) => m.id !== messageId);
+    cleanNeedsYouForRemovedMessages(snap, removed);
     const thread = snap.threads.find((t) => t.id === threadId);
     if (thread) {
       const last = snap.messagesByThread[threadId]![snap.messagesByThread[threadId]!.length - 1];
@@ -2912,8 +3382,13 @@ export function retryOrEditThreadMessage(
   messageId: string,
   newText?: string,
 ) {
+  // Stop any in-flight AI runs and clear queued turns for this thread before mutating/retrying
+  stopThreadAndClearQueues(store, threadId);
+
   let targetUserPrompt = "";
   let targetCapsule: FileContextCapsule | null = null;
+  let targetAttachments: Message["attachments"] | undefined;
+  let targetReplyToId: string | null | undefined;
   let targetBotId: string | undefined;
 
   store.mutate("message_retry_prepared", (snap) => {
@@ -2921,14 +3396,17 @@ export function retryOrEditThreadMessage(
     const idx = list.findIndex((m) => m.id === messageId);
     if (idx < 0) throw new Error(`Message not found: ${messageId}`);
     const target = list[idx]!;
+    let removed: Message[] = [];
 
     if (target.role === "user") {
       targetUserPrompt = typeof newText === "string" && newText.trim() ? newText.trim() : target.text;
       targetCapsule = target.contextCapsule ?? null;
+      targetAttachments = target.attachments ? structuredClone(target.attachments) : undefined;
+      targetReplyToId = target.replyToId ?? null;
       // Remove this user message and any immediately trailing bot replies so postThreadMessage cleanly appends & re-runs
       let cutEnd = idx + 1;
       while (cutEnd < list.length && list[cutEnd]!.role === "bot") cutEnd += 1;
-      list.splice(idx, cutEnd - idx);
+      removed = list.splice(idx, cutEnd - idx);
     } else {
       targetBotId = target.senderBotId;
       let userIdx = idx - 1;
@@ -2937,19 +3415,27 @@ export function retryOrEditThreadMessage(
       const userM = list[userIdx]!;
       targetUserPrompt = userM.text;
       targetCapsule = userM.contextCapsule ?? null;
-      list.splice(userIdx, idx - userIdx + 1);
+      targetAttachments = userM.attachments ? structuredClone(userM.attachments) : undefined;
+      targetReplyToId = userM.replyToId ?? null;
+      removed = list.splice(userIdx, idx - userIdx + 1);
     }
     snap.messagesByThread[threadId] = list;
+    cleanNeedsYouForRemovedMessages(snap, removed);
   });
 
   return postThreadMessage(store, threadId, {
     text: targetUserPrompt,
     contextCapsule: targetCapsule,
+    ...(targetAttachments?.length ? { attachments: targetAttachments } : {}),
+    ...(targetReplyToId !== undefined ? { replyToId: targetReplyToId } : {}),
     ...(targetBotId ? { targetBotId } : {}),
   });
 }
 
 export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mode: "clear" | "compact") {
+  if (mode === "clear") {
+    stopThreadAndClearQueues(store, threadId);
+  }
   clearBotCliSessionsForThread(threadId, store.dataDir);
   return store.mutate(`thread_${mode}`, (snap, helpers) => {
     const thread = snap.threads.find((t) => t.id === threadId);
@@ -2958,6 +3444,7 @@ export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mo
 
     if (mode === "clear") {
       snap.messagesByThread[threadId] = [];
+      snap.needsYou = (snap.needsYou ?? []).filter((n) => n.threadId !== threadId);
       thread.lastMessagePreview = "对话记录已清空";
       thread.unreadCount = 0;
       return { ok: true, mode, remaining: 0 };
@@ -3111,6 +3598,12 @@ export function pickMessageForBot(
       deferred: null,
     };
   });
+
+  if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
+    for (const syncBotMsg of tx.response.botMessages) {
+      pushMessageToP2pIfRegistered(store, threadId, syncBotMsg);
+    }
+  }
 
   if ("actionCard" in tx.response && tx.response.actionCard) {
     const snapNow = store.getSnapshot();

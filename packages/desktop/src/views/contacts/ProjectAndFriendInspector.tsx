@@ -47,7 +47,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
-import { desktopApi, type P2pSyncStatusClient } from "../../lib/api.ts";
+import { desktopApi, normalizeNodeId, type P2pSyncStatusClient } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   RemoteScreenControlModal,
@@ -83,6 +83,27 @@ function isPersonalAssistantBot(bot: Bot, assistantBotId?: string | null): boole
     Boolean(assistantBotId && bot.id === assistantBotId) ||
     Boolean((bot as Bot & { isPersonalAssistant?: boolean }).isPersonalAssistant)
   );
+}
+
+function lookupMemberRole(
+  rolesMap: Record<string, TeamRole>,
+  ...candidates: Array<string | null | undefined>
+): TeamRole | undefined {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const direct = rolesMap[raw];
+    if (direct === "owner" || direct === "admin" || direct === "member") return direct;
+  }
+  const normalizedCandidates = new Set(
+    candidates.map((c) => normalizeNodeId(c)).filter(Boolean),
+  );
+  if (normalizedCandidates.size === 0) return undefined;
+  for (const [key, role] of Object.entries(rolesMap)) {
+    if (role !== "owner" && role !== "admin" && role !== "member") continue;
+    const normKey = normalizeNodeId(key);
+    if (normKey && normalizedCandidates.has(normKey)) return role;
+  }
+  return undefined;
 }
 
 function buildNormalizedPermissions(project: Project): TeamPermissionsConfig {
@@ -389,10 +410,12 @@ export function ProjectInspector({
       role: TeamRole;
     }> = [];
     const rolesMap = normalizedPerms.memberRoles;
-    const isLocalOwnerDefault = !project.ownerNodeId || project.ownerNodeId === snapshot.me.id;
+    const normProjectOwner = normalizeNodeId(project.ownerNodeId);
+    const normMeNode = normalizeNodeId(snapshot.me.irohNodeId);
+    const isLocalOwnerDefault =
+      !normProjectOwner || (Boolean(normMeNode) && normProjectOwner === normMeNode);
     const myRole: TeamRole =
-      rolesMap["me"] ??
-      (snapshot.me.id ? rolesMap[snapshot.me.id] : undefined) ??
+      lookupMemberRole(rolesMap, "me", snapshot.me.id, snapshot.me.irohNodeId) ??
       (isLocalOwnerDefault ? "owner" : "member");
 
     list.push({
@@ -404,10 +427,12 @@ export function ProjectInspector({
     });
 
     for (const fr of projectFriends) {
+      const normFriendNode = normalizeNodeId(fr.irohNodeId);
       const friendRole: TeamRole =
-        rolesMap[fr.id] ??
-        (fr.irohNodeId ? rolesMap[fr.irohNodeId] : undefined) ??
-        (project.ownerNodeId && fr.irohNodeId && project.ownerNodeId === fr.irohNodeId ? "owner" : "member");
+        lookupMemberRole(rolesMap, fr.id, fr.irohNodeId) ??
+        (normProjectOwner && normFriendNode && normProjectOwner === normFriendNode
+          ? "owner"
+          : "member");
       list.push({
         key: fr.id,
         name: fr.name,
@@ -2244,13 +2269,13 @@ export function FriendInspector({
   const peerSync = useMemo(() => {
     const peers = syncStatus?.peers;
     if (!Array.isArray(peers) || peers.length === 0) return null;
-    const targetNode = (friend.irohNodeId ?? "").trim();
+    const targetNode = normalizeNodeId(friend.irohNodeId);
     return (
       peers.find((p) => p.friendId === friend.id) ??
       (targetNode
         ? peers.find((p) => {
-            const candidate = (p.peerNodeId ?? "").trim();
-            return Boolean(candidate) && (candidate === targetNode || targetNode.includes(candidate) || candidate.includes(targetNode));
+            const candidate = normalizeNodeId(p.peerNodeId);
+            return Boolean(candidate) && candidate === targetNode;
           })
         : null) ??
       null

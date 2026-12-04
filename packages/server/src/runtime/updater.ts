@@ -243,15 +243,64 @@ function listInstalledVersions(baseDir = DEFAULT_BASE_DIR): string[] {
   }
 }
 
+function resolveEffectiveActiveBundle(baseDir: string, currentVersion: string): ActiveBundleInfo | null {
+  const activeBundle = readActiveBundle(baseDir);
+  if (!activeBundle) return null;
+  if (compareSemver(currentVersion, activeBundle.version) >= 0) {
+    try {
+      const activePath = getActiveBundlePath(baseDir);
+      if (fs.existsSync(activePath)) fs.unlinkSync(activePath);
+    } catch {
+      // ignore cleanup error
+    }
+    return null;
+  }
+  return activeBundle;
+}
+
+function parseSemverParts(raw: string): { core: number[]; pre: string[] } {
+  const withoutV = raw.trim().replace(/^v/i, "");
+  const withoutBuild = withoutV.split("+")[0] ?? "";
+  const dashIdx = withoutBuild.indexOf("-");
+  const coreStr = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
+  const preStr = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : "";
+  const core = coreStr.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pre = preStr ? preStr.split(".").filter(Boolean) : [];
+  return { core, pre };
+}
+
 export function compareSemver(a: string, b: string): number {
-  const cleanA = a.replace(/^v/i, "").split("-")[0] ?? "0.0.0";
-  const cleanB = b.replace(/^v/i, "").split("-")[0] ?? "0.0.0";
-  const partsA = cleanA.split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const partsB = cleanB.split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const len = Math.max(partsA.length, partsB.length, 3);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  const len = Math.max(pa.core.length, pb.core.length, 3);
   for (let i = 0; i < len; i++) {
-    const diff = (partsA[i] ?? 0) - (partsB[i] ?? 0);
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
     if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  // SemVer 2.0: a version without prerelease has higher precedence than one with prerelease
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const idA = pa.pre[i];
+    const idB = pb.pre[i];
+    if (idA === undefined) return -1;
+    if (idB === undefined) return 1;
+    if (idA === idB) continue;
+    const isNumA = /^\d+$/.test(idA);
+    const isNumB = /^\d+$/.test(idB);
+    if (isNumA && isNumB) {
+      const diff = Number.parseInt(idA, 10) - Number.parseInt(idB, 10);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    } else if (isNumA) {
+      return -1;
+    } else if (isNumB) {
+      return 1;
+    } else {
+      return idA < idB ? -1 : 1;
+    }
   }
   return 0;
 }
@@ -474,7 +523,7 @@ export function getDownloadState(): UpdaterDownloadState {
 export function getUpdaterStatus(baseDir = DEFAULT_BASE_DIR): UpdaterStatus {
   const cfg = loadUpdaterConfig(baseDir);
   const currentVersion = readPackageVersion();
-  const activeBundle = readActiveBundle(baseDir);
+  const activeBundle = resolveEffectiveActiveBundle(baseDir, currentVersion);
   const effectiveVersion = activeBundle?.version ?? currentVersion;
   const githubRepo = resolveGithubRepo(cfg);
   const updateUrl = process.env.THREE_PACE_UPDATE_URL?.trim() || cfg.updateUrl || null;
@@ -593,11 +642,70 @@ export function stopBackgroundAutoUpdater(): void {
   backgroundUpdaterStarted = false;
 }
 
+function buildCanonicalReleaseAssetName(
+  version: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  const cleanVer = sanitizeVersion(version);
+  if (platform === "darwin") {
+    const macArch = arch === "arm64" ? "arm64" : "x64";
+    return `3pace-v${cleanVer}-mac-${macArch}.dmg`;
+  }
+  if (platform === "win32") {
+    return `3pace-v${cleanVer}-win-x64.exe`;
+  }
+  return `3pace-v${cleanVer}-linux-x64.AppImage`;
+}
+
+async function fetchLatestReleaseViaGithubRedirect(githubRepo: string): Promise<ReleaseManifest | null> {
+  const latestPageUrl = `https://github.com/${githubRepo}/releases/latest`;
+  const res = await fetch(latestPageUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: { "User-Agent": "3pace-updater" },
+    signal: AbortSignal.timeout(6_000),
+  });
+  const location = res.headers.get("location")?.trim() ?? "";
+  const tagMatch = /\/releases\/tag\/([^/?#]+)/i.exec(location);
+  if (!tagMatch?.[1]) return null;
+
+  const rawTag = decodeURIComponent(tagMatch[1]);
+  const version = rawTag.replace(/^v/i, "").trim();
+  if (!version) return null;
+
+  const assetName = buildCanonicalReleaseAssetName(version);
+  const downloadUrl = `https://github.com/${githubRepo}/releases/download/${encodeURIComponent(rawTag)}/${encodeURIComponent(assetName)}`;
+  const htmlUrl = `https://github.com/${githubRepo}/releases/tag/${encodeURIComponent(rawTag)}`;
+
+  let sha256: string | undefined;
+  try {
+    const sumsUrl = `https://github.com/${githubRepo}/releases/download/${encodeURIComponent(rawTag)}/SHA256SUMS.txt`;
+    const sumsRes = await fetch(sumsUrl, {
+      headers: { "User-Agent": "3pace-updater" },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (sumsRes.ok) {
+      sha256 = parseSha256Sums(await sumsRes.text(), assetName);
+    }
+  } catch {
+    // Non-fatal: SHA256SUMS.txt may not exist on all releases
+  }
+
+  return {
+    version,
+    downloadUrl,
+    assetName,
+    htmlUrl,
+    sha256,
+  };
+}
+
 export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<UpdateCheckResult> {
   const checkedAt = Date.now();
   const cfg = loadUpdaterConfig(baseDir);
   const currentVersion = readPackageVersion();
-  const activeBundle = readActiveBundle(baseDir);
+  const activeBundle = resolveEffectiveActiveBundle(baseDir, currentVersion);
   const effectiveVersion = activeBundle?.version ?? currentVersion;
   const githubRepo = resolveGithubRepo(cfg);
   const customUrl = process.env.THREE_PACE_UPDATE_URL?.trim() || cfg.updateUrl || null;
@@ -627,7 +735,28 @@ export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<Updat
       };
     }
 
-    if (!res.ok) {
+    let manifest: ReleaseManifest | null = null;
+
+    if ((res.status === 403 || res.status === 429) && !customUrl) {
+      // Rate-limited by api.github.com: fall back to github.com/<repo>/releases/latest redirect (immune to 60/hr limit)
+      try {
+        manifest = await fetchLatestReleaseViaGithubRedirect(githubRepo);
+      } catch {
+        manifest = null;
+      }
+      if (!manifest) {
+        return {
+          ok: false,
+          currentVersion,
+          githubRepo,
+          updateAvailable: false,
+          latestRelease: cachedLatestRelease,
+          checkedAt,
+          offline: true,
+          error: `更新源返回 HTTP ${res.status}`,
+        };
+      }
+    } else if (!res.ok) {
       return {
         ok: false,
         currentVersion,
@@ -638,10 +767,10 @@ export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<Updat
         offline: true,
         error: `更新源返回 HTTP ${res.status}`,
       };
+    } else {
+      const payload = (await res.json()) as unknown;
+      manifest = await parseReleasePayload(payload);
     }
-
-    const payload = (await res.json()) as unknown;
-    const manifest = await parseReleasePayload(payload);
     if (!manifest) {
       cachedLatestRelease = null;
       return {
@@ -740,7 +869,9 @@ function buildSelfUpdateLaunchAgentPlist(label: string, scriptPath: string, logP
   ].join("\n");
 }
 
-export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
+export function installAndRestartFromDownloadedDmg(
+  options?: { baseDir?: string; port?: number },
+): InstallAndRestartResult {
   if (process.platform !== "darwin") {
     return {
       ok: false,
@@ -763,7 +894,13 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
 
   const targetAppPath = detectTargetAppPath();
   const homeDir = os.homedir();
-  const stateDir = path.join(homeDir, ".3pace");
+  const stateDir = options?.baseDir?.trim() || backgroundUpdaterBaseDir || DEFAULT_BASE_DIR;
+  const serverPort =
+    typeof options?.port === "number" && Number.isFinite(options.port) && options.port > 0
+      ? Math.round(options.port)
+      : Number(process.env.PORT) > 0
+        ? Math.round(Number(process.env.PORT))
+        : 19300;
   const scriptPath = path.join(stateDir, "self-update.sh");
   const logPath = path.join(stateDir, "updater.log");
   const launchAgentsDir = path.join(homeDir, "Library", "LaunchAgents");
@@ -783,6 +920,7 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     "",
     `DMG=${shellSingleQuote(filePath)}`,
     `TARGET_APP=${shellSingleQuote(targetAppPath)}`,
+    `SERVER_PORT=${serverPort}`,
     `PLIST=${shellSingleQuote(plistPath)}`,
     `LAUNCHD_LABEL=${shellSingleQuote(LAUNCHD_SELF_UPDATE_LABEL)}`,
     'UID_NUM=$(id -u 2>/dev/null || echo "")',
@@ -864,7 +1002,7 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     "",
     "WAIT_COUNT=0",
     "while [ $WAIT_COUNT -lt 12 ]; do",
-    '  if ! pgrep -f "3pace.app" >/dev/null 2>&1 && ! lsof -ti :19300 >/dev/null 2>&1; then',
+    '  if ! pgrep -f "3pace.app" >/dev/null 2>&1 && ! lsof -tiTCP:"$SERVER_PORT" -sTCP:LISTEN >/dev/null 2>&1; then',
     '    log "3pace exited cleanly after $((WAIT_COUNT * 500))ms"',
     "    break",
     "  fi",
@@ -872,17 +1010,17 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     "  WAIT_COUNT=$((WAIT_COUNT + 1))",
     "done",
     "",
-    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -ti :19300 >/dev/null 2>&1; then',
+    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -tiTCP:"$SERVER_PORT" -sTCP:LISTEN >/dev/null 2>&1; then',
     '  log "3pace still running after graceful wait; sending SIGTERM"',
     '  pkill -TERM -f "3pace.app" 2>/dev/null || true',
-    "  lsof -ti :19300 2>/dev/null | xargs kill -TERM 2>/dev/null || true",
+    '  lsof -tiTCP:"$SERVER_PORT" -sTCP:LISTEN 2>/dev/null | xargs kill -TERM 2>/dev/null || true',
     "  sleep 1.0",
     "fi",
     "",
-    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -ti :19300 >/dev/null 2>&1; then',
+    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -tiTCP:"$SERVER_PORT" -sTCP:LISTEN >/dev/null 2>&1; then',
     '  log "3pace still running after SIGTERM; sending SIGKILL"',
     '  pkill -KILL -f "3pace.app" 2>/dev/null || true',
-    "  lsof -ti :19300 2>/dev/null | xargs kill -KILL 2>/dev/null || true",
+    '  lsof -tiTCP:"$SERVER_PORT" -sTCP:LISTEN 2>/dev/null | xargs kill -KILL 2>/dev/null || true',
     "  sleep 0.4",
     "fi",
     "",
@@ -1058,6 +1196,7 @@ async function runInstallerDownloadTask(
     const res = await fetch(release.downloadUrl, {
       headers: { "User-Agent": "3pace-updater" },
       redirect: "follow",
+      signal: AbortSignal.timeout(120_000),
     });
 
     if (!res.ok || !res.body) {
@@ -1196,6 +1335,27 @@ async function runInstallerDownloadTask(
       phase: "error",
       error: err instanceof Error ? err.message : "下载安装包时发生网络错误",
     };
+  } finally {
+    if (writeStream) {
+      try {
+        writeStream.destroy();
+      } catch {
+        // ignore
+      }
+      writeStream = null;
+    }
+    if (downloadState.phase === "downloading" || downloadState.phase === "verifying") {
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore
+      }
+      downloadState = {
+        ...downloadState,
+        phase: "error",
+        error: downloadState.error || "下载意外中断，请重试",
+      };
+    }
   }
 }
 
@@ -1283,6 +1443,21 @@ function extractArchive(archivePath: string, targetDir: string): void {
   fs.copyFileSync(archivePath, path.join(targetDir, path.basename(archivePath)));
 }
 
+function resolveArchiveExtension(downloadUrl: string): string {
+  let pathname = downloadUrl;
+  try {
+    pathname = new URL(downloadUrl).pathname;
+  } catch {
+    pathname = downloadUrl.split(/[?#]/)[0] ?? downloadUrl;
+  }
+  const lower = pathname.toLowerCase();
+  if (lower.endsWith(".tar.gz")) return ".tar.gz";
+  if (lower.endsWith(".tgz")) return ".tgz";
+  if (lower.endsWith(".zip")) return ".zip";
+  const ext = path.extname(pathname);
+  return ext || ".tgz";
+}
+
 export async function applyUpdate(version?: string, baseDir = DEFAULT_BASE_DIR): Promise<ApplyUpdateResult> {
   const updatesDir = getUpdatesDir(baseDir);
   fs.mkdirSync(updatesDir, { recursive: true });
@@ -1324,7 +1499,7 @@ export async function applyUpdate(version?: string, baseDir = DEFAULT_BASE_DIR):
   const targetDir = path.join(updatesDir, targetVersion);
   const tmpFile = path.join(
     os.tmpdir(),
-    `3pace-bundle-${targetVersion}-${Date.now()}${path.extname(release.downloadUrl) || ".tgz"}`,
+    `3pace-bundle-${targetVersion}-${Date.now()}${resolveArchiveExtension(release.downloadUrl)}`,
   );
 
   try {

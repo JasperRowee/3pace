@@ -15,6 +15,7 @@ import {
   type LiveTaskBlindResult,
   type LiveTaskCardPayload,
   type Message,
+  type ReviewDiffItem,
   type RhythmApprovalMode,
   type RhythmEffort,
   type RhythmExecution,
@@ -31,8 +32,10 @@ import {
   type WorkflowExecutionMode,
   compileSkillForModel,
 } from "@3pace/shared";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { isPathInsideAnyRoot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
 import {
   type WorkerCustomRunner,
   abortTaskLineWorkers,
@@ -274,11 +277,14 @@ export function resolveTurnWorkflowSnapshot(
     overrides?.workflow ??
     (group?.activeWorkflowId ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId) : undefined);
 
+  const isExplicitChatMode = overrides?.workflowMode === "chat";
   const isExecMode = (v: unknown): v is WorkflowExecutionMode =>
     v === "solo" || v === "parallel" || v === "self_claim" || v === "blind";
 
   let mode: WorkflowExecutionMode | "auto" = "auto";
-  if (isExecMode(overrides?.workflowMode)) {
+  if (isExplicitChatMode) {
+    mode = "auto";
+  } else if (isExecMode(overrides?.workflowMode)) {
     mode = overrides.workflowMode;
   } else if (activeRhythm) {
     if (isExecMode(activeRhythm.workMode)) {
@@ -292,24 +298,42 @@ export function resolveTurnWorkflowSnapshot(
             : "parallel";
     }
   }
-  if (mode === "auto" && overrides?.workflowMode === undefined && isExecMode(group?.workflowMode)) {
+  if (
+    !isExplicitChatMode &&
+    mode === "auto" &&
+    overrides?.workflowMode === undefined &&
+    overrides?.rhythm === undefined &&
+    isExecMode(group?.workflowMode)
+  ) {
     mode = group.workflowMode;
   }
 
-  const effectiveSpecFlag =
-    overrides?.specEnabled !== undefined ? overrides.specEnabled : Boolean(group?.specEnabled);
-  let specSplit: RhythmSpecSplit =
-    activeRhythm?.specSplit ?? (effectiveSpecFlag ? "on" : "auto");
+  const effectiveSpecFlag = isExplicitChatMode
+    ? overrides?.specEnabled === true
+    : overrides?.specEnabled !== undefined
+      ? overrides.specEnabled
+      : Boolean(group?.specEnabled);
+  let specSplit: RhythmSpecSplit = isExplicitChatMode
+    ? effectiveSpecFlag
+      ? "on"
+      : "auto"
+    : activeRhythm?.specSplit ?? (effectiveSpecFlag ? "on" : "auto");
   if (mode === "self_claim") {
     specSplit = "on";
   }
 
-  const effectiveRequireApproval =
-    overrides?.requirePlanApproval !== undefined
+  const effectiveRequireApproval = isExplicitChatMode
+    ? overrides?.requirePlanApproval === true
+    : overrides?.requirePlanApproval !== undefined
       ? overrides.requirePlanApproval
       : Boolean(group?.requirePlanApproval);
-  let approvalMode: RhythmApprovalMode = activeRhythm?.approvalMode ?? "auto";
+  let approvalMode: RhythmApprovalMode = isExplicitChatMode
+    ? effectiveRequireApproval
+      ? "on"
+      : "auto"
+    : activeRhythm?.approvalMode ?? "auto";
   if (
+    !isExplicitChatMode &&
     approvalMode === "auto" &&
     (effectiveRequireApproval ||
       activeRhythm?.requirePlanApproval ||
@@ -318,6 +342,7 @@ export function resolveTurnWorkflowSnapshot(
   ) {
     approvalMode = "on";
   } else if (
+    !isExplicitChatMode &&
     effectiveRequireApproval &&
     activeRhythm?.approvalMode !== "off"
   ) {
@@ -1852,20 +1877,111 @@ export const BUILTIN_AGENTIC_TOOLS: OpenAiToolDefinition[] = [
 ];
 
 const IGNORED_SEARCH_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", "coverage"]);
+const SENSITIVE_DB_FILENAMES = new Set(["3pace.db", "3pace.db-wal", "3pace.db-shm", "vault.json", "engine-accounts.json"]);
+const REDOS_RISK_RE = /(\([^)]*[+*][^)]*\)[+*?{])|(\([^)]*\|[^)]*\)[+*?{])|([+*?]\s*[+*?])|(\{[\d,]+\}\s*[+*?{])/;
+
+function isModelCompatibleWithCliEngine(eng: CliEngineId, model?: string): boolean {
+  const m = (model ?? "").trim().toLowerCase();
+  if (!m) return false;
+  if (eng === "claude") {
+    return m.startsWith("claude") || m === "sonnet" || m === "opus" || m === "haiku";
+  }
+  if (eng === "codex") {
+    return m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4") || m.includes("codex");
+  }
+  if (eng === "gemini") {
+    return m.startsWith("gemini");
+  }
+  if (eng === "antigravity-acp") {
+    return m.startsWith("gemini") || m.startsWith("claude") || m.startsWith("gpt-");
+  }
+  if (eng === "grok") {
+    return m.startsWith("grok");
+  }
+  return false;
+}
+
+function resolveModelForCliCandidate(
+  eng: CliEngineId,
+  idx: number,
+  primaryModel: string | undefined,
+  fallbackSpec: ReturnType<typeof parseFallbackSpec>,
+  store: ThreePaceStore,
+): string | undefined {
+  if (idx === 0) return primaryModel;
+  if (fallbackSpec.cliEngine === eng && fallbackSpec.model) {
+    return fallbackSpec.model;
+  }
+  if (fallbackSpec.model && isModelCompatibleWithCliEngine(eng, fallbackSpec.model)) {
+    return fallbackSpec.model;
+  }
+  if (primaryModel && isModelCompatibleWithCliEngine(eng, primaryModel)) {
+    return primaryModel;
+  }
+  const statuses = getEngineStatuses(store.dataDir, store);
+  const statusForEng = statuses.find((s) => s.engine === eng || (eng === "antigravity-acp" && s.engine === "antigravity"));
+  const candidateModel = statusForEng?.defaultModel || statusForEng?.models?.[0]?.id;
+  if (candidateModel && isModelCompatibleWithCliEngine(eng, candidateModel)) {
+    return candidateModel;
+  }
+  return undefined;
+}
 
 export function createBuiltinAgenticToolExecutor(
   store: ThreePaceStore,
   cwd: string,
   autoApprove: boolean,
+  opts?: {
+    signal?: AbortSignal;
+    threadId?: string;
+    bot?: Bot;
+    addDirs?: string[];
+  },
 ): OpenAiToolExecutor {
-  const resolveTargetPath = (rawPath?: unknown): string => {
+  const canonicalCwd = resolveCanonicalPathForBoundary(cwd);
+  const canonicalDataDir = store.dataDir ? resolveCanonicalPathForBoundary(store.dataDir) : null;
+  const cwdIsInsideDataDir = Boolean(
+    canonicalDataDir &&
+      (canonicalCwd === canonicalDataDir || canonicalCwd.startsWith(canonicalDataDir + path.sep)),
+  );
+
+  const getAllowedRoots = (): string[] => {
+    const snap = store.getSnapshot();
+    const roots = [
+      cwd,
+      ...(opts?.addDirs ?? []),
+      ...(snap.mountedFolders ?? []).map((f) => f.rootPath),
+    ].filter((r): r is string => typeof r === "string" && r.trim().length > 0);
+    return Array.from(new Set(roots.map((r) => path.resolve(r))));
+  };
+
+  const resolveAndValidatePath = (rawPath?: unknown): { ok: true; target: string } | { ok: false; error: string } => {
     const p = typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : ".";
-    return path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p);
+    const resolved = path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p);
+    const canonical = resolveCanonicalPathForBoundary(resolved);
+    const allowedRoots = getAllowedRoots();
+    if (!isPathInsideAnyRoot(canonical, allowedRoots)) {
+      return { ok: false, error: `Access denied: path outside allowed workspace boundary (${p})` };
+    }
+    const baseName = path.basename(canonical).toLowerCase();
+    if (SENSITIVE_DB_FILENAMES.has(baseName)) {
+      return { ok: false, error: `Access denied: sensitive internal file (${baseName})` };
+    }
+    if (
+      canonicalDataDir &&
+      !cwdIsInsideDataDir &&
+      (canonical === canonicalDataDir || canonical.startsWith(canonicalDataDir + path.sep))
+    ) {
+      return { ok: false, error: "Access denied: server data directory is protected" };
+    }
+    return { ok: true, target: canonical };
   };
 
   return async (name: string, args: Record<string, unknown>): Promise<string> => {
     if (name === "read_file") {
-      const target = resolveTargetPath(args.path);
+      const checked = resolveAndValidatePath(args.path);
+      if (!checked.ok) return JSON.stringify(checked);
+      const target = checked.target;
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
         return JSON.stringify({ ok: false, error: `File not found: ${target}` });
       }
@@ -1890,15 +2006,49 @@ export function createBuiltinAgenticToolExecutor(
       if (!autoApprove) {
         return JSON.stringify({ ok: false, error: "Write operations are disabled by this bot's call policy." });
       }
-      const target = resolveTargetPath(args.path);
+      const checked = resolveAndValidatePath(args.path);
+      if (!checked.ok) return JSON.stringify(checked);
+      const target = checked.target;
       const content = typeof args.content === "string" ? args.content : String(args.content ?? "");
+      const existedBefore = fs.existsSync(target) && fs.statSync(target).isFile();
+      const beforeText = existedBefore ? fs.readFileSync(target, "utf8") : "";
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, content, "utf8");
-      return JSON.stringify({ ok: true, path: target, bytesWritten: Buffer.byteLength(content, "utf8") });
+      const review = store.mutate("agentic_file_written", (snap) => {
+        const rev: ReviewDiffItem = {
+          id: makeId("rev"),
+          threadId: opts?.threadId ?? "",
+          docId: null,
+          localFilePath: target,
+          targetTitle: path.basename(target),
+          kind: "code",
+          botId: opts?.bot?.id ?? "bot_agent",
+          botName: opts?.bot?.name ?? "AI",
+          summary: `写入本地文件 ${path.relative(canonicalCwd, target) || path.basename(target)}`,
+          additions: content.split("\n").length,
+          deletions: beforeText ? beforeText.split("\n").length : 0,
+          beforeText,
+          afterText: content,
+          existedBefore,
+          workspaceRoot: canonicalCwd,
+          status: "pending",
+          createdAt: Date.now(),
+        };
+        (snap.reviewDiffs ??= []).unshift(rev);
+        return rev;
+      });
+      return JSON.stringify({
+        ok: true,
+        path: target,
+        bytesWritten: Buffer.byteLength(content, "utf8"),
+        reviewDiffId: review.id,
+      });
     }
 
     if (name === "list_dir") {
-      const target = resolveTargetPath(args.path);
+      const checked = resolveAndValidatePath(args.path);
+      if (!checked.ok) return JSON.stringify(checked);
+      const target = checked.target;
       if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
         return JSON.stringify({ ok: false, error: `Directory not found: ${target}` });
       }
@@ -1915,10 +2065,12 @@ export function createBuiltinAgenticToolExecutor(
         for (const item of items) {
           if (entries.length >= 200) break;
           if (IGNORED_SEARCH_DIRS.has(item.name)) continue;
+          const full = path.join(dir, item.name);
+          if (item.isSymbolicLink() && !resolveAndValidatePath(full).ok) continue;
           const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
           entries.push(item.isDirectory() ? `${rel}/` : rel);
           if (item.isDirectory() && depth < maxDepth) {
-            walk(path.join(dir, item.name), rel, depth + 1);
+            walk(full, rel, depth + 1);
           }
         }
       };
@@ -1927,16 +2079,25 @@ export function createBuiltinAgenticToolExecutor(
     }
 
     if (name === "search_code") {
-      const query = typeof args.query === "string" ? args.query.trim() : "";
-      if (!query) return JSON.stringify({ ok: false, error: "Empty search query." });
-      const target = resolveTargetPath(args.path);
+      const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+      if (!rawQuery) return JSON.stringify({ ok: false, error: "Empty search query." });
+      if (rawQuery.length > 200) {
+        return JSON.stringify({ ok: false, error: "Search query too long (max 200 characters)." });
+      }
+      const query = rawQuery;
+      const checked = resolveAndValidatePath(args.path);
+      if (!checked.ok) return JSON.stringify(checked);
+      const target = checked.target;
       if (!fs.existsSync(target)) return JSON.stringify({ ok: false, error: `Path not found: ${target}` });
       const maxResults = Math.max(1, Math.min(100, typeof args.maxResults === "number" ? Math.floor(args.maxResults) : 40));
       let regex: RegExp | null = null;
-      try {
-        regex = new RegExp(query, "i");
-      } catch {
-        regex = null;
+      const isRiskyRegex = query.length > 120 || REDOS_RISK_RE.test(query);
+      if (!isRiskyRegex) {
+        try {
+          regex = new RegExp(query, "i");
+        } catch {
+          regex = null;
+        }
       }
       const lowerQuery = query.toLowerCase();
       const matches: Array<{ file: string; line: number; text: string }> = [];
@@ -1944,11 +2105,13 @@ export function createBuiltinAgenticToolExecutor(
 
       const scanFile = (filePath: string) => {
         if (matches.length >= maxResults || scannedFiles >= 400) return;
+        const fileCheck = resolveAndValidatePath(filePath);
+        if (!fileCheck.ok) return;
         scannedFiles += 1;
         try {
-          const st = fs.statSync(filePath);
+          const st = fs.statSync(fileCheck.target);
           if (!st.isFile() || st.size > 512 * 1024) return;
-          const content = fs.readFileSync(filePath, "utf8");
+          const content = fs.readFileSync(fileCheck.target, "utf8");
           if (content.includes("\u0000")) return;
           const lines = content.split(/\r?\n/);
           for (let i = 0; i < lines.length; i += 1) {
@@ -1956,7 +2119,7 @@ export function createBuiltinAgenticToolExecutor(
             const hit = regex ? regex.test(line) : line.toLowerCase().includes(lowerQuery);
             if (hit) {
               matches.push({
-                file: path.relative(cwd, filePath) || filePath,
+                file: path.relative(canonicalCwd, fileCheck.target) || fileCheck.target,
                 line: i + 1,
                 text: line.trim().slice(0, 200),
               });
@@ -1980,6 +2143,7 @@ export function createBuiltinAgenticToolExecutor(
           if (matches.length >= maxResults || scannedFiles >= 400) break;
           if (IGNORED_SEARCH_DIRS.has(item.name)) continue;
           const full = path.join(dir, item.name);
+          if (item.isSymbolicLink() && !resolveAndValidatePath(full).ok) continue;
           if (item.isDirectory()) walkSearch(full, depth + 1);
           else if (item.isFile()) scanFile(full);
         }
@@ -2005,6 +2169,7 @@ export function createBuiltinAgenticToolExecutor(
           timeout: timeoutMs,
           maxBuffer: 2 * 1024 * 1024,
           encoding: "utf8",
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         });
         return JSON.stringify({
           ok: true,
@@ -2069,6 +2234,7 @@ export async function runSinglePrompt(
     onSessionId?: (sessionId: string) => void;
     run?: StreamRunHandle;
     onDelta?: (d: string) => void;
+    onResetStream?: () => void;
     onStatus?: (statusText: string) => void;
     onActivity?: () => void;
   },
@@ -2078,7 +2244,18 @@ export async function runSinglePrompt(
     return "";
   }
   const run = opts.run ?? { controller: new AbortController() };
-  const onDelta = opts.onDelta ?? (() => {});
+  const rawOnDelta = opts.onDelta ?? (() => {});
+  let attemptStreamedAny = false;
+  const onDelta = (d: string) => {
+    if (d) attemptStreamedAny = true;
+    rawOnDelta(d);
+  };
+  const resetStreamBeforeRetry = () => {
+    if (attemptStreamedAny) {
+      attemptStreamedAny = false;
+      opts.onResetStream?.();
+    }
+  };
   const settings = loadUserSettings(store);
   const fallbackSpec = parseFallbackSpec(settings.ai.fallbackModel);
   const snapNow = store.getSnapshot();
@@ -2236,6 +2413,7 @@ export async function runSinglePrompt(
             if (openCodeOut) return openCodeOut;
           } catch (ocErr) {
             errors.push(ocErr instanceof Error ? ocErr.message : String(ocErr));
+            resetStreamBeforeRetry();
           }
         }
       }
@@ -2244,7 +2422,12 @@ export async function runSinglePrompt(
       const toolOptions = agenticCwdActive
         ? {
             tools: BUILTIN_AGENTIC_TOOLS,
-            toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove),
+            toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove, {
+              signal: run.controller.signal,
+              threadId: opts.threadId,
+              bot: effectiveBot,
+              addDirs: effectiveAddDirs,
+            }),
             maxToolIterations: 12,
             onStatus: opts.onStatus,
           }
@@ -2267,6 +2450,7 @@ export async function runSinglePrompt(
         );
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
+        resetStreamBeforeRetry();
         if (fallbackSpec.model && fallbackSpec.model !== primaryModel && !run.controller.signal.aborted) {
           try {
             return await runOpenAiStream(
@@ -2285,6 +2469,7 @@ export async function runSinglePrompt(
             );
           } catch (fbErr) {
             errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
+            resetStreamBeforeRetry();
           }
         }
       }
@@ -2302,12 +2487,22 @@ export async function runSinglePrompt(
           : resolveCliBinary(eng);
     if (!bin) continue;
 
+    if (idx > 0) {
+      const fbGuard = evaluateAccountQuotaGuard(store.dataDir, eng, null, store);
+      if (!fbGuard.allowed && fbGuard.action === "block") {
+        errors.push(`${eng}: 配额护栏已阻止回退 (${fbGuard.reason ?? "达到配额上限"})`);
+        continue;
+      }
+    }
+
+    resetStreamBeforeRetry();
+
     const baseCliEnv =
       idx === 0
         ? primaryAccountCtx.env
         : resolveAccountExecutionContext(store.dataDir, eng, undefined).env;
     const cliEnv = collabBridge ? { ...baseCliEnv, ...collabBridge.env } : { ...baseCliEnv };
-    const primaryModelForEng = idx === 0 ? effectiveBot.model : (fallbackSpec.model ?? effectiveBot.model);
+    const primaryModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
     const canResume = Boolean(opts.threadId && supportsCliSessionResume(eng));
     const onSessionId =
       canResume || opts.onSessionId
@@ -2379,6 +2574,7 @@ export async function runSinglePrompt(
         }
       } catch {
         if (run.controller.signal.aborted) return "";
+        resetStreamBeforeRetry();
         if (!explicitResumeId && opts.threadId) {
           deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
         }
@@ -2386,6 +2582,7 @@ export async function runSinglePrompt(
     }
 
     if (run.controller.signal.aborted) return "";
+    resetStreamBeforeRetry();
     try {
       const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
         model: primaryModelForEng,
@@ -2411,6 +2608,7 @@ export async function runSinglePrompt(
       }
     } catch (err) {
       errors.push(`${eng}: ${err instanceof Error ? err.message : String(err)}`);
+      resetStreamBeforeRetry();
     }
 
     if (
@@ -2418,8 +2616,10 @@ export async function runSinglePrompt(
       fallbackSpec.model &&
       fallbackSpec.model !== primaryModelForEng &&
       (!fallbackSpec.cliEngine || fallbackSpec.cliEngine === eng) &&
+      isModelCompatibleWithCliEngine(eng, fallbackSpec.model) &&
       !run.controller.signal.aborted
     ) {
+      resetStreamBeforeRetry();
       try {
         const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
           model: fallbackSpec.model,
@@ -2428,6 +2628,7 @@ export async function runSinglePrompt(
           cwd: effectiveCwd,
           addDirs: effectiveAddDirs,
           autoApprove: effectiveAutoApprove,
+          imagePaths: opts.imagePaths,
           ...(collabBridge
             ? {
                 claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
@@ -2444,6 +2645,7 @@ export async function runSinglePrompt(
         }
       } catch (fbErr) {
         errors.push(`${eng} (${fallbackSpec.model}): ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+        resetStreamBeforeRetry();
       }
     }
   }
@@ -2453,6 +2655,7 @@ export async function runSinglePrompt(
     primaryAccountCtx.apiCreds ??
     resolveApiCredentials(store.dataDir, effectiveBot.engine);
   if (fallbackCreds && !run.controller.signal.aborted) {
+    resetStreamBeforeRetry();
     const apiModel = fallbackSpec.model || fallbackCreds.model;
     try {
       return await runOpenAiStream(
@@ -2492,6 +2695,16 @@ export function stopAiRunByTaskLineId(
     const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
     let finalText = "";
     store.mutate("ai_run_task_stopped", (snap) => {
+      const botStillRunningElsewhere = Array.from(activeRuns.values()).some((r) => r.botId === existing.botId);
+      if (!botStillRunningElsewhere) {
+        const bot = snap.bots.find((b) => b.id === existing.botId);
+        if (bot) {
+          bot.busy = false;
+          bot.turnPhase = "idle";
+          bot.activeSurface = null;
+          bot.currentActivity = null;
+        }
+      }
       const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === existing.messageId);
       if (msg) {
         markRunningToolCallsDone(existing.toolCalls);
@@ -2693,12 +2906,22 @@ export function steerThreadAiRun(
   threadId: string,
   steeringText: string,
 ): { steered: boolean; mergedPrompt: string; previousPartial: string } {
-  const prev = activeRuns.get(threadId);
-  if (!prev) {
+  let matchedKey: string | null = activeRuns.has(threadId) ? threadId : null;
+  if (!matchedKey) {
+    const prefix = `${threadId}::`;
+    for (const key of activeRuns.keys()) {
+      if (key.startsWith(prefix)) {
+        matchedKey = key;
+        break;
+      }
+    }
+  }
+  const prev = matchedKey ? activeRuns.get(matchedKey) : undefined;
+  if (!prev || !matchedKey) {
     return { steered: false, mergedPrompt: steeringText, previousPartial: "" };
   }
   prev.steered = true;
-  activeRuns.delete(threadId);
+  activeRuns.delete(matchedKey);
   terminateRunGracefully(prev);
 
   const now = Date.now();
@@ -2993,8 +3216,8 @@ export function startThreadAiRun(
     needsPlanOrchestration,
     planMode,
     suppressVisiblePlaceholder,
-    createdCardMessage,
   } = startState;
+  let createdCardMessage: Message | null = startState.createdCardMessage;
 
   const effectiveDomain =
     effectiveWorkflowSnapshot.domain ?? detectPromptScoreboardDomain(rawUserRequest);
@@ -3354,6 +3577,16 @@ export function startThreadAiRun(
               turnAttachments: params.userMsg.attachments,
               run,
               onDelta,
+              onResetStream: () => {
+                streamed = "";
+                run.streamedText = "";
+                if (!suppressVisiblePlaceholder) {
+                  store.mutate("ai_stream_reset", (snap) => {
+                    const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+                    if (msg) msg.text = "";
+                  });
+                }
+              },
               onStatus,
               onActivity: resetIdleWatchdog,
             });
@@ -3549,6 +3782,7 @@ export function startThreadAiRun(
               if (existingCard) {
                 existingCard.text = liveCard.title;
                 existingCard.liveTaskCard = structuredClone(liveCard);
+                createdCardMessage = existingCard;
               } else {
                 const newCard: Message = {
                   id: makeId("msg"),
@@ -3563,6 +3797,7 @@ export function startThreadAiRun(
                 };
                 threadMsgs.push(newCard);
                 helpers.emitMessage(newCard);
+                createdCardMessage = newCard;
               }
               upsertTaskNeedsYouInDraft(draft, {
                 taskLineId: tl.id,
@@ -3582,6 +3817,9 @@ export function startThreadAiRun(
               b.currentActivity = null;
             }
           });
+          if (createdCardMessage) {
+            pushMessageToP2pIfRegistered(store, params.threadId, createdCardMessage);
+          }
           void notifyPairedMobiles(
             {
               kind: "approval",
@@ -3605,6 +3843,7 @@ export function startThreadAiRun(
         // Standard completion OR Final Delivery Turn completion
         let resolvedText = output;
         let emittedDeliveryMessage = false;
+        let completedTaskCardForP2p: Message | null = null;
 
         store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap, helpers) => {
           const bot = snap.bots.find((b) => b.id === params.bot.id);
@@ -3635,13 +3874,7 @@ export function startThreadAiRun(
           }
 
           if (ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers) {
-            // Remove transient live task_card message once Lead finishes its final delivery message
-            const msgs = snap.messagesByThread[params.threadId];
-            if (msgs) {
-              snap.messagesByThread[params.threadId] = msgs.filter(
-                (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === ownTl.id),
-              );
-            }
+            removeTaskNeedsYouInDraft(snap, ownTl.id);
             ownTl.liveTaskCard.phase = "completed";
             ownTl.liveTaskCard.toolCallCount = run.toolCalls.length;
             ownTl.liveTaskCard.updatedAt = finishedAt;
@@ -3667,6 +3900,20 @@ export function startThreadAiRun(
                 }
               }
             }
+            // Capture completed task_card snapshot for P2P peers before removing transient local card
+            const msgs = snap.messagesByThread[params.threadId];
+            if (msgs) {
+              const cardMsg = msgs.find(
+                (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === ownTl.id,
+              );
+              if (cardMsg) {
+                cardMsg.liveTaskCard = structuredClone(ownTl.liveTaskCard);
+                completedTaskCardForP2p = structuredClone(cardMsg);
+              }
+              snap.messagesByThread[params.threadId] = msgs.filter(
+                (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === ownTl.id),
+              );
+            }
           }
 
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
@@ -3688,7 +3935,7 @@ export function startThreadAiRun(
               existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
             }
             emittedDeliveryMessage = true;
-          } else if (!ownAwaitingApproval && !ownHasActiveWorkers) {
+          } else if (suppressVisiblePlaceholder && !ownAwaitingApproval && !ownHasActiveWorkers) {
             // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
             markRunningToolCallsDone(run.toolCalls);
             resolvedText = output || fallbackText;
@@ -3737,6 +3984,10 @@ export function startThreadAiRun(
             }
           }
         });
+
+        if (completedTaskCardForP2p) {
+          pushMessageToP2pIfRegistered(store, params.threadId, completedTaskCardForP2p);
+        }
 
         if (emittedDeliveryMessage) {
           store.broadcast({

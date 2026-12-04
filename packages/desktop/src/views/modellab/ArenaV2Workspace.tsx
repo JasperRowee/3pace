@@ -1771,6 +1771,8 @@ export function ArenaV2Workspace({
         setSavePromptTitle("");
         setPromptSavedNotice(`已收藏「${res.item.title}」到题库`);
         window.setTimeout(() => setPromptSavedNotice(null), 2400);
+      } else {
+        setErrorMsg("收藏到题库失败，请检查本机服务连接");
       }
     } finally {
       setSavingPrompt(false);
@@ -1946,11 +1948,14 @@ export function ArenaV2Workspace({
         avatarShape: c.avatarShape,
         engine: c.engine,
         model: c.model,
+        ...(c.accountProfileId ? { accountProfileId: c.accountProfileId } : {}),
         effortLevel: c.effortLevel,
         useSystemPrompt: c.useSystemPrompt,
         workflow: c.useSystemPrompt ? c.workflow : null,
-      }));
+      })) as ArenaContestantSpec[];
 
+      const fallbackEngine = modelOptions[0]?.engine || "openai";
+      const fallbackModel = modelOptions[0]?.model || "gpt-4o";
       const payloadJudges: ArenaJudgeSpec[] = judges.map((j) => ({
         id: j.id,
         codename: j.kind === "human" ? realUserName : j.codename.trim() || "Judge",
@@ -1959,12 +1964,13 @@ export function ArenaV2Workspace({
         kind: j.kind,
         ...(j.kind === "ai"
           ? {
-              engine: j.engine ?? modelOptions[0]?.engine ?? "openai",
-              model: j.model ?? modelOptions[0]?.model ?? "gpt-4o",
+              engine: j.engine || fallbackEngine,
+              model: j.model || fallbackModel,
+              ...(j.accountProfileId ? { accountProfileId: j.accountProfileId } : {}),
               effortLevel: j.effortLevel,
             }
           : {}),
-      }));
+      })) as ArenaJudgeSpec[];
 
       const res = await desktopApi.createArenaV2Session({
         prompt: cleanPrompt,
@@ -1989,10 +1995,13 @@ export function ArenaV2Workspace({
 
   const handleApproveContestant = async (sessionId: string, contestantId: string) => {
     setApprovingIds((prev) => ({ ...prev, [contestantId]: true }));
+    setErrorMsg(null);
     try {
       const res = await desktopApi.approveArenaV2Contestant(sessionId, contestantId);
       if (res.ok && res.session) {
         setActiveSession(res.session);
+      } else {
+        setErrorMsg(res.error || "批准选手操作失败，请稍后重试");
       }
     } finally {
       setApprovingIds((prev) => ({ ...prev, [contestantId]: false }));
@@ -2001,11 +2010,14 @@ export function ArenaV2Workspace({
 
   const handleStopContestant = async (sessionId: string, contestantId: string) => {
     setStoppingIds((prev) => ({ ...prev, [contestantId]: true }));
+    setErrorMsg(null);
     try {
       const res = await desktopApi.stopArenaV2Contestant(sessionId, contestantId);
       if (res.ok && res.session) {
         setActiveSession(res.session);
         setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      } else {
+        setErrorMsg(res.error || "停止选手运行失败，请稍后重试");
       }
     } finally {
       setStoppingIds((prev) => ({ ...prev, [contestantId]: false }));
@@ -2028,11 +2040,14 @@ export function ArenaV2Workspace({
 
     if (scoreItems.length === 0) return;
     setSubmittingHuman(true);
+    setErrorMsg(null);
     try {
       const res = await desktopApi.submitArenaV2HumanScores(activeSession.id, scoreItems);
       if (res.ok && res.session) {
         setActiveSession(res.session);
         setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      } else {
+        setErrorMsg(res.error || "提交人工评分失败，请稍后重试");
       }
     } finally {
       setSubmittingHuman(false);
@@ -2042,11 +2057,14 @@ export function ArenaV2Workspace({
   const handleRevealNow = async () => {
     if (!activeSession) return;
     setRevealing(true);
+    setErrorMsg(null);
     try {
       const res = await desktopApi.revealArenaV2Session(activeSession.id);
       if (res.ok && res.session) {
         setActiveSession(res.session);
         setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      } else {
+        setErrorMsg(res.error || "揭晓盲测结果失败，请稍后重试");
       }
     } finally {
       setRevealing(false);

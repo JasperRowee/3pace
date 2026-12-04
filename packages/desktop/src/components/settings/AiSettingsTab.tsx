@@ -7,12 +7,13 @@ import type {
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
 import { Box, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi, type EnginesStatusResponse, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
   clampQuotaPct,
+  formatQuotaUsageSummary,
   hasLiveQuotaSignal,
   isGeminiFamilyEngine,
   normalizeAccountDisplayName,
@@ -20,6 +21,25 @@ import {
   resolveUnifiedEngineQuota,
 } from "../AccountDetailModal.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+async function fetchEnginesStatusFresh(): Promise<EnginesStatusResponse | null> {
+  try {
+    const res = await fetch(`${API_ORIGIN}/api/engines/status?force=1`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as EnginesStatusResponse | EngineAccountStatus[];
+    if (Array.isArray(data)) return { engines: data };
+    return {
+      engines: Array.isArray(data.engines) ? data.engines : [],
+      defaultEngine: data.defaultEngine,
+      telegram: data.telegram,
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface PlatformAccountItem {
   engine: EngineAccountStatus;
@@ -239,6 +259,8 @@ function buildCompactQuotaSummary(
   const bars: Array<{ pct: number; secondary?: boolean }> = [];
   let text = "";
 
+  const usageSummary = formatQuotaUsageSummary(quota);
+
   if (fiveHourLeft !== null && sevenDayLeft !== null) {
     bars.push({ pct: fiveHourLeft }, { pct: sevenDayLeft, secondary: true });
     text = `5h ${fiveHourLeft}% · 7天 ${sevenDayLeft}%`;
@@ -251,6 +273,8 @@ function buildCompactQuotaSummary(
   } else if (modelAvgLeft !== null) {
     bars.push({ pct: modelAvgLeft });
     text = `余 ${modelAvgLeft}%`;
+  } else if (usageSummary) {
+    text = usageSummary;
   } else if ((quota.turnsToday ?? 0) > 0) {
     text = `今日 ${quota.turnsToday} 轮`;
   } else {
@@ -308,7 +332,7 @@ export function AiSettingsTab({
   defaultModel: string;
   saving: boolean;
   feedback: string | null;
-  onReload: () => void;
+  onReload: (force?: boolean) => void;
   onSelectEngine: (eng: string) => void;
   onApiKeyChange: (v: string) => void;
   onBaseUrlChange: (v: string) => void;
@@ -324,18 +348,24 @@ export function AiSettingsTab({
   const [openCodeFeedback, setOpenCodeFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [concurrencyDraft, setConcurrencyDraft] = useState(String(settings.ai.maxConcurrency));
 
-  // Add-account inline form state (for platforms with existing accounts)
-  const [addingForPlatform, setAddingForPlatform] = useState<PlatformSection["id"] | null>(null);
-  const [newAccLabel, setNewAccLabel] = useState("");
-  const [newAccKey, setNewAccKey] = useState("");
-  const [creatingAcc, setCreatingAcc] = useState(false);
-  const [platformFeedback, setPlatformFeedback] = useState<{ platformId: PlatformSection["id"]; text: string } | null>(null);
-
-  // Disconnected platform 2-path connect state (OAuth CLI vs API Key)
-  const [connectingPlatform, setConnectingPlatform] = useState<PlatformSection["id"] | null>(null);
+  // Unified 1st & 2nd+ account 2-path connect panel state
+  const [connectPanelPlatform, setConnectPanelPlatform] = useState<PlatformSection["id"] | null>(null);
+  const [connectRemark, setConnectRemark] = useState("");
   const [connectApiKey, setConnectApiKey] = useState("");
   const [launchingOAuthFor, setLaunchingOAuthFor] = useState<PlatformSection["id"] | null>(null);
   const [savingConnectKey, setSavingConnectKey] = useState(false);
+  const [platformFeedback, setPlatformFeedback] = useState<{ platformId: PlatformSection["id"]; text: string } | null>(null);
+
+  // Live OAuth terminal login polling state
+  const [oauthPolling, setOauthPolling] = useState<{
+    platformId: PlatformSection["id"];
+    engineId: AiEngineId;
+    accountId: string;
+    label: string;
+    startedAt: number;
+  } | null>(null);
+  const onReloadRef = useRef(onReload);
+  onReloadRef.current = onReload;
 
   // Official OpenAI-compatible API platform inline key config state
   const [editingApiEngine, setEditingApiEngine] = useState<OfficialApiPlatformSpec["engine"] | null>(null);
@@ -372,21 +402,6 @@ export function AiSettingsTab({
           raw.environments?.some((env) => env.id?.toLowerCase().includes("opencode") && env.available),
       );
       if (detected) setOpenCodeInstalled(true);
-    });
-    void desktopApi.fetchEnginesStatus().then((res) => {
-      if (!active || !res) return;
-      const raw = res as unknown as {
-        openCodeInstalled?: boolean;
-        openCode?: { installed?: boolean };
-        engines?: Array<{ openCodeInstalled?: boolean }>;
-      };
-      if (
-        raw.openCodeInstalled ||
-        raw.openCode?.installed ||
-        raw.engines?.some((e) => e.openCodeInstalled)
-      ) {
-        setOpenCodeInstalled(true);
-      }
     });
     void desktopApi.fetchOpenCodeHarnessStatus().then((status) => {
       if (!active || !status) return;
@@ -678,22 +693,105 @@ export function AiSettingsTab({
     }
   };
 
-  const handleLaunchOAuth = async (section: PlatformSection) => {
+  const checkOAuthPollOnce = useCallback(
+    async (target: { platformId: PlatformSection["id"]; engineId: AiEngineId; accountId: string; label: string; startedAt: number }) => {
+      const fresh = await fetchEnginesStatusFresh();
+      if (!fresh?.engines) return false;
+      const eng = fresh.engines.find((e) => e.engine === target.engineId);
+      const matchedAcc = eng?.accounts?.find((a) => a.id === target.accountId);
+      const isDefaultTarget = target.accountId.startsWith("default_");
+      const authed = Boolean(
+        matchedAcc?.authenticated ||
+          hasLiveQuotaSignal(matchedAcc?.quota) ||
+          (isDefaultTarget && (eng?.available || hasLiveQuotaSignal(eng?.quota))),
+      );
+      if (authed) {
+        setOauthPolling(null);
+        setConnectPanelPlatform((cur) => (cur === target.platformId ? null : cur));
+        setPlatformFeedback({
+          platformId: target.platformId,
+          text: `「${target.label}」已完成终端登录并同步实时额度`,
+        });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReloadRef.current(true);
+        return true;
+      }
+      onReloadRef.current(false);
+      return false;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!oauthPolling) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      if (Date.now() - oauthPolling.startedAt > 120_000) {
+        setOauthPolling(null);
+        setPlatformFeedback({
+          platformId: oauthPolling.platformId,
+          text: "等待终端登录超时（120 秒），完成登录后可点击「刷新状态」手动同步",
+        });
+        return;
+      }
+      void checkOAuthPollOnce(oauthPolling);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [oauthPolling, checkOAuthPollOnce]);
+
+  const handleOneClickOAuth = async (section: PlatformSection) => {
     if (launchingOAuthFor) return;
+    const isFirstAccount = section.accounts.length === 0;
+    const trimmedRemark = connectRemark.trim();
+    const defaultLabel = isFirstAccount ? section.name : `账号 ${section.accounts.length + 1}`;
+    const effectiveLabel = trimmedRemark || defaultLabel;
+
     setLaunchingOAuthFor(section.id);
     setPlatformFeedback(null);
     try {
-      const res = await desktopApi.launchEngineAccountLogin(`default_${section.addEngineId}`);
-      if (res.ok) {
+      let targetAccountId = `default_${section.addEngineId}`;
+      if (!isFirstAccount || trimmedRemark) {
+        const created = await desktopApi.addEngineAccount({
+          engine: section.addEngineId,
+          label: effectiveLabel,
+          setDefault: isFirstAccount,
+        });
+        if (!created.ok || !created.account?.id) {
+          setPlatformFeedback({
+            platformId: section.id,
+            text: created.error ?? `创建 ${section.name} 隔离账号失败`,
+          });
+          return;
+        }
+        targetAccountId = created.account.id;
+      }
+
+      const loginRes = await desktopApi.launchEngineAccountLogin(targetAccountId);
+      if (loginRes.ok) {
+        setConnectRemark("");
+        setOauthPolling({
+          platformId: section.id,
+          engineId: section.addEngineId,
+          accountId: targetAccountId,
+          label: effectiveLabel,
+          startedAt: Date.now(),
+        });
         setPlatformFeedback({
           platformId: section.id,
-          text: res.message ?? `已为 ${section.name} 启动终端登录，完成后点击「刷新状态」即可生效`,
+          text: loginRes.message ?? `已为「${effectiveLabel}」拉起终端 OAuth 登录，完成后将自动刷新额度`,
         });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReload(true);
       } else {
         setPlatformFeedback({
           platformId: section.id,
-          text: res.error ?? `启动 ${section.name} 终端登录失败`,
+          text: loginRes.error ?? `启动 ${section.name} 终端登录失败`,
         });
+        onReload(true);
       }
     } finally {
       setLaunchingOAuthFor(null);
@@ -703,62 +801,51 @@ export function AiSettingsTab({
   const handleConnectApiKey = async (section: PlatformSection) => {
     const trimmedKey = connectApiKey.trim();
     if (!trimmedKey || savingConnectKey) return;
+    const isFirstAccount = section.accounts.length === 0;
+    const trimmedRemark = connectRemark.trim();
+    const effectiveLabel = trimmedRemark || (isFirstAccount ? section.name : `账号 ${section.accounts.length + 1}`);
+
     setSavingConnectKey(true);
     setPlatformFeedback(null);
     try {
-      const res = await desktopApi.saveEngineConfig({
-        engine: section.addEngineId,
-        apiKey: trimmedKey,
-      });
-      if (res.ok) {
+      let ok = false;
+      let errMsg: string | undefined;
+      if (isFirstAccount && !trimmedRemark) {
+        const res = await desktopApi.saveEngineConfig({
+          engine: section.addEngineId,
+          apiKey: trimmedKey,
+        });
+        ok = res.ok;
+        errMsg = res.error;
+      } else {
+        const res = await desktopApi.addEngineAccount({
+          engine: section.addEngineId,
+          label: effectiveLabel,
+          apiKey: trimmedKey,
+          setDefault: isFirstAccount,
+        });
+        ok = res.ok;
+        errMsg = res.error;
+      }
+
+      if (ok) {
         setConnectApiKey("");
-        setConnectingPlatform(null);
+        setConnectRemark("");
+        setConnectPanelPlatform(null);
         setPlatformFeedback({
           platformId: section.id,
-          text: `已保存 ${section.name} API Key 并连接`,
+          text: `已保存「${effectiveLabel}」API Key 并连接`,
         });
         window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
-        onReload();
+        onReload(true);
       } else {
         setPlatformFeedback({
           platformId: section.id,
-          text: res.error ?? "保存 API Key 失败，请检查本机服务连接",
+          text: errMsg ?? "保存 API Key 失败，请检查本机服务连接",
         });
       }
     } finally {
       setSavingConnectKey(false);
-    }
-  };
-
-  const handleAddAccount = async (section: PlatformSection) => {
-    const label = newAccLabel.trim();
-    if (!label || creatingAcc) return;
-    setCreatingAcc(true);
-    setPlatformFeedback(null);
-    try {
-      const res = await desktopApi.addEngineAccount({
-        engine: section.addEngineId,
-        label,
-        apiKey: newAccKey.trim() || undefined,
-        setDefault: true,
-      });
-      if (res.ok) {
-        setNewAccLabel("");
-        setNewAccKey("");
-        setAddingForPlatform(null);
-        setPlatformFeedback({
-          platformId: section.id,
-          text: newAccKey.trim()
-            ? `已添加账号「${label}」并保存独立 API Key`
-            : `已创建隔离账号「${label}」，点击该账号即可完成终端登录`,
-        });
-        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
-        onReload();
-      } else {
-        setPlatformFeedback({ platformId: section.id, text: res.error ?? "创建账号失败" });
-      }
-    } finally {
-      setCreatingAcc(false);
     }
   };
 
@@ -803,7 +890,7 @@ export function AiSettingsTab({
           text: trimmedKey ? `已保存 ${item.spec.name} API Key` : `已更新 ${item.spec.name} 配置`,
         });
         window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
-        onReload();
+        onReload(true);
       } else {
         setApiFeedback({
           engine: item.spec.engine,
@@ -842,7 +929,7 @@ export function AiSettingsTab({
             按平台统一管理本机登录账号与实时额度，点击账号查看详情与绑定 Bot
           </p>
         </div>
-        <Button size="xs" variant="ghost" onClick={onReload} disabled={loading}>
+        <Button size="xs" variant="ghost" onClick={() => onReload(true)} disabled={loading}>
           <RefreshCw size={12} className={loading ? "animate-spin" : ""} /> 刷新状态
         </Button>
       </div>
@@ -859,10 +946,159 @@ export function AiSettingsTab({
         </div>
 
         {platformSections.map((section) => {
-          const isAddingHere = addingForPlatform === section.id;
-          const isConnectingHere = connectingPlatform === section.id;
+          const isPanelOpen = connectPanelPlatform === section.id;
           const isDisconnected = section.accounts.length === 0;
+          const isPollingHere = oauthPolling?.platformId === section.id;
           const msg = platformFeedback?.platformId === section.id ? platformFeedback.text : null;
+
+          const renderUnifiedConnectPanel = (insideCard: boolean) => (
+            <div
+              className={cn("flex flex-col gap-2.5", insideCard ? "px-3.5 py-3" : "rounded-[12px] p-3")}
+              style={{
+                background: "var(--bg-subtle)",
+                borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
+                border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {/* Optional Account Remark (shared by both OAuth and API Key paths) */}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={connectRemark}
+                  onChange={(e) => setConnectRemark(e.target.value)}
+                  placeholder={
+                    isDisconnected
+                      ? "账号备注（可选，留空为默认主账号）"
+                      : `账号备注（可选，留空默认「账号 ${section.accounts.length + 1}」）`
+                  }
+                  className="tp-input min-w-0 flex-1"
+                  style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                />
+                {!isDisconnected ? (
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    独立隔离目录，互不串号，不会覆盖当前默认
+                  </span>
+                ) : null}
+              </div>
+
+              {/* Path 1: Official Subscription OAuth */}
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <Terminal size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                    <span
+                      className="font-medium"
+                      style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                    >
+                      订阅账号登录 (官方 OAuth)
+                    </span>
+                  </div>
+                  <p
+                    className="mt-1 mb-0"
+                    style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                  >
+                    一键创建隔离档案并拉起终端 OAuth，完成登录后自动检测状态与实时额度
+                  </p>
+                </div>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={launchingOAuthFor === section.id}
+                  onClick={() => void handleOneClickOAuth(section)}
+                >
+                  {launchingOAuthFor === section.id ? (
+                    <Loader2 size={11.5} className="animate-spin" />
+                  ) : (
+                    <Terminal size={11.5} />
+                  )}
+                  <span>{launchingOAuthFor === section.id ? "启动中…" : "一键终端登录"}</span>
+                </Button>
+              </div>
+
+              {/* Path 2: API Key Direct */}
+              <div
+                className="flex flex-col gap-2 rounded-[10px] px-3 py-2.5"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <KeyRound size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                    <span
+                      className="font-medium"
+                      style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                    >
+                      API Key 直连
+                    </span>
+                  </div>
+                  <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                    无需安装 CLI，密钥仅加密保存在本机
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={connectApiKey}
+                    onChange={(e) => setConnectApiKey(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && void handleConnectApiKey(section)}
+                    placeholder={section.keyPlaceholder}
+                    className="tp-input font-mono-code flex-1"
+                    style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                  />
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={!connectApiKey.trim() || savingConnectKey}
+                    onClick={() => void handleConnectApiKey(section)}
+                  >
+                    {savingConnectKey ? "连接中…" : "保存并连接"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+
+          const renderPollingBanner = (insideCard: boolean) =>
+            isPollingHere && oauthPolling ? (
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2",
+                  insideCard ? "px-3.5 py-2" : "rounded-[10px] px-3 py-2",
+                )}
+                style={{
+                  background: "var(--bg-subtle)",
+                  borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
+                  border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
+                  fontSize: 11.5,
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Loader2 size={12} className="animate-spin shrink-0" />
+                  <span>正在等待终端登录完成…（{oauthPolling.label}）</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => void checkOAuthPollOnce(oauthPolling)}
+                  >
+                    <RefreshCw size={11} /> 立即刷新
+                  </Button>
+                  <Button size="xs" variant="ghost" onClick={() => setOauthPolling(null)}>
+                    取消
+                  </Button>
+                </div>
+              </div>
+            ) : null;
 
           if (isDisconnected) {
             return (
@@ -903,112 +1139,22 @@ export function AiSettingsTab({
 
                   <Button
                     size="xs"
-                    variant={isConnectingHere ? "secondary" : "primary"}
+                    variant={isPanelOpen ? "secondary" : "primary"}
                     onClick={() => {
-                      setConnectingPlatform(isConnectingHere ? null : section.id);
+                      setConnectPanelPlatform(isPanelOpen ? null : section.id);
+                      setConnectRemark("");
                       setConnectApiKey("");
                       setPlatformFeedback(null);
                     }}
                   >
-                    {isConnectingHere ? "收起" : "连接账号"}
+                    {isPanelOpen ? "收起" : "连接账号"}
                   </Button>
                 </div>
 
-                {/* Clean 2-Path Connect Panel: Official OAuth CLI vs API Key Direct */}
-                {isConnectingHere ? (
-                  <div
-                    className="flex flex-col gap-2.5 px-3.5 py-3"
-                    style={{
-                      background: "var(--bg-subtle)",
-                      borderTop: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    {/* Path 1: Official Subscription OAuth */}
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
-                      style={{
-                        background: "var(--bg-panel)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <Terminal size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
-                          <span
-                            className="font-medium"
-                            style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            订阅账号登录 (官方 OAuth)
-                          </span>
-                        </div>
-                        <p
-                          className="mt-1 mb-0"
-                          style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
-                        >
-                          自动检测并安装官方 CLI 后拉起浏览器登录，关闭官方客户端仍可独立运行
-                        </p>
-                      </div>
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        disabled={launchingOAuthFor === section.id}
-                        onClick={() => void handleLaunchOAuth(section)}
-                      >
-                        {launchingOAuthFor === section.id ? (
-                          <Loader2 size={11.5} className="animate-spin" />
-                        ) : (
-                          <Terminal size={11.5} />
-                        )}
-                        <span>{launchingOAuthFor === section.id ? "启动中…" : "打开终端登录"}</span>
-                      </Button>
-                    </div>
+                {isPanelOpen ? renderUnifiedConnectPanel(true) : null}
+                {renderPollingBanner(true)}
 
-                    {/* Path 2: API Key Direct */}
-                    <div
-                      className="flex flex-col gap-2 rounded-[10px] px-3 py-2.5"
-                      style={{
-                        background: "var(--bg-panel)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <KeyRound size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
-                          <span
-                            className="font-medium"
-                            style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            API Key 直连
-                          </span>
-                        </div>
-                        <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                          无需安装 CLI，密钥仅加密保存在本机
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="password"
-                          value={connectApiKey}
-                          onChange={(e) => setConnectApiKey(e.target.value)}
-                          onKeyDown={(e) => e.key === "Enter" && void handleConnectApiKey(section)}
-                          placeholder={section.keyPlaceholder}
-                          className="tp-input font-mono-code flex-1"
-                          style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
-                        />
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          disabled={!connectApiKey.trim() || savingConnectKey}
-                          onClick={() => void handleConnectApiKey(section)}
-                        >
-                          {savingConnectKey ? "连接中…" : "保存并连接"}
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-
-                {msg ? (
+                {msg && !isPollingHere ? (
                   <div
                     className="px-3.5 py-2"
                     style={{
@@ -1048,14 +1194,19 @@ export function AiSettingsTab({
 
                 <Button
                   size="xs"
-                  variant="ghost"
+                  variant={isPanelOpen ? "secondary" : "ghost"}
                   onClick={() => {
-                    setAddingForPlatform(isAddingHere ? null : section.id);
-                    setNewAccLabel("");
-                    setNewAccKey("");
+                    setConnectPanelPlatform(isPanelOpen ? null : section.id);
+                    setConnectRemark("");
+                    setConnectApiKey("");
+                    setPlatformFeedback(null);
                   }}
                 >
-                  <Plus size={12} /> 添加账号
+                  {isPanelOpen ? "收起" : (
+                    <>
+                      <Plus size={12} /> 添加账号
+                    </>
+                  )}
                 </Button>
               </div>
 
@@ -1201,60 +1352,11 @@ export function AiSettingsTab({
                 })}
               </div>
 
-              {/* Inline Add Account Form */}
-              {isAddingHere ? (
-                <div
-                  className="flex flex-col gap-2.5 rounded-[12px] p-3"
-                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      autoFocus
-                      type="text"
-                      value={newAccLabel}
-                      onChange={(e) => setNewAccLabel(e.target.value)}
-                      onKeyDown={(e) => e.key === "Enter" && void handleAddAccount(section)}
-                      placeholder="账号备注（如：工作号 / 备用号）"
-                      className="tp-input"
-                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
-                    />
-                    <input
-                      type="password"
-                      value={newAccKey}
-                      onChange={(e) => setNewAccKey(e.target.value)}
-                      onKeyDown={(e) => e.key === "Enter" && void handleAddAccount(section)}
-                      placeholder="可选 API Key（留空则走终端登录）"
-                      className="tp-input font-mono-code"
-                      style={{ height: 32, fontSize: 12, background: "var(--bg-elevated)" }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                      将为该账号分配独立 CLI Profile 目录，互不串号
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => setAddingForPlatform(null)}
-                        disabled={creatingAcc}
-                      >
-                        取消
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        disabled={!newAccLabel.trim() || creatingAcc}
-                        onClick={() => void handleAddAccount(section)}
-                      >
-                        {creatingAcc ? "添加中…" : "确认添加"}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
+              {/* Unified 2-Path Connect Panel for 2nd+ Accounts */}
+              {isPanelOpen ? renderUnifiedConnectPanel(false) : null}
+              {renderPollingBanner(false)}
 
-              {msg ? (
+              {msg && !isPollingHere ? (
                 <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", paddingLeft: 4 }}>{msg}</div>
               ) : null}
             </section>
@@ -2017,7 +2119,7 @@ export function AiSettingsTab({
         account={activeDetailSelection.account}
         allEngines={engines}
         onClose={() => setDetailTarget(null)}
-        onUpdated={onReload}
+        onUpdated={() => onReload(true)}
       />
     </div>
   );

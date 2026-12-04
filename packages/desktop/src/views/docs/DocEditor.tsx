@@ -533,11 +533,11 @@ function RichDocMarkdown({
   return <div>{blocks}</div>;
 }
 
-export function DocEditor({ doc }: { doc: DocItem }) {
+export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const { snapshot, theme, updateDocOptimistic, setDocsSelectionLabel, resolveReview } = useAppState();
   const isDark = theme === "dark";
 
-  const [mode, setMode] = useState<DocMode>("edit");
+  const [mode, setMode] = useState<DocMode>(readOnly ? "preview" : "edit");
   const [text, setText] = useState(doc.content);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [blockMenuOpen, setBlockMenuOpen] = useState(false);
@@ -557,8 +557,10 @@ export function DocEditor({ doc }: { doc: DocItem }) {
   textRef.current = text;
   const lastCommittedRef = useRef(doc.content);
   const saveTimerRef = useRef<number | null>(null);
+  const inFlightSaveRef = useRef(0);
   const lastTypingPushRef = useRef<number>(0);
   const docIdRef = useRef(doc.id);
+  const prevReadOnlyRef = useRef(readOnly);
 
   // Sync when switching docs or when an external bot updates doc.content
   useEffect(() => {
@@ -566,9 +568,15 @@ export function DocEditor({ doc }: { doc: DocItem }) {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
-        void updateDocOptimistic(docIdRef.current, { content: textRef.current });
+        if (!prevReadOnlyRef.current) {
+          inFlightSaveRef.current += 1;
+          void updateDocOptimistic(docIdRef.current, { content: textRef.current }).finally(() => {
+            inFlightSaveRef.current = Math.max(0, inFlightSaveRef.current - 1);
+          });
+        }
       }
       docIdRef.current = doc.id;
+      prevReadOnlyRef.current = readOnly;
       lastCommittedRef.current = doc.content;
       setText(doc.content);
       setPast([]);
@@ -577,14 +585,32 @@ export function DocEditor({ doc }: { doc: DocItem }) {
       setDocsSelectionLabel("全文");
       selectionRef.current = { start: 0, end: 0 };
       setCurrentBlockStyle(detectBlockStyleAt(doc.content, 0));
+      if (readOnly) setMode("preview");
       return;
     }
 
-    if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
+    if (readOnly && !prevReadOnlyRef.current) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        inFlightSaveRef.current += 1;
+        void updateDocOptimistic(docIdRef.current, { content: textRef.current }).finally(() => {
+          inFlightSaveRef.current = Math.max(0, inFlightSaveRef.current - 1);
+        });
+      }
+      setMode("preview");
+    }
+    prevReadOnlyRef.current = readOnly;
+
+    if (
+      doc.content !== lastCommittedRef.current &&
+      saveTimerRef.current === null &&
+      inFlightSaveRef.current === 0
+    ) {
       lastCommittedRef.current = doc.content;
       setText(doc.content);
     }
-  }, [doc.id, doc.content, setDocsSelectionLabel, updateDocOptimistic]);
+  }, [doc.id, doc.content, readOnly, setDocsSelectionLabel, updateDocOptimistic]);
 
   // Flush any pending debounced save on unmount
   useEffect(() => {
@@ -592,7 +618,9 @@ export function DocEditor({ doc }: { doc: DocItem }) {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
-        void updateDocOptimistic(docIdRef.current, { content: textRef.current });
+        if (!prevReadOnlyRef.current) {
+          void updateDocOptimistic(docIdRef.current, { content: textRef.current });
+        }
       }
     };
   }, [updateDocOptimistic]);
@@ -618,6 +646,7 @@ export function DocEditor({ doc }: { doc: DocItem }) {
 
   const scheduleSave = useCallback(
     (nextText: string) => {
+      if (readOnly) return;
       setSaveState("saving");
       lastCommittedRef.current = nextText;
       if (saveTimerRef.current !== null) {
@@ -626,12 +655,16 @@ export function DocEditor({ doc }: { doc: DocItem }) {
       const targetDocId = doc.id;
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
+        inFlightSaveRef.current += 1;
         void updateDocOptimistic(targetDocId, { content: nextText }).finally(() => {
-          setSaveState("saved");
+          inFlightSaveRef.current = Math.max(0, inFlightSaveRef.current - 1);
+          if (inFlightSaveRef.current === 0 && saveTimerRef.current === null) {
+            setSaveState("saved");
+          }
         });
       }, 240);
     },
-    [doc.id, updateDocOptimistic],
+    [doc.id, readOnly, updateDocOptimistic],
   );
 
   const restoreSelection = useCallback((start: number, end: number) => {
@@ -647,6 +680,7 @@ export function DocEditor({ doc }: { doc: DocItem }) {
 
   const applyEdit = useCallback(
     (nextText: string, nextStart: number, nextEnd: number, pushHistory = true) => {
+      if (readOnly) return;
       if (pushHistory) {
         const prevEntry: HistoryEntry = {
           text: textRef.current,
@@ -920,6 +954,7 @@ export function DocEditor({ doc }: { doc: DocItem }) {
   );
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    if (readOnly) return;
     const nextVal = e.target.value;
     const now = Date.now();
     const prevVal = textRef.current;
@@ -1590,6 +1625,7 @@ export function DocEditor({ doc }: { doc: DocItem }) {
               <textarea
                 ref={taRef}
                 value={text}
+                readOnly={readOnly}
                 onChange={handleTextareaChange}
                 onKeyDown={handleTextareaKeyDown}
                 onSelect={handleSelectSync}
@@ -1639,6 +1675,7 @@ export function DocEditor({ doc }: { doc: DocItem }) {
               <textarea
                 ref={taRef}
                 value={text}
+                readOnly={readOnly}
                 onChange={handleTextareaChange}
                 onKeyDown={handleTextareaKeyDown}
                 onSelect={handleSelectSync}

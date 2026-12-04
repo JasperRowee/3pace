@@ -1211,6 +1211,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                       onClick={() => {
                         if (actionError?.retryPayload) {
                           void runAction(actionError.retryPayload, true);
+                        } else if (isPeerMode && peerSessionId) {
+                          void fetchPeerScreen(selectedTarget, peerSessionId);
                         } else {
                           void fetchScreen();
                         }
@@ -1341,7 +1343,13 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                     {screenError && (
                       <button
                         type="button"
-                        onClick={() => void fetchScreen()}
+                        onClick={() => {
+                          if (isPeerMode && peerSessionId) {
+                            void fetchPeerScreen(selectedTarget, peerSessionId);
+                          } else {
+                            void fetchScreen();
+                          }
+                        }}
                         style={{
                           padding: "6px 14px",
                           borderRadius: 999,

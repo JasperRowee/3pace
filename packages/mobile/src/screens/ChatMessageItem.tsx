@@ -15,7 +15,12 @@ import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import { MobileActionCard } from "./MobileActionCard.tsx";
-import { isTaskCardConfirmed, MobileLiveTaskCard } from "./MobileLiveTaskCard.tsx";
+import {
+  isTaskCardConfirmed,
+  MobileBlindResultCard,
+  MobileLiveTaskCard,
+  type TaskCardActionResult,
+} from "./MobileLiveTaskCard.tsx";
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -358,9 +363,10 @@ export interface ChatMessageItemProps {
   onToggleSpeak?: (msg: Message) => void;
   onTogglePin?: (msgId: string) => void;
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
-  onApproveTaskCard?: (taskLineId: string) => Promise<void> | void;
-  onCancelTaskCard?: (taskLineId: string) => Promise<void> | void;
-  onStopTaskCard?: (taskLineId: string) => Promise<void> | void;
+  blindTaskLineId?: string | null;
+  onApproveTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onCancelTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onStopTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
   onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
   onInstallSkill: (skillId: string) => void;
@@ -734,6 +740,7 @@ export function ChatMessageItem({
   onToggleSpeak,
   onTogglePin,
   onResolveCard,
+  blindTaskLineId,
   onApproveTaskCard,
   onCancelTaskCard,
   onStopTaskCard,
@@ -1373,6 +1380,16 @@ export function ChatMessageItem({
             onApprove={onApproveTaskCard}
             onCancel={onCancelTaskCard}
             onStop={onStopTaskCard}
+            onAdoptBlind={onAdoptBlind}
+            onSaveBlindReference={onSaveBlindReference}
+          />
+        )}
+
+        {/* Standalone BlindResult summary & Adopt card (persists after liveTaskCard clears) */}
+        {msg.blindResult && !msg.liveTaskCard?.blindResult && (
+          <MobileBlindResultCard
+            blindResult={msg.blindResult}
+            taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
             onAdoptBlind={onAdoptBlind}
             onSaveBlindReference={onSaveBlindReference}
           />

@@ -303,15 +303,30 @@ export function HubTab({
   };
 
   const handleToggleMcp = async (serverId: string, next: boolean) => {
+    const prevOverride = mcpEnabledOverrides[serverId];
+    const revert = () => {
+      setMcpEnabledOverrides((prev) => {
+        const copy = { ...prev };
+        if (prevOverride === undefined) {
+          delete copy[serverId];
+        } else {
+          copy[serverId] = prevOverride;
+        }
+        return copy;
+      });
+    };
     setMcpEnabledOverrides((prev) => ({ ...prev, [serverId]: next }));
     try {
-      await fetch(`${api.baseUrl}/api/mcp-servers/${encodeURIComponent(serverId)}`, {
+      const res = await fetch(`${api.baseUrl.replace(/\/+$/, "")}/api/mcp-servers/${encodeURIComponent(serverId)}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ enabled: next }),
       });
+      if (!res.ok) {
+        revert();
+      }
     } catch {
-      // Optimistic state kept until next sync
+      revert();
     }
   };
 

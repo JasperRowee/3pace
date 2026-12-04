@@ -67,7 +67,7 @@ export interface TopRoomPillProps {
   stopping: boolean;
   composerActive?: boolean;
   onMentionBot: (botName: string) => void;
-  onStopTurn: () => void;
+  onStopTurn: (botId?: string) => void;
   onOpenOverview: () => void;
   onOpenBotScreen: (bot: Bot) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
@@ -167,6 +167,8 @@ export function TopRoomPill({
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
+  const hoverCardRef = useRef<HTMLDivElement | null>(null);
+  const pillContainerRef = useRef<HTMLDivElement | null>(null);
 
   const clearHoverOpenTimer = () => {
     if (hoverOpenTimerRef.current !== null) {
@@ -207,6 +209,31 @@ export function TopRoomPill({
       }
     };
   }, []);
+
+  // Dismiss hoverCard cleanly on outside click or Escape (e.g. when opened by clicking DM bot name)
+  useEffect(() => {
+    if (!hoverCard) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (hoverCardRef.current?.contains(target) || pillContainerRef.current?.contains(target)) {
+        return;
+      }
+      closeHoverCardImmediately();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeHoverCardImmediately();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hoverCard]);
 
   // Reset transient hover/menu when switching rooms
   useEffect(() => {
@@ -475,7 +502,7 @@ export function TopRoomPill({
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onStopTurn();
+              onStopTurn(bot.id);
             }}
             className="tp-press absolute -top-0.5 -right-0.5 z-10 flex h-4 w-4 items-center justify-center rounded-full border-0 opacity-0 transition-opacity group-hover/bot:opacity-100 cursor-pointer"
             style={{
@@ -649,7 +676,10 @@ export function TopRoomPill({
 
   return (
     <>
-      <div className="app-no-drag pointer-events-auto relative flex min-h-[42px] min-w-0 shrink items-center gap-2.5 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1 shadow-[var(--shadow-float)]">
+      <div
+        ref={pillContainerRef}
+        className="app-no-drag pointer-events-auto relative flex min-h-[42px] min-w-0 shrink items-center gap-2.5 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1 shadow-[var(--shadow-float)]"
+      >
         {group ? (
           <>
             {/* Group Top Bar: ONLY member avatars (H3 live status rings) — NO group name */}
@@ -817,7 +847,11 @@ export function TopRoomPill({
                   onOpenOverview();
                 }
               }}
-              title="点击跳转到当前活跃任务卡片"
+              title={
+                threadLiveStatus.badge.tone === "amber"
+                  ? "点击跳转到待审批卡片或收件箱"
+                  : "点击跳转到当前活跃任务卡片"
+              }
               className="tp-press inline-flex h-[24px] max-w-[200px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
               style={
                 threadLiveStatus.badge.tone === "amber"
@@ -855,6 +889,7 @@ export function TopRoomPill({
       {hoverCard && hoveredBot && typeof document !== "undefined"
         ? createPortal(
             <div
+              ref={hoverCardRef}
               role="dialog"
               aria-label={`${hoveredBot.name} 快捷卡片`}
               onMouseEnter={() => {
@@ -1012,7 +1047,7 @@ export function TopRoomPill({
                                 void onUpdateBot(hoveredBot.id, {
                                   engine: opt.engine,
                                   model: opt.model,
-                                });
+                                }).catch(() => {});
                               }
                             }}
                             className={cn(
@@ -1073,7 +1108,7 @@ export function TopRoomPill({
                             }}
                             onClick={() => {
                               if (hoveredEffort !== opt.value) {
-                                void onUpdateBot(hoveredBot.id, { effortLevel: opt.value });
+                                void onUpdateBot(hoveredBot.id, { effortLevel: opt.value }).catch(() => {});
                               }
                             }}
                             className={cn(

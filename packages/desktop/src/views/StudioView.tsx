@@ -209,6 +209,7 @@ function ImPluginsPanel({
   const [togglingId, setTogglingId] = useState<ImPluginId | null>(null);
   const [disconnectingId, setDisconnectingId] = useState<ImPluginId | null>(null);
   const [feedbackById, setFeedbackById] = useState<Record<string, { tone: "ok" | "err"; text: string }>>({});
+  const [oauthPolling, setOauthPolling] = useState<{ pluginId: ImPluginId; startedAt: number } | null>(null);
 
   // Platform-specific clean white login modal state
   const [loginModalPluginId, setLoginModalPluginId] = useState<ImPluginId | null>(null);
@@ -235,6 +236,36 @@ function ImPluginsPanel({
   useEffect(() => {
     void loadPlugins(false);
   }, [loadPlugins]);
+
+  // Auto-poll Feishu/Lark OAuth login every 2.5s for up to 120s until connected === true
+  useEffect(() => {
+    if (!oauthPolling) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      if (cancelled) return;
+      if (Date.now() - oauthPolling.startedAt > 120_000) {
+        setOauthPolling(null);
+        return;
+      }
+      const list = await desktopApi.fetchImPlugins();
+      if (cancelled || list.length === 0) return;
+      const filtered = list.filter((p) => p.id !== "wechat");
+      setPlugins(filtered);
+      const target = filtered.find((p) => p.id === oauthPolling.pluginId);
+      if (target?.connected) {
+        setOauthPolling(null);
+        setFeedbackById((prev) => ({
+          ...prev,
+          [target.id]: { tone: "ok", text: "授权登录已完成，账号已连接" },
+        }));
+        await onMutated();
+      }
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [oauthPolling, onMutated]);
 
   const openLoginModal = (plugin: ImPluginStatus) => {
     setLoginModalPluginId(plugin.id);
@@ -279,7 +310,7 @@ function ImPluginsPanel({
           ...prev,
           [plugin.id]: {
             tone: "err",
-            text: "后台初始化未完成，请检查网络后点击重试",
+            text: res.error || "后台初始化未完成，请检查网络后点击重试",
           },
         }));
       }
@@ -328,6 +359,9 @@ function ImPluginsPanel({
               (res.loginUrl ? "已打开授权登录页，完成登录后将自动同步" : "账号已连接"),
           },
         }));
+        if ((plugin.id === "feishu" || plugin.id === "lark") && !res.plugin?.connected) {
+          setOauthPolling({ pluginId: plugin.id, startedAt: Date.now() });
+        }
         if (fromModal) {
           setLoginModalPluginId(null);
         }
@@ -354,10 +388,19 @@ function ImPluginsPanel({
 
   const handleToggle = async (plugin: ImPluginStatus, enabled: boolean) => {
     if (togglingId === plugin.id) return;
+    const prevEnabled = plugin.enabled;
     setTogglingId(plugin.id);
     setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? { ...p, enabled } : p)));
     try {
       const res = await desktopApi.toggleImPlugin(plugin.id, enabled);
+      if (!res.ok) {
+        setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? { ...p, enabled: prevEnabled } : p)));
+        setFeedbackById((prev) => ({
+          ...prev,
+          [plugin.id]: { tone: "err", text: "切换启用状态失败，请稍后重试" },
+        }));
+        return;
+      }
       if (res.plugin) {
         setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? res.plugin! : p)));
       }
@@ -431,7 +474,7 @@ function ImPluginsPanel({
         {
           apiId: apiIdDraft.trim(),
           apiHash: apiHashDraft.trim(),
-          phone: phoneDraft.trim(),
+          phone: phoneDraft.trim().replace(/\s+/g, ""),
         },
         true,
       );
@@ -851,7 +894,7 @@ function ImPluginsPanel({
                       value={phoneDraft}
                       disabled={Boolean(loggingInId)}
                       onChange={(e) => setPhoneDraft(e.target.value)}
-                      placeholder="+86 13800138000"
+                      placeholder="+8613800138000"
                       className="tp-input font-mono-code w-full"
                       style={{ fontSize: 12.5 }}
                     />
@@ -1227,11 +1270,15 @@ function MinimalThinkingAndSkillsPanel({
   const handleToggleActivePreset = async (presetId: string | null) => {
     setPresetBusyId(presetId ?? "__none__");
     try {
-      await desktopApi.saveThinkingPresets({
+      const ok = await desktopApi.saveThinkingPresets({
         presets,
         activeThinkingPresetId: presetId,
         customThinkingCategories: customCategories,
       });
+      if (!ok) {
+        window.alert("切换思考方案失败，请检查本机服务连接");
+        return;
+      }
       await refreshSnapshot();
     } finally {
       setPresetBusyId(null);
@@ -1297,11 +1344,15 @@ function MinimalThinkingAndSkillsPanel({
         nextActiveId = created.id;
       }
 
-      await desktopApi.saveThinkingPresets({
+      const ok = await desktopApi.saveThinkingPresets({
         presets: nextPresets,
         activeThinkingPresetId: nextActiveId,
         customThinkingCategories: customCategories,
       });
+      if (!ok) {
+        window.alert("保存思考方案失败，请检查本机服务连接");
+        return;
+      }
       await refreshSnapshot();
       setPresetModalOpen(false);
     } finally {
@@ -1314,11 +1365,15 @@ function MinimalThinkingAndSkillsPanel({
     try {
       const remaining = presets.filter((p) => p.id !== presetId);
       const nextActiveId = rawActiveId === presetId ? null : rawActiveId;
-      await desktopApi.saveThinkingPresets({
+      const ok = await desktopApi.saveThinkingPresets({
         presets: remaining,
         activeThinkingPresetId: nextActiveId,
         customThinkingCategories: customCategories,
       });
+      if (!ok) {
+        window.alert("删除思考方案失败，请检查本机服务连接");
+        return;
+      }
       setConfirmDeletePresetId(null);
       await refreshSnapshot();
     } finally {

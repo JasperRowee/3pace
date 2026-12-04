@@ -26,12 +26,14 @@ export function SelectiveExportPanel() {
   const exportedJson = useMemo(() => {
     const bundle: Record<string, unknown> = {
       schema: "3pace.selective-bundle.v2",
+      backupCompatible: true,
       exportedAt: new Date().toISOString(),
       securityNote: "Secrets, API keys, cookies, chat history, and owner-private memory are strictly excluded.",
     };
 
     if (incBots) {
-      bundle.botTemplates = (snapshot.bots ?? []).map((b) => ({
+      const exportedBots = (snapshot.bots ?? []).map((b) => ({
+        id: b.id,
         name: b.name,
         title: b.title,
         engine: b.engine,
@@ -41,16 +43,19 @@ export function SelectiveExportPanel() {
         memoryGeneral: redactSecrets(b.memoryGeneral),
         systemPrompt: redactSecrets(b.systemPrompt),
       }));
+      bundle.botTemplates = exportedBots;
     }
 
     if (incSkills) {
       bundle.skills = (snapshot.skills ?? [])
         .filter((s) => s.installed)
         .map((s) => ({
+          id: s.id,
           name: s.name,
           slug: s.slug,
           version: s.version,
           author: s.author,
+          installed: true,
           description: redactSecrets(s.description),
           category: s.category ?? null,
           isSuperpowerPreset: Boolean(s.isSuperpowerPreset),
@@ -67,6 +72,7 @@ export function SelectiveExportPanel() {
     }
 
     if (incThinkingPresets) {
+      bundle.activeThinkingPresetId = snapshot.activeThinkingPresetId ?? null;
       bundle.thinkingPresets = {
         activeThinkingPresetId: snapshot.activeThinkingPresetId ?? null,
         presets: (snapshot.thinkingPresets ?? []).map((preset) => ({
@@ -95,30 +101,38 @@ export function SelectiveExportPanel() {
     }
 
     if (incProjects) {
-      bundle.projectSpecs = (snapshot.projects ?? []).map((p) => ({
+      const exportedProjects = (snapshot.projects ?? []).map((p) => ({
+        id: p.id,
         name: p.name,
         description: redactSecrets(p.description),
         sharedMarkdown: redactSecrets(p.sharedMarkdown),
         contentPolicy: p.contentPolicy,
       }));
+      bundle.projectSpecs = exportedProjects;
     }
 
     if (incRoutines) {
       bundle.routines = (snapshot.routines ?? []).map((r) => ({
+        id: r.id,
         name: r.name,
+        botId: r.botId,
+        projectId: r.projectId ?? null,
         scheduleLabel: r.scheduleLabel,
         cronExpr: r.cronExpr,
         timezone: r.timezone,
         channel: r.channel,
         prompt: redactSecrets(r.prompt),
+        enabled: r.enabled,
       }));
     }
 
     if (incMiniApps) {
       bundle.miniApps = (snapshot.miniApps ?? []).map((m) => ({
+        id: m.id,
         name: m.name,
         description: redactSecrets(m.description),
         kind: m.kind,
+        appKind: m.appKind,
         url: m.url ? redactSecrets(m.url) : undefined,
         htmlContent: m.htmlContent ? redactSecrets(m.htmlContent) : undefined,
       }));
@@ -186,7 +200,7 @@ export function SelectiveExportPanel() {
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-            导出的 JSON 可安全分享给团队成员或用于新设备快速初始化。
+            导出的 JSON 含标准备份 ID，可直接通过「设置 → 数据 → 导入备份」恢复或分享给团队成员。
           </span>
           <div className="flex items-center gap-2">
             <Button size="sm" variant="secondary" onClick={() => void handleCopy()}>

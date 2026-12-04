@@ -81,6 +81,8 @@ export interface NotifyPairedMobilesResult {
   delivered: number;
   removedStale: number;
   skipped?: boolean;
+  skippedReason?: string;
+  errors?: Array<{ deviceId: string; status: number; reason: string }>;
 }
 
 const DEFAULT_BASE_DIR = path.join(os.homedir(), ".3pace");
@@ -89,10 +91,74 @@ const PUSH_TIMEOUT_MS = 4_000;
 const APNS_JWT_TTL_MS = 45 * 60 * 1000;
 const DIRECT_APNS_GATEWAY = "direct://apns";
 const COALESCE_WINDOW_MS = 15_000;
+const COALESCE_PRUNE_AGE_MS = 60_000;
+const COALESCE_MAX_ENTRIES = 512;
 
 const apnsJwtCache = new Map<string, { token: string; expiresAt: number }>();
 const lastPushedByThread = new Map<string, number>();
 let lastDesktopActivityAt = 0;
+
+function pruneLastPushedByThread(nowMs: number): void {
+  for (const [key, ts] of lastPushedByThread.entries()) {
+    if (nowMs - ts > COALESCE_PRUNE_AGE_MS) {
+      lastPushedByThread.delete(key);
+    }
+  }
+  if (lastPushedByThread.size > COALESCE_MAX_ENTRIES) {
+    const excess = lastPushedByThread.size - COALESCE_MAX_ENTRIES;
+    let removed = 0;
+    for (const key of lastPushedByThread.keys()) {
+      lastPushedByThread.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+interface MobilePushPreferences {
+  respectQuietHours: boolean;
+  pushWhenDesktopActive?: boolean;
+}
+
+function readBooleanFieldFromSources(
+  sources: Array<Record<string, unknown> | null>,
+  key: string,
+): boolean | undefined {
+  for (const src of sources) {
+    if (!src) continue;
+    if (typeof src[key] === "boolean") return src[key] as boolean;
+    for (const nestedKey of ["mobilePush", "push", "notifications", "appearance"]) {
+      const nested = src[nestedKey];
+      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+        const val = (nested as Record<string, unknown>)[key];
+        if (typeof val === "boolean") return val;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadMobilePushPreferences(baseDir: string): MobilePushPreferences {
+  const dir = path.resolve(baseDir);
+  const settingsObj = readJsonObjectSafe(path.join(dir, "settings.json"));
+  const heartbeatObj = readJsonObjectSafe(path.join(dir, ASSISTANT_HEARTBEAT_FILENAME));
+  const sources = [settingsObj, heartbeatObj];
+  const respectQuietHours = readBooleanFieldFromSources(sources, "respectQuietHours") ?? true;
+  const pushWhenDesktopActive = readBooleanFieldFromSources(sources, "pushWhenDesktopActive");
+  return { respectQuietHours, pushWhenDesktopActive };
+}
 
 export function recordDesktopActivity(at = Date.now()): void {
   if (!Number.isFinite(at) || at <= 0) {
@@ -248,22 +314,57 @@ function buildApnsNotificationPayload(event: MobilePushEvent): Record<string, un
   };
 }
 
-async function sendDirectApnsPush(
+interface DirectApnsAttemptResult {
+  ok: boolean;
+  status: number;
+  reason?: string;
+}
+
+interface DirectApnsResult extends DirectApnsAttemptResult {
+  stale?: boolean;
+  correctedSandbox?: boolean;
+}
+
+function parseApnsErrorReason(responseBody: string, statusCode: number): string {
+  const trimmed = responseBody.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { reason?: unknown; message?: unknown };
+      if (typeof parsed.reason === "string" && parsed.reason.trim()) {
+        return parsed.reason.trim();
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      return trimmed.slice(0, 160);
+    }
+  }
+  return statusCode > 0 ? `HTTP ${statusCode}` : "Unknown APNs error";
+}
+
+function isApnsEnvMismatchOrBadToken(status: number, reason?: string): boolean {
+  if (status !== 400) return false;
+  const r = (reason ?? "").trim();
+  return r === "BadDeviceToken" || r === "EnvironmentMismatch" || r.includes("BadDeviceToken") || r.includes("EnvironmentMismatch");
+}
+
+function sendDirectApnsPushAttempt(
   device: MobilePushDevice,
   event: MobilePushEvent,
   config: ApnsDirectConfig,
-): Promise<{ ok: boolean; status: number; stale?: boolean }> {
+  useSandbox: boolean,
+): Promise<DirectApnsAttemptResult> {
   const jwt = generateApnsJwt(config);
-  const authority =
-    device.sandbox === false
-      ? "https://api.push.apple.com"
-      : "https://api.sandbox.push.apple.com";
+  const authority = useSandbox
+    ? "https://api.sandbox.push.apple.com"
+    : "https://api.push.apple.com";
   const bodyStr = JSON.stringify(buildApnsNotificationPayload(event));
 
-  return new Promise<{ ok: boolean; status: number; stale?: boolean }>((resolve) => {
+  return new Promise<DirectApnsAttemptResult>((resolve) => {
     let settled = false;
     let client: http2.ClientHttp2Session | null = null;
-    const finish = (result: { ok: boolean; status: number; stale?: boolean }) => {
+    const finish = (result: DirectApnsAttemptResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -276,13 +377,22 @@ async function sendDirectApnsPush(
     };
 
     const timer = setTimeout(() => {
-      finish({ ok: false, status: 0 });
+      console.warn(
+        `[push-notify] APNs push timed out for device ${device.deviceId} (${useSandbox ? "sandbox" : "production"})`,
+      );
+      finish({ ok: false, status: 0, reason: "Timeout" });
     }, PUSH_TIMEOUT_MS);
     timer.unref?.();
 
     try {
       client = http2.connect(authority);
-      client.on("error", () => finish({ ok: false, status: 0 }));
+      client.on("error", (err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[push-notify] APNs HTTP/2 connection error for device ${device.deviceId} (${useSandbox ? "sandbox" : "production"}): ${reason}`,
+        );
+        finish({ ok: false, status: 0, reason });
+      });
 
       const req = client.request({
         ":method": "POST",
@@ -305,22 +415,93 @@ async function sendDirectApnsPush(
         responseBody += chunk;
       });
       req.on("end", () => {
-        const isStale =
-          statusCode === 410 ||
-          (statusCode === 400 && responseBody.includes("BadDeviceToken"));
-        finish({ ok: statusCode >= 200 && statusCode < 300, status: statusCode, stale: isStale });
+        const ok = statusCode >= 200 && statusCode < 300;
+        if (ok) {
+          finish({ ok: true, status: statusCode });
+          return;
+        }
+        const reason = parseApnsErrorReason(responseBody, statusCode);
+        console.warn(
+          `[push-notify] APNs rejected push for device ${device.deviceId} (${useSandbox ? "sandbox" : "production"}): HTTP ${statusCode} ${reason}`,
+        );
+        finish({ ok: false, status: statusCode, reason });
       });
-      req.on("error", () => finish({ ok: false, status: statusCode }));
+      req.on("error", (err) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[push-notify] APNs request error for device ${device.deviceId} (${useSandbox ? "sandbox" : "production"}): ${reason}`,
+        );
+        finish({ ok: false, status: statusCode, reason });
+      });
       req.end(bodyStr);
-    } catch {
-      finish({ ok: false, status: 0 });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[push-notify] APNs push threw synchronously for device ${device.deviceId} (${useSandbox ? "sandbox" : "production"}): ${reason}`,
+      );
+      finish({ ok: false, status: 0, reason });
     }
   });
 }
 
+async function sendDirectApnsPush(
+  device: MobilePushDevice,
+  event: MobilePushEvent,
+  config: ApnsDirectConfig,
+): Promise<DirectApnsResult> {
+  const initialSandbox = device.sandbox !== false;
+  const first = await sendDirectApnsPushAttempt(device, event, config, initialSandbox);
+  if (first.ok) {
+    return first;
+  }
+
+  if (first.status === 410) {
+    return { ...first, stale: true };
+  }
+
+  // Automatic Sandbox <-> Production fallback before treating BadDeviceToken / EnvironmentMismatch as stale
+  if (isApnsEnvMismatchOrBadToken(first.status, first.reason)) {
+    const altSandbox = !initialSandbox;
+    console.warn(
+      `[push-notify] Retrying device ${device.deviceId} on alternate APNs environment (${altSandbox ? "sandbox" : "production"}) after HTTP ${first.status} ${first.reason ?? ""}`,
+    );
+    const retry = await sendDirectApnsPushAttempt(device, event, config, altSandbox);
+    if (retry.ok) {
+      return {
+        ok: true,
+        status: retry.status,
+        correctedSandbox: altSandbox,
+      };
+    }
+    const bothRejectedToken =
+      retry.status === 410 || isApnsEnvMismatchOrBadToken(retry.status, retry.reason);
+    return {
+      ok: false,
+      status: retry.status,
+      reason: retry.reason ?? first.reason,
+      stale: bothRejectedToken,
+    };
+  }
+
+  return { ...first, stale: false };
+}
+
 function writeDevices(devices: MobilePushDevice[], baseDir = DEFAULT_BASE_DIR): void {
   fs.mkdirSync(baseDir, { recursive: true });
-  fs.writeFileSync(getStorePath(baseDir), JSON.stringify(devices, null, 2), "utf8");
+  const targetPath = getStorePath(baseDir);
+  const nonce = crypto.randomBytes(4).toString("hex");
+  const tmpPath = path.join(baseDir, `.${STORE_FILENAME}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(devices, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 function validateGatewayUrl(rawUrl: string, baseDir = DEFAULT_BASE_DIR): string {
@@ -516,15 +697,17 @@ export async function notifyPairedMobiles(
       delivered: 0,
       removedStale: 0,
       skipped: true,
+      skippedReason: "test_mode",
     };
   }
 
   const baseDir = opts?.baseDir ?? DEFAULT_BASE_DIR;
   const fetchFn = opts?.fetchImpl ?? fetch;
+  const prefs = loadMobilePushPreferences(baseDir);
 
-  // Quiet-hours check: skip non-urgent "message" / "inbox" during quiet hours;
-  // "approval" and "test" break through.
-  if (event.kind === "message" || event.kind === "inbox") {
+  // Quiet-hours check: ONLY applies to "message" / "inbox" when respectQuietHours is enabled;
+  // NEVER silently swallows "mention", "approval", or "test".
+  if ((event.kind === "message" || event.kind === "inbox") && prefs.respectQuietHours) {
     const hasCustomHeartbeatConfig = fs.existsSync(
       path.join(path.resolve(baseDir), ASSISTANT_HEARTBEAT_FILENAME),
     );
@@ -537,24 +720,37 @@ export async function notifyPairedMobiles(
           delivered: 0,
           removedStale: 0,
           skipped: true,
+          skippedReason: "quiet_hours",
         };
       }
     }
   }
 
-  // Suppress plain "message" pushes while user is actively using desktop
-  if (event.kind === "message" && isDesktopRecentlyActive(60_000)) {
-    return {
-      ok: true,
-      attempted: 0,
-      delivered: 0,
-      removedStale: 0,
-      skipped: true,
-    };
+  // Desktop-active suppression:
+  // - "test", "mention", & "approval" ALWAYS push even while desktop is active
+  // - "message" suppresses while desktop active unless user explicitly enabled pushWhenDesktopActive=true
+  if (event.kind !== "test" && isDesktopRecentlyActive(60_000)) {
+    const allowWhenDesktopActive =
+      event.kind === "mention" || event.kind === "approval"
+        ? true
+        : event.kind === "message"
+          ? prefs.pushWhenDesktopActive === true
+          : true;
+    if (!allowWhenDesktopActive) {
+      return {
+        ok: true,
+        attempted: 0,
+        delivered: 0,
+        removedStale: 0,
+        skipped: true,
+        skippedReason: "desktop_active",
+      };
+    }
   }
 
   // Per-thread 15s coalescing throttle for "message" / "mention" (never throttle "approval" or "test")
   const nowMs = Date.now();
+  pruneLastPushedByThread(nowMs);
   const threadKey = typeof event.threadId === "string" ? event.threadId.trim() : "";
   if ((event.kind === "message" || event.kind === "mention") && threadKey) {
     const prevPushedAt = lastPushedByThread.get(threadKey);
@@ -565,17 +761,21 @@ export async function notifyPairedMobiles(
         delivered: 0,
         removedStale: 0,
         skipped: true,
+        skippedReason: "coalesced",
       };
     }
   }
 
   const devices = listMobilePushDevices(baseDir);
   if (devices.length === 0) {
-    return { ok: true, attempted: 0, delivered: 0, removedStale: 0 };
-  }
-
-  if ((event.kind === "message" || event.kind === "mention") && threadKey) {
-    lastPushedByThread.set(threadKey, nowMs);
+    return {
+      ok: event.kind !== "test",
+      attempted: 0,
+      delivered: 0,
+      removedStale: 0,
+      skipped: true,
+      skippedReason: "no_registered_devices",
+    };
   }
 
   const apnsConfig = loadApnsDirectConfig(baseDir);
@@ -586,6 +786,8 @@ export async function notifyPairedMobiles(
   let removedStale = 0;
   const staleDeviceIds = new Set<string>();
   const pushedAtByDevice = new Map<string, number>();
+  const correctedSandboxByDevice = new Map<string, boolean>();
+  const errors: Array<{ deviceId: string; status: number; reason: string }> = [];
 
   await Promise.all(
     devices.map(async (device) => {
@@ -594,18 +796,35 @@ export async function notifyPairedMobiles(
       const isDirectApns = device.gatewayUrl.toLowerCase() === DIRECT_APNS_GATEWAY;
 
       if (!opts?.fetchImpl && !isLocalLoopback && isDirectApns) {
-        if (!apnsDirectReady || !apnsConfig) return;
+        if (!apnsDirectReady || !apnsConfig) {
+          const reason = "APNs direct config missing or .p8 key file not found";
+          console.warn(`[push-notify] Skipping device ${device.deviceId}: ${reason}`);
+          errors.push({ deviceId: device.deviceId, status: 0, reason });
+          return;
+        }
         try {
           const directRes = await sendDirectApnsPush(device, event, apnsConfig);
-          if (directRes.stale) {
-            staleDeviceIds.add(device.deviceId);
-            removedStale += 1;
-          } else if (directRes.ok) {
+          if (directRes.ok) {
             delivered += 1;
             pushedAtByDevice.set(device.deviceId, Date.now());
+            if (typeof directRes.correctedSandbox === "boolean") {
+              correctedSandboxByDevice.set(device.deviceId, directRes.correctedSandbox);
+            }
+          } else {
+            errors.push({
+              deviceId: device.deviceId,
+              status: directRes.status,
+              reason: directRes.reason || `HTTP ${directRes.status}`,
+            });
+            if (directRes.stale) {
+              staleDeviceIds.add(device.deviceId);
+              removedStale += 1;
+            }
           }
-        } catch {
-          // Ignore individual APNs failures / timeouts
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn(`[push-notify] Direct APNs push threw for device ${device.deviceId}: ${reason}`);
+          errors.push({ deviceId: device.deviceId, status: 0, reason });
         }
         return;
       }
@@ -636,28 +855,63 @@ export async function notifyPairedMobiles(
         if (res.status === 410) {
           staleDeviceIds.add(device.deviceId);
           removedStale += 1;
+          errors.push({ deviceId: device.deviceId, status: 410, reason: "Unregistered" });
         } else if (res.ok) {
           delivered += 1;
           pushedAtByDevice.set(device.deviceId, Date.now());
+        } else {
+          let errText = "";
+          try {
+            errText = await res.text();
+          } catch {
+            // ignore
+          }
+          const reason = parseApnsErrorReason(errText, res.status);
+          console.warn(`[push-notify] Gateway push failed for device ${device.deviceId}: HTTP ${res.status} ${reason}`);
+          errors.push({ deviceId: device.deviceId, status: res.status, reason });
         }
-      } catch {
-        // Ignore individual gateway failures / timeouts
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(`[push-notify] Gateway push error for device ${device.deviceId}: ${reason}`);
+        errors.push({ deviceId: device.deviceId, status: 0, reason });
       } finally {
         clearTimeout(timer);
       }
     }),
   );
 
-  if (staleDeviceIds.size > 0 || pushedAtByDevice.size > 0) {
+  // Only record coalescing timestamp AFTER at least one push actually succeeded
+  if (delivered > 0 && (event.kind === "message" || event.kind === "mention") && threadKey) {
+    const deliveredAt = Date.now();
+    lastPushedByThread.set(threadKey, deliveredAt);
+    pruneLastPushedByThread(deliveredAt);
+  }
+
+  if (staleDeviceIds.size > 0 || pushedAtByDevice.size > 0 || correctedSandboxByDevice.size > 0) {
     const latest = listMobilePushDevices(baseDir);
     const updated: MobilePushDevice[] = [];
     for (const d of latest) {
       if (staleDeviceIds.has(d.deviceId)) continue;
       const pushedAt = pushedAtByDevice.get(d.deviceId);
-      updated.push(pushedAt !== undefined ? { ...d, lastPushedAt: pushedAt } : d);
+      const correctedSandbox = correctedSandboxByDevice.get(d.deviceId);
+      if (pushedAt !== undefined || correctedSandbox !== undefined) {
+        updated.push({
+          ...d,
+          ...(pushedAt !== undefined ? { lastPushedAt: pushedAt } : {}),
+          ...(correctedSandbox !== undefined ? { sandbox: correctedSandbox } : {}),
+        });
+      } else {
+        updated.push(d);
+      }
     }
     writeDevices(updated, baseDir);
   }
 
-  return { ok: true, attempted, delivered, removedStale };
+  return {
+    ok: event.kind === "test" ? delivered > 0 : true,
+    attempted,
+    delivered,
+    removedStale,
+    ...(errors.length > 0 ? { errors } : {}),
+  };
 }

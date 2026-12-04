@@ -1,11 +1,59 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { ComposioAccountSlot, McpServerItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { loadVaultKeys } from "./settings-store.ts";
+
+const execFileAsync = promisify(execFile);
+const LOCAL_MAC_USER_ID = "local_macos";
+
+interface LocalMacAppleAppSpec {
+  appName: string;
+  displayName: string;
+  probeScript: string;
+  unit: string;
+}
+
+const LOCAL_MAC_APPLE_APPS: Record<string, LocalMacAppleAppSpec> = {
+  apple_mail: {
+    appName: "Mail",
+    displayName: "Apple 邮件 (Mail.app)",
+    probeScript: 'tell application "Mail" to count of mailboxes',
+    unit: "个邮箱",
+  },
+  apple_calendar: {
+    appName: "Calendar",
+    displayName: "Apple 日历 (Calendar.app)",
+    probeScript: 'tell application "Calendar" to count of calendars',
+    unit: "个日历",
+  },
+  apple_notes: {
+    appName: "Notes",
+    displayName: "Apple 备忘录 (Notes.app)",
+    probeScript: 'tell application "Notes" to count of folders',
+    unit: "个文件夹",
+  },
+  apple_reminders: {
+    appName: "Reminders",
+    displayName: "Apple 提醒事项 (Reminders.app)",
+    probeScript: 'tell application "Reminders" to count of lists',
+    unit: "个列表",
+  },
+};
+
+export function isLocalMacAppleSlug(rawSlug: string): boolean {
+  const clean = canonicalizeToolkitSlug(rawSlug);
+  return clean in LOCAL_MAC_APPLE_APPS;
+}
+
+function isLocalMacSlot(slot: Pick<ComposioAccountSlot, "appSlug" | "userId">): boolean {
+  return slot.userId === LOCAL_MAC_USER_ID || isLocalMacAppleSlug(slot.appSlug);
+}
 
 export type ComposioCategory =
   | "谷歌套件"
@@ -341,14 +389,26 @@ export function isAllowedComposioUrl(rawUrl: string): boolean {
   }
 }
 
-function buildDisconnectedCatalog(): ComposioAppStatus[] {
-  return CURATED_APPS.map((app) => ({
-    ...app,
-    connected: false,
-    pending: false,
-    status: "DISCONNECTED",
-    accounts: [],
-  }));
+function buildDisconnectedCatalog(accountSlots: ComposioAccountSlot[] = []): ComposioAppStatus[] {
+  const localSlotsBySlug = new Map<string, ComposioAccountSummary[]>();
+  for (const slot of accountSlots) {
+    if (!isLocalMacSlot(slot) || slot.status !== "connected") continue;
+    const slug = canonicalizeToolkitSlug(slot.appSlug);
+    const list = localSlotsBySlug.get(slug) ?? [];
+    list.push({ ...slot, appSlug: slug, alias: slot.label });
+    localSlotsBySlug.set(slug, list);
+  }
+  return CURATED_APPS.map((app) => {
+    const localAccounts = localSlotsBySlug.get(app.slug) ?? [];
+    const connected = localAccounts.length > 0;
+    return {
+      ...app,
+      connected,
+      pending: false,
+      status: connected ? "ACTIVE" : "DISCONNECTED",
+      accounts: localAccounts,
+    };
+  });
 }
 
 function syncComposioMcpInStore(store: ThreePaceStore, mcpUrl: string | null, forceEnable = false): void {
@@ -702,6 +762,10 @@ function reconcileAccountSlotsWithRemote(
   let changed = false;
   const now = Date.now();
   const nextSlots = slots.map((slot) => {
+    // Preserve local macOS Apple app slots (never reconciled against Composio Cloud)
+    if (isLocalMacSlot(slot)) {
+      return slot;
+    }
     const slotSlug = canonicalizeToolkitSlug(slot.appSlug);
     const matchingAccounts = accountItems.filter((rawAcc) => {
       const accId = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
@@ -953,7 +1017,7 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       configured: false,
       keyHint: null,
       mcpUrl: null,
-      apps: buildDisconnectedCatalog(),
+      apps: buildDisconnectedCatalog(cfg.accountSlots ?? []),
     };
   }
 
@@ -1006,7 +1070,13 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
     const latestCfg = loadComposioConfig(store);
     const persistedSlots = latestCfg.accountSlots ?? [];
     const allUserIds = Array.from(
-      new Set([session.userId, ...persistedSlots.map((s) => s.userId).filter(Boolean)]),
+      new Set([
+        session.userId,
+        ...persistedSlots
+          .filter((s) => !isLocalMacSlot(s))
+          .map((s) => s.userId)
+          .filter(Boolean),
+      ]),
     );
 
     const [toolkitItemsRes, perUserAccountsRes, catalogToolkitsRes] = await Promise.all([
@@ -1114,7 +1184,7 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       configured: true,
       keyHint,
       mcpUrl: cfg.mcpUrl ?? null,
-      apps: buildDisconnectedCatalog(),
+      apps: buildDisconnectedCatalog(cfg.accountSlots ?? []),
       error: offline ? `暂时无法连接 Composio 服务：${message}` : message,
       offline,
     };
@@ -1170,6 +1240,8 @@ export async function connectComposioApp(
   appSlug: string;
   redirectUrl: string;
   connectedAccountId?: string;
+  local?: boolean;
+  message?: string;
   slot: ComposioAccountSlot;
 }> {
   const canonicalSlug = canonicalizeToolkitSlug(input.appSlug);
@@ -1178,6 +1250,78 @@ export async function connectComposioApp(
   }
   if (isExcludedComposioSlug(input.appSlug) || isExcludedComposioSlug(canonicalSlug)) {
     throw new Error("飞书与 Lark 已独立为原生 lark-cli IM 渠道插件，请在「工作台 → IM 渠道插件」中直接安装并连接。");
+  }
+
+  // Handle local macOS Apple apps (Mail, Calendar, Notes, Reminders) natively via AppleScript
+  // instead of sending them to Composio Cloud OAuth (which always fails).
+  const localSpec = LOCAL_MAC_APPLE_APPS[canonicalSlug];
+  if (localSpec) {
+    if (process.platform !== "darwin") {
+      throw new Error(`${localSpec.displayName} 仅支持在 macOS 本机连接`);
+    }
+
+    let countLabel = "";
+    if (process.env.THREE_PACE_TEST_MODE !== "1" || process.env.THREE_PACE_APPLE_PROBE_TEST === "1") {
+      try {
+        const osascriptBin = fs.existsSync("/usr/bin/osascript") ? "/usr/bin/osascript" : "osascript";
+        const { stdout } = await execFileAsync(osascriptBin, ["-e", localSpec.probeScript], {
+          timeout: 8_000,
+          encoding: "utf8",
+        });
+        const count = Number.parseInt(stdout.trim(), 10);
+        if (Number.isFinite(count) && count >= 0) {
+          countLabel = `（已检测到 ${count} ${localSpec.unit}）`;
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isAutomationDenied =
+          /-1743|not authorized|not permitted|permission|assistive|automation/i.test(errMsg);
+        if (isAutomationDenied) {
+          throw new Error(
+            `无法访问 ${localSpec.displayName}：缺少 macOS「自动化」控制权限。请在「系统设置 → 隐私与安全性 → 自动化」中允许 3pace 控制 ${localSpec.appName} 后重试。`,
+          );
+        }
+        throw new Error(
+          `连接本机 ${localSpec.displayName} 失败（请确认已打开 ${localSpec.appName} 并授予 macOS 自动化权限）：${errMsg.slice(0, 180)}`,
+        );
+      }
+    }
+
+    const cfg = loadComposioConfig(store);
+    const existingSlots = [...(cfg.accountSlots ?? [])];
+    const trimmedLabel = typeof input.label === "string" && input.label.trim() ? input.label.trim() : "";
+    const now = Date.now();
+    const existingIdx = existingSlots.findIndex(
+      (s) => canonicalizeToolkitSlug(s.appSlug) === canonicalSlug && isLocalMacSlot(s),
+    );
+    const slotId = existingIdx >= 0 ? existingSlots[existingIdx]!.id : `local_${canonicalSlug}`;
+    const localSlot: ComposioAccountSlot = {
+      id: slotId,
+      appSlug: canonicalSlug,
+      label: trimmedLabel || `本机 ${localSpec.appName}`,
+      userId: LOCAL_MAC_USER_ID,
+      connectedAccountId: slotId,
+      status: "connected",
+      connectedAt: now,
+    };
+
+    if (existingIdx >= 0) {
+      existingSlots[existingIdx] = localSlot;
+    } else {
+      existingSlots.push(localSlot);
+    }
+    writeComposioConfig(store.dataDir, { ...cfg, accountSlots: existingSlots });
+
+    return {
+      ok: true,
+      slug: canonicalSlug,
+      appSlug: canonicalSlug,
+      redirectUrl: "",
+      connectedAccountId: slotId,
+      local: true,
+      message: `已通过 macOS 原生自动化桥接连接本机 ${localSpec.displayName}${countLabel}`,
+      slot: localSlot,
+    };
   }
 
   const session = await ensureComposioSession(store);
@@ -1317,6 +1461,8 @@ export async function authorizeComposioApp(
   appSlug: string;
   redirectUrl: string;
   connectedAccountId?: string;
+  local?: boolean;
+  message?: string;
   slot: ComposioAccountSlot;
 }> {
   return connectComposioApp(store, {
@@ -1404,6 +1550,18 @@ export async function deleteComposioAccountSlot(
   const idx = slots.findIndex((s) => s.id === cleanId || s.connectedAccountId === cleanId);
   const slot = idx >= 0 ? slots[idx] : undefined;
 
+  // Handle local macOS Apple app slots locally without calling Composio Cloud
+  if (slot && isLocalMacSlot(slot)) {
+    slots.splice(idx, 1);
+    writeComposioConfig(store.dataDir, { ...cfg, accountSlots: slots });
+    return {
+      ok: true,
+      slotId: cleanId,
+      appSlug: slot.appSlug,
+      disconnectedIds: [slot.id],
+    };
+  }
+
   const targetRemoteIds = new Set<string>();
   if (slot?.connectedAccountId) {
     targetRemoteIds.add(slot.connectedAccountId);
@@ -1477,6 +1635,31 @@ export async function disconnectComposioApp(
 ): Promise<{ ok: true; slug: string; disconnectedIds: string[] }> {
   const canonicalSlug = canonicalizeToolkitSlug(slug);
   const cfg = loadComposioConfig(store);
+
+  if (isLocalMacAppleSlug(canonicalSlug)) {
+    const persistedSlots = cfg.accountSlots ?? [];
+    const removedIds: string[] = [];
+    const nextSlots = persistedSlots.filter((s) => {
+      const matchSlug = canonicalizeToolkitSlug(s.appSlug) === canonicalSlug;
+      const matchAcc = accountId?.trim()
+        ? s.id === accountId.trim() || s.connectedAccountId === accountId.trim()
+        : true;
+      if (matchSlug && matchAcc) {
+        removedIds.push(s.id);
+        return false;
+      }
+      return true;
+    });
+    if (nextSlots.length !== persistedSlots.length) {
+      writeComposioConfig(store.dataDir, { ...cfg, accountSlots: nextSlots });
+    }
+    return {
+      ok: true,
+      slug: canonicalSlug,
+      disconnectedIds: removedIds,
+    };
+  }
+
   const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
   if (!apiKey) {
     throw new Error("尚未配置 Composio API Key");

@@ -1,6 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
 import type { MiniAppItem } from "@3pace/shared";
-import { ArrowLeft, CheckCircle2, Globe, ShieldCheck } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Globe, LogOut, RefreshCw, ShieldCheck } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 
@@ -20,11 +20,29 @@ export function MiniAppViewerScreen({
   onBack,
 }: MiniAppViewerScreenProps) {
   const signedIn = signedInOverride ?? app.sessionSignedIn;
+  const [iframeKey, setIframeKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const toggleSession = async () => {
-    const next = !signedIn;
-    onToggleSignedInLocal(app.id, next);
-    await api.markMiniAppSignedIn(app.id, next);
+  const handleRefreshSession = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      setIframeKey((k) => k + 1);
+      await api.markMiniAppSignedIn(app.id, true);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleMarkSignedIn = async () => {
+    onToggleSignedInLocal(app.id, true);
+    setIframeKey((k) => k + 1);
+    await api.markMiniAppSignedIn(app.id, true);
+  };
+
+  const handleResetSession = async () => {
+    onToggleSignedInLocal(app.id, false);
+    await api.markMiniAppSignedIn(app.id, false);
   };
 
   return (
@@ -97,30 +115,80 @@ export function MiniAppViewerScreen({
           <ShieldCheck size={14} />
           <span>{signedIn ? "Mac 浏览器 Cookie 会话已持久化" : "需完成一次登录验证"}</span>
         </div>
-        <button
-          type="button"
-          onClick={() => void toggleSession()}
-          className="tp-tap"
-          style={{
-            height: 28,
-            minHeight: 28,
-            padding: "0 11px",
-            borderRadius: 999,
-            border: signedIn ? "1px solid var(--m-border)" : "none",
-            background: signedIn ? "var(--m-surface)" : "var(--m-capsule-bg)",
-            color: signedIn ? "var(--m-ink)" : "var(--m-capsule-ink)",
-            fontSize: 11.5,
-            fontWeight: 600,
-            gap: 4,
-          }}
-        >
-          <CheckCircle2 size={12} /> {signedIn ? "刷新会话" : "已完成登录"}
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {signedIn ? (
+            <>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => void handleRefreshSession()}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 11px",
+                  borderRadius: 999,
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  gap: 4,
+                  opacity: refreshing ? 0.6 : 1,
+                }}
+              >
+                <RefreshCw size={12} className={refreshing ? "animate-spin" : undefined} />
+                <span>{refreshing ? "刷新中" : "刷新会话"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetSession()}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 9px",
+                  borderRadius: 999,
+                  border: "1px solid var(--m-border)",
+                  background: "transparent",
+                  color: "var(--m-ink-3)",
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  gap: 3.5,
+                }}
+              >
+                <LogOut size={11.5} />
+                <span>重新登录</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleMarkSignedIn()}
+              className="tp-tap"
+              style={{
+                height: 28,
+                minHeight: 28,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              <CheckCircle2 size={12} /> 已完成登录
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="tp-scroll-y tp-safe-bottom" style={{ display: "flex", flexDirection: "column" }}>
         {app.kind === "html" && app.htmlContent ? (
           <iframe
+            key={iframeKey}
             title={app.name}
             srcDoc={app.htmlContent}
             sandbox="allow-scripts allow-forms"

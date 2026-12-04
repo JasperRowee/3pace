@@ -1314,6 +1314,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<MessageFeedback>(() => readMessageFeedback(msg.id));
   const pickPopoverRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setFeedback(readMessageFeedback(msg.id));
@@ -1489,17 +1499,29 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   }
 
   const handleCopy = () => {
-    void navigator.clipboard.writeText(msg.text);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
+    void navigator.clipboard
+      .writeText(msg.text)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1200);
+      })
+      .catch(() => {});
   };
 
   const handleDelete = async () => {
     if (busyAction) return;
     setBusyAction(true);
     try {
-      await desktopApi.deleteMessage(msg.threadId, msg.id);
-      await onRefresh();
+      const ok = await desktopApi.deleteMessage(msg.threadId, msg.id);
+      if (ok) await onRefresh();
+    } catch {
+      // ignore rejection
     } finally {
       setBusyAction(false);
     }
@@ -1509,8 +1531,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     if (busyAction) return;
     setBusyAction(true);
     try {
-      await desktopApi.retryOrEditMessage(msg.threadId, msg.id);
-      await onRefresh();
+      const ok = await desktopApi.retryOrEditMessage(msg.threadId, msg.id);
+      if (ok) await onRefresh();
+    } catch {
+      // ignore rejection
     } finally {
       setBusyAction(false);
     }
@@ -1521,9 +1545,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     if (!trimmed || busyAction) return;
     setBusyAction(true);
     try {
-      await desktopApi.retryOrEditMessage(msg.threadId, msg.id, trimmed);
-      setEditing(false);
-      await onRefresh();
+      const ok = await desktopApi.retryOrEditMessage(msg.threadId, msg.id, trimmed);
+      if (ok) {
+        setEditing(false);
+        await onRefresh();
+      }
+    } catch {
+      // ignore rejection
     } finally {
       setBusyAction(false);
     }
@@ -2054,7 +2082,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 if (onResolveReview) {
                   onResolveReview(rev.id, decision);
                 } else {
-                  void desktopApi.resolveReview(rev.id, decision).then(() => onRefresh());
+                  void desktopApi
+                    .resolveReview(rev.id, decision)
+                    .then(() => onRefresh())
+                    .catch(() => {});
                 }
               }}
               onPreview={() => {

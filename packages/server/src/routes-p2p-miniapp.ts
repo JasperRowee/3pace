@@ -33,15 +33,16 @@ import {
 } from "./p2p/sync.ts";
 import { type ExtRouteResult, buildFilePreviewMeta } from "./routes-ext.ts";
 import {
+  type PlanPriority,
+  type PlanRepeatRule,
+  type PlanStatus,
   createPlan,
   deletePlan,
   getPlan,
   listPlans,
   updatePlan,
-  type PlanPriority,
-  type PlanRepeatRule,
-  type PlanStatus,
 } from "./runtime/plans.ts";
+import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import {
   type MiniAppDomAction,
   invokeMiniAppDomToolAsync,
@@ -495,7 +496,14 @@ export function registerP2pAndMiniAppRoutes(
 
   const onFriendsLookup = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const rawInput = String(
-      body.uri ?? body.friendQrUri ?? body.card ?? body.nodeCard ?? body.nodeId ?? body.shareCard ?? "",
+      body.uri ??
+        body.friendQrUri ??
+        body.card ??
+        body.nodeCard ??
+        body.irohNodeId ??
+        body.nodeId ??
+        body.shareCard ??
+        "",
     ).trim();
     const normalized = normalizeFriendInput(rawInput);
     if (!normalized.rawNodeId) {
@@ -553,17 +561,49 @@ export function registerP2pAndMiniAppRoutes(
     const bio = typeof body.bio === "string" ? body.bio.trim() : undefined;
 
     const created = ctx.store.mutate("friend_created", (snap) => {
+      const now = Date.now();
       const existing = snap.friends.find(
         (f) => parsePeerCard(f.irohNodeId).rawNodeId === normalized.rawNodeId,
       );
       if (existing) {
+        const wasRemoved = existing.removedByPeer === true;
+        existing.removedByPeer = false;
+        existing.removedAt = undefined;
+        if (wasRemoved || existing.status === "offline") {
+          existing.status = "pending_out";
+        }
         if (normalized.nodeCard.length > existing.irohNodeId.length) {
           existing.irohNodeId = normalized.nodeCard;
         }
+        if (requestedName && (!existing.name || existing.name === "新联系人" || existing.name === "P2P 好友")) {
+          existing.name = requestedName;
+        }
+        if (greeting) existing.note = greeting;
+        if (avatarUrl) existing.avatarUrl = avatarUrl;
+        if (bio) existing.bio = bio;
+        let dm = snap.threads.find((t) => t.id === existing.dmThreadId);
+        if (!dm) {
+          dm = {
+            id: existing.dmThreadId,
+            kind: "friend_dm",
+            targetId: existing.id,
+            title: existing.name,
+            subtitle: existing.note,
+            pinned: false,
+            hidden: false,
+            unreadCount: 0,
+            lastMessagePreview: "已重新发送好友申请",
+            lastMessageAt: now,
+          };
+          snap.threads.push(dm);
+        } else {
+          dm.hidden = false;
+          dm.title = existing.name;
+        }
+        snap.messagesByThread[existing.dmThreadId] ??= [];
         return { friend: existing, alreadyExists: true };
       }
 
-      const now = Date.now();
       const id = makeShortId("fr");
       const dmThreadId = `thr_dm_${id}`;
       const friend: Friend = {
@@ -594,8 +634,9 @@ export function registerP2pAndMiniAppRoutes(
       return { friend, alreadyExists: false };
     });
 
+    const peerUrl = typeof body.peerUrl === "string" ? body.peerUrl : undefined;
     const p2pDelivery = await sync
-      .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting })
+      .sendFriendRequest(created.friend, { timeoutMs: 3_500, greeting, peerUrl })
       .catch((e) => ({ ok: false, error: String(e) }));
 
     return {
@@ -832,6 +873,127 @@ export function registerP2pAndMiniAppRoutes(
       snap.miniApps = snap.miniApps.filter((a) => a.id !== appId);
     });
     return { handled: true, status: 200, payload: { ok: true, id: appId } };
+  };
+
+  const extractUrlFromLogs = (text: string): string | null => {
+    const match = text.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9.-]+)(?::\d+)?(?:\/[^\s"']*)?/i);
+    return match ? match[0] : null;
+  };
+
+  const onLaunchMiniApp = async (appId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const localPath = typeof appItem.localPath === "string" ? appItem.localPath.trim() : "";
+    const startCommand = typeof appItem.startCommand === "string" ? appItem.startCommand.trim() : "";
+    if (!localPath || !startCommand) {
+      return {
+        handled: true,
+        status: 403,
+        payload: { ok: false, error: "仅本机拥有的本地 IDE 小程序（含 localPath 与 startCommand）支持启动" },
+      };
+    }
+    const resolvedCwd = path.resolve(localPath);
+    if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: `本地路径不存在或不是目录: ${localPath}` },
+      };
+    }
+
+    const procId = `proc_miniapp_${appItem.id}`;
+    const existingProc = snap.processes.find((p) => p.id === procId);
+    if (existingProc && existingProc.status === "running" && body.restart !== true) {
+      const detectedUrl = appItem.url || extractUrlFromLogs(existingProc.logs.join("\n"));
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          appId: appItem.id,
+          processId: existingProc.id,
+          status: existingProc.status,
+          pid: existingProc.pid ?? null,
+          url: detectedUrl ?? null,
+          alreadyRunning: true,
+          process: existingProc,
+        },
+      };
+    }
+
+    try {
+      const execRes = await execRealProcessCommand(ctx.store, {
+        processId: procId,
+        command: startCommand,
+        cwd: resolvedCwd,
+        title: `MiniApp: ${appItem.name}`,
+      });
+      const detectedUrl =
+        appItem.url ||
+        extractUrlFromLogs(execRes.output || "") ||
+        extractUrlFromLogs((execRes.process.logs ?? []).join("\n"));
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          appId: appItem.id,
+          processId: execRes.process.id,
+          status: execRes.process.status,
+          pid: execRes.process.pid ?? null,
+          url: detectedUrl ?? null,
+          output: execRes.output,
+          process: execRes.process,
+        },
+      };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 500,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  };
+
+  const onStopMiniApp = async (appId: string): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const localPath = typeof appItem.localPath === "string" ? appItem.localPath.trim() : "";
+    const startCommand = typeof appItem.startCommand === "string" ? appItem.startCommand.trim() : "";
+    const procId = `proc_miniapp_${appItem.id}`;
+    const existingProc = snap.processes.find((p) => p.id === procId);
+    if (!localPath && !startCommand && !existingProc) {
+      return {
+        handled: true,
+        status: 403,
+        payload: { ok: false, error: "仅本机拥有的本地 IDE 小程序支持停止进程" },
+      };
+    }
+    if (!existingProc) {
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, appId: appItem.id, processId: procId, status: "stopped", alreadyStopped: true },
+      };
+    }
+    const stopped = await controlRealProcess(ctx.store, procId, "stop");
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        appId: appItem.id,
+        processId: procId,
+        status: stopped.process.status,
+        process: stopped.process,
+      },
+    };
   };
 
   const onGetMiniAppFavicon = async (appId: string, searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
@@ -1657,9 +1819,20 @@ export function registerP2pAndMiniAppRoutes(
     };
   };
 
+  const resolveRcHttpStatus = (res: Record<string, unknown>, fallbackErr = 400): number => {
+    if (typeof res.status === "number" && Number.isFinite(res.status)) return res.status;
+    if (typeof res.statusCode === "number" && Number.isFinite(res.statusCode)) return res.statusCode;
+    if (res.ok === false) return fallbackErr;
+    return 200;
+  };
+
   const onP2pRemoteControlRequest = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = sync.handleIncomingRemoteControlRequest(body);
-    return { handled: true, status: 200, payload: result };
+    return {
+      handled: true,
+      status: resolveRcHttpStatus(result as unknown as Record<string, unknown>, 403),
+      payload: result,
+    };
   };
 
   const onP2pRemoteControlSessionStatusGet = async (searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
@@ -1669,29 +1842,39 @@ export function registerP2pAndMiniAppRoutes(
       sessionId,
       ...(fromNodeId ? { fromNodeId } : {}),
     });
-    return { handled: true, status: 200, payload: result };
+    return {
+      handled: true,
+      status: resolveRcHttpStatus(result as unknown as Record<string, unknown>, 403),
+      payload: result,
+    };
   };
 
   const onP2pRemoteControlSessionStatusPost = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = sync.handleIncomingRemoteControlStatus(body);
-    return { handled: true, status: 200, payload: result };
+    return {
+      handled: true,
+      status: resolveRcHttpStatus(result as unknown as Record<string, unknown>, 403),
+      payload: result,
+    };
   };
 
   const onP2pRemoteControlScreen = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = await sync.handleIncomingRemoteControlScreen(body);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 500), payload: result };
   };
 
   const onP2pRemoteControlAction = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = await sync.handleIncomingRemoteControlAction(body);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 400), payload: result };
   };
 
   const onP2pRemoteControlEnd = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = sync.handleIncomingRemoteControlEnd(body);
-    return { handled: true, status: 200, payload: result };
+    return {
+      handled: true,
+      status: resolveRcHttpStatus(result as unknown as Record<string, unknown>, 403),
+      payload: result,
+    };
   };
 
   const onRemoteControlIncomingList = async (): Promise<ExtRouteResult> => ({
@@ -1725,8 +1908,7 @@ export function registerP2pAndMiniAppRoutes(
 
   const onRemoteControlPeerRequest = async (friendId: string): Promise<ExtRouteResult> => {
     const result = await sync.requestPeerRemoteControl(friendId);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 403), payload: result };
   };
 
   const onRemoteControlPeerStatus = async (
@@ -1738,8 +1920,7 @@ export function registerP2pAndMiniAppRoutes(
       return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
     }
     const result = await sync.getPeerRemoteControlStatus(friendId, sessionId);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 403), payload: result };
   };
 
   const onRemoteControlPeerScreen = async (
@@ -1762,8 +1943,7 @@ export function registerP2pAndMiniAppRoutes(
       scale: typeof scale === "number" && Number.isFinite(scale) ? scale : undefined,
       display: typeof display === "number" && Number.isInteger(display) ? display : undefined,
     });
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 500), payload: result };
   };
 
   const onRemoteControlPeerAction = async (
@@ -1775,8 +1955,7 @@ export function registerP2pAndMiniAppRoutes(
       return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
     }
     const result = await sync.sendPeerRemoteControlAction(friendId, body);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 400), payload: result };
   };
 
   const onRemoteControlPeerEnd = async (
@@ -1788,8 +1967,7 @@ export function registerP2pAndMiniAppRoutes(
       return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
     }
     const result = await sync.endPeerRemoteControl(friendId, sessionId);
-    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
-    return { handled: true, status, payload: result };
+    return { handled: true, status: resolveRcHttpStatus(result, 400), payload: result };
   };
 
   // Optional router registration when mounted onto a registrar-style app object
@@ -1849,6 +2027,8 @@ export function registerP2pAndMiniAppRoutes(
     );
     app.post("/api/mini-apps/:id/dom-command", (req) => onMiniAppDomCommand(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/mini-apps/:id/dom-result", (req) => onMiniAppDomResult(req.params?.id ?? "", req.body ?? {}));
+    app.post("/api/mini-apps/:id/launch", (req) => onLaunchMiniApp(req.params?.id ?? "", req.body ?? {}));
+    app.post("/api/mini-apps/:id/stop", (req) => onStopMiniApp(req.params?.id ?? ""));
     app.post("/api/plans", (req) => onCreatePlan(req.body ?? {}));
     app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -1899,11 +2079,18 @@ export function registerP2pAndMiniAppRoutes(
       if (patchBotParams?.botId) {
         const targetBot = ctx.store.getSnapshot().bots.find((b) => b.id === patchBotParams.botId);
         if (targetBot?.isRemoteFriendBot === true) {
-          return {
-            handled: true,
-            status: 403,
-            payload: { ok: false, error: "这是好友的机器人，仅可查看与协作，无法修改或删除" },
-          };
+          const REMOTE_MODEL_OVERRIDE_KEYS = new Set(["engine", "model", "effortLevel"]);
+          const providedKeys = Object.keys(body).filter((k) => body[k] !== undefined);
+          const onlyModelOverride =
+            providedKeys.length > 0 && providedKeys.every((k) => REMOTE_MODEL_OVERRIDE_KEYS.has(k));
+          if (!onlyModelOverride) {
+            return {
+              handled: true,
+              status: 403,
+              payload: { ok: false, error: "这是好友的机器人，仅可调整模型/思考深度与协作，无法修改其他设置或删除" },
+            };
+          }
+          return { handled: false };
         }
         return { handled: false };
       }
@@ -1982,6 +2169,12 @@ export function registerP2pAndMiniAppRoutes(
 
     const domResParams = matchPathFn(pathname, "/api/mini-apps/:id/dom-result");
     if (domResParams?.id) return onMiniAppDomResult(domResParams.id, body);
+
+    const launchAppParams = matchPathFn(pathname, "/api/mini-apps/:id/launch");
+    if (launchAppParams?.id) return onLaunchMiniApp(launchAppParams.id, body);
+
+    const stopAppParams = matchPathFn(pathname, "/api/mini-apps/:id/stop");
+    if (stopAppParams?.id) return onStopMiniApp(stopAppParams.id);
 
     const rcRespondParams = matchPathFn(pathname, "/api/remote-control/incoming/:sessionId/respond");
     if (rcRespondParams?.sessionId) return onRemoteControlIncomingRespond(rcRespondParams.sessionId, body);

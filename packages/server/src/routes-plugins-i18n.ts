@@ -10,6 +10,7 @@ import {
   setActiveLocale,
 } from "./runtime/i18n-packs.ts";
 import {
+  disconnectImPlugin,
   installImPlugin,
   isImPluginId,
   listImPlugins,
@@ -154,7 +155,10 @@ export async function handlePluginsI18nMutationRoute(
           ? body.accountLabel
           : undefined;
     const connected = typeof body.connected === "boolean" ? body.connected : undefined;
-    const plugin = updateImPluginAuth(store.dataDir, pluginId, { accountLabel, connected });
+    const plugin =
+      connected === false
+        ? await disconnectImPlugin(store.dataDir, pluginId)
+        : updateImPluginAuth(store.dataDir, pluginId, { accountLabel, connected });
     store.mutate("im_plugin_auth_updated", () => null);
     return {
       handled: true,

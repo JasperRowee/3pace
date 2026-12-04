@@ -203,7 +203,9 @@ describe("@3pace/server", () => {
       }),
     });
     expect(granted.body.ok).toBe(true);
-    expect(granted.body.data.doc.visibility).toBe("shared");
+    // 1:1 friend grant keeps visibility "private" so project/group docs never leak to ungranted members
+    expect(granted.body.data.doc.visibility).toBe("private");
+    expect(granted.body.data.doc.grants.some((g) => g.targetKind === "friend" && g.targetId === "fr_lena" && g.access === "write")).toBe(true);
 
     // Lena can now edit the granted document
     const succeeded = await api<{ ok: boolean; data: { doc: DocItem } }>("/api/tools/invoke", {

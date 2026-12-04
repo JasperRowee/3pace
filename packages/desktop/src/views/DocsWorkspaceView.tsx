@@ -19,8 +19,11 @@ import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
-import { DocsLeftTree, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
+import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
 const KIND_LABEL: Record<string, string> = {
   doc: "文档",
@@ -57,6 +60,7 @@ export function DocsWorkspaceView() {
     sendMessage,
     updateDocOptimistic,
     createNewDoc,
+    refreshSnapshot,
   } = useAppState();
 
   const [inWall, setInWall] = useState(!activeLocalFile);
@@ -68,6 +72,7 @@ export function DocsWorkspaceView() {
   const [shareOpen, setShareOpen] = useState(false);
   const [grantTarget, setGrantTarget] = useState<string>("");
   const [grantAccess, setGrantAccess] = useState<"read" | "write">("write");
+  const [deletingDoc, setDeletingDoc] = useState(false);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
 
@@ -170,7 +175,32 @@ export function DocsWorkspaceView() {
     [openDocInWorkspace],
   );
 
-  const localNodeId = (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
+  const localNodeId =
+    snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
+  const activeDocIsRemote = activeDoc ? isDocSharedWithMe(activeDoc, localNodeId) : false;
+  const activeDocReadOnly = useMemo(
+    () => (activeDoc ? isDocReadOnlyForLocalUser(activeDoc, snapshot.me, snapshot.projects) : false),
+    [activeDoc, snapshot.me, snapshot.projects],
+  );
+
+  const handleDeleteActiveDoc = async () => {
+    if (!activeDoc || activeDocIsRemote || deletingDoc) return;
+    if (!window.confirm(`确定删除文档「${activeDoc.title}」吗？此操作无法撤销。`)) return;
+    setDeletingDoc(true);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(activeDoc.id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        await refreshSnapshot();
+        setInWall(true);
+      } else {
+        window.alert("删除文档失败，请稍后重试");
+      }
+    } finally {
+      setDeletingDoc(false);
+    }
+  };
   const sharedWithMeDocs = useMemo(() => {
     const q = sharedQuery.trim().toLowerCase();
     return snapshot.docs
@@ -400,7 +430,12 @@ export function DocsWorkspaceView() {
                   type="text"
                   aria-label="标题"
                   value={activeDoc.title}
-                  onChange={(e) => void updateDocOptimistic(activeDoc.id, { title: e.target.value })}
+                  readOnly={activeDocReadOnly}
+                  onChange={(e) => {
+                    if (!activeDocReadOnly) {
+                      void updateDocOptimistic(activeDoc.id, { title: e.target.value });
+                    }
+                  }}
                   size={Math.max(4, Math.min(28, activeDoc.title.length + 2))}
                   className="min-w-0 shrink truncate rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-subtle)]"
                   style={{
@@ -413,6 +448,7 @@ export function DocsWorkspaceView() {
                 />
                 <span className="shrink-0" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
                   {KIND_LABEL[activeDoc.kind] ?? activeDoc.kind}
+                  {activeDocReadOnly ? " · 只读" : ""}
                 </span>
               </>
             ) : null}
@@ -435,19 +471,49 @@ export function DocsWorkspaceView() {
                 <span>外部打开</span>
               </button>
             ) : !isCodeMode && activeDoc ? (
-              <button
-                type="button"
-                className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
-                style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
-                onClick={() => setShareOpen(true)}
-              >
-                {activeDoc.visibility === "shared" ? (
-                  <Globe size={13.5} strokeWidth={1.65} />
+              <>
+                {activeDocReadOnly ? (
+                  <span
+                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5"
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 450,
+                      color: "var(--ink-muted)",
+                      background: "var(--bg-subtle)",
+                    }}
+                  >
+                    <Lock size={12.5} strokeWidth={1.65} />
+                    <span>只读共享</span>
+                  </span>
                 ) : (
-                  <Lock size={13.5} strokeWidth={1.65} />
+                  <button
+                    type="button"
+                    className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+                    style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
+                    onClick={() => setShareOpen(true)}
+                  >
+                    {activeDoc.visibility === "shared" ? (
+                      <Globe size={13.5} strokeWidth={1.65} />
+                    ) : (
+                      <Lock size={13.5} strokeWidth={1.65} />
+                    )}
+                    <span>{activeDoc.visibility === "shared" ? `已共享 · ${activeDoc.grants.length}` : "仅自己可见"}</span>
+                  </button>
                 )}
-                <span>{activeDoc.visibility === "shared" ? `已共享 · ${activeDoc.grants.length}` : "仅自己可见"}</span>
-              </button>
+                {!activeDocIsRemote ? (
+                  <button
+                    type="button"
+                    disabled={deletingDoc}
+                    title="删除文档"
+                    className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                    style={{ fontSize: 12, fontWeight: 450, color: "var(--ink-tertiary)" }}
+                    onClick={() => void handleDeleteActiveDoc()}
+                  >
+                    <Trash2 size={13} strokeWidth={1.65} />
+                    <span>删除</span>
+                  </button>
+                ) : null}
+              </>
             ) : null}
             {isCodeMode || activeDoc ? (
               <button
@@ -482,13 +548,13 @@ export function DocsWorkspaceView() {
           />
         ) : activeDoc ? (
           activeDoc.kind === "sheet" ? (
-            <SheetEditor doc={activeDoc} />
+            <SheetEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "board" ? (
-            <BoardEditor doc={activeDoc} />
+            <BoardEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "slide" ? (
-            <SlideEditor doc={activeDoc} />
+            <SlideEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : (
-            <DocEditor doc={activeDoc} />
+            <DocEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           )
         ) : (
           <div className="flex-1 overflow-y-auto">

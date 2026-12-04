@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
-import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Mic, Paperclip, Plus, X } from "lucide-react";
+import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Square, X } from "lucide-react";
 
 export interface MentionCandidate {
   id: string;
@@ -60,8 +60,8 @@ export function ChatComposerBar({
   contextHint = "本地端到端加密",
   docs,
   mentionCandidates = [],
-  isBotBusy: _isBotBusy = false,
-  stopping: _stopping = false,
+  isBotBusy = false,
+  stopping = false,
   disabled = false,
   disabledHint,
   pickerOpenExternal,
@@ -73,6 +73,7 @@ export function ChatComposerBar({
   workMode: controlledWorkMode,
   onWorkModeChange,
   onUploadAttachment,
+  onStop,
   topDrawer,
   onSlashQueryChange,
   clearDraftSignal,
@@ -661,6 +662,36 @@ export function ChatComposerBar({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {isBotBusy && onStop && !disabled && (
+              <button
+                type="button"
+                aria-label="停止生成"
+                onClick={onStop}
+                disabled={stopping}
+                className="tp-tap"
+                style={{
+                  height: 34,
+                  minHeight: 34,
+                  padding: "0 11px",
+                  borderRadius: 999,
+                  border: "0.5px solid rgba(220, 38, 38, 0.28)",
+                  background: "rgba(220, 38, 38, 0.1)",
+                  color: "#DC2626",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  gap: 5,
+                  flexShrink: 0,
+                  opacity: stopping ? 0.65 : 1,
+                }}
+              >
+                {stopping ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Square size={10} fill="currentColor" />
+                )}
+                <span>{stopping ? "停止中" : "停止"}</span>
+              </button>
+            )}
             <button
               type="button"
               aria-label="发送消息"

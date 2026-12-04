@@ -15,6 +15,7 @@ import {
   FolderOpen,
   GitCompare,
   PanelLeft,
+  Pencil,
   Play,
   RefreshCw,
   Save,
@@ -473,6 +474,10 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"code" | "diff">("code");
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [cursorPos, setCursorPos] = useState<{ line: number; col: number; selChars: number; selLines: number }>({
     line: 1,
     col: 1,
@@ -585,28 +590,33 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     openFileTab(selected, false);
   }, [selected?.folderId, selected?.node.relativePath, openFileTab]);
 
-  // Close a tab
+  // Close a tab (warns on unsaved edits, keeps side effects outside setTabs updater)
   const closeTab = useCallback(
     (key: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.key === key);
-        if (idx === -1) return prev;
-        const next = prev.filter((t) => t.key !== key);
-        if (activeTabKey === key) {
-          const fallback = next[Math.min(idx, next.length - 1)] ?? null;
-          setActiveTabKey(fallback?.key ?? null);
-          if (fallback) {
-            const sel: SelectedLocalFile = {
-              folderId: fallback.folderId,
-              folderName: fallback.folderName,
-              node: fallback.node,
-            };
-            if (onSelectFile) onSelectFile(sel);
-            else openLocalFileInWorkspace(sel);
-          }
+      const currentTabs = tabsRef.current;
+      const idx = currentTabs.findIndex((t) => t.key === key);
+      if (idx === -1) return;
+      const target = currentTabs[idx]!;
+      if (target.content !== target.originalContent) {
+        if (!window.confirm(`文件「${target.node.name}」有未保存的改动，确定关闭并放弃修改吗？`)) {
+          return;
         }
-        return next;
-      });
+      }
+      const next = currentTabs.filter((t) => t.key !== key);
+      setTabs(next);
+      if (activeTabKey === key) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveTabKey(fallback?.key ?? null);
+        if (fallback) {
+          const sel: SelectedLocalFile = {
+            folderId: fallback.folderId,
+            folderName: fallback.folderName,
+            node: fallback.node,
+          };
+          if (onSelectFile) onSelectFile(sel);
+          else openLocalFileInWorkspace(sel);
+        }
+      }
     },
     [activeTabKey, onSelectFile, openLocalFileInWorkspace],
   );
@@ -620,7 +630,13 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   const handleSave = useCallback(async () => {
     const tab = activeTabRef.current;
     if (!tab) return;
-    await desktopApi.saveFolderFile(tab.folderId, tab.node.relativePath, tab.content);
+    setSaveError(null);
+    const ok = await desktopApi.saveFolderFile(tab.folderId, tab.node.relativePath, tab.content);
+    if (!ok) {
+      setSaveError("保存失败，请检查文件权限或本机服务连接");
+      window.setTimeout(() => setSaveError(null), 4000);
+      return;
+    }
     const refreshed = await fetchFolderFileWithDiff(tab.folderId, tab.node.relativePath);
     setTabs((prev) =>
       prev.map((t) =>
@@ -633,6 +649,114 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     window.setTimeout(() => setSavedNotice(false), 1400);
     void refreshTree(tab.folderId);
   }, [refreshTree]);
+
+  const handleResolveReviewDiff = useCallback(
+    async (reviewId: string, decision: "accepted" | "reverted") => {
+      await resolveReview(reviewId, decision);
+      const tab = activeTabRef.current;
+      if (decision === "reverted" && tab) {
+        const refreshed = await fetchFolderFileWithDiff(tab.folderId, tab.node.relativePath);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.key === tab.key
+              ? {
+                  ...t,
+                  content: refreshed.content,
+                  originalContent: refreshed.content,
+                  gitDiff: refreshed.gitDiff,
+                }
+              : t,
+          ),
+        );
+        void refreshTree(tab.folderId);
+      }
+    },
+    [resolveReview, refreshTree],
+  );
+
+  const handleCommitRenameFile = useCallback(
+    async (node: LocalFileNode) => {
+      if (!activeFolder) return;
+      const nextName = renameDraft.trim();
+      setRenamingPath(null);
+      if (!nextName || nextName === node.name) return;
+      if (nextName.includes("/") || nextName.includes("\\") || nextName === "." || nextName === "..") {
+        setTreeError("文件名不能包含路径分隔符");
+        return;
+      }
+      setTreeError(null);
+      try {
+        const res = await fetch(`${API_ORIGIN}/api/folders/${encodeURIComponent(activeFolder.id)}/rename`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fromPath: node.relativePath, newName: nextName }),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; to?: string; relativePath?: string; absolutePath?: string; error?: string } | null;
+        if (!res.ok || data?.ok === false) {
+          setTreeError(data?.error ?? `重命名失败 (HTTP ${res.status})`);
+          return;
+        }
+        const newRel = data?.to ?? data?.relativePath ?? (() => {
+          const parts = node.relativePath.split("/");
+          parts[parts.length - 1] = nextName;
+          return parts.join("/");
+        })();
+        const newAbs = data?.absolutePath ?? `${activeFolder.rootPath.replace(/\/+$/, "")}/${newRel}`;
+        const oldKey = makeTabKey(activeFolder.id, node.relativePath);
+        const newKey = makeTabKey(activeFolder.id, newRel);
+        const updatedNode: LocalFileNode = { ...node, name: nextName, relativePath: newRel, absolutePath: newAbs };
+        setTabs((prev) =>
+          prev.map((t) => (t.key === oldKey ? { ...t, key: newKey, node: updatedNode } : t)),
+        );
+        if (activeTabKey === oldKey) {
+          setActiveTabKey(newKey);
+          const sel: SelectedLocalFile = { folderId: activeFolder.id, folderName: activeFolder.name, node: updatedNode };
+          if (onSelectFile) onSelectFile(sel);
+          else openLocalFileInWorkspace(sel);
+        }
+        await refreshTree(activeFolder.id);
+      } catch {
+        setTreeError("重命名失败，无法连接本机服务");
+      }
+    },
+    [activeFolder, activeTabKey, onSelectFile, openLocalFileInWorkspace, refreshTree, renameDraft],
+  );
+
+  const handleDeleteFile = useCallback(
+    async (node: LocalFileNode) => {
+      if (!activeFolder) return;
+      if (!window.confirm(`确定删除文件「${node.relativePath}」吗？此操作将直接从磁盘移除该文件。`)) return;
+      setTreeError(null);
+      try {
+        const qs = new URLSearchParams({ path: node.relativePath });
+        const res = await fetch(`${API_ORIGIN}/api/folders/${encodeURIComponent(activeFolder.id)}/file?${qs}`, {
+          method: "DELETE",
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (!res.ok || data?.ok === false) {
+          setTreeError(data?.error ?? `删除失败 (HTTP ${res.status})`);
+          return;
+        }
+        const key = makeTabKey(activeFolder.id, node.relativePath);
+        const currentTabs = tabsRef.current;
+        const nextTabs = currentTabs.filter((t) => t.key !== key);
+        setTabs(nextTabs);
+        if (activeTabKey === key) {
+          const fallback = nextTabs[0] ?? null;
+          setActiveTabKey(fallback?.key ?? null);
+          if (fallback) {
+            const sel: SelectedLocalFile = { folderId: fallback.folderId, folderName: fallback.folderName, node: fallback.node };
+            if (onSelectFile) onSelectFile(sel);
+            else openLocalFileInWorkspace(sel);
+          }
+        }
+        await refreshTree(activeFolder.id);
+      } catch {
+        setTreeError("删除文件失败，无法连接本机服务");
+      }
+    },
+    [activeFolder, activeTabKey, onSelectFile, openLocalFileInWorkspace, refreshTree],
+  );
 
   const handleRefreshDiff = useCallback(async () => {
     const tab = activeTabRef.current;
@@ -702,6 +826,12 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     if (cleaned.includes("..")) {
       setCreateError("路径不能包含 ..");
       return;
+    }
+    const existingFiles = flattenFileNodes(treeNodes);
+    if (existingFiles.some((f) => f.relativePath === cleaned)) {
+      if (!window.confirm(`文件「${cleaned}」已存在，确定清空并覆盖原内容吗？`)) {
+        return;
+      }
     }
     setCreateError("");
     const ok = await desktopApi.saveFolderFile(activeFolder.id, cleaned, "");
@@ -1015,28 +1145,88 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
       const isSelected = activeTab?.key === key;
       const openTab = tabs.find((t) => t.key === key);
       const isDirty = openTab ? openTab.content !== openTab.originalContent : false;
+      const isRenamingThis = renamingPath === node.relativePath;
 
       return (
-        <button
+        <div
           key={node.relativePath}
-          type="button"
-          onClick={() =>
-            openFileTab({ folderId: activeFolder.id, folderName: activeFolder.name, node })
-          }
-          className="flex w-full items-center justify-between gap-1.5 rounded-[6px] py-1 pr-2 text-left transition-colors cursor-pointer"
+          className="group flex w-full items-center justify-between gap-1 rounded-[6px] py-0.5 pr-1.5 transition-colors"
           style={{
             paddingLeft: 20 + depth * 13,
-            fontSize: 12.5,
             background: isSelected ? (isDark ? "rgba(255,255,255,0.09)" : "#EAECEF") : "transparent",
-            color: isSelected ? "var(--ink-primary)" : isDark ? "#9CA3AF" : "#4B5563",
-            fontWeight: isSelected ? 550 : 400,
           }}
         >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <FileTypeIcon name={node.name} size={13} />
-            <span className="truncate">{node.name}</span>
-          </span>
-          <span className="flex shrink-0 items-center gap-1">
+          {isRenamingThis ? (
+            <input
+              autoFocus
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => void handleCommitRenameFile(node)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleCommitRenameFile(node);
+                } else if (e.key === "Escape") {
+                  setRenamingPath(null);
+                }
+              }}
+              className="font-mono-code h-6 min-w-0 flex-1 rounded px-1.5 text-[12px] outline-none"
+              style={{
+                background: isDark ? "#101114" : "#FFFFFF",
+                border: "1px solid #2563EB",
+                color: "var(--ink-primary)",
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                openFileTab({ folderId: activeFolder.id, folderName: activeFolder.name, node })
+              }
+              className="flex min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent py-0.5 text-left cursor-pointer outline-none"
+              style={{
+                fontSize: 12.5,
+                color: isSelected ? "var(--ink-primary)" : isDark ? "#9CA3AF" : "#4B5563",
+                fontWeight: isSelected ? 550 : 400,
+              }}
+            >
+              <FileTypeIcon name={node.name} size={13} />
+              <span className="truncate">{node.name}</span>
+            </button>
+          )}
+          <span className="flex shrink-0 items-center gap-0.5">
+            {!isRenamingThis ? (
+              <span className="hidden items-center gap-0.5 group-hover:inline-flex">
+                <button
+                  type="button"
+                  title="重命名文件"
+                  aria-label="重命名文件"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenamingPath(node.relativePath);
+                    setRenameDraft(node.name);
+                  }}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 cursor-pointer"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  type="button"
+                  title="删除文件"
+                  aria-label="删除文件"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteFile(node);
+                  }}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 cursor-pointer"
+                  style={{ color: "var(--status-danger)" }}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </span>
+            ) : null}
             {isDirty ? (
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: "#2563EB" }} title="未保存" />
             ) : null}
@@ -1062,7 +1252,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               </span>
             ) : null}
           </span>
-        </button>
+        </div>
       );
     });
   };
@@ -1256,6 +1446,18 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   {createError}
                 </div>
               ) : null}
+            </div>
+          ) : null}
+
+          {treeError ? (
+            <div
+              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+              style={{ background: "rgba(220,38,38,0.1)", color: "var(--status-danger)", borderBottom: borderHairline }}
+            >
+              <span className="truncate">{treeError}</span>
+              <button type="button" onClick={() => setTreeError(null)} className="border-0 bg-transparent p-0 cursor-pointer">
+                <X size={11} />
+              </button>
             </div>
           ) : null}
 
@@ -1478,6 +1680,17 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               <span>终端</span>
             </button>
 
+            {/* Save Error Inline Toast */}
+            {saveError ? (
+              <span
+                className="max-w-[200px] truncate rounded px-2 py-0.5 text-[11px]"
+                style={{ background: "rgba(220,38,38,0.12)", color: "var(--status-danger)" }}
+                title={saveError}
+              >
+                {saveError}
+              </span>
+            ) : null}
+
             {/* Save (⌘S) */}
             <button
               type="button"
@@ -1617,7 +1830,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => void resolveReview(relatedReviewDiff.id, "accepted")}
+                onClick={() => void handleResolveReviewDiff(relatedReviewDiff.id, "accepted")}
                 className="rounded-md px-2 py-0.5 text-[11.5px] font-medium text-white cursor-pointer"
                 style={{ background: "#16A34A" }}
               >
@@ -1625,7 +1838,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               </button>
               <button
                 type="button"
-                onClick={() => void resolveReview(relatedReviewDiff.id, "reverted")}
+                onClick={() => void handleResolveReviewDiff(relatedReviewDiff.id, "reverted")}
                 className="rounded-md px-2 py-0.5 text-[11.5px] font-medium cursor-pointer"
                 style={{
                   background: isDark ? "rgba(255,255,255,0.08)" : "#FFFFFF",

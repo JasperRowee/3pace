@@ -1,6 +1,6 @@
 import type { ComposioAccountSlot } from "@3pace/shared";
 import { Button, Modal, Switch } from "@3pace/ui";
-import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import {
@@ -11,6 +11,16 @@ import {
 } from "../../lib/composio-api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { BrandLogo } from "./BrandLogo.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+const LOCAL_APPLE_APP_SLUGS = new Set([
+  "apple_mail",
+  "apple_calendar",
+  "apple_notes",
+  "apple_reminders",
+]);
 
 const BASE_CATEGORIES: readonly string[] = [
   "谷歌套件",
@@ -216,7 +226,8 @@ export function ConnectAppsPanel() {
   };
 
   const handleConnectApp = async (app: ComposioAppItem, opts?: { label?: string; createNewAccount?: boolean }) => {
-    if (!status.configured) {
+    const isLocalAppleApp = LOCAL_APPLE_APP_SLUGS.has(app.slug);
+    if (!status.configured && !isLocalAppleApp) {
       focusKeySetupBanner(app.name);
       return;
     }
@@ -229,15 +240,21 @@ export function ConnectAppsPanel() {
         ...(cleanLabel ? { label: cleanLabel } : {}),
         ...(opts?.createNewAccount ? { createNewAccount: true } : {}),
       });
-      if (!res.ok || !res.redirectUrl) {
+      if (!res.ok) {
+        setActionError(res.error ?? `无法连接 ${app.name}`);
+        return;
+      }
+      if (res.redirectUrl) {
+        setAuthorizingUrls((prev) => ({ ...prev, [app.slug]: res.redirectUrl! }));
+        openExternalUrl(res.redirectUrl);
+      } else if (!isLocalAppleApp) {
         setActionError(res.error ?? `无法获取 ${app.name} 的授权链接`);
         return;
       }
-      setAuthorizingUrls((prev) => ({ ...prev, [app.slug]: res.redirectUrl! }));
       setAddingAccountSlug(null);
       setNewAccountLabel("");
-      openExternalUrl(res.redirectUrl);
       await loadStatus(true);
+      await refreshSnapshot();
     } finally {
       setBusySlug(null);
     }
@@ -312,23 +329,73 @@ export function ConnectAppsPanel() {
     }
   };
 
-  const handleAddCustomMcp = async () => {
-    if (!customName.trim() || !customCmd.trim()) return;
+  const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [customError, setCustomError] = useState<string | null>(null);
+
+  const openCreateMcpModal = () => {
+    setEditingMcpId(null);
+    setCustomName("");
+    setCustomCmd("");
+    setCustomError(null);
+    setCustomOpen(true);
+  };
+
+  const openEditMcpModal = (mcp: { id: string; name: string; commandOrUrl: string }) => {
+    setEditingMcpId(mcp.id);
+    setCustomName(mcp.name);
+    setCustomCmd(mcp.commandOrUrl);
+    setCustomError(null);
+    setCustomOpen(true);
+  };
+
+  const handleSaveCustomMcp = async () => {
+    if (!customName.trim() || !customCmd.trim() || customBusy) return;
     setCustomBusy(true);
+    setCustomError(null);
     try {
-      await desktopApi.createMcpServer({
-        name: customName.trim(),
-        transport: customCmd.trim().startsWith("http") ? "http" : "stdio",
-        commandOrUrl: customCmd.trim(),
-        enabled: true,
-        toolCount: 4,
-      });
+      const transport = customCmd.trim().startsWith("http") ? "http" : "stdio";
+      const ok = editingMcpId
+        ? await desktopApi.patchMcpServer(editingMcpId, {
+            name: customName.trim(),
+            transport,
+            commandOrUrl: customCmd.trim(),
+          })
+        : await desktopApi.createMcpServer({
+            name: customName.trim(),
+            transport,
+            commandOrUrl: customCmd.trim(),
+            enabled: true,
+            toolCount: 4,
+          });
+      if (!ok) {
+        setCustomError(editingMcpId ? "更新 MCP 服务失败，请检查本机服务连接" : "添加 MCP 服务失败，请检查本机服务连接");
+        return;
+      }
       await refreshSnapshot();
       setCustomOpen(false);
+      setEditingMcpId(null);
       setCustomName("");
       setCustomCmd("");
     } finally {
       setCustomBusy(false);
+    }
+  };
+
+  const handleDeleteCustomMcp = async (mcp: { id: string; name: string }) => {
+    if (!window.confirm(`确定删除自定义 MCP 服务「${mcp.name}」吗？`)) return;
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/mcp-servers/${encodeURIComponent(mcp.id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        setActionError(data?.error ?? `删除 MCP 服务失败 (HTTP ${res.status})`);
+        return;
+      }
+      await refreshSnapshot();
+    } catch {
+      setActionError("删除 MCP 服务失败，无法连接本机服务");
     }
   };
 
@@ -978,7 +1045,7 @@ export function ConnectAppsPanel() {
             <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
               自定义 MCP 服务
             </span>
-            <Button size="xs" variant="ghost" onClick={() => setCustomOpen(true)}>
+            <Button size="xs" variant="ghost" onClick={openCreateMcpModal}>
               <Plus size={12} /> 添加
             </Button>
           </div>
@@ -986,7 +1053,7 @@ export function ConnectAppsPanel() {
             {customServers.map((mcp) => (
               <div
                 key={mcp.id}
-                className="flex items-center justify-between gap-3 rounded-[11px] px-2.5 py-2.5 hover:bg-[var(--bg-hover)]"
+                className="group flex items-center justify-between gap-3 rounded-[11px] px-2.5 py-2.5 hover:bg-[var(--bg-hover)]"
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <div
@@ -1007,13 +1074,39 @@ export function ConnectAppsPanel() {
                     </div>
                   </div>
                 </div>
-                <Switch
-                  checked={mcp.enabled}
-                  onChange={async (next) => {
-                    await desktopApi.patchMcpServer(mcp.id, { enabled: next });
-                    await refreshSnapshot();
-                  }}
-                />
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label={`编辑 ${mcp.name}`}
+                    title="编辑 MCP"
+                    onClick={() => openEditMcpModal(mcp)}
+                    className="tp-icon-btn tp-icon-btn-sm opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <Pencil size={12.5} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除 ${mcp.name}`}
+                    title="删除 MCP"
+                    onClick={() => void handleDeleteCustomMcp(mcp)}
+                    className="tp-icon-btn tp-icon-btn-sm opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <Trash2 size={12.5} />
+                  </button>
+                  <Switch
+                    checked={mcp.enabled}
+                    onChange={async (next) => {
+                      const ok = await desktopApi.patchMcpServer(mcp.id, { enabled: next });
+                      if (!ok) {
+                        setActionError(`切换 ${mcp.name} 状态失败`);
+                        return;
+                      }
+                      await refreshSnapshot();
+                    }}
+                  />
+                </div>
               </div>
             ))}
           </div>
@@ -1022,20 +1115,32 @@ export function ConnectAppsPanel() {
 
       <Modal
         open={customOpen}
-        onClose={() => setCustomOpen(false)}
-        title="添加自定义 MCP 连接"
+        onClose={() => {
+          setCustomOpen(false);
+          setEditingMcpId(null);
+          setCustomError(null);
+        }}
+        title={editingMcpId ? "编辑自定义 MCP 连接" : "添加自定义 MCP 连接"}
         subtitle="支持本机 stdio 进程命令或远程 Streamable HTTP MCP 地址。"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setCustomOpen(false)}>
+            <Button
+              variant="ghost"
+              disabled={customBusy}
+              onClick={() => {
+                setCustomOpen(false);
+                setEditingMcpId(null);
+                setCustomError(null);
+              }}
+            >
               取消
             </Button>
             <Button
               variant="primary"
               disabled={customBusy || !customName.trim() || !customCmd.trim()}
-              onClick={() => void handleAddCustomMcp()}
+              onClick={() => void handleSaveCustomMcp()}
             >
-              {customBusy ? "添加中…" : "添加"}
+              {customBusy ? "保存中…" : editingMcpId ? "保存修改" : "添加"}
             </Button>
           </>
         }
@@ -1060,6 +1165,9 @@ export function ConnectAppsPanel() {
               className="tp-input font-mono-code"
             />
           </label>
+          {customError ? (
+            <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{customError}</div>
+          ) : null}
         </div>
       </Modal>
     </div>

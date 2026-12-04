@@ -1,6 +1,6 @@
 import { Button, Modal } from "@3pace/ui";
 import { Check, Pencil, RefreshCw, Settings2, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
@@ -45,12 +45,15 @@ export function SubscriptionBillingModal({
   });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [manualRenewalForId, setManualRenewalForId] = useState<string | null>(null);
+  const focusedOnceRef = useRef<string | null>(null);
 
   const totals = useMemo(() => summarizeBillingTotals(quotaCards), [quotaCards]);
 
   const startEdit = (row: QuotaResetCardRow) => {
     setSaveError(null);
     setEditingId(row.id);
+    setManualRenewalForId(null);
     setDraft({
       renewalDay: row.renewalDay ? String(row.renewalDay) : "",
       monthlyCost:
@@ -62,12 +65,15 @@ export function SubscriptionBillingModal({
   useEffect(() => {
     if (!open) {
       setEditingId(null);
+      setManualRenewalForId(null);
       setSaveError(null);
+      focusedOnceRef.current = null;
       return;
     }
-    if (initialFocusRowId) {
+    if (initialFocusRowId && focusedOnceRef.current !== initialFocusRowId) {
       const target = quotaCards.find((r) => r.id === initialFocusRowId);
       if (target) {
+        focusedOnceRef.current = initialFocusRowId;
         startEdit(target);
       }
     }
@@ -77,8 +83,9 @@ export function SubscriptionBillingModal({
     if (saving) return;
     setSaveError(null);
 
+    const preserveAutoRenewal = row.renewalDaySource === "auto" && manualRenewalForId !== row.id;
     let renewalDay: number | null = null;
-    if (draft.renewalDay.trim() !== "") {
+    if (!preserveAutoRenewal && draft.renewalDay.trim() !== "") {
       const parsedDay = Number(draft.renewalDay.trim());
       if (!Number.isFinite(parsedDay) || parsedDay < 1 || parsedDay > 31) {
         setSaveError("续费日请填写 1 到 31 之间的数字");
@@ -99,18 +106,22 @@ export function SubscriptionBillingModal({
 
     setSaving(true);
     try {
-      const res = await desktopApi.updateEngineAccount(row.accountId, {
+      const payload: Parameters<typeof desktopApi.updateEngineAccount>[1] = {
         engine: row.engine,
-        renewalDay,
         monthlyCostUsd,
         currency: draft.currency,
-        billingCycle: "monthly",
-      });
+        billingCycle: row.billingCycle ?? "monthly",
+      };
+      if (!preserveAutoRenewal) {
+        payload.renewalDay = renewalDay;
+      }
+      const res = await desktopApi.updateEngineAccount(row.accountId, payload);
       if (!res.ok) {
         setSaveError(res.error || "保存失败，请重试");
         return;
       }
       setEditingId(null);
+      setManualRenewalForId(null);
       await onRefresh();
     } finally {
       setSaving(false);
@@ -258,8 +269,10 @@ export function SubscriptionBillingModal({
                               <span>·</span>
                               <span>
                                 {nextRenewal
-                                  ? `每月 ${row.renewalDay} 日续费（${nextRenewal.countdownLabel}）`
-                                  : "未设续费日"}
+                                  ? row.renewalDaySource === "auto"
+                                    ? `每月 ${row.renewalDay} 日续订 · 自动读取（${nextRenewal.countdownLabel}）`
+                                    : `每月 ${row.renewalDay} 日续费（${nextRenewal.countdownLabel}）`
+                                  : "由平台按周期自动重置"}
                               </span>
                             </>
                           )}
@@ -354,21 +367,77 @@ export function SubscriptionBillingModal({
                           </div>
                         </div>
 
-                        <label className="flex flex-col gap-1">
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                            每月续费日（可选）
+                        <div className="flex flex-col gap-1">
+                          <span className="flex items-center justify-between gap-1" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                            <span>续费日</span>
+                            {row.renewalDaySource === "auto" && row.renewalDay && manualRenewalForId !== row.id ? (
+                              <button
+                                type="button"
+                                onClick={() => setManualRenewalForId(row.id)}
+                                className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                                style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                              >
+                                手动校准
+                              </button>
+                            ) : manualRenewalForId === row.id ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setManualRenewalForId(null);
+                                  setDraft((d) => ({ ...d, renewalDay: row.renewalDay ? String(row.renewalDay) : "" }));
+                                }}
+                                className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                                style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                              >
+                                收起
+                              </button>
+                            ) : null}
                           </span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={31}
-                            placeholder="1-31"
-                            value={draft.renewalDay}
-                            onChange={(e) => setDraft((d) => ({ ...d, renewalDay: e.target.value }))}
-                            className="tp-input tp-tabular h-8 px-2.5"
-                            style={{ fontSize: 12 }}
-                          />
-                        </label>
+                          {row.renewalDaySource === "auto" && row.renewalDay && manualRenewalForId !== row.id ? (
+                            <div
+                              className="tp-tabular flex h-8 items-center rounded-[8px] px-2.5"
+                              style={{
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                fontSize: 11.5,
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              每月 {row.renewalDay} 日 · 自动读取
+                            </div>
+                          ) : !row.renewalDay && manualRenewalForId !== row.id ? (
+                            <div
+                              className="flex h-8 items-center justify-between gap-1.5 rounded-[8px] px-2.5"
+                              style={{
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              <span className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                                平台自动重置
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setManualRenewalForId(row.id)}
+                                className="shrink-0 border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                                style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)" }}
+                              >
+                                记录账单日
+                              </button>
+                            </div>
+                          ) : (
+                            <input
+                              type="number"
+                              min={1}
+                              max={31}
+                              placeholder="1-31"
+                              value={draft.renewalDay}
+                              onChange={(e) => setDraft((d) => ({ ...d, renewalDay: e.target.value }))}
+                              className="tp-input tp-tabular h-8 px-2.5"
+                              style={{ fontSize: 12 }}
+                            />
+                          )}
+                        </div>
                       </div>
 
                       {saveError ? (

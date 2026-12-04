@@ -57,6 +57,9 @@ import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MINI_APP_ICON_PRESETS, MiniAppIcon } from "./miniapps/MiniAppIcon.tsx";
 
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
 type MiniAppDomCmdEvent = Extract<ServerEvent, { type: "mini_app_dom_cmd" }>;
 type WallFilter = "all" | MiniAppKind;
 type ModalTab = "basic" | "permissions" | "automations";
@@ -814,13 +817,17 @@ function makeLocalAutoId(): string {
 function MiniAppWallCard({
   app,
   projectName,
+  isRunning,
   onOpen,
   onEdit,
+  onDelete,
 }: {
   app: MiniAppItem;
   projectName?: string | null;
+  isRunning?: boolean;
   onOpen: () => void;
   onEdit: () => void;
+  onDelete: () => void;
 }) {
   const appKind = inferMiniAppKind(app);
   const kindMeta = APP_KIND_META[appKind];
@@ -873,16 +880,19 @@ function MiniAppWallCard({
           </span>
 
           <span
-            className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5"
             style={{
               background: "var(--bg-subtle)",
               border: "0.5px solid var(--edge-hairline)",
               fontSize: 10.5,
               fontWeight: 500,
-              color: "var(--ink-tertiary)",
+              color: isRunning ? "var(--status-online)" : "var(--ink-tertiary)",
             }}
           >
-            {kindMeta.shortLabel}
+            {isRunning ? (
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-online)" }} />
+            ) : null}
+            {isRunning ? "运行中" : kindMeta.shortLabel}
           </span>
 
           {projectName ? (
@@ -965,6 +975,20 @@ function MiniAppWallCard({
         >
           <Settings2 size={13.5} />
         </button>
+        <button
+          type="button"
+          aria-label={`删除小程序 ${app.name}`}
+          title="删除小程序"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete();
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
+          className="tp-icon-btn tp-icon-btn-sm opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+          style={{ color: "var(--ink-muted)" }}
+        >
+          <Trash2 size={13} />
+        </button>
       </div>
     </div>
   );
@@ -977,6 +1001,7 @@ interface MiniAppEditorModalProps {
   bots: Bot[];
   onClose: () => void;
   onSaved: () => Promise<void>;
+  onDelete?: (app: MiniAppItem) => Promise<void>;
 }
 
 function MiniAppEditorModal({
@@ -986,6 +1011,7 @@ function MiniAppEditorModal({
   bots,
   onClose,
   onSaved,
+  onDelete,
 }: MiniAppEditorModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>("basic");
 
@@ -1021,11 +1047,18 @@ function MiniAppEditorModal({
   const [autoFeedback, setAutoFeedback] = useState<Record<string, string>>({});
 
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const editingAppRef = useRef(editingApp);
+  editingAppRef.current = editingApp;
+  const editingAppIdKey = editingApp?.id ?? null;
 
   useEffect(() => {
     if (!open) return;
+    const current = editingAppRef.current;
     setActiveTab("basic");
     setFaviconHint(null);
+    setSaveError(null);
     setAddingAuto(false);
     setDraftAutoName("");
     setDraftAutoTrigger("manual");
@@ -1033,34 +1066,35 @@ function MiniAppEditorModal({
     setDraftAutoPrompt("");
     setAutoFeedback({});
 
-    if (editingApp) {
-      const inferredKind = inferMiniAppKind(editingApp);
-      const perms = normalizeMiniAppPermissions(editingApp);
+    if (current) {
+      const inferredKind = inferMiniAppKind(current);
+      const perms = normalizeMiniAppPermissions(current);
       setAppKind(inferredKind);
-      setName(editingApp.name);
-      setDescription(editingApp.description ?? "");
-      setProjectId(editingApp.projectId ?? "");
-      setUrl(editingApp.url ?? (inferredKind === "web" ? "https://" : ""));
-      setLocalPath(editingApp.localPath ?? "");
-      setStartCommand(editingApp.startCommand ?? "");
-      setIconMode(editingApp.iconMode === "preset" ? "preset" : "auto");
+      setName(current.name);
+      setDescription(current.description ?? "");
+      setProjectId(current.projectId ?? "");
+      setUrl(current.url ?? (inferredKind === "web" ? "https://" : ""));
+      setLocalPath(current.localPath ?? "");
+      setStartCommand(current.startCommand ?? "");
+      setIconMode(current.iconMode === "preset" ? "preset" : "auto");
       setIconPreset(
-        (editingApp.iconPreset as MiniAppIconPreset | undefined) ||
+        (current.iconPreset as MiniAppIconPreset | undefined) ||
           (inferredKind === "ide" ? "terminal" : inferredKind === "automation" ? "zap" : "globe"),
       );
-      setCachedIconDataUrl(editingApp.cachedIconDataUrl);
+      setCachedIconDataUrl(current.cachedIconDataUrl);
 
       setReadDefaultAllow(perms.readDefaultAllow);
       setWriteRequiresConfirm(perms.writeRequiresConfirm);
       setIsolateSession(perms.isolateSession);
-      if (perms.allowedBotIds && perms.allowedBotIds.length > 0) {
+      const rawAllowed = current.permissions?.allowedBotIds;
+      if (Array.isArray(rawAllowed)) {
         setBotAccessScope("selected");
-        setAllowedBotIds(perms.allowedBotIds);
+        setAllowedBotIds(rawAllowed);
       } else {
         setBotAccessScope("all");
         setAllowedBotIds([]);
       }
-      setAutomations(editingApp.automations ? [...editingApp.automations] : []);
+      setAutomations(current.automations ? [...current.automations] : []);
     } else {
       setAppKind("web");
       setName("");
@@ -1079,7 +1113,7 @@ function MiniAppEditorModal({
       setAllowedBotIds([]);
       setAutomations([]);
     }
-  }, [open, editingApp]);
+  }, [open, editingAppIdKey]);
 
   const projectOptions = useMemo(
     () => [
@@ -1195,13 +1229,14 @@ function MiniAppEditorModal({
   const handleSave = async () => {
     if (!name.trim() || saving) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const cleanUrl = url.trim() === "https://" || url.trim() === "http://127.0.0.1:" ? "" : url.trim();
       const permissions = {
         readDefaultAllow,
         writeRequiresConfirm,
         isolateSession,
-        ...(botAccessScope === "selected" && allowedBotIds.length > 0 ? { allowedBotIds } : {}),
+        ...(botAccessScope === "selected" ? { allowedBotIds } : { allowedBotIds: undefined }),
       };
       const payload: Partial<MiniAppItem> = {
         name: name.trim(),
@@ -1222,14 +1257,16 @@ function MiniAppEditorModal({
         sessionSignedIn: editingApp?.sessionSignedIn ?? true,
       };
 
-      if (editingApp) {
-        await desktopApi.patchMiniApp(editingApp.id, payload);
-      } else {
-        await desktopApi.createMiniApp({
-          ...payload,
-          name: name.trim(),
-          kind: "url",
-        });
+      const ok = editingApp
+        ? await desktopApi.patchMiniApp(editingApp.id, payload)
+        : await desktopApi.createMiniApp({
+            ...payload,
+            name: name.trim(),
+            kind: "url",
+          });
+      if (!ok) {
+        setSaveError("保存小程序失败，请检查本机服务连接后重试");
+        return;
       }
       await onSaved();
       onClose();
@@ -1259,17 +1296,52 @@ function MiniAppEditorModal({
       title={editingApp ? `设置 · ${editingApp.name}` : "新建小程序"}
       subtitle="统一管理网页应用、本地 IDE 程序与专属自动化。"
       footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button variant="primary" disabled={!name.trim() || saving} onClick={() => void handleSave()}>
-            {saving ? "保存中…" : editingApp ? "保存设置" : "新建小程序"}
-          </Button>
-        </>
+        <div className="flex w-full items-center justify-between gap-2">
+          <div>
+            {editingApp && onDelete ? (
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={saving || deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  try {
+                    await onDelete(editingApp);
+                  } finally {
+                    setDeleting(false);
+                  }
+                }}
+              >
+                <Trash2 size={13} />
+                {deleting ? "删除中…" : "删除小程序"}
+              </Button>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={onClose} disabled={saving || deleting}>
+              取消
+            </Button>
+            <Button variant="primary" disabled={!name.trim() || saving || deleting} onClick={() => void handleSave()}>
+              {saving ? "保存中…" : editingApp ? "保存设置" : "新建小程序"}
+            </Button>
+          </div>
+        </div>
       }
     >
       <div className="flex flex-col gap-4">
+        {saveError ? (
+          <div
+            className="rounded-[10px] px-3 py-2"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+              fontSize: 12,
+              color: "var(--status-danger)",
+            }}
+          >
+            {saveError}
+          </div>
+        ) : null}
         {/* Top 3-Tab Segmented Bar */}
         <SegmentedControl
           value={activeTab}
@@ -1834,6 +1906,12 @@ export function MiniAppsView() {
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingAppId, setEditingAppId] = useState<string | null>(null);
+  const [launchingAppId, setLaunchingAppId] = useState<string | null>(null);
+  const [stoppingAppId, setStoppingAppId] = useState<string | null>(null);
+  const [launchFeedback, setLaunchFeedback] = useState<{ appId: string; tone: "ok" | "err"; text: string } | null>(null);
+  const [detectedUrls, setDetectedUrls] = useState<Record<string, string>>({});
+  const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
+  const [autoRunFeedback, setAutoRunFeedback] = useState<Record<string, string>>({});
 
   const surfaceRef = useRef<MiniAppSurfaceHandle | null>(null);
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
@@ -1854,6 +1932,112 @@ export function MiniAppsView() {
   const handleOpenEdit = (app: MiniAppItem) => {
     setEditingAppId(app.id);
     setEditorOpen(true);
+  };
+
+  const handleDeleteApp = async (app: MiniAppItem) => {
+    if (!window.confirm(`确定删除小程序「${app.name}」吗？此操作无法撤销。`)) return;
+    const ok = await desktopApi.deleteMiniApp(app.id);
+    if (!ok) {
+      window.alert("删除小程序失败，请检查本机服务连接后重试");
+      return;
+    }
+    if (editingAppId === app.id) {
+      setEditorOpen(false);
+      setEditingAppId(null);
+    }
+    if (openedId === app.id || openMiniAppIds.includes(app.id)) {
+      closeMiniAppTab(app.id);
+      if (openedId === app.id) setOpenedId("");
+    }
+    await refreshSnapshot();
+  };
+
+  const handleLaunchIdeService = async (app: MiniAppItem) => {
+    if (launchingAppId) return;
+    setLaunchingAppId(app.id);
+    setLaunchFeedback(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/mini-apps/${encodeURIComponent(app.id)}/launch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        url?: string | null;
+        alreadyRunning?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setLaunchFeedback({
+          appId: app.id,
+          tone: "err",
+          text: data?.error ?? `启动服务失败 (HTTP ${res.status})`,
+        });
+        return;
+      }
+      if (data.url) {
+        setDetectedUrls((prev) => ({ ...prev, [app.id]: data.url! }));
+      }
+      setLaunchFeedback({
+        appId: app.id,
+        tone: "ok",
+        text: data.alreadyRunning ? "本地服务已在运行，正在刷新页面…" : "已启动本地服务，正在等待端口就绪并自动刷新…",
+      });
+      await refreshSnapshot();
+      // Auto-reload embedded view once local dev server port comes up
+      window.setTimeout(() => surfaceRef.current?.reload(), 1200);
+      window.setTimeout(() => surfaceRef.current?.reload(), 3200);
+      window.setTimeout(() => surfaceRef.current?.reload(), 6000);
+    } catch {
+      setLaunchFeedback({ appId: app.id, tone: "err", text: "无法连接本机服务，启动失败" });
+    } finally {
+      setLaunchingAppId(null);
+    }
+  };
+
+  const handleStopIdeService = async (app: MiniAppItem) => {
+    if (stoppingAppId) return;
+    setStoppingAppId(app.id);
+    setLaunchFeedback(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/mini-apps/${encodeURIComponent(app.id)}/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !data?.ok) {
+        setLaunchFeedback({
+          appId: app.id,
+          tone: "err",
+          text: data?.error ?? `停止服务失败 (HTTP ${res.status})`,
+        });
+        return;
+      }
+      setLaunchFeedback({ appId: app.id, tone: "ok", text: "已停止本地服务进程" });
+      await refreshSnapshot();
+    } catch {
+      setLaunchFeedback({ appId: app.id, tone: "err", text: "无法连接本机服务，停止失败" });
+    } finally {
+      setStoppingAppId(null);
+    }
+  };
+
+  const handleRunPanelAutomation = async (app: MiniAppItem, auto: MiniAppAutomation) => {
+    if (runningAutoId) return;
+    setRunningAutoId(auto.id);
+    try {
+      const res = await desktopApi.runMiniAppAutomation(app.id, auto.id);
+      if (res.ok) {
+        setAutoRunFeedback((prev) => ({ ...prev, [auto.id]: res.summary || "已触发执行" }));
+        await refreshSnapshot();
+      } else {
+        setAutoRunFeedback((prev) => ({ ...prev, [auto.id]: res.error || "执行失败" }));
+      }
+    } finally {
+      setRunningAutoId(null);
+    }
   };
 
   const handleOpenCard = (appId: string) => {
@@ -1936,6 +2120,7 @@ export function MiniAppsView() {
         setEditingAppId(null);
       }}
       onSaved={refreshSnapshot}
+      onDelete={handleDeleteApp}
     />
   );
 
@@ -2022,15 +2207,20 @@ export function MiniAppsView() {
               />
             ) : (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {filteredApps.map((app) => (
-                  <MiniAppWallCard
-                    key={app.id}
-                    app={app}
-                    projectName={resolveAppProjectName(app)}
-                    onOpen={() => handleOpenCard(app.id)}
-                    onEdit={() => handleOpenEdit(app)}
-                  />
-                ))}
+                {filteredApps.map((app) => {
+                  const proc = snapshot.processes.find((p) => p.id === `proc_miniapp_${app.id}`);
+                  return (
+                    <MiniAppWallCard
+                      key={app.id}
+                      app={app}
+                      projectName={resolveAppProjectName(app)}
+                      isRunning={proc?.status === "running"}
+                      onOpen={() => handleOpenCard(app.id)}
+                      onEdit={() => handleOpenEdit(app)}
+                      onDelete={() => void handleDeleteApp(app)}
+                    />
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2047,8 +2237,14 @@ export function MiniAppsView() {
   const partition =
     (activeApp as MiniAppItem & { partition?: string }).partition ||
     (activePerms.isolateSession ? `persist:3pace-app-${activeApp.id}` : "persist:3pace-shared");
-  const liveUrl = navState.url || activeApp.url || "";
+  const effectiveAppUrl = activeApp.url || detectedUrls[activeApp.id] || "";
+  const liveUrl = navState.url || effectiveAppUrl;
   const domainLabel = activeApp.kind === "url" ? formatDomain(liveUrl) : "HTML 小程序";
+  const isHostOwnedIde = Boolean(activeApp.localPath?.trim() && activeApp.startCommand?.trim());
+  const ideProcess = snapshot.processes.find((p) => p.id === `proc_miniapp_${activeApp.id}`) ?? null;
+  const ideRunning = ideProcess?.status === "running";
+  const activeFeedback = launchFeedback?.appId === activeApp.id ? launchFeedback : null;
+  const hasVisualSurface = Boolean((activeApp.kind === "html" && activeApp.htmlContent) || effectiveAppUrl);
 
   const openExternal = () => {
     const target = surfaceRef.current?.getCurrentUrl() || liveUrl;
@@ -2100,11 +2296,45 @@ export function MiniAppsView() {
           </div>
 
           <div className="app-no-drag relative flex shrink-0 items-center gap-1.5">
-            <IconButton label="刷新小程序" size="sm" onClick={() => surfaceRef.current?.reload()}>
-              <RotateCw size={13.5} className={navState.loading ? "animate-spin" : ""} />
-            </IconButton>
+            {isHostOwnedIde ? (
+              ideRunning ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={stoppingAppId === activeApp.id}
+                  onClick={() => void handleStopIdeService(activeApp)}
+                >
+                  {stoppingAppId === activeApp.id ? (
+                    <Loader2 size={11.5} className="animate-spin" />
+                  ) : (
+                    <Square size={10.5} />
+                  )}
+                  <span>{stoppingAppId === activeApp.id ? "停止中…" : "停止服务"}</span>
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={launchingAppId === activeApp.id}
+                  onClick={() => void handleLaunchIdeService(activeApp)}
+                >
+                  {launchingAppId === activeApp.id ? (
+                    <Loader2 size={11.5} className="animate-spin" />
+                  ) : (
+                    <Play size={11} />
+                  )}
+                  <span>{launchingAppId === activeApp.id ? "启动中…" : "启动服务"}</span>
+                </Button>
+              )
+            ) : null}
 
-            {activeApp.kind === "url" && activeApp.url ? (
+            {hasVisualSurface ? (
+              <IconButton label="刷新小程序" size="sm" onClick={() => surfaceRef.current?.reload()}>
+                <RotateCw size={13.5} className={navState.loading ? "animate-spin" : ""} />
+              </IconButton>
+            ) : null}
+
+            {activeApp.kind === "url" && effectiveAppUrl ? (
               <IconButton label="在系统浏览器打开" size="sm" onClick={openExternal}>
                 <ExternalLink size={13.5} />
               </IconButton>
@@ -2112,6 +2342,10 @@ export function MiniAppsView() {
 
             <IconButton label="小程序设置" size="sm" onClick={() => handleOpenEdit(activeApp)}>
               <Settings2 size={13.5} />
+            </IconButton>
+
+            <IconButton label="删除小程序" size="sm" onClick={() => void handleDeleteApp(activeApp)}>
+              <Trash2 size={13.5} />
             </IconButton>
 
             <button
@@ -2169,18 +2403,206 @@ export function MiniAppsView() {
           </div>
         </header>
 
+        {/* Host-Owned IDE Live Service Status Bar */}
+        {isHostOwnedIde && (!ideRunning || activeFeedback) ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-4 py-2"
+            style={{
+              background: "var(--bg-subtle)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              fontSize: 12,
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{
+                  background: ideRunning
+                    ? "var(--status-online)"
+                    : activeFeedback?.tone === "err"
+                      ? "var(--status-danger)"
+                      : "var(--edge-strong)",
+                }}
+              />
+              <span
+                className="truncate"
+                style={{
+                  color: activeFeedback?.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+                }}
+              >
+                {activeFeedback
+                  ? activeFeedback.text
+                  : `本地服务尚未启动（${activeApp.startCommand}）· 启动后页面将自动加载`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {!ideRunning ? (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={launchingAppId === activeApp.id}
+                  onClick={() => void handleLaunchIdeService(activeApp)}
+                >
+                  {launchingAppId === activeApp.id ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+                  <span>一键启动服务</span>
+                </Button>
+              ) : (
+                <Button size="xs" variant="secondary" onClick={() => surfaceRef.current?.reload()}>
+                  <RotateCw size={11} /> 刷新画面
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : null}
+
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <SingleMiniAppSurface
-            ref={surfaceRef}
-            appId={activeApp.id}
-            appName={activeApp.name}
-            kind={activeApp.kind}
-            url={activeApp.url ?? ""}
-            htmlContent={activeApp.htmlContent ?? ""}
-            partition={partition}
-            isElectron={isElectron}
-            onNavStateChange={handleNavStateChange}
-          />
+          {hasVisualSurface ? (
+            <SingleMiniAppSurface
+              ref={surfaceRef}
+              appId={activeApp.id}
+              appName={activeApp.name}
+              kind={activeApp.kind}
+              url={effectiveAppUrl}
+              htmlContent={activeApp.htmlContent ?? ""}
+              partition={partition}
+              isElectron={isElectron}
+              onNavStateChange={handleNavStateChange}
+            />
+          ) : (
+            <div className="flex flex-1 flex-col overflow-y-auto px-8 py-8" style={{ background: "var(--bg-canvas)" }}>
+              <div className="mx-auto flex w-full max-w-[720px] flex-col gap-5">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] p-5"
+                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-3.5">
+                    <MiniAppIcon app={activeApp} size={48} />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h2 className="m-0 truncate" style={{ fontSize: 16, fontWeight: 600, color: "var(--ink-primary)" }}>
+                          {activeApp.name}
+                        </h2>
+                        <span
+                          className="rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            background: "var(--bg-subtle)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          {APP_KIND_META[activeKind].label}
+                        </span>
+                      </div>
+                      <p className="mt-1 mb-0" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                        {activeApp.description || activeApp.startCommand || "纯自动化小程序，点击下方任务即可立即触发执行。"}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {isHostOwnedIde ? (
+                      ideRunning ? (
+                        <Button size="xs" variant="secondary" disabled={stoppingAppId === activeApp.id} onClick={() => void handleStopIdeService(activeApp)}>
+                          <Square size={11} /> 停止服务
+                        </Button>
+                      ) : (
+                        <Button size="xs" variant="primary" disabled={launchingAppId === activeApp.id} onClick={() => void handleLaunchIdeService(activeApp)}>
+                          <Play size={11} /> 启动服务
+                        </Button>
+                      )
+                    ) : null}
+                    <Button size="xs" variant="secondary" onClick={() => handleOpenEdit(activeApp)}>
+                      <Settings2 size={12} /> 管理自动化
+                    </Button>
+                  </div>
+                </div>
+
+                {(activeApp.automations ?? []).length === 0 ? (
+                  <EmptyState
+                    icon={<Zap size={22} strokeWidth={1.6} />}
+                    title="尚未配置专属自动化任务"
+                    body="在小程序设置中新增自动化任务或填写网页地址后，即可在此一键执行。"
+                    action={
+                      <Button size="sm" variant="primary" onClick={() => handleOpenEdit(activeApp)}>
+                        <Plus size={13} /> 添加自动化任务
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <div className="flex flex-col gap-2.5">
+                    <div style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}>
+                      专属自动化任务（{(activeApp.automations ?? []).length}）
+                    </div>
+                    {(activeApp.automations ?? []).map((auto) => {
+                      const isRunningThis = runningAutoId === auto.id;
+                      const feedbackText = autoRunFeedback[auto.id] || auto.lastSummary;
+                      return (
+                        <div
+                          key={auto.id}
+                          className="flex flex-col gap-2 rounded-[14px] p-4"
+                          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate" style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                                {auto.name}
+                              </span>
+                              <span
+                                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                {auto.trigger === "schedule" ? (
+                                  <>
+                                    <Clock size={10} />
+                                    <span>{auto.schedule || "定时执行"}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Zap size={10} />
+                                    <span>手动一键</span>
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={Boolean(runningAutoId)}
+                              onClick={() => void handleRunPanelAutomation(activeApp, auto)}
+                            >
+                              {isRunningThis ? <Loader2 size={11.5} className="animate-spin" /> : <Play size={11} />}
+                              <span>{isRunningThis ? "运行中…" : "立即运行"}</span>
+                            </Button>
+                          </div>
+                          {auto.prompt ? (
+                            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                              {auto.prompt}
+                            </div>
+                          ) : null}
+                          {feedbackText ? (
+                            <div
+                              className="rounded-[9px] px-3 py-2"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                fontSize: 11.5,
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {feedbackText}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

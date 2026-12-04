@@ -1,4 +1,4 @@
-import type { DocItem, MountedFolder } from "@3pace/shared";
+import type { DocItem, MountedFolder, Project } from "@3pace/shared";
 import { Button, ContextMenu, Modal, cn } from "@3pace/ui";
 import {
   FolderGit2,
@@ -7,10 +7,11 @@ import {
   Layers,
   Lock,
   Plus,
+  X,
 } from "lucide-react";
 import { useState } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
 export type DocsNavFilter =
@@ -35,14 +36,71 @@ export function isDocSharedWithMe(doc: DocItem, localNodeId?: string | null): bo
   if (typeof d.sharedByFriendId === "string" && d.sharedByFriendId.trim().length > 0) {
     return true;
   }
-  if (
-    typeof d.ownerNodeId === "string" &&
-    d.ownerNodeId.trim().length > 0 &&
-    (!localNodeId || d.ownerNodeId !== localNodeId)
-  ) {
+  const normOwnerNode = normalizeNodeId(d.ownerNodeId);
+  const normLocalNode = normalizeNodeId(localNodeId);
+  if (normOwnerNode && (!normLocalNode || normOwnerNode !== normLocalNode)) {
     return true;
   }
   return false;
+}
+
+export function isDocReadOnlyForLocalUser(
+  doc: DocItem,
+  me: { id?: string; name?: string; irohNodeId?: string; nodeId?: string | null },
+  projects: Project[],
+): boolean {
+  const localNodeId = me.irohNodeId ?? me.nodeId ?? null;
+  if (!isDocSharedWithMe(doc, localNodeId)) return false;
+
+  const project = doc.projectId ? projects.find((p) => p.id === doc.projectId) : null;
+  if (project?.contentPolicy) {
+    const policyAllows =
+      doc.kind === "sheet"
+        ? project.contentPolicy.allowMemberSheetWrite
+        : project.contentPolicy.allowMemberDocEdit;
+    if (!policyAllows) return true;
+  }
+
+  const myIds = new Set(
+    [me.id, me.irohNodeId, me.nodeId, me.name]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .flatMap((v) => {
+        const trimmed = v.trim().toLowerCase();
+        const normNode = normalizeNodeId(v);
+        return normNode && normNode !== trimmed ? [trimmed, normNode] : [trimmed];
+      }),
+  );
+  const grants = Array.isArray(doc.grants) ? doc.grants : [];
+  const matchingSelfGrants = grants.filter((g) => {
+    if (g.targetKind !== "friend") return false;
+    const rawTarget = (g.targetId ?? "").trim().toLowerCase();
+    const normTarget = normalizeNodeId(g.targetId);
+    const normName = (g.targetName ?? "").trim().toLowerCase();
+    return (
+      rawTarget === "me" ||
+      (rawTarget.length > 0 && myIds.has(rawTarget)) ||
+      (normTarget.length > 0 && myIds.has(normTarget)) ||
+      (normName.length > 0 && myIds.has(normName))
+    );
+  });
+  if (matchingSelfGrants.length > 0) {
+    return !matchingSelfGrants.some((g) => g.access === "write");
+  }
+
+  const matchingProjectGrants = grants.filter(
+    (g) => g.targetKind === "project" && Boolean(doc.projectId) && g.targetId === doc.projectId,
+  );
+  if (matchingProjectGrants.length > 0) {
+    return !matchingProjectGrants.some((g) => g.access === "write");
+  }
+
+  // Mirror server crud-studio.ts: shared project/group docs are collaboratively editable
+  // when project.contentPolicy permits and no explicit read-only self-grant restricts them.
+  if (doc.visibility === "shared" && (Boolean(doc.projectId) || Boolean(doc.groupId))) {
+    return false;
+  }
+
+  return true;
 }
 
 interface ThreePaceBridge {
@@ -72,10 +130,14 @@ export function DocsLeftTree({
   const [mountModal, setMountModal] = useState(false);
   const [mountName, setMountName] = useState("");
   const [mountPath, setMountPath] = useState("");
+  const [mountError, setMountError] = useState<string | null>(null);
+  const [mounting, setMounting] = useState(false);
+  const [folderActionError, setFolderActionError] = useState<string | null>(null);
 
   const activeProjectId = navFilter.kind === "project" ? navFilter.projectId : null;
 
-  const localNodeId = (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
+  const localNodeId =
+    snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
   const totalCount = snapshot.docs.length;
   const sharedCount = snapshot.docs.filter((d) => isDocSharedWithMe(d, localNodeId)).length;
   const privateCount = snapshot.docs.filter(
@@ -83,6 +145,8 @@ export function DocsLeftTree({
   ).length;
 
   const handleMountFolderClick = async () => {
+    setMountError(null);
+    setFolderActionError(null);
     const picker = (window as unknown as { threePace?: ThreePaceBridge }).threePace?.pickFolder;
     if (typeof picker === "function") {
       try {
@@ -91,7 +155,11 @@ export function DocsLeftTree({
         const normalized = pickedPath.trim().replace(/\/+$/, "");
         if (!normalized) return;
         const folderName = normalized.split("/").filter(Boolean).pop() || "repo";
-        await desktopApi.mountFolder({ name: folderName, rootPath: normalized });
+        const ok = await desktopApi.mountFolder({ name: folderName, rootPath: normalized });
+        if (!ok) {
+          setFolderActionError(`挂载文件夹「${folderName}」失败，请检查路径权限或服务连接`);
+          return;
+        }
         await refreshSnapshot();
         return;
       } catch {
@@ -99,6 +167,17 @@ export function DocsLeftTree({
       }
     }
     setMountModal(true);
+  };
+
+  const handleUnmountFolder = async (folder: MountedFolder) => {
+    if (!window.confirm(`确定取消挂载「${folder.name}」吗？（不会删除磁盘上的本地文件）`)) return;
+    setFolderActionError(null);
+    const res = await desktopApi.unmountFolder(folder.id);
+    if (!res.ok) {
+      setFolderActionError(res.error ?? "取消挂载失败，请稍后重试");
+      return;
+    }
+    await refreshSnapshot();
   };
 
   const handleCreateDoc = async (kind: "doc" | "sheet" | "board" | "slide", title: string) => {
@@ -275,30 +354,53 @@ export function DocsLeftTree({
               {snapshot.mountedFolders.map((folder) => {
                 const active = !inWall && activeFolderId === folder.id;
                 return (
-                  <button
+                  <div
                     key={folder.id}
-                    type="button"
-                    onClick={() => onOpenFolder(folder)}
-                    title={folder.rootPath}
-                    className={cn("tp-list-item gap-2.5 py-1.5", active && "tp-is-active")}
+                    className={cn("group tp-list-item gap-1.5 py-1.5 pr-1.5", active && "tp-is-active")}
                     style={{ color: active ? "var(--ink-primary)" : "var(--ink-secondary)" }}
                   >
-                    <FolderGit2
-                      size={15}
-                      strokeWidth={1.65}
-                      className="shrink-0"
-                      style={{ color: active ? "var(--ink-primary)" : "var(--ink-tertiary)" }}
-                    />
-                    <span
-                      className="min-w-0 flex-1 truncate text-left"
-                      style={{ fontSize: 13, fontWeight: active ? 550 : 450 }}
+                    <button
+                      type="button"
+                      onClick={() => onOpenFolder(folder)}
+                      title={folder.rootPath}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 border-0 bg-transparent p-0 text-left cursor-pointer outline-none"
+                      style={{ color: "inherit" }}
                     >
-                      {folder.name}
-                    </span>
-                  </button>
+                      <FolderGit2
+                        size={15}
+                        strokeWidth={1.65}
+                        className="shrink-0"
+                        style={{ color: active ? "var(--ink-primary)" : "var(--ink-tertiary)" }}
+                      />
+                      <span
+                        className="min-w-0 flex-1 truncate text-left"
+                        style={{ fontSize: 13, fontWeight: active ? 550 : 450 }}
+                      >
+                        {folder.name}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`取消挂载 ${folder.name}`}
+                      title="取消挂载"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleUnmountFolder(folder);
+                      }}
+                      className="hidden h-5 w-5 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 group-hover:inline-flex cursor-pointer"
+                      style={{ color: "var(--ink-tertiary)" }}
+                    >
+                      <X size={11.5} />
+                    </button>
+                  </div>
                 );
               })}
             </div>
+            {folderActionError ? (
+              <div className="mt-1.5 px-2.5" style={{ fontSize: 11, color: "var(--status-danger)" }}>
+                {folderActionError}
+              </div>
+            ) : null}
           </div>
         ) : (
           <div className="mt-auto pt-4">
@@ -330,27 +432,51 @@ export function DocsLeftTree({
 
       <Modal
         open={mountModal}
-        onClose={() => setMountModal(false)}
+        onClose={() => {
+          setMountModal(false);
+          setMountError(null);
+        }}
         title="挂载本地文件夹"
         subtitle="在 3pace 里查看和编辑本地代码，Bot 改动前会先给你过目。"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setMountModal(false)}>
+            <Button
+              variant="ghost"
+              disabled={mounting}
+              onClick={() => {
+                setMountModal(false);
+                setMountError(null);
+              }}
+            >
               取消
             </Button>
             <Button
               variant="primary"
+              disabled={mounting || !mountPath.trim()}
               onClick={async () => {
-                if (!mountPath.trim()) return;
-                await desktopApi.mountFolder({
-                  name: mountName.trim() || mountPath.split("/").pop() || "repo",
-                  rootPath: mountPath.trim(),
-                });
-                await refreshSnapshot();
-                setMountModal(false);
+                const trimmedPath = mountPath.trim();
+                if (!trimmedPath || mounting) return;
+                setMounting(true);
+                setMountError(null);
+                try {
+                  const ok = await desktopApi.mountFolder({
+                    name: mountName.trim() || trimmedPath.split("/").filter(Boolean).pop() || "repo",
+                    rootPath: trimmedPath,
+                  });
+                  if (!ok) {
+                    setMountError("挂载失败，请确认路径存在且本机服务正常运行");
+                    return;
+                  }
+                  await refreshSnapshot();
+                  setMountName("");
+                  setMountPath("");
+                  setMountModal(false);
+                } finally {
+                  setMounting(false);
+                }
               }}
             >
-              挂载
+              {mounting ? "挂载中…" : "挂载"}
             </Button>
           </>
         }
@@ -370,6 +496,9 @@ export function DocsLeftTree({
             placeholder="/Users/..."
             className="tp-input font-mono-code w-full"
           />
+          {mountError ? (
+            <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{mountError}</div>
+          ) : null}
         </div>
       </Modal>
     </aside>

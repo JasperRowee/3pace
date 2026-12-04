@@ -32,6 +32,9 @@ let ipcRegistered = false;
 let bridgeServer = null;
 let bridgeUrl = null;
 let bridgeToken = null;
+let creatingWindowPromise = null;
+let isQuitting = false;
+let cachedFoldersStatus = null;
 
 const MAC_PRIVACY_URLS = {
   full_disk: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
@@ -117,7 +120,7 @@ const MODIFIER_APPLESCRIPT = {
   meta: "command down",
 };
 
-function probeFullDiskInMain() {
+async function probeFullDiskInMain() {
   if (process.platform !== "darwin") return "granted";
   const home = os.homedir();
   const protectedDirs = [
@@ -128,35 +131,52 @@ function probeFullDiskInMain() {
   ];
   for (const dir of protectedDirs) {
     try {
-      if (!fs.existsSync(dir)) continue;
-      fs.readdirSync(dir);
+      const dh = await fs.promises.opendir(dir);
+      await dh.close();
       return "granted";
     } catch {
-      // TCC blocked this protected directory
+      // TCC blocked or directory absent
     }
   }
   return "not_granted";
 }
 
-function probeFoldersInMain() {
+async function probeFoldersInMain({ interactive = false, fullDiskStatus = "not_granted" } = {}) {
   if (process.platform !== "darwin") return "granted";
+  if (fullDiskStatus === "granted") {
+    cachedFoldersStatus = "granted";
+    return "granted";
+  }
+  if (!interactive) {
+    // Passive probe: never run fs.promises.access on macOS TCC-protected folders (Desktop/Downloads),
+    // as access() succeeds even when TCC denies opendir(), falsely reporting "granted".
+    return cachedFoldersStatus ?? "prompt";
+  }
   const home = os.homedir();
   const dirs = [path.join(home, "Desktop"), path.join(home, "Downloads")];
   let checkedAny = false;
   for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
+    try {
+      await fs.promises.stat(dir);
+    } catch {
+      continue;
+    }
     checkedAny = true;
     try {
-      fs.accessSync(dir, fs.constants.R_OK);
-      fs.readdirSync(dir);
+      // Explicit user-triggered check: non-blocking async opendir
+      const dh = await fs.promises.opendir(dir);
+      await dh.close();
     } catch {
+      cachedFoldersStatus = "not_granted";
       return "not_granted";
     }
   }
-  return checkedAny ? "granted" : "not_granted";
+  const result = checkedAny ? "granted" : "not_granted";
+  cachedFoldersStatus = result;
+  return result;
 }
 
-function probeNativeMacPermissions() {
+async function probeNativeMacPermissions({ interactive = false } = {}) {
   if (process.platform !== "darwin") {
     return {
       ok: true,
@@ -188,8 +208,8 @@ function probeNativeMacPermissions() {
   } catch {
     screen_recording = "not_granted";
   }
-  const full_disk = probeFullDiskInMain();
-  const folders = probeFoldersInMain();
+  const full_disk = await probeFullDiskInMain();
+  const folders = await probeFoldersInMain({ interactive, fullDiskStatus: full_disk });
 
   return {
     ok: true,
@@ -377,7 +397,13 @@ async function captureScreenInElectron(options = {}) {
 }
 
 function parseHotkeyInMain(rawKeys) {
-  const parts = String(rawKeys || "")
+  const trimmed = String(rawKeys || "").trim();
+  if (!trimmed) return null;
+  if (trimmed === "+" || trimmed.toLowerCase() === "plus") {
+    return { keyChar: "+", flags: 0, appleModifiers: [] };
+  }
+  const normalized = trimmed.replace(/\+\s*\+$/, "+plus");
+  const parts = normalized
     .split("+")
     .map((p) => p.trim())
     .filter(Boolean);
@@ -404,6 +430,12 @@ function parseHotkeyInMain(rawKeys) {
   if (!keyToken) return null;
 
   const lowerKey = keyToken.toLowerCase();
+  if (lowerKey === "plus") {
+    return { keyChar: "+", flags, appleModifiers };
+  }
+  if (lowerKey === "minus") {
+    return { keyCode: CHAR_KEY_CODES["-"], flags, appleModifiers };
+  }
   if (lowerKey in SPECIAL_KEY_CODES) {
     return { keyCode: SPECIAL_KEY_CODES[lowerKey], flags, appleModifiers };
   }
@@ -645,24 +677,36 @@ async function executeRemoteActionInElectron(body) {
       // Save clipboard, write text via Electron native clipboard, paste via CoreGraphics Cmd+V
       // (works for ASCII, CJK, emoji, multiline without requiring System Events Automation permission)
       let prevClipboard = null;
+      let clipboardModified = false;
+      let pasteSucceeded = false;
       try {
         prevClipboard = clipboard.readText();
       } catch {
         prevClipboard = null;
       }
-      clipboard.writeText(text);
-      await postCGKeyEvent(9, MODIFIER_FLAGS.cmd); // Cmd+V (kVK_ANSI_V = 9)
-      if (prevClipboard !== null) {
-        const restoreTimer = setTimeout(() => {
-          try {
-            if (clipboard.readText() === text) {
-              clipboard.writeText(prevClipboard);
+      try {
+        clipboard.writeText(text);
+        clipboardModified = true;
+        await postCGKeyEvent(9, MODIFIER_FLAGS.cmd); // Cmd+V (kVK_ANSI_V = 9)
+        pasteSucceeded = true;
+      } finally {
+        if (clipboardModified && prevClipboard !== null) {
+          const restoreClipboard = () => {
+            try {
+              if (clipboard.readText() === text) {
+                clipboard.writeText(prevClipboard);
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
+          };
+          if (pasteSucceeded) {
+            const restoreTimer = setTimeout(restoreClipboard, 350);
+            if (typeof restoreTimer.unref === "function") restoreTimer.unref();
+          } else {
+            restoreClipboard();
           }
-        }, 350);
-        if (typeof restoreTimer.unref === "function") restoreTimer.unref();
+        }
       }
       return { ok: true, action: rawAction, detail: `已输入 ${text.length} 个字符` };
     }
@@ -802,14 +846,16 @@ async function ensureElectronBridgeServer() {
 
     try {
       if (method === "GET" && pathname === "/permissions") {
-        sendBridgeJson(res, 200, probeNativeMacPermissions());
+        sendBridgeJson(res, 200, await probeNativeMacPermissions({ interactive: false }));
         return;
       }
 
       if (method === "POST" && pathname === "/permissions/prompt") {
         const body = await readBridgeJsonBody(req);
         const promptRes = await promptNativeMacPermission(body?.permissionId);
-        const permissions = probeNativeMacPermissions();
+        const permissions = await probeNativeMacPermissions({
+          interactive: body?.permissionId === "folders",
+        });
         sendBridgeJson(res, promptRes.ok ? 200 : 400, { ...promptRes, permissions });
         return;
       }
@@ -950,28 +996,50 @@ async function fetchJsonWithTimeout(url, timeoutMs = 1500) {
   }
 }
 
+function listListeningPidsOnPort(port) {
+  if (process.platform === "win32") return [];
+  const lsofBin = fs.existsSync("/usr/sbin/lsof") ? "/usr/sbin/lsof" : "lsof";
+  try {
+    const stdout = execFileSync(lsofBin, [`-tiTCP:${port}`, "-sTCP:LISTEN"], {
+      timeout: 2000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return Array.from(
+      new Set(
+        stdout
+          .split(/\s+/)
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid),
+      ),
+    );
+  } catch {
+    return [];
+  }
+}
+
 async function terminateProcessOnPort(port) {
   if (process.platform === "win32") return;
-  try {
-    execFileSync("/bin/sh", ["-c", `lsof -ti :${port} 2>/dev/null | xargs kill -TERM 2>/dev/null || true`], {
-      timeout: 2000,
-      stdio: "ignore",
-    });
-  } catch {
-    // ignore
+  const termPids = listListeningPidsOnPort(port);
+  for (const pid of termPids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already exited or inaccessible
+    }
   }
   const termDeadline = Date.now() + 900;
   while (Date.now() < termDeadline) {
     if (!(await isPortListening(port))) return;
     await new Promise((r) => setTimeout(r, 100));
   }
-  try {
-    execFileSync("/bin/sh", ["-c", `lsof -ti :${port} 2>/dev/null | xargs kill -KILL 2>/dev/null || true`], {
-      timeout: 2000,
-      stdio: "ignore",
-    });
-  } catch {
-    // ignore
+  const killPids = listListeningPidsOnPort(port);
+  for (const pid of killPids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already exited
+    }
   }
   const killDeadline = Date.now() + 600;
   while (Date.now() < killDeadline) {
@@ -980,28 +1048,72 @@ async function terminateProcessOnPort(port) {
   }
 }
 
-function killSpawnedServer() {
+function sendSignalToProcessGroup(pid, signal) {
+  if (typeof pid !== "number" || pid <= 0) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // fall back to direct pid if not a process group leader
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // already exited
+  }
+}
+
+function isPidAlive(pid) {
+  if (typeof pid !== "number" || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killSpawnedServerSync(forceKill = false) {
   const proc = spawnedServer;
   if (!proc) return;
   spawnedServer = null;
   const pid = proc.pid;
-  try {
-    if (!proc.killed) {
-      proc.kill("SIGTERM");
-    }
-  } catch {
-    // ignore
-  }
+  const sig = forceKill ? "SIGKILL" : "SIGTERM";
   if (typeof pid === "number" && pid > 0) {
-    const timer = setTimeout(() => {
-      try {
-        process.kill(pid, 0);
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // already exited
-      }
-    }, 600);
-    if (typeof timer.unref === "function") timer.unref();
+    sendSignalToProcessGroup(pid, sig);
+  } else {
+    try {
+      if (!proc.killed) proc.kill(sig);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function killSpawnedServerAsync() {
+  const proc = spawnedServer;
+  if (!proc) return;
+  spawnedServer = null;
+  const pid = proc.pid;
+  if (typeof pid !== "number" || pid <= 0) {
+    try {
+      if (!proc.killed) proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  sendSignalToProcessGroup(pid, "SIGTERM");
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid) && proc.exitCode !== null) return;
+    if (!isPidAlive(pid)) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  if (isPidAlive(pid)) {
+    sendSignalToProcessGroup(pid, "SIGKILL");
   }
 }
 
@@ -1012,15 +1124,26 @@ async function ensureLocalServer() {
   });
 
   if (await isPortListening(SERVER_PORT)) {
+    const isOwnLiveServer = Boolean(
+      spawnedServer && !spawnedServer.killed && spawnedServer.exitCode === null,
+    );
     const health = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/health`, 1500);
+    if (isOwnLiveServer && health) {
+      return;
+    }
+
     const updater = await fetchJsonWithTimeout(`http://127.0.0.1:${SERVER_PORT}/api/updater/status`, 1500);
     const ownVersion = readOwnBundleVersion();
     const runningVersion = typeof updater?.currentVersion === "string" ? updater.currentVersion.trim() : null;
-    if (health && (!ownVersion || (runningVersion && runningVersion === ownVersion))) {
+
+    // Only reuse an externally started server when no Electron bridge is needed;
+    // when Electron bridge is active, any server not spawned by this Electron instance has no/stale bridge.
+    if (!bridge && health && (!ownVersion || (runningVersion && runningVersion === ownVersion))) {
       return;
     }
+
     console.warn(
-      `[3pace] taking over stale server on port ${SERVER_PORT} (running=${runningVersion ?? "unknown"}, bundle=${ownVersion ?? "unknown"})`,
+      `[3pace] replacing existing server on port ${SERVER_PORT} (own=${isOwnLiveServer}, bridge=${Boolean(bridge)}, running=${runningVersion ?? "unknown"}, bundle=${ownVersion ?? "unknown"})`,
     );
     await terminateProcessOnPort(SERVER_PORT);
   }
@@ -1037,11 +1160,13 @@ async function ensureLocalServer() {
     path.join(REPO_ROOT, "server-bundle.mjs"),
   ];
   const bundledServer = bundledServerCandidates.find((candidate) => fs.existsSync(candidate));
+  const useProcessGroup = process.platform !== "win32";
 
   if (bundledServer) {
     spawnedServer = spawn(process.execPath, [bundledServer], {
       cwd: REPO_ROOT,
       stdio: "inherit",
+      detached: useProcessGroup,
       env: {
         ...process.env,
         ...bridgeEnv,
@@ -1059,12 +1184,25 @@ async function ensureLocalServer() {
     spawnedServer = spawn(cmd, args, {
       cwd: REPO_ROOT,
       stdio: "inherit",
+      detached: useProcessGroup,
       env: { ...process.env, ...bridgeEnv, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
     });
   }
 
-  spawnedServer.on("error", (err) => {
+  const childRef = spawnedServer;
+  childRef.on("error", (err) => {
     console.error("[3pace] failed to spawn embedded server:", err);
+    if (spawnedServer === childRef) {
+      spawnedServer = null;
+    }
+  });
+  childRef.on("exit", (code, signal) => {
+    if (spawnedServer === childRef) {
+      spawnedServer = null;
+    }
+    if (!isQuitting) {
+      console.warn(`[3pace] embedded server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`);
+    }
   });
 
   const deadline = Date.now() + 10000;
@@ -1152,16 +1290,120 @@ function registerIpcHandlers() {
     }
   });
 
+  const BLOCKED_EXECUTABLE_EXTENSIONS = new Set([
+    ".app",
+    ".pkg",
+    ".mpkg",
+    ".dmg",
+    ".command",
+    ".tool",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".csh",
+    ".fish",
+    ".exe",
+    ".msi",
+    ".bat",
+    ".cmd",
+    ".com",
+    ".scr",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".mjs",
+    ".cjs",
+    ".jar",
+    ".ps1",
+    ".scpt",
+    ".applescript",
+    ".osascript",
+    ".workflow",
+    ".action",
+    ".prefpane",
+    ".terminal",
+    ".inetloc",
+    ".webloc",
+    ".url",
+    ".lnk",
+    ".kext",
+    ".bundle",
+    ".plugin",
+    ".dylib",
+    ".so",
+    ".bin",
+    ".run",
+    ".out",
+  ]);
+
+  function isSafeExternalPathToOpen(targetPath) {
+    let realPath;
+    let stat;
+    try {
+      realPath = fs.realpathSync(targetPath);
+      stat = fs.statSync(realPath);
+    } catch {
+      return { ok: false, error: "File not found" };
+    }
+
+    const ext = path.extname(realPath).toLowerCase();
+    if (ext && BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
+      return { ok: false, error: `Blocked opening executable or bundle path: ${ext}` };
+    }
+    if (stat.isDirectory()) {
+      return { ok: true, resolvedPath: realPath };
+    }
+    if (!stat.isFile()) {
+      return { ok: false, error: "Unsupported path type" };
+    }
+
+    // Reject extensionless executable files or binary/script executables (shebang, ELF, Mach-O)
+    if (!ext && (stat.mode & 0o111) !== 0) {
+      return { ok: false, error: "Blocked opening executable file" };
+    }
+    try {
+      const fd = fs.openSync(realPath, "r");
+      try {
+        const header = Buffer.alloc(4);
+        const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+        if (bytesRead >= 2 && header[0] === 0x23 && header[1] === 0x21) {
+          // '#!' shebang script
+          return { ok: false, error: "Blocked opening executable script" };
+        }
+        if (bytesRead >= 4) {
+          const magic = header.readUInt32BE(0);
+          if (
+            magic === 0x7f454c46 || // ELF
+            magic === 0xfeedface || // Mach-O 32-bit
+            magic === 0xfeedfacf || // Mach-O 64-bit
+            magic === 0xcefaedfe || // Mach-O 32-bit LE
+            magic === 0xcffaedfe || // Mach-O 64-bit LE
+            magic === 0xcafebabe // Mach-O universal / Java class
+          ) {
+            return { ok: false, error: "Blocked opening binary executable" };
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // ignore header probe failure
+    }
+    return { ok: true, resolvedPath: realPath };
+  }
+
   ipcMain.handle("threePace:openExternalPath", async (_event, absPath) => {
     if (typeof absPath !== "string" || !absPath.trim()) {
       return { ok: false, error: "Invalid path" };
     }
     const resolvedPath = path.resolve(absPath.trim());
-    if (!fs.existsSync(resolvedPath)) {
-      return { ok: false, error: "File not found" };
+    const check = isSafeExternalPathToOpen(resolvedPath);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
     }
     try {
-      const errMsg = await shell.openPath(resolvedPath);
+      const errMsg = await shell.openPath(check.resolvedPath);
       if (errMsg) {
         return { ok: false, error: errMsg };
       }
@@ -1270,15 +1512,39 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("threePace:getMacPermissions", async () => {
-    return probeNativeMacPermissions();
+    return probeNativeMacPermissions({ interactive: false });
   });
 
   ipcMain.handle("threePace:promptMacPermission", async (_event, permissionId) => {
-    return promptNativeMacPermission(permissionId);
+    const promptRes = await promptNativeMacPermission(permissionId);
+    const permissions = await probeNativeMacPermissions({
+      interactive: permissionId === "folders",
+    });
+    return { ...promptRes, permissions };
   });
 }
 
-async function createMainWindow() {
+const ALLOWED_LOCAL_ORIGINS = new Set([
+  `http://127.0.0.1:${DEV_PORT}`,
+  `http://localhost:${DEV_PORT}`,
+  `http://127.0.0.1:${SERVER_PORT}`,
+  `http://localhost:${SERVER_PORT}`,
+]);
+
+function parseUrlSafe(rawUrl) {
+  try {
+    return new URL(String(rawUrl || ""));
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedLocalOrigin(rawUrl) {
+  const parsed = parseUrlSafe(rawUrl);
+  return Boolean(parsed && ALLOWED_LOCAL_ORIGINS.has(parsed.origin));
+}
+
+async function createMainWindowImpl() {
   await ensureLocalServer();
   registerIpcHandlers();
 
@@ -1300,28 +1566,45 @@ async function createMainWindow() {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (
-      url.startsWith(`http://127.0.0.1:${DEV_PORT}`) ||
-      url.startsWith(`http://127.0.0.1:${SERVER_PORT}`) ||
-      url.startsWith("file://")
-    ) {
+    const parsed = parseUrlSafe(url);
+    if (!parsed) return { action: "deny" };
+    if (ALLOWED_LOCAL_ORIGINS.has(parsed.origin)) {
       return { action: "allow" };
     }
-    void shell.openExternal(url);
+    // Never allow file:// popups or non-http(s) protocols
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      void shell.openExternal(parsed.toString());
+    }
     return { action: "deny" };
   });
 
-  // Prevent dropped local files from navigating the main Electron window away from 3pace
+  // Prevent dropped local files or untrusted links from navigating the main Electron window away from 3pace
   win.webContents.on("will-navigate", (event, url) => {
-    if (
-      url.startsWith(`http://127.0.0.1:${DEV_PORT}`) ||
-      url.startsWith(`http://127.0.0.1:${SERVER_PORT}`)
-    ) {
+    if (isAllowedLocalOrigin(url)) {
       return;
     }
     event.preventDefault();
-    if (url.startsWith("https://") || url.startsWith("http://")) {
-      void shell.openExternal(url);
+    const parsed = parseUrlSafe(url);
+    if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
+      void shell.openExternal(parsed.toString());
+    }
+  });
+
+  // Harden embedded <webview> tags: strip preload/nodeIntegration and block non-http(s) URLs
+  win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    delete webPreferences.preloadURL;
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+
+    const src = typeof params?.src === "string" ? params.src.trim() : "";
+    if (src && src !== "about:blank") {
+      const parsed = parseUrlSafe(src);
+      if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+        event.preventDefault();
+      }
     }
   });
 
@@ -1353,6 +1636,23 @@ async function createMainWindow() {
   } else {
     await win.loadURL(devUrl);
   }
+  return win;
+}
+
+function createMainWindow() {
+  const existing = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  if (existing) {
+    if (existing.isMinimized()) existing.restore();
+    existing.focus();
+    return Promise.resolve(existing);
+  }
+  if (creatingWindowPromise) {
+    return creatingWindowPromise;
+  }
+  creatingWindowPromise = createMainWindowImpl().finally(() => {
+    creatingWindowPromise = null;
+  });
+  return creatingWindowPromise;
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -1368,7 +1668,7 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.whenReady().then(createMainWindow);
+  app.whenReady().then(() => createMainWindow());
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1382,13 +1682,22 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     closeElectronBridgeServer();
-    killSpawnedServer();
+    if (spawnedServer && !isQuitting) {
+      event.preventDefault();
+      isQuitting = true;
+      void killSpawnedServerAsync().finally(() => {
+        app.quit();
+      });
+      return;
+    }
+    isQuitting = true;
   });
 
   app.on("will-quit", () => {
+    isQuitting = true;
     closeElectronBridgeServer();
-    killSpawnedServer();
+    killSpawnedServerSync(true);
   });
 }

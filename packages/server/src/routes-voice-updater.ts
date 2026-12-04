@@ -18,7 +18,25 @@ import { getVoiceStatus, transcribeAudio } from "./runtime/voice.ts";
 export interface VoiceUpdaterRouteContext {
   store?: ThreePaceStore;
   updaterBaseDir?: string;
+  port?: number;
+  getPort?: () => number;
   searchParams?: URLSearchParams;
+}
+
+function resolveUpdaterBaseDir(ctx?: VoiceUpdaterRouteContext): string | undefined {
+  return ctx?.updaterBaseDir ?? ctx?.store?.dataDir;
+}
+
+function resolveRunningPort(ctx?: VoiceUpdaterRouteContext): number | undefined {
+  const fromGetter = typeof ctx?.getPort === "function" ? ctx.getPort() : undefined;
+  if (typeof fromGetter === "number" && Number.isFinite(fromGetter) && fromGetter > 0) {
+    return Math.round(fromGetter);
+  }
+  if (typeof ctx?.port === "number" && Number.isFinite(ctx.port) && ctx.port > 0) {
+    return Math.round(ctx.port);
+  }
+  const fromEnv = Number(process.env.PORT);
+  return Number.isFinite(fromEnv) && fromEnv > 0 ? Math.round(fromEnv) : undefined;
 }
 
 export interface RouteRegistrarLike {
@@ -65,7 +83,11 @@ export async function handleVoiceAndUpdaterGetRoute(
     return { handled: true, status: 200, payload };
   }
   if (pathname === "/api/updater/status") {
-    return { handled: true, status: 200, payload: getUpdaterStatus(ctx?.updaterBaseDir) };
+    const baseDir = resolveUpdaterBaseDir(ctx);
+    if (baseDir && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+      startBackgroundAutoUpdater(baseDir);
+    }
+    return { handled: true, status: 200, payload: getUpdaterStatus(baseDir) };
   }
   if (pathname === "/api/updater/download-status") {
     return { handled: true, status: 200, payload: { ok: true, ...getDownloadState() } };
@@ -121,11 +143,12 @@ export async function handleVoiceAndUpdaterMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/updater/check") {
-    const result = await checkForUpdates(ctx?.updaterBaseDir);
+    const result = await checkForUpdates(resolveUpdaterBaseDir(ctx));
     return { handled: true, status: 200, payload: result };
   }
 
   if (method === "PATCH" && pathname === "/api/updater/config") {
+    const baseDir = resolveUpdaterBaseDir(ctx);
     const config = saveUpdaterConfig(
       {
         githubRepo: typeof body.githubRepo === "string" ? body.githubRepo : undefined,
@@ -133,12 +156,12 @@ export async function handleVoiceAndUpdaterMutationRoute(
         channel: typeof body.channel === "string" ? body.channel : undefined,
         autoCheck: typeof body.autoCheck === "boolean" ? body.autoCheck : undefined,
       },
-      ctx?.updaterBaseDir,
+      baseDir,
     );
     return {
       handled: true,
       status: 200,
-      payload: { ok: true, config, status: getUpdaterStatus(ctx?.updaterBaseDir) },
+      payload: { ok: true, config, status: getUpdaterStatus(baseDir) },
     };
   }
 
@@ -146,7 +169,7 @@ export async function handleVoiceAndUpdaterMutationRoute(
     const autoOpen = typeof body.autoOpen === "boolean" ? body.autoOpen : false;
     const state = await startInstallerDownload({
       autoOpen,
-      baseDir: ctx?.updaterBaseDir,
+      baseDir: resolveUpdaterBaseDir(ctx),
     });
     return {
       handled: true,
@@ -156,7 +179,10 @@ export async function handleVoiceAndUpdaterMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/updater/install-restart") {
-    const result = installAndRestartFromDownloadedDmg();
+    const result = installAndRestartFromDownloadedDmg({
+      baseDir: resolveUpdaterBaseDir(ctx),
+      port: resolveRunningPort(ctx),
+    });
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
   }
 
@@ -168,7 +194,7 @@ export async function handleVoiceAndUpdaterMutationRoute(
 
   if (method === "POST" && pathname === "/api/updater/apply") {
     const version = typeof body.version === "string" ? body.version : undefined;
-    const result = await applyUpdate(version, ctx?.updaterBaseDir);
+    const result = await applyUpdate(version, resolveUpdaterBaseDir(ctx));
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
   }
 
@@ -184,7 +210,7 @@ export function registerVoiceAndUpdaterRoutes(
   app?: RouteRegistrarLike | null,
   ctx?: VoiceUpdaterRouteContext,
 ): RegisteredVoiceUpdaterHandlers {
-  startBackgroundAutoUpdater(ctx?.updaterBaseDir);
+  startBackgroundAutoUpdater(resolveUpdaterBaseDir(ctx));
 
   const handleGet = (pathname: string): Promise<ExtRouteResult> => handleVoiceAndUpdaterGetRoute(pathname, ctx);
   const handleMutation = (

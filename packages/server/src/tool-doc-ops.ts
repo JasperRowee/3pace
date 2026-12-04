@@ -142,36 +142,86 @@ export function applyBoardOrSlideOp(doc: DocItem, kind: "board" | "slide", args:
   doc.updatedAt = Date.now();
 }
 
+export function resolveCanonicalPathForBoundary(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    // Target does not exist yet: canonicalize nearest existing ancestor and re-join relative tail
+    let cur = abs;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...tail);
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
+
+export function isPathInsideAnyRoot(targetPath: string, roots: string[]): boolean {
+  if (roots.length === 0) return false;
+  const canonicalTarget = resolveCanonicalPathForBoundary(targetPath);
+  for (const rawRoot of roots) {
+    if (!rawRoot) continue;
+    const canonicalRoot = resolveCanonicalPathForBoundary(rawRoot);
+    if (canonicalTarget === canonicalRoot || canonicalTarget.startsWith(canonicalRoot + path.sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function applyLocalRepoDiff(
   snap: AppBootstrapSnapshot,
-  dataDir: string,
+  _dataDir: string,
   bot: Bot,
   threadId: string,
   args: Record<string, unknown>,
 ): { ok: true; review: ReviewDiffItem } | { ok: false; reason: string } {
-  const targetPath = path.resolve(String(args.filePath ?? path.join(dataDir, "sandbox/settlement-guard.ts")));
-  const allowedRoots = [path.resolve(dataDir), ...snap.mountedFolders.map((f) => path.resolve(f.rootPath))];
-  if (!allowedRoots.some((root) => targetPath === root || targetPath.startsWith(root + path.sep))) {
+  const rawFilePath = typeof args.filePath === "string" ? args.filePath.trim() : "";
+  if (!rawFilePath) {
+    return { ok: false, reason: "缺少目标文件路径 (filePath)" };
+  }
+  const allowedRoots = (snap.mountedFolders ?? [])
+    .map((f) => f.rootPath)
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    .map((p) => path.resolve(p));
+  const targetPath = path.isAbsolute(rawFilePath)
+    ? path.resolve(rawFilePath)
+    : allowedRoots[0]
+      ? path.resolve(allowedRoots[0], rawFilePath)
+      : path.resolve(rawFilePath);
+  if (!isPathInsideAnyRoot(targetPath, allowedRoots)) {
     return { ok: false, reason: "目标文件不在已挂载目录内" };
   }
-  const beforeText = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : "";
+  const canonicalTarget = resolveCanonicalPathForBoundary(targetPath);
+  const existedBefore = fs.existsSync(canonicalTarget) && fs.statSync(canonicalTarget).isFile();
+  const beforeText = existedBefore ? fs.readFileSync(canonicalTarget, "utf8") : "";
   const afterText = String(args.afterText ?? beforeText);
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  fs.writeFileSync(targetPath, afterText, "utf8");
+  fs.mkdirSync(path.dirname(canonicalTarget), { recursive: true });
+  fs.writeFileSync(canonicalTarget, afterText, "utf8");
   const review: ReviewDiffItem = {
     id: makeId("rev"),
     threadId,
     docId: null,
-    localFilePath: targetPath,
-    targetTitle: path.basename(targetPath),
+    localFilePath: canonicalTarget,
+    targetTitle: path.basename(canonicalTarget),
     kind: "code",
     botId: bot.id,
     botName: bot.name,
-    summary: String(args.summary ?? `修改本地文件 ${path.basename(targetPath)}`),
+    summary: String(args.summary ?? `修改本地文件 ${path.basename(canonicalTarget)}`),
     additions: afterText.split("\n").length,
-    deletions: beforeText.split("\n").length,
+    deletions: beforeText ? beforeText.split("\n").length : 0,
     beforeText,
     afterText,
+    existedBefore,
     status: "pending",
     createdAt: Date.now(),
   };

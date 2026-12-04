@@ -144,7 +144,7 @@ interface ActiveCellEdit {
   originalRaw: string;
 }
 
-export function SheetEditor({ doc }: { doc: DocItem }) {
+export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const { snapshot, theme, updateDocOptimistic, setDocsSelectionLabel, resolveReview } = useAppState();
   const isDark = theme === "dark";
 
@@ -245,13 +245,14 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
 
   const commitSheets = useCallback(
     (nextSheets: SheetTab[], recordUndo = true) => {
+      if (readOnly) return;
       if (recordUndo) {
         setUndoStack((prev) => [...prev.slice(-49), cloneSheets(sheets)]);
         setRedoStack([]);
       }
       void updateDocOptimistic(doc.id, { sheets: nextSheets });
     },
-    [doc.id, sheets, updateDocOptimistic],
+    [doc.id, readOnly, sheets, updateDocOptimistic],
   );
 
   const commitTabPatch = useCallback(
@@ -326,7 +327,12 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
 
   const commitActiveEdit = useCallback(
     (edit: ActiveCellEdit | null, move?: "down" | "right" | "left") => {
-      if (!edit) return;
+      if (!edit || readOnly) {
+        setEditingCell(null);
+        formulaEditRef.current = null;
+        setFormulaEdit(null);
+        return;
+      }
       const changed = edit.draft !== edit.originalRaw;
       const appendRow = move === "down" && edit.r + 1 >= activeTab.rows.length;
 
@@ -1225,17 +1231,23 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
       >
         {/* Left: Sheet Tabs */}
         <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-          <button
-            type="button"
-            title="新建工作表"
-            onClick={handleAddSheet}
-            className={cn(
-              "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer",
-              isDark ? "text-[#9CA3AF] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-black/5",
-            )}
-          >
-            <Plus size={14} />
-          </button>
+          {!readOnly ? (
+            <button
+              type="button"
+              title="新建工作表"
+              onClick={() => {
+                if (editingCell) commitActiveEdit(editingCell);
+                else if (formulaEditRef.current) commitActiveEdit(formulaEditRef.current);
+                handleAddSheet();
+              }}
+              className={cn(
+                "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer",
+                isDark ? "text-[#9CA3AF] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-black/5",
+              )}
+            >
+              <Plus size={14} />
+            </button>
+          ) : null}
 
           {sheets.map((tab) => {
             const active = tab.id === activeTab.id;
@@ -1244,12 +1256,14 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
               <div
                 key={tab.id}
                 onClick={() => {
-                  if (!isRenaming) {
+                  if (!isRenaming && tab.id !== activeTab.id) {
                     if (editingCell) commitActiveEdit(editingCell);
+                    else if (formulaEditRef.current) commitActiveEdit(formulaEditRef.current);
                     setActiveTabId(tab.id);
                   }
                 }}
                 onDoubleClick={() => {
+                  if (readOnly) return;
                   setRenamingTabId(tab.id);
                   setRenameDraft(tab.title);
                 }}
@@ -1284,7 +1298,7 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
                 ) : (
                   <span>{tab.title}</span>
                 )}
-                {sheets.length > 1 && !isRenaming ? (
+                {!readOnly && sheets.length > 1 && !isRenaming ? (
                   <button
                     type="button"
                     title="删除工作表"
@@ -1332,16 +1346,22 @@ export function SheetEditor({ doc }: { doc: DocItem }) {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={handleAppendRow}
-            className={cn(
-              "inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
-              isDark ? "text-[#9CA3AF] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-black/5",
-            )}
-          >
-            + 添加一行
-          </button>
+          {!readOnly ? (
+            <button
+              type="button"
+              onClick={handleAppendRow}
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
+                isDark ? "text-[#9CA3AF] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-black/5",
+              )}
+            >
+              + 添加一行
+            </button>
+          ) : (
+            <span className="px-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              只读模式
+            </span>
+          )}
         </div>
       </div>
     </div>

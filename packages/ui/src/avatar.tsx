@@ -61,10 +61,17 @@ export interface BotLook {
   ink: string;
 }
 
+const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const SAFE_RGB_COLOR_RE = /^rgba?\([^<>'";]+\)$/;
+
 function resolveColorHex(raw?: string | null): string | null {
   const c = raw?.trim();
   if (!c) return null;
-  return colorValue(c) ?? extraAvatarColorValue(c) ?? (c.startsWith("#") || c.startsWith("rgb") ? c : null);
+  return (
+    colorValue(c) ??
+    extraAvatarColorValue(c) ??
+    (SAFE_HEX_COLOR_RE.test(c) || SAFE_RGB_COLOR_RE.test(c) ? c : null)
+  );
 }
 
 export function botLook(bot?: BotAvatarSource | string | null): BotLook {

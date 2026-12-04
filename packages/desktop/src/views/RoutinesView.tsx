@@ -23,6 +23,58 @@ import { WeekPlansTab } from "./plans/WeekPlansTab.tsx";
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
+const CRON_FIELD_RANGES: ReadonlyArray<{ label: string; min: number; max: number }> = [
+  { label: "分钟", min: 0, max: 59 },
+  { label: "小时", min: 0, max: 23 },
+  { label: "日", min: 1, max: 31 },
+  { label: "月", min: 1, max: 12 },
+  { label: "星期", min: 0, max: 7 },
+];
+
+function validateCronExpr(raw: string): string | null {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 5) {
+    return "Cron 表达式必须包含 5 段（分 时 日 月 星期），例如：0 9 * * 1-5";
+  }
+  for (let i = 0; i < 5; i += 1) {
+    const field = parts[i]!;
+    const spec = CRON_FIELD_RANGES[i]!;
+    const tokens = field.split(",");
+    for (const tok of tokens) {
+      if (!tok) return `Cron 第 ${i + 1} 段（${spec.label}）语法无效`;
+      const [base, stepStr, extra] = tok.split("/");
+      if (extra !== undefined) return `Cron 第 ${i + 1} 段（${spec.label}）步长格式无效`;
+      if (stepStr !== undefined) {
+        const step = Number(stepStr);
+        if (!/^\d+$/.test(stepStr) || !Number.isFinite(step) || step <= 0) {
+          return `Cron 第 ${i + 1} 段（${spec.label}）步长必须为正整数`;
+        }
+      }
+      if (!base || base === "*") continue;
+      if (base.includes("-")) {
+        const [aStr, bStr, extraRange] = base.split("-");
+        if (extraRange !== undefined || !aStr || !bStr || !/^\d+$/.test(aStr) || !/^\d+$/.test(bStr)) {
+          return `Cron 第 ${i + 1} 段（${spec.label}）区间格式无效`;
+        }
+        const a = Number(aStr);
+        const b = Number(bStr);
+        if (a < spec.min || b > spec.max || a > b) {
+          return `Cron 第 ${i + 1} 段（${spec.label}）允许范围为 ${spec.min}–${spec.max}`;
+        }
+      } else {
+        if (!/^\d+$/.test(base)) {
+          return `Cron 第 ${i + 1} 段（${spec.label}）包含非法字符「${base}」`;
+        }
+        const v = Number(base);
+        if (v < spec.min || v > spec.max) {
+          return `Cron 第 ${i + 1} 段（${spec.label}）允许范围为 ${spec.min}–${spec.max}`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 const ROUTINE_PRESETS = [
   { label: "工作日 09:00", cron: "0 9 * * 1-5" },
   { label: "每天 18:00", cron: "0 18 * * *" },
@@ -65,6 +117,8 @@ export function RoutinesView() {
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
   const [savingRoutine, setSavingRoutine] = useState(false);
+  const [routineError, setRoutineError] = useState<string | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [deletingRoutineId, setDeletingRoutineId] = useState<string | null>(null);
   const [routineName, setRoutineName] = useState("");
@@ -269,11 +323,19 @@ export function RoutinesView() {
   };
 
   const handleDeletePlan = async (planId: string) => {
+    const prevPlans = plans;
+    setPlanError(null);
     setPlans((prev) => prev.filter((p) => p.id !== planId));
     try {
-      await fetch(`${API_ORIGIN}/api/plans/${encodeURIComponent(planId)}`, { method: "DELETE" });
+      const res = await fetch(`${API_ORIGIN}/api/plans/${encodeURIComponent(planId)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        setPlans(prevPlans);
+        setPlanError(data?.error ?? `删除计划失败 (HTTP ${res.status})`);
+      }
     } catch {
-      void loadPlans();
+      setPlans(prevPlans);
+      setPlanError("删除计划失败，无法连接本机服务");
     }
   };
 
@@ -318,6 +380,7 @@ export function RoutinesView() {
     setCronExpr("0 9 * * 1-5");
     setScheduleLabel("工作日 09:00");
     setChannel("in_app");
+    setRoutineError(null);
     setRoutineModalOpen(true);
   };
 
@@ -330,6 +393,7 @@ export function RoutinesView() {
     setCronExpr(rt.cronExpr);
     setScheduleLabel(rt.scheduleLabel);
     setChannel(rt.channel);
+    setRoutineError(null);
     setRoutineModalOpen(true);
   };
 
@@ -370,6 +434,12 @@ export function RoutinesView() {
 
   const handleSaveRoutine = async () => {
     if (!canSaveRoutine) return;
+    const cronValidationError = validateCronExpr(cronExpr);
+    if (cronValidationError) {
+      setRoutineError(cronValidationError);
+      return;
+    }
+    setRoutineError(null);
     setSavingRoutine(true);
     try {
       const resolvedBotId = routineBotId || snapshot.me.assistantBotId || snapshot.bots[0]?.id || "";
@@ -384,19 +454,22 @@ export function RoutinesView() {
         prompt: prompt.trim(),
       };
 
-      if (editingRoutineId) {
-        await updateRoutine(editingRoutineId, payload);
-      } else {
-        await desktopApi.createRoutine({
-          ...payload,
-          enabled: true,
-        });
-        await refreshSnapshot();
+      const ok = editingRoutineId
+        ? await desktopApi.patchRoutine(editingRoutineId, payload)
+        : await desktopApi.createRoutine({
+            ...payload,
+            enabled: true,
+          });
+      if (!ok) {
+        setRoutineError("保存定时任务失败，请检查本机服务连接后重试");
+        return;
       }
+      await refreshSnapshot();
       setRoutineModalOpen(false);
       setEditingRoutineId(null);
       setRoutineName("");
       setPrompt("");
+      setRoutineError(null);
     } finally {
       setSavingRoutine(false);
     }
@@ -518,6 +591,27 @@ export function RoutinesView() {
       {/* Spacious Scrollable Body (stable scrollbar gutter prevents 5-row/6-row calendar jump) */}
       <div className="flex-1 overflow-y-auto px-8 pb-14" style={{ scrollbarGutter: "stable" }}>
         <div className="mx-auto flex w-full max-w-[1000px] min-w-0 flex-col">
+          {planError ? (
+            <div
+              className="mb-3 flex items-center justify-between gap-2 rounded-[10px] px-3.5 py-2"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                color: "var(--status-danger)",
+              }}
+            >
+              <span>{planError}</span>
+              <button
+                type="button"
+                onClick={() => setPlanError(null)}
+                className="border-0 bg-transparent p-0 text-[11.5px] cursor-pointer"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                关闭
+              </button>
+            </div>
+          ) : null}
           {activeTab === "plans" ? (
             <WeekPlansTab
               plans={plans}
@@ -686,7 +780,10 @@ export function RoutinesView() {
                 <input
                   className="tp-input font-mono-code"
                   value={cronExpr}
-                  onChange={(e) => setCronExpr(e.target.value)}
+                  onChange={(e) => {
+                    setCronExpr(e.target.value);
+                    if (routineError) setRoutineError(null);
+                  }}
                 />
               </label>
               <div className="flex flex-col gap-1">
@@ -703,6 +800,9 @@ export function RoutinesView() {
                 />
               </div>
             </div>
+            {routineError ? (
+              <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{routineError}</div>
+            ) : null}
           </div>
         </div>
       </Modal>

@@ -121,8 +121,14 @@ export function importWorkspaceBackupReadOnly(store: ThreePaceStore, opts: Works
   const dryRun = Boolean(opts.dryRun);
   const maxCsvDocs = opts.maxCsvDocs ?? 24;
 
-  const rawBots = readJsonSafe<Array<Record<string, unknown>>>(path.join(sourceDir, "bots.json")) ?? [];
-  const rawGroups = readJsonSafe<Array<Record<string, unknown>>>(path.join(sourceDir, "groups.json")) ?? [];
+  const rawBotsParsed = readJsonSafe<unknown>(path.join(sourceDir, "bots.json"));
+  const rawBots: Array<Record<string, unknown>> = Array.isArray(rawBotsParsed)
+    ? rawBotsParsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+    : [];
+  const rawGroupsParsed = readJsonSafe<unknown>(path.join(sourceDir, "groups.json"));
+  const rawGroups: Array<Record<string, unknown>> = Array.isArray(rawGroupsParsed)
+    ? rawGroupsParsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+    : [];
 
   const rawApps: Array<Record<string, unknown>> = [];
   const flatApps = readJsonSafe<Array<Record<string, unknown>>>(path.join(sourceDir, "mini-apps.json"));

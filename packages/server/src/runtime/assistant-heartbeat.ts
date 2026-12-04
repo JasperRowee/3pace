@@ -484,9 +484,10 @@ export interface AssistantHeartbeatRunResult {
 export async function runAssistantHeartbeatOnce(
   store: ThreePaceStore,
   dataDir: string,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; now?: Date },
 ): Promise<AssistantHeartbeatRunResult> {
-  const nowDate = new Date();
+  const nowDate =
+    opts?.now instanceof Date && !Number.isNaN(opts.now.getTime()) ? opts.now : new Date();
   const nowMs = nowDate.getTime();
   const config = loadAssistantHeartbeatConfig(dataDir);
 
@@ -704,7 +705,7 @@ export class AssistantHeartbeatScheduler {
 
     this.running = true;
     try {
-      await runAssistantHeartbeatOnce(this.store, this.dataDir, { force: false });
+      await runAssistantHeartbeatOnce(this.store, this.dataDir, { force: false, now });
     } catch {
       // Isolate background heartbeat errors from server runtime
     } finally {

@@ -4,15 +4,18 @@ import type {
   AppBootstrapSnapshot,
   Bot,
   ChatAttachment,
+  CoreWorkflowRhythm,
   DiscussionStyleId,
   EngineAccountStatus,
   FileContextCapsule,
+  Group,
   GroupRecipientRouting,
   Message,
   ReviewDiffItem,
   ServerEvent,
   SkillSharePayload,
   ThreadSummary,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import { AlertCircle, ArrowLeft, AtSign, Check, ChevronDown, GitBranch, MessageCircle, SlidersHorizontal, Sparkles, X } from "lucide-react";
@@ -625,15 +628,15 @@ export function ChatDetailScreen({
   };
 
   const handleApproveTaskCard = async (taskLineId: string) => {
-    await api.approveTaskCard(taskLineId);
+    return api.approveTaskCard(taskLineId);
   };
 
   const handleCancelTaskCard = async (taskLineId: string) => {
-    await api.cancelTaskCard(taskLineId);
+    return api.cancelTaskCard(taskLineId);
   };
 
   const handleStopTaskCard = async (taskLineId: string) => {
-    await api.stopTaskCard(taskLineId);
+    return api.stopTaskCard(taskLineId);
   };
 
   const handleAdoptBlind = async (taskLineId: string, workerId: string) => {
@@ -643,6 +646,28 @@ export function ChatDetailScreen({
   const handleSaveBlindReference = async (taskLineId: string) => {
     return api.saveBlindReference(taskLineId);
   };
+
+  const blindTaskLineIdByMsgId = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const msg of messages) {
+      if (!msg.blindResult) continue;
+      const matched =
+        msg.liveTaskCard?.taskLineId ??
+        (snapshot.taskLines ?? []).find(
+          (tl) =>
+            tl.threadId === thread.id &&
+            tl.liveTaskCard?.mode === "blind" &&
+            ((msg.blindResult?.labRunId &&
+              tl.liveTaskCard?.blindResult?.labRunId === msg.blindResult.labRunId) ||
+              tl.liveTaskCard?.workers?.some((w) =>
+                msg.blindResult?.rankings?.some((r) => r.workerId === w.id),
+              )),
+        )?.id ??
+        null;
+      map.set(msg.id, matched);
+    }
+    return map;
+  }, [messages, snapshot.taskLines, thread.id]);
 
   const openCapsule = (cap: FileContextCapsule) => {
     if (cap.targetKind === "local_file" && cap.targetId.includes("/")) {
@@ -1418,6 +1443,7 @@ export function ChatDetailScreen({
               onToggleSpeak={(m) => speakMessage(m.id, m.text, { apiBase: api.baseUrl })}
               onTogglePin={() => handleTogglePin(msg)}
               onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
+              blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
               onApproveTaskCard={handleApproveTaskCard}
               onCancelTaskCard={handleCancelTaskCard}
               onStopTaskCard={handleStopTaskCard}
@@ -1638,9 +1664,51 @@ export function ChatDetailScreen({
               {modeSheet === "workflow" && targetGroup && (() => {
                 const rhythms = snapshot.coreWorkflows ?? [];
                 const cur = targetGroup.activeRhythmId ?? null;
+                const buildGroupPatchForRhythm = (rhythm: CoreWorkflowRhythm | null) => {
+                  if (!rhythm) {
+                    return {
+                      activeRhythmId: null,
+                      workflowMode: "chat" as Group["workflowMode"],
+                      specEnabled: false,
+                      requirePlanApproval: false,
+                    };
+                  }
+                  let resolvedWorkMode: "auto" | WorkflowExecutionMode = "auto";
+                  if (
+                    rhythm.workMode === "auto" ||
+                    rhythm.workMode === "solo" ||
+                    rhythm.workMode === "parallel" ||
+                    rhythm.workMode === "self_claim" ||
+                    rhythm.workMode === "blind"
+                  ) {
+                    resolvedWorkMode = rhythm.workMode;
+                  } else if (rhythm.dispatchStrategy === "arena") {
+                    resolvedWorkMode = "blind";
+                  } else if (rhythm.dispatchStrategy === "pool") {
+                    resolvedWorkMode = "self_claim";
+                  } else if (rhythm.dispatchStrategy === "parallel") {
+                    resolvedWorkMode = "parallel";
+                  }
+                  const workflowMode: Group["workflowMode"] =
+                    resolvedWorkMode === "auto" ? "chat" : resolvedWorkMode;
+                  const specEnabled =
+                    resolvedWorkMode === "self_claim"
+                      ? true
+                      : rhythm.specSplit === "on" || (!rhythm.specSplit && rhythm.execution === "sdd");
+                  const requirePlanApproval =
+                    rhythm.approvalMode === "on" ||
+                    (!rhythm.approvalMode &&
+                      (rhythm.requirePlanApproval === true || rhythm.execution === "confirm_first"));
+                  return {
+                    activeRhythmId: rhythm.id,
+                    workflowMode,
+                    specEnabled,
+                    requirePlanApproval,
+                  };
+                };
                 return [
-                  { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏" },
-                  ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "" })),
+                  { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏", rhythm: null as CoreWorkflowRhythm | null },
+                  ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "", rhythm: r as CoreWorkflowRhythm | null })),
                 ].map((item, idx) => {
                   const active = cur === item.id;
                   return (
@@ -1648,7 +1716,7 @@ export function ChatDetailScreen({
                       key={item.id ?? "none"}
                       type="button"
                       onClick={() => {
-                        void api.updateGroupMembers(targetGroup.id, { activeRhythmId: item.id });
+                        void api.updateGroupMembers(targetGroup.id, buildGroupPatchForRhythm(item.rhythm));
                         setModeSheet(null);
                       }}
                       className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}

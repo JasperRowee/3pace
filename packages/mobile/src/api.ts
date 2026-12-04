@@ -8,9 +8,11 @@ import type {
   EngineAccountStatus,
   FileContextCapsule,
   FriendRemoteControlPolicy,
+  Group,
   GroupRecipientRouting,
   I18nStateSnapshot,
   LocalFileNode,
+  MountedFolder,
   ProjectContentPolicy,
   SheetTab,
   SkillItem,
@@ -108,11 +110,15 @@ export interface MobileApiClient {
     attachments?: ChatAttachment[];
   }) => Promise<{ ok: boolean; error?: string }>;
   fetchArtifactContent: (id: string) => Promise<ArtifactPreviewMeta | null>;
-  approveTaskCard: (taskLineId: string) => Promise<boolean>;
-  cancelTaskCard: (taskLineId: string) => Promise<boolean>;
-  stopTaskCard: (taskLineId: string) => Promise<boolean>;
+  approveTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
+  cancelTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
+  stopTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
   adoptBlindContender: (taskLineId: string, workerId: string) => Promise<boolean>;
   saveBlindReference: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
+  respondIncomingRemoteSession: (
+    sessionId: string,
+    action: "approve" | "deny" | "disconnect",
+  ) => Promise<{ ok: boolean; error?: string }>;
   requestPeerRemoteControl: (friendId: string) => Promise<{ ok: boolean; status?: string; sessionId?: string; error?: string }>;
   fetchPeerRemoteControlStatus: (
     friendId: string,
@@ -163,6 +169,9 @@ export interface MobileApiClient {
       defaultResponder?: DefaultResponderMode;
       recipientRouting?: GroupRecipientRouting;
       activeRhythmId?: string | null;
+      workflowMode?: Group["workflowMode"];
+      specEnabled?: boolean;
+      requirePlanApproval?: boolean;
       discussionState?: DiscussionChannelState | null;
     },
   ) => Promise<boolean>;
@@ -262,6 +271,7 @@ export interface MobileApiClient {
   runRoutine: (routineId: string) => Promise<boolean>;
   toggleRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
   patchRoutine: (routineId: string, patch: { enabled?: boolean; scheduleLabel?: string; cronExpr?: string; name?: string }) => Promise<boolean>;
+  deleteRoutine: (routineId: string) => Promise<boolean>;
   markMiniAppSignedIn: (appId: string, sessionSignedIn: boolean) => Promise<boolean>;
   fetchMountedTree: (folderId: string) => Promise<LocalFileNode[]>;
   fetchLocalFileContent: (filePath: string, folderId?: string) => Promise<string | null>;
@@ -470,6 +480,7 @@ async function requestJson<T = unknown>(
 export function createMobileApi(
   apiBase = "http://127.0.0.1:19300",
   onRefresh?: () => Promise<void>,
+  getMountedFolders?: () => MountedFolder[],
 ): MobileApiClient {
   const base = apiBase.replace(/\/+$/, "");
 
@@ -640,30 +651,57 @@ export function createMobileApi(
     },
 
     async approveTaskCard(taskLineId) {
-      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/approve`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      await refresh();
-      return res.ok;
+      try {
+        const res = await fetch(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/approve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? `确认启动失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，确认启动失败" };
+      }
     },
 
     async cancelTaskCard(taskLineId) {
-      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/cancel`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      await refresh();
-      return res.ok;
+      try {
+        const res = await fetch(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/cancel`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? `取消任务失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，取消任务失败" };
+      }
     },
 
     async stopTaskCard(taskLineId) {
-      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/stop`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      await refresh();
-      return res.ok;
+      try {
+        const res = await fetch(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/stop`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? `停止任务失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，停止任务失败" };
+      }
     },
 
     async adoptBlindContender(taskLineId, workerId) {
@@ -688,6 +726,24 @@ export function createMobileApi(
         return { ok: true };
       }
       return { ok: false, error: res.data?.error ?? "保存失败" };
+    },
+
+    async respondIncomingRemoteSession(sessionId, action) {
+      try {
+        const res = await fetch(`${base}/api/remote-control/incoming/${encodeURIComponent(sessionId)}/respond`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ action }),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? `处理远程控制请求失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，处理远程控制请求失败" };
+      }
     },
 
     async requestPeerRemoteControl(friendId) {
@@ -1124,35 +1180,15 @@ export function createMobileApi(
       if (res.ok && res.data) {
         return Array.isArray(res.data) ? res.data : Array.isArray(res.data.engines) ? res.data.engines : [];
       }
-      const fallback = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
-        `${base}/api/engines`,
-      );
-      if (fallback.ok && fallback.data) {
-        return Array.isArray(fallback.data)
-          ? fallback.data
-          : Array.isArray(fallback.data.engines)
-            ? fallback.data.engines
-            : [];
-      }
       return [];
     },
 
     async fetchAiEngines() {
       const res = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
-        `${base}/api/ai/engines`,
+        `${base}/api/engines/status`,
       );
       if (res.ok && res.data) {
         return Array.isArray(res.data) ? res.data : Array.isArray(res.data.engines) ? res.data.engines : [];
-      }
-      const fallback = await requestJson<{ ok?: boolean; engines?: EngineAccountStatus[] } | EngineAccountStatus[]>(
-        `${base}/api/engines/status`,
-      );
-      if (fallback.ok && fallback.data) {
-        return Array.isArray(fallback.data)
-          ? fallback.data
-          : Array.isArray(fallback.data.engines)
-            ? fallback.data.engines
-            : [];
       }
       return [];
     },
@@ -1243,6 +1279,14 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async deleteRoutine(routineId) {
+      const res = await requestJson(`${base}/api/routines/${encodeURIComponent(routineId)}`, {
+        method: "DELETE",
+      });
+      await refresh();
+      return res.ok;
+    },
+
     async markMiniAppSignedIn(appId, sessionSignedIn) {
       const res = await requestJson(`${base}/api/mini-apps/${encodeURIComponent(appId)}`, {
         method: "PATCH",
@@ -1261,14 +1305,55 @@ export function createMobileApi(
     },
 
     async fetchLocalFileContent(filePath, folderId) {
-      const fid = folderId ?? "fld_3pace";
-      const qs = new URLSearchParams({ path: filePath });
-      const res = await requestJson<{ content?: string }>(
-        `${base}/api/folders/${encodeURIComponent(fid)}/file?${qs.toString()}`,
-      );
-      if (res.ok && res.data && typeof res.data.content === "string") {
-        return res.data.content;
+      const fetchFromFolder = async (fid: string, reqPath: string): Promise<string | null> => {
+        const qs = new URLSearchParams({ path: reqPath });
+        const res = await requestJson<{ content?: string }>(
+          `${base}/api/folders/${encodeURIComponent(fid)}/file?${qs.toString()}`,
+        );
+        if (res.ok && res.data && typeof res.data.content === "string") {
+          return res.data.content;
+        }
+        return null;
+      };
+
+      const cleanedPath = filePath.replace(/^file:\/\//i, "");
+      if (folderId) {
+        return fetchFromFolder(folderId, cleanedPath);
       }
+
+      const folders = getMountedFolders?.() ?? [];
+      if (folders.length === 0) {
+        return null;
+      }
+
+      // Match longest rootPath prefix first for absolute paths
+      const normalizedTarget = cleanedPath.replace(/\/+$/, "");
+      const prefixMatches = folders
+        .map((folder) => {
+          const normRoot = (folder.rootPath ?? "").replace(/\/+$/, "");
+          return { folder, normRoot };
+        })
+        .filter(
+          ({ normRoot }) =>
+            Boolean(normRoot) &&
+            (normalizedTarget === normRoot || normalizedTarget.startsWith(`${normRoot}/`)),
+        )
+        .sort((a, b) => b.normRoot.length - a.normRoot.length);
+
+      for (const { folder, normRoot } of prefixMatches) {
+        const rel = normalizedTarget.slice(normRoot.length).replace(/^\/+/, "") || cleanedPath;
+        const content = await fetchFromFolder(folder.id, rel);
+        if (content !== null) return content;
+      }
+
+      // Fallback for relative paths: try mounted folders in order
+      const tried = new Set(prefixMatches.map((m) => m.folder.id));
+      for (const folder of folders) {
+        if (tried.has(folder.id)) continue;
+        const content = await fetchFromFolder(folder.id, cleanedPath);
+        if (content !== null) return content;
+      }
+
       return null;
     },
   };

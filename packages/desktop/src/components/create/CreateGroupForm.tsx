@@ -70,7 +70,8 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
   );
 
   const { inProjectFriends, externalFriends, inProjectBots, externalBots } = useMemo(() => {
-    const residentBots = snapshot.bots.filter((b) => !isExclusiveBot(b));
+    const localBots = snapshot.bots.filter((b) => !b.isRemoteFriendBot);
+    const residentBots = localBots.filter((b) => !isExclusiveBot(b));
     if (!selectedProject) {
       return {
         inProjectFriends: snapshot.friends,
@@ -79,7 +80,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
         externalBots: [] as Bot[],
       };
     }
-    const projectExclusiveBots = snapshot.bots.filter(
+    const projectExclusiveBots = localBots.filter(
       (b) => b.exclusiveProjectId?.trim() === selectedProject.id,
     );
     return {

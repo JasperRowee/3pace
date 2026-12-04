@@ -369,7 +369,38 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
   });
 
   it("syncs MiniApps incrementally via /api/p2p/sync/miniapp with LWW and catches up offline edits on reconcile", async () => {
-    // 1. Create a MiniApp on Peer A -> automatically pushes to Peer B
+    // Share a project between Peer A and Peer B so project-scoped MiniApps sync cleanly
+    // while personal (projectId: null) MiniApps stay strictly private!
+    const sharedProjRes = await jsonApi<{ ok: boolean; project: { id: string } }>(
+      srvA.baseUrl,
+      "/api/projects",
+      {
+        method: "POST",
+        body: JSON.stringify({ name: "Shared Dash Team", memberFriendIds: ["fr_beta"] }),
+      },
+    );
+    expect(sharedProjRes.status).toBe(200);
+    const sharedProjectId = sharedProjRes.body.project.id;
+    // Wait for project invite to reach Peer B
+    for (let i = 0; i < 20; i++) {
+      if (srvB.store.getSnapshot().projects.some((p) => p.id === sharedProjectId)) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    // 0. Create a personal MiniApp (projectId: null) -> MUST NOT leak to Peer B
+    const privRes = await jsonApi<{ ok: boolean; miniApp: MiniAppItem }>(srvA.baseUrl, "/api/mini-apps", {
+      method: "POST",
+      body: JSON.stringify({
+        id: "app_personal_secret",
+        name: "Private Personal Tool",
+        description: "must never leak",
+        kind: "url",
+        url: "http://127.0.0.1:18766",
+      }),
+    });
+    expect(privRes.status).toBe(200);
+
+    // 1. Create a project-scoped MiniApp on Peer A -> automatically pushes to Peer B
     const createRes = await jsonApi<{ ok: boolean; miniApp: MiniAppItem }>(srvA.baseUrl, "/api/mini-apps", {
       method: "POST",
       body: JSON.stringify({
@@ -378,6 +409,7 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
         description: "v1 dashboard",
         kind: "url",
         url: "https://dash.example.com",
+        projectId: sharedProjectId,
       }),
     });
     expect(createRes.status).toBe(200);
@@ -393,6 +425,8 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
     expect(syncedAppB).toBeDefined();
     expect(syncedAppB?.name).toBe("Team Dashboard");
     expect(syncedAppB?.sessionSignedIn).toBe(false);
+    // Personal MiniApp MUST NOT have leaked to Peer B
+    expect(srvB.store.getSnapshot().miniApps.find((a) => a.id === "app_personal_secret")).toBeUndefined();
 
     // 2. Patch MiniApp on Peer B to a newer timestamp, then verify older payload from Peer A does NOT overwrite (LWW)
     const patchB = await jsonApi<{ ok: boolean; miniApp: MiniAppItem }>(
@@ -437,6 +471,7 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
         description: "Created while Bob was offline",
         kind: "html",
         htmlContent: "<h1>Hello Offline Catchup</h1>",
+        projectId: sharedProjectId,
         readDefaultAllow: true,
         writeRequiresConfirmCard: true,
         sessionSignedIn: true,

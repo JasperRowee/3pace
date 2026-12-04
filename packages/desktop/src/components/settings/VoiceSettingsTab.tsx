@@ -179,7 +179,10 @@ export function VoiceSettingsTab({
           control={
             <Switch
               checked={settings.voice.ttsEnabled}
-              onChange={(v) => void onPatchSettings({ voice: { ttsEnabled: v } })}
+              onChange={(v) => {
+                window.localStorage.setItem("3pace-tts-enabled", String(v));
+                void onPatchSettings({ voice: { ttsEnabled: v } });
+              }}
             />
           }
         />
@@ -189,7 +192,10 @@ export function VoiceSettingsTab({
           control={
             <Switch
               checked={settings.voice.ttsAutoRead}
-              onChange={(v) => void onPatchSettings({ voice: { ttsAutoRead: v } })}
+              onChange={(v) => {
+                window.localStorage.setItem("3pace-tts-autoread", String(v));
+                void onPatchSettings({ voice: { ttsAutoRead: v } });
+              }}
             />
           }
         />

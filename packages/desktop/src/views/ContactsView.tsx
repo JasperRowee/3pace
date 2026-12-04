@@ -1,13 +1,27 @@
 import type { Bot, Group } from "@3pace/shared";
 import { BotAvatar, Button, PersonAvatar, cn } from "@3pace/ui";
-import { ArrowUpRight, Bot as BotIcon, FolderKanban, Hash, MessageSquare, Plus, Search, Users, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  Bot as BotIcon,
+  FolderKanban,
+  Hash,
+  MessageSquare,
+  Plus,
+  Search,
+  Trash2,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ProjectLogo } from "../components/ProjectLogo.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreateModal.tsx";
+import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BotInspector } from "./contacts/BotInspector.tsx";
-import { isExclusiveBot, resolveBotAffiliation } from "./contacts/botAffiliation.ts";
+import { isBotAllowedInProject, isExclusiveBot, resolveBotAffiliation } from "./contacts/botAffiliation.ts";
 import { FriendInspector, ProjectInspector } from "./contacts/ProjectAndFriendInspector.tsx";
 
 type DirectorySection = "projects" | "groups" | "bots" | "friends";
@@ -36,11 +50,24 @@ function formatFriendLastSeen(ts?: number | null): string | null {
 }
 
 export function ContactsView() {
-  const { snapshot, openThread } = useAppState();
+  const { snapshot, openThread, updateGroup, updateProject, refreshSnapshot } = useAppState();
   const [section, setSection] = useState<DirectorySection>("projects");
   const [selectedId, setSelectedId] = useState<string>("");
   const [query, setQuery] = useState("");
   const [createMode, setCreateMode] = useState<QuickCreateMode | null>(null);
+  const [groupInviteFriendsOpen, setGroupInviteFriendsOpen] = useState(false);
+  const [groupAddBotsOpen, setGroupAddBotsOpen] = useState(false);
+  const [confirmGroupDanger, setConfirmGroupDanger] = useState(false);
+  const [groupDangerBusy, setGroupDangerBusy] = useState(false);
+  const [groupActionError, setGroupActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGroupInviteFriendsOpen(false);
+    setGroupAddBotsOpen(false);
+    setConfirmGroupDanger(false);
+    setGroupDangerBusy(false);
+    setGroupActionError(null);
+  }, [selectedId, section]);
 
   useEffect(() => {
     const consumeFocus = (projectId?: string | null) => {
@@ -618,6 +645,92 @@ export function ContactsView() {
             .filter((b): b is Bot => Boolean(b));
           const totalMembers = 1 + groupFriends.length + groupBots.length;
 
+          const normMeNode = normalizeNodeId(snapshot.me.irohNodeId);
+          const teamRoles = linkedTeam?.permissions?.memberRoles ?? {};
+          const resolvedTeamRole = linkedTeam
+            ? (() => {
+                for (const key of ["me", snapshot.me.id, snapshot.me.irohNodeId]) {
+                  if (key && teamRoles[key]) return teamRoles[key];
+                }
+                if (normMeNode) {
+                  for (const [k, role] of Object.entries(teamRoles)) {
+                    if (normalizeNodeId(k) === normMeNode) return role;
+                  }
+                }
+                const normTeamOwner = normalizeNodeId(linkedTeam.ownerNodeId);
+                return !normTeamOwner || (normMeNode && normTeamOwner === normMeNode) ? "owner" : "member";
+              })()
+            : null;
+          const normGroupOwner = normalizeNodeId(activeGroup.ownerNodeId);
+          const isGroupOwner = linkedTeam
+            ? resolvedTeamRole === "owner"
+            : !normGroupOwner || !normMeNode || normGroupOwner === normMeNode;
+          const canInviteFriends =
+            !linkedTeam || resolvedTeamRole === "owner" || resolvedTeamRole === "admin";
+
+          const invitableFriends = snapshot.friends.filter(
+            (f) =>
+              f.status !== "pending_in" &&
+              f.status !== "pending_out" &&
+              !(activeGroup.memberFriendIds ?? []).includes(f.id),
+          );
+          const addableBots = ownBots.filter(
+            (b) =>
+              !(activeGroup.memberBotIds ?? []).includes(b.id) &&
+              isBotAllowedInProject(b, activeGroup.projectId ?? null),
+          );
+
+          const handleInviteGroupFriend = async (friendId: string) => {
+            setGroupActionError(null);
+            if (
+              linkedTeam &&
+              canInviteFriends &&
+              !(linkedTeam.memberFriendIds ?? []).includes(friendId)
+            ) {
+              await updateProject(linkedTeam.id, {
+                memberFriendIds: Array.from(new Set([...(linkedTeam.memberFriendIds ?? []), friendId])),
+              });
+            }
+            await updateGroup(activeGroup.id, {
+              memberFriendIds: Array.from(new Set([...(activeGroup.memberFriendIds ?? []), friendId])),
+            });
+          };
+
+          const handleAddGroupBot = async (botId: string) => {
+            setGroupActionError(null);
+            await updateGroup(activeGroup.id, {
+              memberBotIds: Array.from(new Set([...(activeGroup.memberBotIds ?? []), botId])),
+            });
+          };
+
+          const handleGroupDangerAction = async () => {
+            if (groupDangerBusy) return;
+            setGroupDangerBusy(true);
+            setGroupActionError(null);
+            try {
+              if (isGroupOwner) {
+                const ok = await desktopApi.deleteGroup(activeGroup.id);
+                if (!ok) {
+                  setGroupActionError("解散群聊失败，请确认权限或稍后重试");
+                  return;
+                }
+              } else {
+                const res = await desktopApi.leaveGroup(activeGroup.id);
+                if (!res.ok) {
+                  setGroupActionError(res.error || "退出群聊失败，请稍后重试");
+                  return;
+                }
+              }
+              setConfirmGroupDanger(false);
+              setSelectedId("");
+              await refreshSnapshot();
+            } catch {
+              setGroupActionError(isGroupOwner ? "解散群聊失败，请检查网络连接" : "退出群聊失败，请检查网络连接");
+            } finally {
+              setGroupDangerBusy(false);
+            }
+          };
+
           return (
             <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
               <div
@@ -674,11 +787,70 @@ export function ContactsView() {
                     </div>
                   </div>
 
-                  <Button size="sm" variant="primary" onClick={() => openThread(activeGroup.threadId)}>
-                    <MessageSquare size={13} />
-                    <span>进入群聊</span>
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {confirmGroupDanger ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={groupDangerBusy}
+                          onClick={() => {
+                            setConfirmGroupDanger(false);
+                            setGroupActionError(null);
+                          }}
+                        >
+                          取消
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={groupDangerBusy}
+                          onClick={() => void handleGroupDangerAction()}
+                        >
+                          <Trash2 size={13} />
+                          <span>
+                            {groupDangerBusy
+                              ? isGroupOwner
+                                ? "解散中…"
+                                : "退出中…"
+                              : isGroupOwner
+                                ? "确认解散"
+                                : "确认退出"}
+                          </span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setGroupActionError(null);
+                          setConfirmGroupDanger(true);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>{isGroupOwner ? "解散群聊" : "退出群聊"}</span>
+                      </Button>
+                    )}
+                    <Button size="sm" variant="primary" onClick={() => openThread(activeGroup.threadId)}>
+                      <MessageSquare size={13} />
+                      <span>进入群聊</span>
+                    </Button>
+                  </div>
                 </div>
+
+                {groupActionError ? (
+                  <div
+                    className="rounded-[10px] px-3 py-2 text-[12px]"
+                    style={{
+                      background: "color-mix(in srgb, var(--status-danger, #ef4444) 8%, transparent)",
+                      border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 24%, transparent)",
+                      color: "var(--status-danger, #ef4444)",
+                    }}
+                  >
+                    {groupActionError}
+                  </div>
+                ) : null}
               </div>
 
               <div
@@ -686,9 +858,58 @@ export function ContactsView() {
                 style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
               >
                 <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                    群成员 ({1 + groupFriends.length})
+                  <div className="flex items-center justify-between gap-2">
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      群成员 ({1 + groupFriends.length})
+                    </div>
+                    {canInviteFriends ? (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => setGroupInviteFriendsOpen((v) => !v)}
+                      >
+                        <UserPlus size={11.5} />
+                        <span>{groupInviteFriendsOpen ? "收起邀请" : "+ 邀请好友"}</span>
+                      </Button>
+                    ) : null}
                   </div>
+
+                  {groupInviteFriendsOpen && canInviteFriends ? (
+                    <div
+                      className="mt-2.5 flex flex-col gap-2 rounded-[12px] p-3"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px dashed var(--edge-strong)",
+                      }}
+                    >
+                      {invitableFriends.length === 0 ? (
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                          暂无可邀请的其他好友
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {invitableFriends.map((fr) => (
+                            <button
+                              key={fr.id}
+                              type="button"
+                              onClick={() => void handleInviteGroupFriend(fr.id)}
+                              className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                              style={{
+                                background: "var(--bg-card)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={18} />
+                              <span>{fr.name}</span>
+                              <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+
                   <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div
                       className="flex items-center gap-2.5 rounded-[12px] px-3 py-2"
@@ -699,33 +920,99 @@ export function ContactsView() {
                         <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
                           {snapshot.me.name || "我"}
                         </div>
-                        <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>我</div>
+                        <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                          {isGroupOwner ? "我 · 群主" : "我"}
+                        </div>
                       </div>
                     </div>
                     {groupFriends.map((fr) => (
                       <div
                         key={fr.id}
-                        className="flex items-center gap-2.5 rounded-[12px] px-3 py-2"
+                        className="flex items-center justify-between gap-2.5 rounded-[12px] px-3 py-2"
                         style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
                       >
-                        <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} />
-                        <div className="min-w-0">
-                          <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                            {fr.name}
-                          </div>
-                          <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                            {fr.note || "协作好友"}
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} />
+                          <div className="min-w-0">
+                            <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                              {fr.name}
+                            </div>
+                            <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                              {fr.note || "协作好友"}
+                            </div>
                           </div>
                         </div>
+                        {isGroupOwner ? (
+                          <button
+                            type="button"
+                            aria-label={`移出 ${fr.name}`}
+                            title="移出群聊"
+                            onClick={() =>
+                              void updateGroup(activeGroup.id, {
+                                memberFriendIds: (activeGroup.memberFriendIds ?? []).filter((id) => id !== fr.id),
+                              })
+                            }
+                            className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                          >
+                            <UserMinus size={12.5} />
+                          </button>
+                        ) : null}
                       </div>
                     ))}
                   </div>
                 </div>
 
                 <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                    群内机器人 ({groupBots.length})
+                  <div className="flex items-center justify-between gap-2">
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      群内机器人 ({groupBots.length})
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => setGroupAddBotsOpen((v) => !v)}
+                    >
+                      <Plus size={11.5} />
+                      <span>{groupAddBotsOpen ? "收起添加" : "+ 添加机器人"}</span>
+                    </Button>
                   </div>
+
+                  {groupAddBotsOpen ? (
+                    <div
+                      className="mt-2.5 flex flex-col gap-2 rounded-[12px] p-3"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px dashed var(--edge-strong)",
+                      }}
+                    >
+                      {addableBots.length === 0 ? (
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                          所有可用的本机机器人均已在该群聊中
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {addableBots.map((b) => (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onClick={() => void handleAddGroupBot(b.id)}
+                              className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                              style={{
+                                background: "var(--bg-card)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              <BotAvatar bot={b} size={18} staticOnly />
+                              <span>{b.name}</span>
+                              <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+
                   {groupBots.length === 0 ? (
                     <div className="mt-2" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
                       暂无机器人成员
@@ -734,6 +1021,7 @@ export function ContactsView() {
                     <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {groupBots.map((bot) => {
                         const isRemote = Boolean(bot.isRemoteFriendBot);
+                        const canRemoveBot = !isRemote || isGroupOwner;
                         return (
                           <div
                             key={bot.id}
@@ -751,37 +1039,54 @@ export function ContactsView() {
                                 </div>
                               </div>
                             </div>
-                            {isRemote ? (
-                              <span
-                                className="shrink-0 rounded-full px-2 py-0.5"
-                                style={{
-                                  fontSize: 10.5,
-                                  fontWeight: 400,
-                                  background: "var(--bg-subtle)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                  color: "var(--ink-tertiary)",
-                                }}
-                              >
-                                来自 {bot.ownerName || "好友"} · 只读
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSection("bots");
-                                  setSelectedId(bot.id);
-                                }}
-                                className="tp-press shrink-0 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: 400,
-                                  color: "var(--ink-secondary)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                查看
-                              </button>
-                            )}
+                            <div className="flex shrink-0 items-center gap-1">
+                              {isRemote ? (
+                                <span
+                                  className="shrink-0 rounded-full px-2 py-0.5"
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 400,
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: "var(--ink-tertiary)",
+                                  }}
+                                >
+                                  来自 {bot.ownerName || "好友"} · 只读
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSection("bots");
+                                    setSelectedId(bot.id);
+                                  }}
+                                  className="tp-press shrink-0 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 400,
+                                    color: "var(--ink-secondary)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                  }}
+                                >
+                                  查看
+                                </button>
+                              )}
+                              {canRemoveBot ? (
+                                <button
+                                  type="button"
+                                  aria-label={`移出 ${bot.name}`}
+                                  title="移出群聊"
+                                  onClick={() =>
+                                    void updateGroup(activeGroup.id, {
+                                      memberBotIds: (activeGroup.memberBotIds ?? []).filter((id) => id !== bot.id),
+                                    })
+                                  }
+                                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                                >
+                                  <UserMinus size={12.5} />
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
                         );
                       })}

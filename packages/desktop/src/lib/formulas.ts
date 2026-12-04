@@ -41,10 +41,14 @@ export function formatCoordLabel(r1: number, c1: number, r2 = r1, c2 = c1): stri
 
 function toNumber(val: string | number): number {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
-  const cleaned = val.replace(/[$,%\s,]/g, "");
+  const cleaned = val.replace(/[$¥￥€£,%\s]/g, "");
   if (!cleaned) return 0;
   const parsed = Number.parseFloat(cleaned);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isFormulaError(val: string | number): val is "#REF!" | "#ERR" {
+  return val === "#REF!" || val === "#ERR";
 }
 
 function safeEvalArithmetic(expr: string): number | null {
@@ -76,6 +80,13 @@ export function evaluateSheetCell(
   const nextVisited = new Set(visited);
   nextVisited.add(key);
 
+  let propagatedError: "#REF!" | "#ERR" | null = null;
+  const recordError = (err: "#REF!" | "#ERR") => {
+    if (err === "#REF!" || propagatedError === null) {
+      propagatedError = err;
+    }
+  };
+
   const expandRangeValues = (startRef: string, endRef: string): number[] => {
     const a = parseCellRef(startRef);
     const b = parseCellRef(endRef);
@@ -84,6 +95,10 @@ export function evaluateSheetCell(
     for (let r = Math.min(a.row, b.row); r <= Math.max(a.row, b.row); r += 1) {
       for (let c = Math.min(a.col, b.col); c <= Math.max(a.col, b.col); c += 1) {
         const v = evaluateSheetCell(rows, r, c, nextVisited);
+        if (isFormulaError(v)) {
+          recordError(v);
+          continue;
+        }
         const rawCell = rows[r]?.[c]?.raw.trim() ?? "";
         if (rawCell !== "") {
           vals.push(toNumber(v));
@@ -109,12 +124,18 @@ export function evaluateSheetCell(
         } else {
           const ref = parseCellRef(token);
           if (ref) {
-            nums.push(toNumber(evaluateSheetCell(rows, ref.row, ref.col, nextVisited)));
+            const v = evaluateSheetCell(rows, ref.row, ref.col, nextVisited);
+            if (isFormulaError(v)) {
+              recordError(v);
+            } else {
+              nums.push(toNumber(v));
+            }
           } else {
             nums.push(toNumber(token));
           }
         }
       }
+      if (propagatedError) return "0";
       if (fn === "COUNT") return String(nums.length);
       if (nums.length === 0) return "0";
       if (fn === "SUM") return String(nums.reduce((acc, v) => acc + v, 0));
@@ -126,14 +147,20 @@ export function evaluateSheetCell(
       return "0";
     },
   );
+  if (propagatedError) return propagatedError;
 
   // Replace standalone cell references like D2, F2, B10
   body = body.replace(/\b([A-Za-z]{1,3}\d{1,4})\b/g, (refToken) => {
     const ref = parseCellRef(refToken);
     if (!ref) return "0";
     const val = evaluateSheetCell(rows, ref.row, ref.col, nextVisited);
+    if (isFormulaError(val)) {
+      recordError(val);
+      return "0";
+    }
     return String(toNumber(val));
   });
+  if (propagatedError) return propagatedError;
 
   const result = safeEvalArithmetic(body);
   if (result === null) return "#ERR";
@@ -143,7 +170,7 @@ export function evaluateSheetCell(
 export function formatCellDisplay(value: string | number, format: CellFormat = "plain"): string {
   if (value === "" || value === "#ERR" || value === "#REF!") return String(value);
   const strVal = String(value);
-  const numeric = typeof value === "number" ? value : Number.parseFloat(strVal.replace(/[$,%\s,]/g, ""));
+  const numeric = typeof value === "number" ? value : Number.parseFloat(strVal.replace(/[$¥￥€£,%\s]/g, ""));
   const hasNum = Number.isFinite(numeric) && (typeof value === "number" || /^-?\d+(\.\d+)?$/.test(strVal.trim()));
 
   if (!hasNum || format === "plain") {

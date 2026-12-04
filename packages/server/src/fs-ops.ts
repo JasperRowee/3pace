@@ -131,11 +131,58 @@ export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): Loca
 }
 
 export function resolveSafeMountedFile(folder: MountedFolder, requestedPath: string): { absolutePath: string; relativePath: string } {
-  const rootAbs = path.resolve(folder.rootPath);
-  const abs = path.isAbsolute(requestedPath) ? path.resolve(requestedPath) : path.resolve(rootAbs, requestedPath);
-  if (abs !== rootAbs && !abs.startsWith(rootAbs + path.sep)) {
-    throw new Error("Path escapes mounted folder root");
+  const trimmed = String(requestedPath ?? "").trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    const err = new Error("Missing or invalid file path") as Error & { status?: number };
+    err.status = 400;
+    throw err;
   }
+
+  const rootAbs = path.resolve(folder.rootPath);
+  let rootReal = rootAbs;
+  if (fs.existsSync(rootAbs)) {
+    try {
+      rootReal = fs.realpathSync(rootAbs);
+    } catch {
+      rootReal = rootAbs;
+    }
+  }
+
+  const abs = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(rootAbs, trimmed);
+  if (abs === rootAbs) {
+    const err = new Error("Path must target a file inside mounted folder") as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+  if (!abs.startsWith(rootAbs + path.sep)) {
+    const err = new Error("Path escapes mounted folder root") as Error & { status?: number };
+    err.status = 403;
+    throw err;
+  }
+
+  // Symlink escape guard via fs.realpathSync (checks existing target or nearest existing ancestor)
+  if (fs.existsSync(abs)) {
+    const realTarget = fs.realpathSync(abs);
+    if (realTarget !== rootReal && !realTarget.startsWith(rootReal + path.sep)) {
+      const err = new Error("Path escapes mounted folder root via symlink") as Error & { status?: number };
+      err.status = 403;
+      throw err;
+    }
+  } else {
+    let ancestor = path.dirname(abs);
+    while (ancestor && ancestor !== path.dirname(ancestor) && !fs.existsSync(ancestor)) {
+      ancestor = path.dirname(ancestor);
+    }
+    if (fs.existsSync(ancestor)) {
+      const realAncestor = fs.realpathSync(ancestor);
+      if (realAncestor !== rootReal && !realAncestor.startsWith(rootReal + path.sep)) {
+        const err = new Error("Path escapes mounted folder root via symlink") as Error & { status?: number };
+        err.status = 403;
+        throw err;
+      }
+    }
+  }
+
   const rel = path.relative(rootAbs, abs).split(path.sep).join("/");
   return { absolutePath: abs, relativePath: rel };
 }

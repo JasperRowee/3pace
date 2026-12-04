@@ -67,8 +67,6 @@ const EMAIL_MAILBOX_CHANNELS = new Set<string>([
 
 const NON_EMAIL_CHANNELS = new Set<string>([
   "internal",
-  "feishu",
-  "lark",
   "wechat",
   "whatsapp",
   "telegram",
@@ -108,6 +106,10 @@ function formatSourceChannelLabel(channel?: InboxItem["sourceChannel"]): string 
       return "Gmail";
     case "outlook":
       return "Outlook";
+    case "feishu":
+      return "飞书邮件";
+    case "lark":
+      return "Lark 邮件";
     case "email":
     case "mail":
     case "imap":
@@ -201,7 +203,12 @@ export function InboxSheet({
     return (snapshot.needsYou ?? []).filter((n) => {
       if (localResolvedNeedsYou[n.id]) return false;
       if (n.actionCardId && cardStatusOverrides[n.actionCardId]) return false;
-      return n.kind === "permission" || n.kind === "approval" || n.kind === "login";
+      return (
+        n.kind === "permission" ||
+        n.kind === "approval" ||
+        n.kind === "login" ||
+        n.kind === "remote_control"
+      );
     });
   }, [snapshot.needsYou, cardStatusOverrides, localResolvedNeedsYou]);
 
@@ -299,14 +306,31 @@ export function InboxSheet({
   ) => {
     setBusyId(item.id);
     try {
-      setLocalResolvedNeedsYou((prev) => ({ ...prev, [item.id]: true }));
-      if (item.actionCardId) {
-        onResolveCardLocal?.(item.actionCardId, decision);
-        await api.resolveActionCard(item.actionCardId, decision);
+      let ok = false;
+      if (item.kind === "remote_control" && item.remoteSessionId) {
+        const res = await api.respondIncomingRemoteSession(
+          item.remoteSessionId,
+          decision === "denied" ? "deny" : "approve",
+        );
+        ok = res.ok;
+      } else if (item.actionCardId) {
+        ok = await api.resolveActionCard(item.actionCardId, decision);
+      } else if (item.taskLineId) {
+        const res =
+          decision === "denied"
+            ? await api.cancelTaskCard(item.taskLineId)
+            : await api.approveTaskCard(item.taskLineId);
+        ok = res.ok;
       } else if (item.routineId) {
-        await api.runRoutine(item.routineId);
+        ok = await api.runRoutine(item.routineId);
       }
-      await triggerRefresh();
+      if (ok) {
+        if (item.actionCardId) {
+          onResolveCardLocal?.(item.actionCardId, decision);
+        }
+        setLocalResolvedNeedsYou((prev) => ({ ...prev, [item.id]: true }));
+        await triggerRefresh();
+      }
     } finally {
       setBusyId(null);
     }
@@ -604,7 +628,9 @@ export function InboxSheet({
                                 ? "权限审批"
                                 : item.kind === "approval"
                                   ? "团队审批"
-                                  : "登录授权"}
+                                  : item.kind === "remote_control"
+                                    ? "远程控制审批"
+                                    : "登录授权"}
                             </span>
                             {showMultisig && (
                               <span
@@ -643,7 +669,7 @@ export function InboxSheet({
                             <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
                               你已同意（{approvedCount} / {requiredApprovals}），等待其他有权限成员审批
                             </span>
-                          ) : (item.kind === "permission" || item.kind === "approval") && (
+                          ) : (item.kind === "permission" || item.kind === "approval" || item.kind === "remote_control") && (
                             <>
                               <button
                                 type="button"
@@ -663,7 +689,7 @@ export function InboxSheet({
                                   opacity: isBusy ? 0.55 : 1,
                                 }}
                               >
-                                {item.kind === "approval" ? "同意" : "允许本次"}
+                                {item.kind === "approval" || item.kind === "remote_control" ? "同意" : "允许本次"}
                               </button>
                               {item.kind === "permission" && (
                                 <button

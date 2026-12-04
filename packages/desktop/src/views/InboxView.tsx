@@ -79,11 +79,19 @@ function isProjectInviteItem(item: ExtendedInboxItem): boolean {
 }
 
 function isReminderCoreItem(item: ExtendedInboxItem): boolean {
-  return (
+  if (
     item.kind === "friend_request" ||
     item.kind === "group_invite" ||
     item.kind === "project_invite"
-  );
+  ) {
+    return true;
+  }
+  if (item.kind === "resource_shared") {
+    const ch = item.sourceChannel?.toLowerCase();
+    const isMailChannel = Boolean(ch && EMAIL_SOURCE_CHANNELS.has(ch));
+    return !isMailChannel && item.bucket !== "mailbox";
+  }
+  return false;
 }
 
 function isEmailMailboxItem(item: ExtendedInboxItem): boolean {
@@ -128,6 +136,8 @@ export function InboxView() {
   const [markingAll, setMarkingAll] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [dismissedNeedsYouIds, setDismissedNeedsYouIds] = useState<Record<string, boolean>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [optimisticReadIds, setOptimisticReadIds] = useState<Record<string, boolean>>({});
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
@@ -187,14 +197,9 @@ export function InboxView() {
 
   const allNeedsYou = useMemo<ExtendedNeedsYouItem[]>(() => {
     return ([...(snapshot.needsYou ?? [])] as ExtendedNeedsYouItem[])
-      .filter(
-        (item) =>
-          item.kind === "approval" ||
-          item.kind === "permission" ||
-          item.kind === "remote_control",
-      )
+      .filter((item) => !dismissedNeedsYouIds[item.id])
       .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-  }, [snapshot.needsYou]);
+  }, [snapshot.needsYou, dismissedNeedsYouIds]);
 
   const isItemUnread = (item: ExtendedInboxItem): boolean => {
     if (optimisticReadIds[item.id]) return false;
@@ -227,7 +232,18 @@ export function InboxView() {
     [mailboxItems, optimisticReadIds],
   );
 
-  const activeTabUnreadCount = activeTab === "reminders" ? reminderBadgeCount : mailboxUnreadCount;
+  const reminderMarkableUnreadCount = useMemo(
+    () => reminderItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
+    [reminderItems, optimisticReadIds],
+  );
+
+  const mailboxMarkableUnreadCount = useMemo(
+    () => mailboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
+    [mailboxItems, optimisticReadIds],
+  );
+
+  const activeTabMarkableUnreadCount =
+    activeTab === "reminders" ? reminderMarkableUnreadCount : mailboxMarkableUnreadCount;
 
   const autoMarkItemRead = (item: ExtendedInboxItem) => {
     if (item.read || optimisticReadIds[item.id]) return;
@@ -307,10 +323,13 @@ export function InboxView() {
   const handleRespondRemoteControl = async (item: NeedsYouItem, action: "approve" | "deny") => {
     if (!item.remoteSessionId) return;
     setBusyId(item.id);
+    setActionError(null);
     try {
       const res = await desktopApi.respondIncomingRemoteSession(item.remoteSessionId, action);
       if (res.ok) {
         await refreshSnapshot();
+      } else {
+        setActionError(res.error || (action === "approve" ? "同意远程控制失败，请稍后重试" : "拒绝远程控制失败，请稍后重试"));
       }
     } finally {
       setBusyId(null);
@@ -319,8 +338,10 @@ export function InboxView() {
 
   const handleResolveApproval = async (item: NeedsYouItem, approve: boolean) => {
     setBusyId(item.id);
+    setActionError(null);
     try {
       let ok = false;
+      let errMsg: string | undefined;
       if (item.actionCardId) {
         ok = await desktopApi.resolveActionCard(item.actionCardId, approve ? "approved_once" : "denied");
       } else if (item.taskLineId) {
@@ -328,11 +349,43 @@ export function InboxView() {
           ? await desktopApi.approveTaskCard(item.taskLineId)
           : await desktopApi.cancelTaskCard(item.taskLineId);
         ok = res.ok;
+        errMsg = res.error;
       }
       if (ok) {
         await refreshSnapshot();
-      } else if (item.threadId) {
-        openThread(item.threadId);
+      } else {
+        setActionError(errMsg || (approve ? "审批同意失败，可前往会话中处理" : "拒绝操作失败，可前往会话中处理"));
+        if (item.threadId) {
+          openThread(item.threadId);
+        }
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDismissNeedsYou = async (item: NeedsYouItem) => {
+    setBusyId(item.id);
+    setActionError(null);
+    try {
+      let ok = false;
+      if (item.remoteSessionId) {
+        const res = await desktopApi.respondIncomingRemoteSession(item.remoteSessionId, "deny");
+        ok = res.ok;
+      } else if (item.actionCardId) {
+        ok = await desktopApi.resolveActionCard(item.actionCardId, "denied");
+      } else if (item.taskLineId) {
+        const res = await desktopApi.cancelTaskCard(item.taskLineId);
+        ok = res.ok;
+      } else {
+        ok = await desktopApi.resolveActionCard(item.id, "denied");
+      }
+      if (ok) {
+        await refreshSnapshot();
+      } else {
+        // Fallback cleanup for orphaned items without backing actionCard/taskLine
+        setDismissedNeedsYouIds((prev) => ({ ...prev, [item.id]: true }));
+        await refreshSnapshot();
       }
     } finally {
       setBusyId(null);
@@ -341,10 +394,13 @@ export function InboxView() {
 
   const handleRespond = async (item: ExtendedInboxItem, action: "accept" | "ignore" | "read") => {
     setBusyId(item.id);
+    setActionError(null);
     try {
       const res = await desktopApi.respondInboxItem(item.id, action);
       if (res.ok) {
         await refreshSnapshot();
+      } else {
+        setActionError(res.error || (action === "accept" ? "同意请求失败，请检查网络连接" : "忽略请求失败，请稍后重试"));
       }
     } finally {
       setBusyId(null);
@@ -418,7 +474,7 @@ export function InboxView() {
             <Button
               variant="secondary"
               size="sm"
-              disabled={activeTabUnreadCount === 0 || markingAll}
+              disabled={activeTabMarkableUnreadCount === 0 || markingAll}
               onClick={() => void handleMarkBucketRead()}
             >
               <CheckCheck size={14} />
@@ -474,6 +530,29 @@ export function InboxView() {
 
       <div className="flex-1 overflow-y-auto px-8 pb-12">
         <div className="mx-auto flex max-w-[780px] flex-col gap-3">
+          {actionError ? (
+            <div
+              className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+              style={{
+                background: "var(--bg-card)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12.5,
+                fontWeight: 400,
+                color: "var(--status-danger)",
+              }}
+            >
+              <span className="min-w-0 flex-1">{actionError}</span>
+              <button
+                type="button"
+                aria-label="关闭错误提示"
+                onClick={() => setActionError(null)}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ) : null}
+
           {scanNotice ? (
             <div
               className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
@@ -633,7 +712,15 @@ export function InboxView() {
                     const badgeMeta =
                       item.kind === "permission"
                         ? { label: "权限审批", Icon: ShieldCheck, warn: true }
-                        : { label: "待审批", Icon: ClipboardCheck, warn: true };
+                        : item.kind === "blind_pick"
+                          ? { label: "盲选裁决", Icon: ClipboardCheck, warn: false }
+                          : item.kind === "login"
+                            ? { label: "需登录授权", Icon: ShieldCheck, warn: true }
+                            : item.kind === "routine_error"
+                              ? { label: "定时任务异常", Icon: BellRing, warn: true }
+                              : (item.kind as string) === "review"
+                                ? { label: "代码待审", Icon: ClipboardCheck, warn: false }
+                                : { label: "待审批", Icon: ClipboardCheck, warn: true };
                     const BadgeIcon = badgeMeta.Icon;
 
                     return (
@@ -733,6 +820,16 @@ export function InboxView() {
                                 <ArrowRight size={12} />
                               </button>
                             ) : null}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              title="忽略并清理此待办提醒"
+                              onClick={() => void handleDismissNeedsYou(item)}
+                              className="tp-btn tp-btn-ghost tp-btn-xs"
+                              style={{ color: "var(--ink-muted)" }}
+                            >
+                              忽略/清理
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -1008,6 +1105,168 @@ export function InboxView() {
                                 <ArrowRight size={12} />
                               </button>
                             )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (item.kind === "resource_shared") {
+                      const headline =
+                        item.title ||
+                        item.resourceTitle ||
+                        item.docTitle ||
+                        item.miniAppName ||
+                        (item.fromName ? `${item.fromName} 分享了资源` : "助理提醒");
+                      const detailText =
+                        item.summary ||
+                        item.body ||
+                        item.message ||
+                        (item.resourceKind === "doc"
+                          ? "共享文档已同步至文档台"
+                          : item.resourceKind === "mini_app"
+                            ? "共享小程序已同步"
+                            : "点击查看详情");
+                      const isHeartbeatReminder = item.sourceChannel === "internal" || Boolean(item.bucket === "reminders");
+                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
+                      const isFeedbackBusy = feedbackBusyId === item.id;
+
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => toggleExpandAndRead(item)}
+                          className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5 transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: unread
+                              ? "0.5px solid var(--edge-strong)"
+                              : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <div className="flex min-w-0 items-start gap-3">
+                            <div
+                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              <Bell size={15} strokeWidth={1.7} />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                  {headline}
+                                </span>
+                                <span
+                                  className="inline-flex items-center rounded-full px-2 py-0.5"
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 500,
+                                    background: "var(--bg-subtle)",
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {item.resourceKind === "doc"
+                                    ? "文档共享"
+                                    : item.resourceKind === "mini_app"
+                                      ? "小程序共享"
+                                      : isHeartbeatReminder
+                                        ? "助理提醒"
+                                        : "资源共享"}
+                                </span>
+                                {unread ? (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ background: "var(--ink-primary)" }}
+                                  />
+                                ) : null}
+                              </div>
+                              <div
+                                className="mt-1 whitespace-pre-wrap break-words"
+                                style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
+                              >
+                                {detailText}
+                              </div>
+                              {isHeartbeatReminder ? (
+                                <div className="mt-2 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    disabled={isFeedbackBusy}
+                                    onClick={() => void handleSubmitFeedback(item, "always")}
+                                    className="tp-chip"
+                                    style={{
+                                      height: 22,
+                                      fontSize: 11,
+                                      background: activeFeedback === "always" ? "var(--ink-primary)" : undefined,
+                                      color: activeFeedback === "always" ? "var(--bg-canvas)" : undefined,
+                                    }}
+                                  >
+                                    <BellRing size={10.5} /> 总是提醒
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isFeedbackBusy}
+                                    onClick={() => void handleSubmitFeedback(item, "less")}
+                                    className="tp-chip"
+                                    style={{
+                                      height: 22,
+                                      fontSize: 11,
+                                      background: activeFeedback === "less" ? "var(--ink-primary)" : undefined,
+                                      color: activeFeedback === "less" ? "var(--bg-canvas)" : undefined,
+                                    }}
+                                  >
+                                    <BellOff size={10.5} /> 少提醒此类
+                                  </button>
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 flex-col items-end gap-2">
+                            <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                              {formatRelativeTime(item.createdAt)}
+                            </span>
+                            {item.docId || item.resourceKind === "doc" ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  autoMarkItemRead(item);
+                                  setActiveSection("docs");
+                                }}
+                                className="tp-btn tp-btn-secondary tp-btn-xs"
+                              >
+                                查看文档
+                                <ArrowRight size={12} />
+                              </button>
+                            ) : item.miniAppId || item.resourceKind === "mini_app" ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  autoMarkItemRead(item);
+                                  setActiveSection("apps");
+                                }}
+                                className="tp-btn tp-btn-secondary tp-btn-xs"
+                              >
+                                打开小程序
+                                <ArrowRight size={12} />
+                              </button>
+                            ) : item.threadId ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  autoMarkItemRead(item);
+                                  openThread(item.threadId!);
+                                }}
+                                className="tp-btn tp-btn-secondary tp-btn-xs"
+                              >
+                                查看会话
+                                <ArrowRight size={12} />
+                              </button>
+                            ) : null}
                           </div>
                         </div>
                       );

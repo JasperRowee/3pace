@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { checkNameConflict, pickUniqueBotName } from "../views/contacts/nameRegistry.ts";
+import { isEngineConnected } from "../views/messages/ComposerControls.tsx";
 import { formatModelLabel } from "../views/messages/modelHelpers.ts";
 
 export interface QuickCreateBotModalProps {
@@ -107,7 +108,7 @@ export function QuickCreateBotModal({
   const connectedEngines = useMemo<ConnectedEngineGroup[]>(() => {
     const groups: ConnectedEngineGroup[] = [];
     for (const eng of engines) {
-      if (!eng.available) continue;
+      if (!isEngineConnected(eng)) continue;
       const seen = new Set<string>();
       const models: Array<{ id: string; label: string }> = [];
 
@@ -164,16 +165,15 @@ export function QuickCreateBotModal({
 
   const nameConflict = useMemo(() => checkNameConflict(name, snapshot), [name, snapshot]);
 
+  // NEVER disable submit when 0 engines are connected
   const canSubmit =
     Boolean(name.trim()) &&
     !nameConflict &&
-    Boolean(activeEngineGroup) &&
-    Boolean(selectedModel) &&
     !submitting;
 
   const handleSubmit = async () => {
     const trimmed = name.trim();
-    if (!trimmed || !canSubmit || !activeEngineGroup) return;
+    if (!trimmed || !canSubmit) return;
     setSubmitting(true);
     setErrorMsg(null);
     const prevIds = new Set(snapshot.bots.map((b) => b.id));
@@ -181,8 +181,8 @@ export function QuickCreateBotModal({
       const ok = await desktopApi.createBot({
         name: trimmed,
         title: roleTitle.trim() || "AI 成员",
-        engine: activeEngineGroup.engine,
-        model: selectedModel,
+        engine: activeEngineGroup?.engine ?? "codex",
+        model: activeEngineGroup ? selectedModel : "",
         effortLevel,
         avatarShape: shape,
         avatarColor: color,
@@ -208,6 +208,8 @@ export function QuickCreateBotModal({
         await onCreated(created);
       }
       onClose();
+    } catch {
+      setErrorMsg("创建机器人失败，请检查本机服务连接后重试。");
     } finally {
       setSubmitting(false);
     }
@@ -341,8 +343,8 @@ export function QuickCreateBotModal({
                 <span>正在读取已连接引擎…</span>
               </div>
             ) : connectedEngines.length === 0 ? (
-              <div className="px-3.5 py-5 text-center text-[12px] leading-[1.6] text-[var(--ink-tertiary)]">
-                当前未检测到已连接的引擎，请先前往「设置 → 模型与引擎」完成登录或配置 API Key。
+              <div className="px-3.5 py-4 text-center text-[12px] leading-[1.6] text-[var(--ink-tertiary)]">
+                暂未连接模型账号，创建后可随时在顶部切换模型
               </div>
             ) : (
               <>

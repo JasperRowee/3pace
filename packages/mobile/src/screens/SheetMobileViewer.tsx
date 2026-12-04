@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { CellAlign, DocItem, ProjectContentPolicy, SheetCell, SheetTab } from "@3pace/shared";
 import { IconButton } from "@3pace/ui";
 import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Lock } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { colIndexToLetter, evaluateSheetCell } from "../format.ts";
+import { isDocReadOnly } from "../lib/docPermissions.ts";
 
 export interface SheetMobileViewerProps {
   doc: DocItem;
   projectPolicy?: ProjectContentPolicy;
+  currentUserId?: string;
+  currentNodeId?: string;
+  userProjectIds?: string[];
   api: MobileApiClient;
   sheetOverrides?: SheetTab[];
   onSaveSheetsLocal: (docId: string, sheets: SheetTab[]) => void;
@@ -30,21 +34,68 @@ const FALLBACK_TAB: SheetTab = {
 export function SheetMobileViewer({
   doc,
   projectPolicy,
+  currentUserId,
+  currentNodeId,
+  userProjectIds,
   api,
   sheetOverrides,
   onSaveSheetsLocal,
   onBack,
 }: SheetMobileViewerProps) {
-  const initialTabs = sheetOverrides ?? (doc.sheets && doc.sheets.length > 0 ? doc.sheets : [FALLBACK_TAB]);
-  const [tabs, setTabs] = useState<SheetTab[]>(initialTabs);
-  const [activeTabId, setActiveTabId] = useState<string>(initialTabs[0]?.id ?? "sheet-1");
+  const resolvedSourceTabs =
+    sheetOverrides && sheetOverrides.length > 0
+      ? sheetOverrides
+      : doc.sheets && doc.sheets.length > 0
+        ? doc.sheets
+        : [FALLBACK_TAB];
+  const [tabs, setTabs] = useState<SheetTab[]>(resolvedSourceTabs);
+  const [activeTabId, setActiveTabId] = useState<string>(resolvedSourceTabs[0]?.id ?? "sheet-1");
   const [sel, setSel] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [cellDraft, setCellDraft] = useState("");
   const [saved, setSaved] = useState(false);
 
-  const readOnly = projectPolicy ? !projectPolicy.allowMemberSheetWrite : false;
+  const lastDocIdRef = useRef<string>(doc.id);
+  const isEditingCellRef = useRef<boolean>(false);
+  const cellDraftRef = useRef<string>(cellDraft);
+  cellDraftRef.current = cellDraft;
+
+  const readOnly = isDocReadOnly({
+    doc,
+    projectPolicy,
+    currentUserId,
+    currentNodeId,
+    userProjectIds,
+  });
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? FALLBACK_TAB;
   const activeCell: SheetCell = activeTab.rows[sel.r]?.[sel.c] ?? { raw: "" };
+  const activeCellRawRef = useRef<string>(activeCell.raw);
+  activeCellRawRef.current = activeCell.raw;
+
+  // Sync tabs when switching documents or receiving external sheet updates while not actively editing a cell
+  useEffect(() => {
+    const incoming =
+      sheetOverrides && sheetOverrides.length > 0
+        ? sheetOverrides
+        : doc.sheets && doc.sheets.length > 0
+          ? doc.sheets
+          : [FALLBACK_TAB];
+
+    if (lastDocIdRef.current !== doc.id) {
+      lastDocIdRef.current = doc.id;
+      isEditingCellRef.current = false;
+      setTabs(incoming);
+      setActiveTabId(incoming[0]?.id ?? "sheet-1");
+      setSel({ r: 0, c: 0 });
+      return;
+    }
+
+    if (isEditingCellRef.current || cellDraftRef.current !== activeCellRawRef.current) {
+      return;
+    }
+
+    setTabs(incoming);
+    setActiveTabId((cur) => (incoming.some((t) => t.id === cur) ? cur : (incoming[0]?.id ?? "sheet-1")));
+  }, [doc.id, doc.sheets, sheetOverrides]);
 
   useEffect(() => {
     setCellDraft(activeCell.raw);
@@ -52,8 +103,8 @@ export function SheetMobileViewer({
 
   const colCount = Math.max(4, ...activeTab.rows.map((r) => r.length));
 
-  const mutateCell = (patch: Partial<SheetCell>) => {
-    if (readOnly) return;
+  const mutateCell = (patch: Partial<SheetCell>): SheetTab[] | null => {
+    if (readOnly) return null;
     const nextTabs = tabs.map((tab) => {
       if (tab.id !== activeTab.id) return tab;
       const nextRows = tab.rows.map((row) => [...row]);
@@ -65,26 +116,30 @@ export function SheetMobileViewer({
     });
     setTabs(nextTabs);
     onSaveSheetsLocal(doc.id, nextTabs);
+    return nextTabs;
   };
 
   const handleCommitDraft = async () => {
     if (readOnly) return;
-    mutateCell({ raw: cellDraft });
-    await api.updateDoc(doc.id, { sheets: tabs });
+    const nextTabs = mutateCell({ raw: cellDraft });
+    if (!nextTabs) return;
+    await api.updateDoc(doc.id, { sheets: nextTabs });
     setSaved(true);
     setTimeout(() => setSaved(false), 1400);
   };
 
   const handleSetAlign = async (align: CellAlign) => {
     if (readOnly) return;
-    mutateCell({ align });
-    await api.updateDoc(doc.id, { sheets: tabs });
+    const nextTabs = mutateCell({ align });
+    if (!nextTabs) return;
+    await api.updateDoc(doc.id, { sheets: nextTabs });
   };
 
   const handleToggleBold = async () => {
     if (readOnly) return;
-    mutateCell({ bold: !activeCell.bold });
-    await api.updateDoc(doc.id, { sheets: tabs });
+    const nextTabs = mutateCell({ bold: !activeCell.bold });
+    if (!nextTabs) return;
+    await api.updateDoc(doc.id, { sheets: nextTabs });
   };
 
   const coordLabel = `${colIndexToLetter(sel.c)}${sel.r + 1}`;
@@ -234,6 +289,12 @@ export function SheetMobileViewer({
           <input
             value={cellDraft}
             disabled={readOnly}
+            onFocus={() => {
+              isEditingCellRef.current = true;
+            }}
+            onBlur={() => {
+              isEditingCellRef.current = false;
+            }}
             onChange={(e) => setCellDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleCommitDraft();

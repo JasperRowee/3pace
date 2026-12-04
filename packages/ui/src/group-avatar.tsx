@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { renderAvatarSvg } from "grok-bot-avatar-engine";
 import { Users } from "lucide-react";
 import { botLook, type BotAvatarSource } from "./avatar";
@@ -52,48 +52,78 @@ function mascotOutline(svg: string): string {
 
 const round = (v: number) => Math.round(v * 1000) / 1000;
 
+const MAX_SVG_CACHE_ENTRIES = 200;
+const CANONICAL_MASCOT_SVG_ID = "__tp_ga_canon__";
+
 const mascotSvgCache = new Map<string, string>();
 const outlineCache = new Map<string, string | null>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  if (!cache.has(key)) return undefined;
+  const val = cache.get(key)!;
+  cache.delete(key);
+  cache.set(key, val);
+  return val;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_SVG_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
 
 function hasPhoto(bot: BotAvatarSource): boolean {
   return Boolean(bot.avatarUrl) && bot.avatarCrop !== "mascot";
 }
 
-function mascotSvgOf(bot: BotAvatarSource, size: number, id: string): string {
+function mascotSvgTemplateOf(bot: BotAvatarSource, size: number): string {
   const look = botLook(bot);
   const seed = bot.id || bot.agentId || bot.name || "bot";
-  const key = JSON.stringify([seed, look.shape, look.ink, size, id]);
-  if (!mascotSvgCache.has(key)) {
-    let svg = "";
-    try {
-      svg = renderAvatarSvg({
-        agentId: seed,
-        seed,
-        shape: look.shape,
-        color: look.ink,
-        state: "happy",
-        size,
-        isStatic: true,
-        id,
-      });
-    } catch {
-      svg = "";
-    }
-    mascotSvgCache.set(key, svg);
+  const key = JSON.stringify([seed, look.shape, look.ink, size]);
+  const cached = lruGet(mascotSvgCache, key);
+  if (cached !== undefined) return cached;
+
+  let svg = "";
+  try {
+    svg = renderAvatarSvg({
+      agentId: seed,
+      seed,
+      shape: look.shape,
+      color: look.ink,
+      state: "happy",
+      size,
+      isStatic: true,
+      id: CANONICAL_MASCOT_SVG_ID,
+    });
+  } catch {
+    svg = "";
   }
-  return mascotSvgCache.get(key) ?? "";
+  lruSet(mascotSvgCache, key, svg);
+  return svg;
 }
 
-function outlineOf(bot: BotAvatarSource, size: number, id: string): string | null {
+function mascotSvgOf(bot: BotAvatarSource, size: number, id: string): string {
+  const template = mascotSvgTemplateOf(bot, size);
+  if (!template) return "";
+  return template.split(CANONICAL_MASCOT_SVG_ID).join(id);
+}
+
+function outlineOf(bot: BotAvatarSource, size: number): string | null {
   if (hasPhoto(bot)) return null;
   const look = botLook(bot);
   const seed = bot.id || bot.agentId || bot.name || "bot";
-  const key = JSON.stringify([seed, look.shape, look.ink, size, id]);
-  if (!outlineCache.has(key)) {
-    const raw = mascotSvgOf(bot, size, id);
-    outlineCache.set(key, raw ? mascotOutline(raw) : null);
+  const key = JSON.stringify([seed, look.shape, look.ink, size]);
+  if (outlineCache.has(key)) {
+    return lruGet(outlineCache, key) ?? null;
   }
-  return outlineCache.get(key) ?? null;
+  const raw = mascotSvgTemplateOf(bot, size);
+  const outline = raw ? mascotOutline(raw) : null;
+  lruSet(outlineCache, key, outline);
+  return outline;
 }
 
 /** Builds a native inline SVG cutout path string for mask layers (zero CSS data-URI bitmap resampling). */
@@ -150,7 +180,7 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
     const slot = slots[i]!;
     const fill = hasPhoto(bot) ? 1 : MASCOT_FILL;
     const box = shown.length === 1 ? slot : boxFor(slot, fill);
-    return { slot, box, outline: i === 0 ? null : outlineOf(bot, box.size, `gf-${uid}-${i}`) };
+    return { slot, box, outline: i === 0 ? null : outlineOf(bot, box.size) };
   });
 
   if (shown.length === 0) {
@@ -256,17 +286,25 @@ export interface PersonAvatarProps {
 
 /** A person: their photo, or their initials on a quiet disc. */
 export function PersonAvatar({ name, avatarUrl, size, online, className }: PersonAvatarProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+
   const initials = name.trim().slice(0, 2).toUpperCase() || "?";
   const dot = Math.max(7, Math.round(size * 0.24));
+  const showImage = Boolean(avatarUrl) && !imgFailed;
   return (
     <span
       className={cn("relative inline-flex shrink-0", className)}
       style={{ position: "relative", display: "inline-flex", flexShrink: 0, width: size, height: size }}
     >
-      {avatarUrl ? (
+      {showImage && avatarUrl ? (
         <img
           src={avatarUrl}
           alt={name}
+          onError={() => setImgFailed(true)}
           className="h-full w-full object-cover"
           style={{ width: "100%", height: "100%", objectFit: "cover", display: "block", borderRadius: "32%" }}
         />

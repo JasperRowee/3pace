@@ -1769,6 +1769,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   const persistTierRouting = useCallback(
     async (nextConfig: ModelTierRoutingConfig, feedback?: string) => {
+      const prevConfig = tierRouting;
       const stamped = normalizeTierRoutingConfig({
         ...nextConfig,
         updatedAt: Date.now(),
@@ -1779,19 +1780,26 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       setSavingTierRouting(true);
       try {
         const res = await desktopApi.saveModelTierRouting(stamped);
-        if (res.ok && res.config) {
+        if (!res.ok) {
+          setTierRouting(prevConfig);
+          setFiveHourThresholdDraft(String(prevConfig.defaultThresholds.fiveHourMinPct));
+          setSevenDayThresholdDraft(String(prevConfig.defaultThresholds.sevenDayMinPct));
+          showToast(res.error || "保存分档路由失败，已恢复原配置");
+          return false;
+        }
+        if (res.config) {
           const synced = normalizeTierRoutingConfig(res.config);
           setTierRouting(synced);
           setFiveHourThresholdDraft(String(synced.defaultThresholds.fiveHourMinPct));
           setSevenDayThresholdDraft(String(synced.defaultThresholds.sevenDayMinPct));
         }
         if (feedback) showToast(feedback);
-        return res.ok;
+        return true;
       } finally {
         setSavingTierRouting(false);
       }
     },
-    [showToast],
+    [showToast, tierRouting],
   );
 
   const handleCommitGlobalThresholds = useCallback(

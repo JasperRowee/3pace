@@ -7,13 +7,32 @@ import type {
   ModelFamily,
 } from "@3pace/shared";
 import { BotAvatar, Button } from "@3pace/ui";
-import { Check, Pencil, RefreshCw, Shield, Terminal, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Check, Loader2, Pencil, RefreshCw, Shield, Terminal, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { desktopApi } from "../lib/api.ts";
+import { desktopApi, type EnginesStatusResponse } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
 import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+async function fetchEnginesStatusForce(): Promise<EnginesStatusResponse | null> {
+  try {
+    const res = await fetch(`${API_ORIGIN}/api/engines/status?force=1`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as EnginesStatusResponse | EngineAccountStatus[];
+    if (Array.isArray(data)) return { engines: data };
+    return {
+      engines: Array.isArray(data.engines) ? data.engines : [],
+      defaultEngine: data.defaultEngine,
+      telegram: data.telegram,
+    };
+  } catch {
+    return null;
+  }
+}
 
 const ISO_TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/;
 
@@ -372,6 +391,43 @@ export function resolveUnifiedEngineQuota(
   return { quota: eng.quota };
 }
 
+function isAccountAuthReady(
+  eng: EngineAccountStatus | undefined,
+  acc: EngineAccountProfile | undefined,
+  isDefault: boolean,
+): boolean {
+  return Boolean(
+    acc?.authenticated ||
+      hasLiveQuotaSignal(acc?.quota) ||
+      (isDefault && (eng?.available || hasLiveQuotaSignal(eng?.quota))),
+  );
+}
+
+function buildAccountAuthFingerprint(
+  eng: EngineAccountStatus | undefined,
+  acc: EngineAccountProfile | undefined,
+  isDefault: boolean,
+): string {
+  const q = acc?.quota ?? (isDefault ? eng?.quota : undefined);
+  const modelsSig = (q?.modelQuotas ?? [])
+    .map((m) => `${m.name}:${m.leftPct}:${m.resetsAt ?? ""}`)
+    .join(",");
+  return JSON.stringify([
+    Boolean(acc?.authenticated),
+    isDefault ? Boolean(eng?.available) : false,
+    acc?.label ?? "",
+    isDefault ? (eng?.accountName ?? "") : "",
+    q?.planLabel ?? "",
+    q?.fiveHourResetsAt ?? "",
+    q?.sevenDayResetsAt ?? "",
+    q?.fiveHourLeftPct ?? null,
+    q?.sevenDayLeftPct ?? null,
+    q?.fiveHourUsedPct ?? null,
+    q?.weeklyUsedPct ?? null,
+    modelsSig,
+  ]);
+}
+
 export interface AccountDetailModalProps {
   open: boolean;
   engine: EngineAccountStatus | null;
@@ -397,6 +453,19 @@ export function AccountDetailModal({
   const [busyAction, setBusyAction] = useState<null | "refresh" | "rename" | "login" | "default" | "delete" | "billing" | "guard">(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "neutral" | "error"; text: string } | null>(null);
+  const [manualRenewalEdit, setManualRenewalEdit] = useState(false);
+  const [pollingLoginStartedAt, setPollingLoginStartedAt] = useState<number | null>(null);
+  const [pollingIsRelogin, setPollingIsRelogin] = useState(false);
+  const onUpdatedRef = useRef(onUpdated);
+  onUpdatedRef.current = onUpdated;
+  const isOpenRef = useRef(open);
+  isOpenRef.current = open;
+  const targetEngineIdRef = useRef<AiEngineId | null>(engine?.engine ?? null);
+  const targetAccountIdRef = useRef<string | null>(account?.id ?? null);
+  const targetIsDefaultRef = useRef<boolean>(Boolean(account?.isDefault));
+  const loginSessionCounterRef = useRef(0);
+  const pollInFlightRef = useRef(false);
+  const baselineRef = useRef<{ wasAuthed: boolean; fingerprint: string; sessionId: number } | null>(null);
 
   // Subscription & billing metadata state
   const [draftRenewalDay, setDraftRenewalDay] = useState<string>("");
@@ -413,12 +482,22 @@ export function AccountDetailModal({
 
   // Reset local modal state when opened or target account changes
   useEffect(() => {
-    if (!open) return;
+    loginSessionCounterRef.current += 1;
+    baselineRef.current = null;
+    pollInFlightRef.current = false;
+    if (!open) {
+      setPollingLoginStartedAt(null);
+      setPollingIsRelogin(false);
+      return;
+    }
     setLiveEngines(null);
     setEditingName(false);
     setConfirmDelete(false);
     setFeedback(null);
     setBusyAction(null);
+    setManualRenewalEdit(false);
+    setPollingLoginStartedAt(null);
+    setPollingIsRelogin(false);
   }, [open, account?.id, engine?.engine]);
 
   // Capture-phase Escape so closing AccountDetailModal does not also dismiss an underlying SettingsModal
@@ -452,6 +531,10 @@ export function AccountDetailModal({
     const matched = resolvedEngine.accounts?.find((a) => a.id === account.id);
     return matched ?? account;
   }, [account, resolvedEngine]);
+
+  targetEngineIdRef.current = resolvedEngine?.engine ?? null;
+  targetAccountIdRef.current = resolvedAccount?.id ?? null;
+  targetIsDefaultRef.current = Boolean(resolvedAccount?.isDefault);
 
   useEffect(() => {
     if (!open || !resolvedAccount) return;
@@ -546,6 +629,80 @@ export function AccountDetailModal({
       }));
   }, [snapshot.bots, resolvedEngine, resolvedAccount, isActive]);
 
+  const pollLoginOnce = useCallback(async (manual = false) => {
+    if (!isOpenRef.current) return false;
+    if (!manual && pollInFlightRef.current) return false;
+    const engineId = targetEngineIdRef.current;
+    const accountId = targetAccountIdRef.current;
+    const isDefault = targetIsDefaultRef.current;
+    const baseline = baselineRef.current;
+    if (!engineId || !accountId) return false;
+
+    pollInFlightRef.current = true;
+    try {
+      const fresh = await fetchEnginesStatusForce();
+      if (
+        !isOpenRef.current ||
+        targetEngineIdRef.current !== engineId ||
+        targetAccountIdRef.current !== accountId
+      ) {
+        return false;
+      }
+      if (baseline && baselineRef.current?.sessionId !== baseline.sessionId) {
+        return false;
+      }
+      if (!fresh?.engines) return false;
+
+      setLiveEngines(fresh.engines);
+      const eng = fresh.engines.find((e) => e.engine === engineId);
+      const acc = eng?.accounts?.find((a) => a.id === accountId);
+      const authed = isAccountAuthReady(eng, acc, isDefault);
+      const nextFingerprint = buildAccountAuthFingerprint(eng, acc, isDefault);
+
+      const shouldComplete = baseline?.wasAuthed
+        ? manual
+          ? authed
+          : authed && nextFingerprint !== baseline.fingerprint
+        : authed;
+
+      if (shouldComplete) {
+        baselineRef.current = null;
+        setPollingLoginStartedAt(null);
+        setPollingIsRelogin(false);
+        setFeedback({ tone: "neutral", text: "终端登录已完成，已同步最新实时额度" });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        if (onUpdatedRef.current) await onUpdatedRef.current();
+        return true;
+      }
+      if (manual && isOpenRef.current) {
+        setFeedback({ tone: "neutral", text: "已重新检测，尚未检测到新的登录状态变化" });
+      }
+      return false;
+    } finally {
+      pollInFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || !pollingLoginStartedAt) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || !isOpenRef.current) return;
+      if (Date.now() - pollingLoginStartedAt > 120_000) {
+        baselineRef.current = null;
+        setPollingLoginStartedAt(null);
+        setPollingIsRelogin(false);
+        setFeedback({ tone: "neutral", text: "等待终端登录超时，完成登录后点击「刷新额度」即可同步" });
+        return;
+      }
+      void pollLoginOnce(false);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, pollingLoginStartedAt, pollLoginOnce]);
+
   if (!open || !resolvedEngine || !resolvedAccount || typeof document === "undefined") {
     return null;
   }
@@ -566,6 +723,7 @@ export function AccountDetailModal({
   const supportsCliLogin =
     resolvedEngine.engine === "codex" ||
     resolvedEngine.engine === "claude" ||
+    resolvedEngine.engine === "grok" ||
     isGeminiFamilyEngine(resolvedEngine.engine);
 
   const fiveHourAvail = Boolean(
@@ -625,7 +783,7 @@ export function AccountDetailModal({
     setBusyAction("refresh");
     setFeedback(null);
     try {
-      const res = await desktopApi.fetchEnginesStatus();
+      const res = await fetchEnginesStatusForce();
       if (res?.engines) {
         setLiveEngines(res.engines);
         await notifyUpdated();
@@ -674,20 +832,34 @@ export function AccountDetailModal({
   };
 
   const handleCliLogin = async () => {
+    const isDefault = Boolean(resolvedAccount.isDefault);
+    const wasAuthed = isAccountAuthReady(resolvedEngine, resolvedAccount, isDefault);
+    const fingerprint = buildAccountAuthFingerprint(resolvedEngine, resolvedAccount, isDefault);
+    const sessionId = loginSessionCounterRef.current + 1;
+    loginSessionCounterRef.current = sessionId;
+
     setBusyAction("login");
     setFeedback(null);
     try {
       const res = await desktopApi.launchEngineAccountLogin(resolvedAccount.id);
+      if (!isOpenRef.current || loginSessionCounterRef.current !== sessionId) return;
       if (res.ok) {
+        baselineRef.current = { wasAuthed, fingerprint, sessionId };
+        setPollingIsRelogin(wasAuthed);
+        setPollingLoginStartedAt(Date.now());
         setFeedback({
           tone: "neutral",
-          text: res.message ?? `已为「${displayName}」唤起 macOS 终端，完成登录后点击「刷新额度」即可`,
+          text: wasAuthed
+            ? `已为「${displayName}」唤起 macOS 终端重新登录，完成后将自动同步或点击「重新检测额度」`
+            : res.message ?? `已为「${displayName}」唤起 macOS 终端，正在等待终端登录完成…`,
         });
       } else {
         setFeedback({ tone: "error", text: res.error ?? "启动终端登录失败" });
       }
     } finally {
-      setBusyAction(null);
+      if (isOpenRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -732,15 +904,18 @@ export function AccountDetailModal({
   };
 
   const handleSaveBilling = async () => {
-    const trimmedDay = draftRenewalDay.trim();
+    const preserveAutoRenewal = resolvedAccount.renewalDaySource === "auto" && !manualRenewalEdit;
     let parsedDay: number | null = null;
-    if (trimmedDay) {
-      const n = Math.floor(Number(trimmedDay));
-      if (!Number.isFinite(n) || n < 1 || n > 31) {
-        setFeedback({ tone: "error", text: "续费日请输入 1 至 31 之间的整数" });
-        return;
+    if (!preserveAutoRenewal) {
+      const trimmedDay = draftRenewalDay.trim();
+      if (trimmedDay) {
+        const n = Math.floor(Number(trimmedDay));
+        if (!Number.isFinite(n) || n < 1 || n > 31) {
+          setFeedback({ tone: "error", text: "续费日请输入 1 至 31 之间的整数" });
+          return;
+        }
+        parsedDay = n;
       }
-      parsedDay = n;
     }
 
     const trimmedCost = draftMonthlyCost.trim();
@@ -757,14 +932,18 @@ export function AccountDetailModal({
     setBusyAction("billing");
     setFeedback(null);
     try {
-      const res = await desktopApi.updateEngineAccount(resolvedAccount.id, {
+      const payload: Parameters<typeof desktopApi.updateEngineAccount>[1] = {
         engine: resolvedEngine.engine,
-        renewalDay: parsedDay,
         monthlyCostUsd: parsedCost,
         currency: draftCurrency,
         billingCycle: draftBillingCycle,
-      });
+      };
+      if (!preserveAutoRenewal) {
+        payload.renewalDay = parsedDay;
+      }
+      const res = await desktopApi.updateEngineAccount(resolvedAccount.id, payload);
       if (res.ok) {
+        setManualRenewalEdit(false);
         const fresh = await desktopApi.fetchEnginesStatus();
         if (fresh?.engines) setLiveEngines(fresh.engines);
         await notifyUpdated();
@@ -1254,35 +1433,86 @@ export function AccountDetailModal({
               }}
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1">
-                  <span className="flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    <span>续费日（每月 1–31 日）</span>
-                    {resolvedAccount.renewalDaySource === "auto" ? (
-                      <span
-                        className="rounded-full px-1.5 py-0.5"
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 500,
-                          background: "var(--bg-subtle)",
-                          color: "var(--ink-tertiary)",
-                        }}
+                <div className="flex flex-col gap-1">
+                  <span className="flex items-center justify-between gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    <span>续费日</span>
+                    {resolvedAccount.renewalDaySource === "auto" && typeof resolvedAccount.renewalDay === "number" && !manualRenewalEdit ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setManualRenewalEdit(true)}
+                        className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                        style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}
                       >
-                        自动读取
-                      </span>
+                        手动校准
+                      </button>
+                    ) : manualRenewalEdit ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setManualRenewalEdit(false);
+                          setDraftRenewalDay(
+                            typeof resolvedAccount.renewalDay === "number" && Number.isFinite(resolvedAccount.renewalDay)
+                              ? String(resolvedAccount.renewalDay)
+                              : "",
+                          );
+                        }}
+                        className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                        style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                      >
+                        收起
+                      </button>
                     ) : null}
                   </span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={31}
-                    value={draftRenewalDay}
-                    disabled={isBusy}
-                    onChange={(e) => setDraftRenewalDay(e.target.value)}
-                    placeholder="如 15（留空不设）"
-                    className="tp-input tp-tabular"
-                    style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
-                  />
-                </label>
+
+                  {resolvedAccount.renewalDaySource === "auto" && typeof resolvedAccount.renewalDay === "number" && !manualRenewalEdit ? (
+                    <div
+                      className="tp-tabular flex h-[32px] items-center justify-between rounded-[8px] px-2.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        fontSize: 12,
+                        color: "var(--ink-primary)",
+                      }}
+                    >
+                      <span>每月 {resolvedAccount.renewalDay} 日续订 · 自动读取</span>
+                    </div>
+                  ) : !manualRenewalEdit && (resolvedAccount.renewalDay === null || resolvedAccount.renewalDay === undefined) ? (
+                    <div
+                      className="flex h-[32px] items-center justify-between gap-2 rounded-[8px] px-2.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <span className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        由平台按周期自动重置
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setManualRenewalEdit(true)}
+                        className="shrink-0 border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)" }}
+                      >
+                        记录账单日
+                      </button>
+                    </div>
+                  ) : (
+                    <input
+                      type="number"
+                      min={1}
+                      max={31}
+                      value={draftRenewalDay}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftRenewalDay(e.target.value)}
+                      placeholder="每月 1–31 日（留空不设）"
+                      className="tp-input tp-tabular"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  )}
+                </div>
 
                 <div className="flex flex-col gap-1">
                   <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
@@ -1637,7 +1867,45 @@ export function AccountDetailModal({
             )}
           </section>
 
-          {feedback ? (
+          {pollingLoginStartedAt ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2"
+              style={{
+                fontSize: 12,
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 size={12.5} className="animate-spin shrink-0" />
+                <span>
+                  {pollingIsRelogin
+                    ? "正在等待终端重新登录完成（变更后自动同步）…"
+                    : "正在等待终端登录完成…"}
+                </span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button size="xs" variant="secondary" onClick={() => void pollLoginOnce(true)}>
+                  {pollingIsRelogin ? "重新检测额度" : "立即刷新"}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    loginSessionCounterRef.current += 1;
+                    baselineRef.current = null;
+                    setPollingLoginStartedAt(null);
+                    setPollingIsRelogin(false);
+                  }}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {feedback && !pollingLoginStartedAt ? (
             <div
               className="rounded-[10px] px-3 py-2"
               style={{

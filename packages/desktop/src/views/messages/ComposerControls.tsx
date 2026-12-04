@@ -1555,12 +1555,18 @@ export function ComposerControls({
           : [...effectiveRhythms, saved];
 
       setOptimisticRhythms(nextList);
-      await desktopApi.saveCoreWorkflows(nextList);
+      const ok = await desktopApi.saveCoreWorkflows(nextList);
+      if (!ok) {
+        setOptimisticRhythms(null);
+        return;
+      }
       if (editingDraft.mode === "create" || activeRhythm.id === saved.id) {
         handleSelectRhythm(saved, false);
       }
       setEditingDraft(null);
       await onRefreshSnapshot?.();
+    } catch {
+      setOptimisticRhythms(null);
     } finally {
       setSavingWorkflow(false);
     }
@@ -1573,12 +1579,18 @@ export function ComposerControls({
       const nextList = effectiveRhythms.filter((r) => r.id !== editingDraft.id);
       const fallbackList = nextList.length > 0 ? nextList : DEFAULT_CORE_WORKFLOW_RHYTHMS;
       setOptimisticRhythms(fallbackList);
-      await desktopApi.saveCoreWorkflows(fallbackList);
+      const ok = await desktopApi.saveCoreWorkflows(fallbackList);
+      if (!ok) {
+        setOptimisticRhythms(null);
+        return;
+      }
       if (activeRhythm.id === editingDraft.id && fallbackList[0]) {
         handleSelectRhythm(fallbackList[0], false);
       }
       setEditingDraft(null);
       await onRefreshSnapshot?.();
+    } catch {
+      setOptimisticRhythms(null);
     } finally {
       setSavingWorkflow(false);
     }

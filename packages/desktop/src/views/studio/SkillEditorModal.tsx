@@ -8,7 +8,7 @@ import {
 } from "@3pace/shared";
 import { Badge, Button, Modal, SegmentedControl, SelectMenu } from "@3pace/ui";
 import { Eye, Plus, Sparkles, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { BUILT_IN_THINKING_CATEGORIES } from "./thinkingConstants.ts";
 
@@ -107,28 +107,36 @@ export function SkillEditorModal({
     return list;
   }, [existingCategories]);
 
+  const skillRef = useRef(skill);
+  skillRef.current = skill;
+  const knownCategoriesRef = useRef(knownCategories);
+  knownCategoriesRef.current = knownCategories;
+  const skillIdKey = skill?.id ?? null;
+
   useEffect(() => {
     if (!open) return;
+    const currentSkill = skillRef.current;
+    const cats = knownCategoriesRef.current;
     setErrorMsg(null);
     setConfirmDelete(false);
-    if (skill) {
-      setName(skill.name);
-      setDescription(skill.description ?? "");
-      setVersion(skill.version || "1.0.0");
-      const rawCat = (skill.category ?? "").trim();
+    if (currentSkill) {
+      setName(currentSkill.name);
+      setDescription(currentSkill.description ?? "");
+      setVersion(currentSkill.version || "1.0.0");
+      const rawCat = (currentSkill.category ?? "").trim();
       if (!rawCat) {
         setCategorySelect(NONE_CATEGORY);
         setCustomCategory("");
-      } else if (knownCategories.includes(rawCat)) {
+      } else if (cats.includes(rawCat)) {
         setCategorySelect(rawCat);
         setCustomCategory("");
       } else {
         setCategorySelect(CUSTOM_CATEGORY);
         setCustomCategory(rawCat);
       }
-      setContentMd(skill.contentMd ?? "");
+      setContentMd(currentSkill.contentMd ?? "");
       setModelRules(
-        (skill.modelRules ?? []).map((r) => ({
+        (currentSkill.modelRules ?? []).map((r) => ({
           id: r.id || makeRuleId(),
           targetType: r.targetType,
           targetValue: r.targetValue,
@@ -137,7 +145,7 @@ export function SkillEditorModal({
           replacementMd: r.replacementMd ?? "",
         })),
       );
-      setPreviewTab((skill.modelRules?.length ?? 0) > 0 ? "claude" : "raw");
+      setPreviewTab((currentSkill.modelRules?.length ?? 0) > 0 ? "claude" : "raw");
     } else {
       setName("");
       setDescription("");
@@ -146,7 +154,7 @@ export function SkillEditorModal({
       if (!initCat) {
         setCategorySelect(NONE_CATEGORY);
         setCustomCategory("");
-      } else if (knownCategories.includes(initCat)) {
+      } else if (cats.includes(initCat)) {
         setCategorySelect(initCat);
         setCustomCategory("");
       } else {
@@ -157,7 +165,7 @@ export function SkillEditorModal({
       setModelRules([]);
       setPreviewTab("raw");
     }
-  }, [open, skill, initialCategory, knownCategories]);
+  }, [open, skillIdKey, initialCategory]);
 
   const categoryOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string; description?: string }> = [

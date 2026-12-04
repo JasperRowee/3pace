@@ -30,6 +30,8 @@ export function SelectMenu<T extends string>({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const highlightIdxRef = useRef(highlightIdx);
+  highlightIdxRef.current = highlightIdx;
   const selected = options.find((o) => o.value === value);
 
   useLayoutEffect(() => {
@@ -49,7 +51,15 @@ export function SelectMenu<T extends string>({
   useEffect(() => {
     if (!open) return;
     const selectedIdx = options.findIndex((o) => o.value === value);
-    setHighlightIdx(selectedIdx >= 0 ? selectedIdx : 0);
+    const initialIdx = selectedIdx >= 0 ? selectedIdx : 0;
+    highlightIdxRef.current = initialIdx;
+    setHighlightIdx(initialIdx);
+    // Only reset highlight index when the menu transitions to open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -63,13 +73,21 @@ export function SelectMenu<T extends string>({
         triggerRef.current?.focus({ preventScroll: true });
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightIdx((prev) => (options.length ? (prev + 1) % options.length : 0));
+        setHighlightIdx((prev) => {
+          const next = options.length ? (prev + 1) % options.length : 0;
+          highlightIdxRef.current = next;
+          return next;
+        });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx((prev) => (options.length ? (prev - 1 + options.length) % options.length : 0));
+        setHighlightIdx((prev) => {
+          const next = options.length ? (prev - 1 + options.length) % options.length : 0;
+          highlightIdxRef.current = next;
+          return next;
+        });
       } else if (e.key === "Enter") {
         e.preventDefault();
-        const picked = options[highlightIdx];
+        const picked = options[highlightIdxRef.current];
         if (picked) {
           onChange(picked.value);
           setOpen(false);
@@ -77,7 +95,10 @@ export function SelectMenu<T extends string>({
         }
       }
     };
-    const onViewportChange = () => setOpen(false);
+    const onViewportChange = (e: Event) => {
+      if (e.type === "scroll" && menuRef.current?.contains(e.target as Node | null)) return;
+      setOpen(false);
+    };
 
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
@@ -89,7 +110,7 @@ export function SelectMenu<T extends string>({
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
     };
-  }, [open, options, value, highlightIdx, onChange]);
+  }, [open, options, onChange]);
 
   return (
     <>
@@ -209,7 +230,10 @@ export function ContextMenu({ open, x, y, onClose, items }: ContextMenuProps) {
         onClose();
       }
     };
-    const onDismiss = () => onClose();
+    const onDismiss = (e: Event) => {
+      if (e.type === "scroll" && menuRef.current?.contains(e.target as Node | null)) return;
+      onClose();
+    };
 
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);

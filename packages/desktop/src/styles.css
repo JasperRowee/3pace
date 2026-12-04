@@ -133,3 +133,74 @@ body,
 .tp-msg-bubble-body p:last-child {
   margin-bottom: 0 !important;
 }
+
+/* Appearance preferences: Font size */
+html[data-font-size="sm"] {
+  font-size: 14.5px;
+  --tp-chat-font-size: 13px;
+}
+html[data-font-size="sm"] .tp-msg-bubble-body {
+  font-size: 13px !important;
+  line-height: 1.55 !important;
+}
+
+html[data-font-size="md"] {
+  font-size: 16px;
+  --tp-chat-font-size: 14px;
+}
+
+html[data-font-size="lg"] {
+  font-size: 17.5px;
+  --tp-chat-font-size: 15.5px;
+}
+html[data-font-size="lg"] .tp-msg-bubble-body {
+  font-size: 15.5px !important;
+  line-height: 1.72 !important;
+}
+
+/* Appearance preferences: Message density */
+html[data-density="compact"] {
+  --tp-density-scale: 0.72;
+}
+html[data-density="compact"] .tp-msg-bubble-body {
+  line-height: 1.48 !important;
+}
+html[data-density="compact"] .tp-row {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+html[data-density="comfortable"] {
+  --tp-density-scale: 1;
+}
+
+html[data-density="spacious"] {
+  --tp-density-scale: 1.25;
+}
+html[data-density="spacious"] .tp-msg-bubble-body {
+  line-height: 1.8 !important;
+}
+html[data-density="spacious"] .tp-row {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+/* Appearance preferences: Chat column width */
+html[data-chat-width="narrow"] .max-w-\[46rem\] {
+  max-width: 38rem !important;
+}
+html[data-chat-width="narrow"] .max-w-\[43rem\] {
+  max-width: 35rem !important;
+}
+
+html[data-chat-width="standard"] .max-w-\[46rem\],
+html[data-chat-width="normal"] .max-w-\[46rem\] {
+  max-width: 46rem;
+}
+
+html[data-chat-width="wide"] .max-w-\[46rem\] {
+  max-width: 68rem !important;
+}
+html[data-chat-width="wide"] .max-w-\[43rem\] {
+  max-width: 64rem !important;
+}

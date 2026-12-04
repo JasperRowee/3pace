@@ -129,23 +129,30 @@ export function SplitPane({
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
 
+    let finished = false;
     const onMove = (ev: PointerEvent) => {
       const delta = side === "left" ? ev.clientX - startX : startX - ev.clientX;
       const next = Math.round(Math.min(maxWidth, Math.max(minWidth, startWidth + delta)));
       onWidthChange(next);
     };
-    const onUp = () => {
+    const onEnd = () => {
+      if (finished) return;
+      finished = true;
       setDragging(false);
       onDraggingChange?.(false);
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevSelect;
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onEnd);
       cleanupRef.current = null;
     };
-    cleanupRef.current = onUp;
+    cleanupRef.current = onEnd;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
   };
 
   const sashActive = dragging || hovered;

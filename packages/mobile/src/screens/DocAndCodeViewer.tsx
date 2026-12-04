@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { DocItem, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
 import { ArrowLeft, Check, Lock, RotateCcw } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
+import { isDocReadOnly } from "../lib/docPermissions.ts";
 
 export interface DocAndCodeViewerProps {
   doc?: DocItem;
   localFile?: { filePath: string; title: string; folderId?: string };
   projectPolicy?: ProjectContentPolicy;
+  currentUserId?: string;
+  currentNodeId?: string;
+  userProjectIds?: string[];
   matchingDiff?: ReviewDiffItem;
   api: MobileApiClient;
   docContentOverride?: string;
@@ -21,6 +25,9 @@ export function DocAndCodeViewer({
   doc,
   localFile,
   projectPolicy,
+  currentUserId,
+  currentNodeId,
+  userProjectIds,
   matchingDiff,
   api,
   docContentOverride,
@@ -34,11 +41,46 @@ export function DocAndCodeViewer({
   const [remoteCode, setRemoteCode] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
-  const readOnly = doc ? (projectPolicy ? !projectPolicy.allowMemberDocEdit : false) : true;
+  const lastDocIdRef = useRef<string | undefined>(doc?.id);
+  const lastSyncedRef = useRef<string>(initialText);
+  const draftRef = useRef<string>(draft);
+  draftRef.current = draft;
+
+  const readOnly = doc
+    ? isDocReadOnly({
+        doc,
+        projectPolicy,
+        currentUserId,
+        currentNodeId,
+        userProjectIds,
+      })
+    : true;
 
   useEffect(() => {
-    if (doc) setDraft(docContentOverride ?? doc.content);
-  }, [doc, docContentOverride]);
+    if (readOnly && mode === "edit") {
+      setMode("read");
+    }
+  }, [readOnly, mode]);
+
+  useEffect(() => {
+    if (!doc) return;
+    const incoming = docContentOverride ?? doc.content;
+    if (lastDocIdRef.current !== doc.id) {
+      lastDocIdRef.current = doc.id;
+      lastSyncedRef.current = incoming;
+      draftRef.current = incoming;
+      setDraft(incoming);
+      return;
+    }
+    // Preserve active local typing across background SSE snapshot refreshes
+    if (draftRef.current === lastSyncedRef.current) {
+      lastSyncedRef.current = incoming;
+      if (draftRef.current !== incoming) {
+        draftRef.current = incoming;
+        setDraft(incoming);
+      }
+    }
+  }, [doc?.id, doc?.content, docContentOverride]);
 
   useEffect(() => {
     let active = true;
@@ -54,8 +96,10 @@ export function DocAndCodeViewer({
 
   const handleSave = async () => {
     if (!doc || readOnly) return;
-    onSaveDocLocal(doc.id, draft);
-    await api.updateDoc(doc.id, { content: draft });
+    const savedDraft = draft;
+    lastSyncedRef.current = savedDraft;
+    onSaveDocLocal(doc.id, savedDraft);
+    await api.updateDoc(doc.id, { content: savedDraft });
     setSaved(true);
     setTimeout(() => setSaved(false), 1400);
   };

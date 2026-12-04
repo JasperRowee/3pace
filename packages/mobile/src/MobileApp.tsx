@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -110,7 +110,13 @@ export function MobileApp({
   const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
   const [enginesLoading, setEnginesLoading] = useState(false);
 
-  const api = useMemo(() => createMobileApi(effectiveApiBase, onRefresh), [effectiveApiBase, onRefresh]);
+  const mountedFoldersRef = useRef(snapshot.mountedFolders);
+  mountedFoldersRef.current = snapshot.mountedFolders;
+
+  const api = useMemo(
+    () => createMobileApi(effectiveApiBase, onRefresh, () => mountedFoldersRef.current),
+    [effectiveApiBase, onRefresh],
+  );
 
   const refreshEngines = useCallback(async () => {
     setEnginesLoading(true);
@@ -555,6 +561,9 @@ export function MobileApp({
         <SheetMobileViewer
           doc={activeDoc}
           projectPolicy={activeDocPolicy}
+          currentUserId={snapshot.me.id}
+          currentNodeId={snapshot.me.irohNodeId}
+          userProjectIds={snapshot.projects.map((p) => p.id)}
           api={api}
           sheetOverrides={sheetOverrides[activeDoc.id]}
           onSaveSheetsLocal={(docId, sheets) => setSheetOverrides((p) => ({ ...p, [docId]: sheets }))}
@@ -566,6 +575,9 @@ export function MobileApp({
         <DocAndCodeViewer
           doc={activeDoc}
           projectPolicy={activeDocPolicy}
+          currentUserId={snapshot.me.id}
+          currentNodeId={snapshot.me.irohNodeId}
+          userProjectIds={snapshot.projects.map((p) => p.id)}
           matchingDiff={snapshot.reviewDiffs
             .map((d) => ({ ...d, status: diffStatusOverrides[d.id] ?? d.status }))
             .find((d) => d.docId === activeDoc.id)}

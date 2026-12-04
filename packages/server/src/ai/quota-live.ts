@@ -9,6 +9,7 @@ import { resolveAntigravityAcpBinary, resolveCliBinary } from "./engines.ts";
 const execFileAsync = promisify(execFile);
 
 export const QUOTA_CACHE_TTL_MS = 45_000;
+export const QUOTA_FAILURE_COOLDOWN_MS = 4_000;
 const PROVIDER_TIMEOUT_MS = 3_500;
 
 export interface LiveProviderQuotaSnapshot {
@@ -401,11 +402,17 @@ function resolveCodexAccessToken(profileDir: string): string | null {
 }
 
 async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean): Promise<string | null> {
-  const candidates = [
-    path.join(profileDir, ".claude", ".credentials.json"),
-    path.join(profileDir, ".credentials.json"),
-    path.join(profileDir, "credentials.json"),
-  ];
+  const candidates = isDefault
+    ? [
+        path.join(profileDir, ".claude", ".credentials.json"),
+        path.join(profileDir, ".credentials.json"),
+        path.join(profileDir, "credentials.json"),
+      ]
+    : [
+        path.join(profileDir, ".credentials.json"),
+        path.join(profileDir, ".claude", ".credentials.json"),
+        path.join(profileDir, "credentials.json"),
+      ];
   for (const fp of candidates) {
     const data = readJsonFileSafe(fp);
     if (!data) continue;
@@ -514,7 +521,11 @@ async function tryRenewClaudeCliToken(profileDir: string, isDefault: boolean): P
   try {
     const env = isDefault
       ? process.env
-      : { ...process.env, CLAUDE_CONFIG_DIR: path.join(profileDir, ".claude") };
+      : {
+          ...process.env,
+          CLAUDE_CONFIG_DIR: profileDir,
+          XDG_CONFIG_HOME: path.join(profileDir, ".config"),
+        };
     await execFileAsync(claudeBin, ["-p", "/usage"], {
       timeout: 7_000,
       encoding: "utf8",
@@ -678,16 +689,27 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
   }
 }
 
-async function fetchAntigravityGeminiLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+async function fetchAntigravityGeminiLiveQuota(
+  profileDir: string,
+  isDefault = path.resolve(profileDir) === path.resolve(os.homedir()),
+): Promise<LiveProviderQuotaSnapshot | null> {
+  const isNonDefault = !isDefault || path.resolve(profileDir) !== path.resolve(os.homedir());
   // Primary: Antigravity `agy --print /usage --output-format json` reports exact 5h + weekly Gemini limits
   if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
     const agyBin = resolveAntigravityAcpBinary();
     if (agyBin) {
       try {
+        const env: NodeJS.ProcessEnv = isNonDefault
+          ? {
+              ...process.env,
+              GEMINI_CLI_HOME: profileDir,
+              XDG_CONFIG_HOME: path.join(profileDir, ".config"),
+            }
+          : process.env;
         const { stdout } = await execFileAsync(
           agyBin,
           ["--print", "/usage", "--output-format", "json", "--print-timeout", "5s"],
-          { timeout: 5_500, encoding: "utf8" },
+          { timeout: 5_500, encoding: "utf8", env },
         );
         const parsedAgy = parseAgyUsageCommandJson(stdout);
         if (parsedAgy) return parsedAgy;
@@ -696,10 +718,15 @@ async function fetchAntigravityGeminiLiveQuota(profileDir: string): Promise<Live
       }
     }
   }
-  const credsCandidates = [
-    path.join(profileDir, ".gemini", "oauth_creds.json"),
-    path.join(profileDir, "oauth_creds.json"),
-  ];
+  const credsCandidates = isNonDefault
+    ? [
+        path.join(profileDir, "oauth_creds.json"),
+        path.join(profileDir, ".gemini", "oauth_creds.json"),
+      ]
+    : [
+        path.join(profileDir, ".gemini", "oauth_creds.json"),
+        path.join(profileDir, "oauth_creds.json"),
+      ];
   let accessToken = "";
   let notExpired = false;
   for (const fp of credsCandidates) {
@@ -758,6 +785,10 @@ async function fetchAntigravityGeminiLiveQuota(profileDir: string): Promise<Live
     } catch {
       // Ignore quota probe errors; never fabricate 5h/7d windows
     }
+  }
+
+  if (isNonDefault && !accessToken && !modelQuotas) {
+    return null;
   }
 
   // Never fabricate fake 5h/7d 100% windows when real window data wasn't returned
@@ -1095,7 +1126,10 @@ export async function fetchGrokLiveQuota(profileDir: string): Promise<LiveProvid
   return parseGrokLocalAuthAndConfig(authData, configToml, settingsCacheData, recent7dTokens);
 }
 
-export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
+export async function refreshLiveEngineQuotas(
+  dataDir: string,
+  opts?: { force?: boolean },
+): Promise<void> {
   if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") {
     return;
   }
@@ -1134,6 +1168,7 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
 
   const tasks = targets
     .filter((t) => {
+      if (opts?.force === true) return true;
       const key = makeCacheKey(t.family, t.profileDir);
       const cached = liveQuotaCache.get(key);
       return !cached || cached.expiresAt <= now;
@@ -1146,7 +1181,7 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
       } else if (t.family === "claude") {
         snapshot = await fetchClaudeLiveQuota(t.profileDir, t.isDefault);
       } else if (t.family === "gemini") {
-        snapshot = await fetchAntigravityGeminiLiveQuota(t.profileDir);
+        snapshot = await fetchAntigravityGeminiLiveQuota(t.profileDir, t.isDefault);
       } else if (t.family === "grok") {
         snapshot = await fetchGrokLiveQuota(t.profileDir);
       }
@@ -1164,8 +1199,9 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
               liveCheckedAt: snapshot.liveCheckedAt,
             }
           : (snapshot ?? prevSnap);
+      const ttlMs = snapshot !== null ? QUOTA_CACHE_TTL_MS : QUOTA_FAILURE_COOLDOWN_MS;
       liveQuotaCache.set(key, {
-        expiresAt: Date.now() + QUOTA_CACHE_TTL_MS,
+        expiresAt: Date.now() + ttlMs,
         snapshot: mergedSnap,
       });
     });

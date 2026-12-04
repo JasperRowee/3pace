@@ -808,6 +808,16 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     const sharedBot = makeBot("bot_proj_shared", "ProjBot", { avatarColor: "blue" });
     store.mutate("seed_shared_bot_for_proj", (snap) => {
       snap.bots.push(sharedBot);
+      snap.friends.push({
+        id: "fr_alice_inviter",
+        name: "Alice",
+        note: "",
+        avatarUrl: null,
+        irohNodeId: inviterNodeId,
+        status: "online",
+        dmThreadId: "thr_dm_fr_alice_inviter",
+        addedAt: now,
+      });
     });
 
     const sseReasons: string[] = [];
@@ -1065,8 +1075,19 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
       });
 
       srvB.store.mutate("setup_srvB_node", (snap) => {
+        const ts = Date.now();
         snap.me.name = "PeerB";
         snap.me.irohNodeId = nodeB;
+        snap.friends.push({
+          id: "fr_owner_a",
+          name: "OwnerA",
+          note: srvA!.baseUrl,
+          avatarUrl: null,
+          irohNodeId: nodeA,
+          status: "online",
+          dmThreadId: "thr_dm_owner_a",
+          addedAt: ts,
+        });
       });
 
       // Add fr_peer_b via PATCH /api/projects/:projectId -> triggers P2P project-invite to srvB!

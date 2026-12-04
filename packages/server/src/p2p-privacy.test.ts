@@ -409,6 +409,18 @@ describe("P2P privacy isolation and envelope handling", () => {
   it("handleIncomingGroupInvite creates BOTH the Project (with normDocs) AND the Group + Thread on the invitee store", () => {
     const inviterNodeId = "iroh://inviter-yaki-node-7777?relay=https%3A%2F%2Frelay.example.com&name=Yaki";
     const now = Date.now();
+    store.mutate("seed_accepted_yaki_friend", (snap) => {
+      snap.friends.push({
+        id: "fr_yaki_accepted",
+        name: "Yaki",
+        note: "",
+        avatarUrl: null,
+        irohNodeId: inviterNodeId,
+        status: "online",
+        dmThreadId: "thr_dm_fr_yaki_accepted",
+        addedAt: now,
+      });
+    });
 
     const invitePayload = {
       inviter: {
@@ -623,11 +635,29 @@ describe("P2P privacy isolation and envelope handling", () => {
     expect(String(wireAtt.inlineDataUrl)).toMatch(/^data:image\/png;base64,/);
     expect(wireAtt.localPath).toBeUndefined();
 
-    // Receive on a fresh peer store and verify file is written into receiver's attachments dir
+    // Receive on a fresh peer store: unknown strangers are rejected first,
+    // then once accepted as a friend, the inline image attachment hydrates to disk.
     const peerDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-p2p-att-peer-"));
     const peerStore = new ThreePaceStore(peerDir);
     const peerSync = new P2pSyncCoordinator(peerStore);
     try {
+      const rejectedStranger = peerSync.handleIncomingEnvelope(env!);
+      expect(rejectedStranger.ok).toBe(false);
+
+      peerStore.mutate("add_accepted_sender_friend", (ps) => {
+        ps.friends.push({
+          id: "fr_sender_a",
+          name: "Alice",
+          note: "",
+          avatarUrl: null,
+          irohNodeId: env!.fromNodeId,
+          status: "online",
+          dmThreadId: "th_dm_sender_a",
+          addedAt: now,
+          lastSeenAt: now,
+        });
+      });
+
       const handled = peerSync.handleIncomingEnvelope(env!);
       expect(handled.ok).toBe(true);
       const savedAtt = handled.message?.attachments?.[0];
@@ -1050,10 +1080,20 @@ describe("Friend QR card & mobile push HTTP endpoints", () => {
     const now = Date.now();
     const yakiNodeId = "iroh://yaki-peer-node-5555?relay=https%3A%2F%2Frelay.example.com&name=Yaki";
 
-    // Seed local identity, a local bot, an existing local project ("3pace"), and an existing local group
+    // Seed local identity, accepted friend Yaki, a local bot, an existing local project ("3pace"), and an existing local group
     srv.store.mutate("seed_p2p_4bugs_fixture", (snap) => {
       snap.me.irohNodeId = "iroh://sen-local-node-1111";
       snap.me.name = "Sen";
+      snap.friends.push({
+        id: "fr_yaki_peer",
+        name: "Yaki",
+        note: "",
+        avatarUrl: null,
+        irohNodeId: yakiNodeId,
+        status: "online",
+        dmThreadId: "thr_dm_fr_yaki_peer",
+        addedAt: now,
+      });
       snap.bots.push({
         id: "bot_sen_local",
         name: "SenLocalBot",
@@ -1239,6 +1279,7 @@ describe("Friend QR card & mobile push HTTP endpoints", () => {
     const yakiFriend = srv.store.getSnapshot().friends.find((f) => f.name === "Yaki")!;
     srv.store.mutate("add_private_project_group", (snap) => {
       snap.projects.find((p) => p.id === "proj_my_3pace")!.memberFriendIds = [yakiFriend.id];
+      snap.groups.find((g) => g.id === "grp_my_existing")!.memberFriendIds = [yakiFriend.id];
       snap.groups.push({
         id: "grp_private_inside_3pace",
         name: "3pace 内部私密群",

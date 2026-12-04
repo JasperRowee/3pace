@@ -401,6 +401,7 @@ export function ChatStream({
     snapshot,
     activeThreadId,
     sidebarCollapsed,
+    setActiveSection,
     sendMessage,
     togglePinMessage,
     resolveActionCard,
@@ -442,6 +443,7 @@ export function ChatStream({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatItem[]>([]);
+  const [queueFlushTick, setQueueFlushTick] = useState(0);
   const [stopping, setStopping] = useState(false);
   const [deletingRemovedThread, setDeletingRemovedThread] = useState(false);
   const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
@@ -487,7 +489,8 @@ export function ChatStream({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
-  const flushingQueueIdsRef = useRef<Set<string>>(new Set());
+  const flushingQueueRef = useRef<boolean>(false);
+  const isUnmountedRef = useRef<boolean>(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -501,13 +504,15 @@ export function ChatStream({
     });
   }, []);
 
-  // Restore per-thread draft cleanly when switching threads
+  // Restore per-thread draft & clear transient composer attachments/capsules cleanly when switching threads
   useLayoutEffect(() => {
     if (!currentThreadId) return;
     const restored = readSessionDraft(draftsMapRef.current, currentThreadId);
     setDraftState(restored);
     setCaretIndex(restored.length);
     setReplyTo(null);
+    setPendingAttachments([]);
+    setAttachedCapsule(null);
     setSlashDismissedDraft(null);
     setMentionDismissedDraft(null);
     setPinnedJumpCursor(0);
@@ -655,16 +660,41 @@ export function ChatStream({
     [group, botMap],
   );
 
-  const workflowMode = group?.workflowMode ?? "chat";
-  const activeWorkflow = useMemo(() => {
-    if (!group || group.workflowMode !== "orchestrated" || !group.activeWorkflowId) return undefined;
-    return (snapshot.workflows ?? []).find((w) => w.id === group.activeWorkflowId);
-  }, [group, snapshot.workflows]);
-
   const effectiveRhythms = useMemo(
     () => resolveEffectiveRhythms(snapshot.coreWorkflows),
     [snapshot.coreWorkflows],
   );
+
+  // Invalidate per-thread local armed rhythm override whenever the group's activeRhythmId or workflowMode changes externally
+  const prevGroupRhythmSyncRef = useRef<{
+    groupId?: string;
+    activeRhythmId?: string | null;
+    workflowMode?: Group["workflowMode"];
+  }>({});
+  useEffect(() => {
+    const prev = prevGroupRhythmSyncRef.current;
+    const nextGroupId = group?.id;
+    const nextActiveRhythmId = group?.activeRhythmId ?? null;
+    const nextWorkflowMode = group?.workflowMode;
+    prevGroupRhythmSyncRef.current = {
+      groupId: nextGroupId,
+      activeRhythmId: nextActiveRhythmId,
+      workflowMode: nextWorkflowMode,
+    };
+    if (
+      nextGroupId &&
+      prev.groupId === nextGroupId &&
+      (prev.activeRhythmId !== nextActiveRhythmId || prev.workflowMode !== nextWorkflowMode) &&
+      currentThreadId
+    ) {
+      setArmedRhythmByThread((curr) => {
+        if (!Object.prototype.hasOwnProperty.call(curr, currentThreadId)) return curr;
+        const copy = { ...curr };
+        delete copy[currentThreadId];
+        return copy;
+      });
+    }
+  }, [currentThreadId, group?.id, group?.activeRhythmId, group?.workflowMode]);
 
   const armedRhythmId = useMemo<string | null>(() => {
     if (!currentThreadId) return null;
@@ -673,6 +703,22 @@ export function ChatStream({
     }
     return group?.activeRhythmId ?? null;
   }, [currentThreadId, armedRhythmByThread, group?.activeRhythmId]);
+
+  // Synchronously derive workflowMode from the newly selected rhythm so sends never pair a new rhythmId with a stale group.workflowMode
+  const workflowMode = useMemo(() => {
+    if (armedRhythmId) {
+      const matched = effectiveRhythms.find((r) => r.id === armedRhythmId);
+      if (matched) {
+        return buildGroupPatchForRhythm(matched).workflowMode ?? "chat";
+      }
+    }
+    return group?.workflowMode ?? "chat";
+  }, [armedRhythmId, effectiveRhythms, group?.workflowMode]);
+
+  const activeWorkflow = useMemo(() => {
+    if (!group || workflowMode !== "orchestrated" || !group.activeWorkflowId) return undefined;
+    return (snapshot.workflows ?? []).find((w) => w.id === group.activeWorkflowId);
+  }, [group, workflowMode, snapshot.workflows]);
 
   const activeDiscussion = useMemo<DiscussionChannelState>(() => {
     if (group) {
@@ -913,15 +959,13 @@ export function ChatStream({
     [botMap, isSpecificThreadBusy],
   );
 
-  // Auto-flush next queued message when its target bots (or thread) become idle
+  // Auto-flush next queued message strictly ONE AT A TIME serially when its target bots (or thread) become idle
   useEffect(() => {
-    if (queuedMessages.length === 0) return;
-    const readyItem = queuedMessages.find(
-      (item) => !flushingQueueIdsRef.current.has(item.id) && !isQueuedItemBlocked(item),
-    );
+    if (queuedMessages.length === 0 || flushingQueueRef.current) return;
+    const readyItem = queuedMessages.find((item) => !isQueuedItemBlocked(item));
     if (!readyItem) return;
 
-    flushingQueueIdsRef.current.add(readyItem.id);
+    flushingQueueRef.current = true;
     setQueuedMessages((prev) => prev.filter((q) => q.id !== readyItem.id));
 
     void sendMessage(readyItem.threadId, readyItem.text, {
@@ -933,10 +977,19 @@ export function ChatStream({
       recipientRouting: readyItem.recipientRouting,
       discussion: readyItem.discussion,
       rhythmId: readyItem.rhythmId,
-    }).finally(() => {
-      flushingQueueIdsRef.current.delete(readyItem.id);
-    });
-  }, [queuedMessages, isQueuedItemBlocked, sendMessage]);
+    })
+      .catch(() => {
+        if (!isUnmountedRef.current) {
+          showVoiceHint("排队消息发送失败，请重试");
+        }
+      })
+      .finally(() => {
+        flushingQueueRef.current = false;
+        if (!isUnmountedRef.current) {
+          setQueueFlushTick((t) => t + 1);
+        }
+      });
+  }, [queuedMessages, queueFlushTick, isQueuedItemBlocked, sendMessage]);
 
   const anyGroupBotActiveOrQueued = useMemo(
     () =>
@@ -1398,17 +1451,27 @@ export function ChatStream({
     setMentionIndex(0);
   }, [draft, thread?.id]);
 
-  // Cleanup voice stream on unmount
+  // Cleanup active voice recording & media stream cleanly on unmount
   useEffect(() => {
+    isUnmountedRef.current = false;
     return () => {
+      isUnmountedRef.current = true;
       try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-          mediaRecorderRef.current.stop();
+        const rec = mediaRecorderRef.current;
+        if (rec) {
+          rec.ondataavailable = null;
+          rec.onstop = null;
+          if (rec.state !== "inactive") {
+            rec.stop();
+          }
         }
       } catch {
         // ignore
       }
+      mediaRecorderRef.current = null;
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      audioChunksRef.current = [];
     };
   }, []);
 
@@ -1699,17 +1762,20 @@ export function ChatStream({
   const handleUploadFiles = async (files: FileList | File[]) => {
     const count = files.length;
     if (count === 0) return;
+    const targetThreadId = currentThreadIdRef.current;
     setUploadingCount((c) => c + count);
     try {
       const uploaded = await uploadFilesToAttachments(files);
-      if (uploaded.length > 0) {
+      if (uploaded.length > 0 && !isUnmountedRef.current && currentThreadIdRef.current === targetThreadId) {
         setPendingAttachments((prev) => [...prev, ...uploaded]);
         window.requestAnimationFrame(() => {
           inputRef.current?.focus();
         });
       }
     } finally {
-      setUploadingCount((c) => Math.max(0, c - count));
+      if (!isUnmountedRef.current) {
+        setUploadingCount((c) => Math.max(0, c - count));
+      }
     }
   };
 
@@ -1770,11 +1836,13 @@ export function ChatStream({
   };
 
   const handleSend = async (forceImmediate = false) => {
-    const trimmed = draft.trim();
+    const rawDraft = draft;
+    const trimmed = rawDraft.trim();
     const atts = pendingAttachments;
     if (!trimmed && atts.length === 0) return;
     if (uploadingCount > 0) return;
 
+    const sendThreadId = thread.id;
     const fallbackText =
       atts.length > 0
         ? atts.every((a) => a.kind === "image")
@@ -1789,6 +1857,7 @@ export function ChatStream({
     const routingToSend = group ? effectiveGroupRouting : undefined;
     const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
     const rhythmToSend = armedRhythmId;
+    const modeToSend = workflowMode;
 
     setDraft("");
     setCaretIndex(0);
@@ -1803,13 +1872,13 @@ export function ChatStream({
         ...prev,
         {
           id: `queue-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          threadId: thread.id,
+          threadId: sendThreadId,
           text: finalText,
           rawDraft: trimmed,
           replyTo: rep,
           attachments: atts,
           contextCapsule: cap,
-          workflowMode,
+          workflowMode: modeToSend,
           targetBotIds: targetIds,
           recipientRouting: routingToSend,
           discussion: discussionToSend,
@@ -1830,32 +1899,53 @@ export function ChatStream({
             : undefined
         : undefined;
 
-    await sendMessage(thread.id, finalText, {
-      replyToId: rep?.id ?? null,
-      attachments: atts.length > 0 ? atts : undefined,
-      contextCapsule: cap,
-      workflowMode,
-      targetBotId: singleRoutedBotId,
-      recipientRouting: routingToSend,
-      discussion: discussionToSend,
-      rhythmId: rhythmToSend,
-    });
+    try {
+      await sendMessage(sendThreadId, finalText, {
+        replyToId: rep?.id ?? null,
+        attachments: atts.length > 0 ? atts : undefined,
+        contextCapsule: cap,
+        workflowMode: modeToSend,
+        targetBotId: singleRoutedBotId,
+        recipientRouting: routingToSend,
+        discussion: discussionToSend,
+        rhythmId: rhythmToSend,
+      });
+    } catch {
+      // Roll back draft, attachments, replyTo, and contextCapsule cleanly on failure
+      if (!isUnmountedRef.current && currentThreadIdRef.current === sendThreadId) {
+        setDraft((curr) => (curr ? curr : rawDraft));
+        setCaretIndex(rawDraft.length);
+        setPendingAttachments((curr) => (curr.length > 0 ? curr : atts));
+        setAttachedCapsule((curr) => curr ?? cap);
+        setReplyTo((curr) => curr ?? rep);
+        showVoiceHint("发送失败，已恢复草稿与附件");
+      } else if (!isUnmountedRef.current) {
+        persistSessionDraft(draftsMapRef.current, sendThreadId, rawDraft);
+      }
+    }
   };
 
   const handleSendQueuedNow = async (item: QueuedChatItem) => {
     setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
     isNearBottomRef.current = true;
     pinToBottom();
-    await sendMessage(item.threadId, item.text, {
-      replyToId: item.replyTo?.id ?? null,
-      attachments: item.attachments.length > 0 ? item.attachments : undefined,
-      contextCapsule: item.contextCapsule,
-      workflowMode: item.workflowMode,
-      targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
-      recipientRouting: item.recipientRouting,
-      discussion: item.discussion,
-      rhythmId: item.rhythmId,
-    });
+    try {
+      await sendMessage(item.threadId, item.text, {
+        replyToId: item.replyTo?.id ?? null,
+        attachments: item.attachments.length > 0 ? item.attachments : undefined,
+        contextCapsule: item.contextCapsule,
+        workflowMode: item.workflowMode,
+        targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
+        recipientRouting: item.recipientRouting,
+        discussion: item.discussion,
+        rhythmId: item.rhythmId,
+      });
+    } catch {
+      if (!isUnmountedRef.current) {
+        setQueuedMessages((prev) => [item, ...prev]);
+        showVoiceHint("发送失败，消息已退回队列");
+      }
+    }
   };
 
   const handleWithdrawQueued = (item: QueuedChatItem) => {
@@ -1916,8 +2006,13 @@ export function ChatStream({
     }
 
     try {
+      const recordingThreadId = currentThreadIdRef.current;
       setVoiceHint(null);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isUnmountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       audioChunksRef.current = [];
       const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
@@ -1944,6 +2039,8 @@ export function ChatStream({
         mediaStreamRef.current = null;
         mediaRecorderRef.current = null;
 
+        if (isUnmountedRef.current) return;
+
         if (blob.size === 0) {
           setVoiceState("idle");
           showVoiceHint("未录到有效语音");
@@ -1957,28 +2054,41 @@ export function ChatStream({
             const dataUrl = typeof reader.result === "string" ? reader.result : "";
             const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
             const res = await desktopApi.transcribeVoice({ audioBase64: base64, mimeType });
+            if (isUnmountedRef.current) return;
             if (res.ok && res.text.trim()) {
               const spoken = res.text.trim();
-              setDraft((prev) => {
-                const next = `${prev}${prev && !/\s$/.test(prev) ? " " : ""}${spoken}`;
-                setCaretIndex(next.length);
-                return next;
-              });
-              inputRef.current?.focus();
+              if (currentThreadIdRef.current === recordingThreadId) {
+                setDraft((prev) => {
+                  const next = `${prev}${prev && !/\s$/.test(prev) ? " " : ""}${spoken}`;
+                  setCaretIndex(next.length);
+                  return next;
+                });
+                inputRef.current?.focus();
+              } else if (recordingThreadId) {
+                const prevStored = readSessionDraft(draftsMapRef.current, recordingThreadId);
+                const nextStored = `${prevStored}${prevStored && !/\s$/.test(prevStored) ? " " : ""}${spoken}`;
+                persistSessionDraft(draftsMapRef.current, recordingThreadId, nextStored);
+              }
             } else if (res.ok) {
               showVoiceHint("未识别到清晰文字");
             } else {
               showVoiceHint(res.error || "语音转文字失败");
             }
           } catch {
-            showVoiceHint("连接本地语音引擎失败");
+            if (!isUnmountedRef.current) {
+              showVoiceHint("连接本地语音引擎失败");
+            }
           } finally {
-            setVoiceState("idle");
+            if (!isUnmountedRef.current) {
+              setVoiceState("idle");
+            }
           }
         };
         reader.onerror = () => {
-          setVoiceState("idle");
-          showVoiceHint("音频编码失败");
+          if (!isUnmountedRef.current) {
+            setVoiceState("idle");
+            showVoiceHint("音频编码失败");
+          }
         };
         reader.readAsDataURL(blob);
       };
@@ -1991,11 +2101,11 @@ export function ChatStream({
     }
   };
 
-  const handleStop = async () => {
+  const handleStop = async (botId?: string) => {
     if (stopping) return;
     setStopping(true);
     try {
-      await desktopApi.stopThread(thread.id);
+      await desktopApi.stopThread(thread.id, botId);
       await refreshSnapshot();
     } finally {
       setStopping(false);
@@ -2170,21 +2280,25 @@ export function ChatStream({
             stopping={stopping}
             composerActive={composerFocused || draft.trim().length > 0}
             onMentionBot={mentionBot}
-            onStopTurn={() => void handleStop()}
+            onStopTurn={(botId) => void handleStop(botId)}
             onOpenOverview={() => openRoomSection("overview")}
             onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
             onUpdateBot={updateBot}
             onJumpToActiveTask={() => {
-              const targetMsg = [...messages]
-                .reverse()
-                .find(
-                  (m) =>
-                    (m.liveTaskCard && m.liveTaskCard.phase !== "completed") ||
-                    Boolean(m.blindResult && !m.blindResult.winnerWorkerId) ||
-                    Boolean(m.liveTaskCard),
-                );
-              if (targetMsg) {
-                scrollToMessageById(targetMsg.id, true);
+              const reversed = [...messages].reverse();
+              const pendingApprovalMsg = reversed.find(
+                (m) =>
+                  (m.kind === "action_card" && m.actionCard?.status === "pending") ||
+                  m.liveTaskCard?.phase === "awaiting_approval" ||
+                  Boolean(m.blindResult && !m.blindResult.winnerWorkerId),
+              );
+              const activeTaskMsg =
+                pendingApprovalMsg ??
+                reversed.find((m) => Boolean(m.liveTaskCard && m.liveTaskCard.phase !== "completed"));
+              if (activeTaskMsg) {
+                scrollToMessageById(activeTaskMsg.id, true);
+              } else {
+                setActiveSection("inbox");
               }
             }}
           />

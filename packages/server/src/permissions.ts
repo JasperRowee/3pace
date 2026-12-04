@@ -307,13 +307,168 @@ export interface TeamActionPermissionResult {
   eligibleApproverIds?: string[];
 }
 
-function normalizeNodeId(nodeId?: string | null): string {
+export function normalizeNodeId(nodeId?: string | null): string {
   if (!nodeId || typeof nodeId !== "string") return "";
   const trimmed = nodeId.trim();
   if (!trimmed) return "";
   const withoutScheme = trimmed.replace(/^iroh:\/\//i, "");
   const base = withoutScheme.split(/[?#/]/)[0] ?? "";
   return base.trim().toLowerCase();
+}
+
+export interface TeamFriendNodeRef {
+  id: string;
+  irohNodeId?: string | null;
+}
+
+export function serializeTeamPermissionsForP2p(
+  perms: TeamPermissionsConfig | null | undefined,
+  localNodeId: string | null | undefined,
+  friends: TeamFriendNodeRef[],
+  meId?: string | null,
+): TeamPermissionsConfig | undefined {
+  if (!perms) return undefined;
+  const normLocal = normalizeNodeId(localNodeId);
+  const friendNodeById = new Map<string, string>();
+  for (const f of friends) {
+    const norm = normalizeNodeId(f.irohNodeId);
+    if (f.id && norm) friendNodeById.set(f.id, norm);
+  }
+
+  const toCanonicalKey = (rawKey: string): string => {
+    const k = rawKey.trim();
+    if (!k) return "";
+    if (k === "me" || (meId && k === meId)) {
+      return normLocal || "me";
+    }
+    const mappedFriendNode = friendNodeById.get(k);
+    if (mappedFriendNode) return mappedFriendNode;
+    if (/^iroh:\/\//i.test(k)) {
+      return normalizeNodeId(k) || k;
+    }
+    const normK = normalizeNodeId(k);
+    if (normK && (normK === normLocal || Array.from(friendNodeById.values()).includes(normK))) {
+      return normK;
+    }
+    return k;
+  };
+
+  const memberRoles: Record<string, TeamRole> = {};
+  for (const [k, r] of Object.entries(perms.memberRoles ?? {})) {
+    const canonical = toCanonicalKey(k);
+    if (canonical && (r === "owner" || r === "admin" || r === "member")) {
+      memberRoles[canonical] = r;
+    }
+  }
+
+  const memberGrants: Record<string, TeamPermissionDomain[]> = {};
+  for (const [k, domains] of Object.entries(perms.memberGrants ?? {})) {
+    const canonical = toCanonicalKey(k);
+    if (canonical && Array.isArray(domains)) {
+      memberGrants[canonical] = [...new Set(domains)];
+    }
+  }
+
+  const multisigRules: TeamPermissionsConfig["multisigRules"] = {};
+  for (const [domain, rule] of Object.entries(perms.multisigRules ?? {})) {
+    if (!rule) continue;
+    multisigRules[domain as TeamPermissionDomain] = {
+      requiredApprovals: rule.requiredApprovals,
+      ...(Array.isArray(rule.approverIds)
+        ? {
+            approverIds: [
+              ...new Set(rule.approverIds.map((id) => toCanonicalKey(String(id))).filter(Boolean)),
+            ],
+          }
+        : {}),
+    };
+  }
+
+  return {
+    memberRoles,
+    memberGrants,
+    multisigRules,
+    ...(Array.isArray(perms.customRules) ? { customRules: perms.customRules.map((r) => ({ ...r })) } : {}),
+    ...(typeof perms.updatedAt === "number" ? { updatedAt: perms.updatedAt } : {}),
+  };
+}
+
+export function localizeTeamPermissionsFromP2p(
+  perms: TeamPermissionsConfig | null | undefined,
+  localNodeId: string | null | undefined,
+  friends: TeamFriendNodeRef[],
+  senderNodeId?: string | null,
+): TeamPermissionsConfig | undefined {
+  if (!perms) return undefined;
+  const normLocal = normalizeNodeId(localNodeId);
+  const normSender = normalizeNodeId(senderNodeId);
+  const friendIdByNormNode = new Map<string, string>();
+  for (const f of friends) {
+    const norm = normalizeNodeId(f.irohNodeId);
+    if (f.id && norm) friendIdByNormNode.set(norm, f.id);
+  }
+
+  const toLocalKey = (rawKey: string): string => {
+    const k = rawKey.trim();
+    if (!k) return "";
+    if (k === "me") {
+      if (normSender) {
+        if (normLocal && normSender === normLocal) return "me";
+        return friendIdByNormNode.get(normSender) ?? normSender;
+      }
+      return k;
+    }
+    const normK = normalizeNodeId(k);
+    if (normLocal && normK === normLocal) {
+      return "me";
+    }
+    if (normK && friendIdByNormNode.has(normK)) {
+      return friendIdByNormNode.get(normK)!;
+    }
+    if (friends.some((f) => f.id === k)) {
+      return k;
+    }
+    return normK || k;
+  };
+
+  const memberRoles: Record<string, TeamRole> = {};
+  for (const [k, r] of Object.entries(perms.memberRoles ?? {})) {
+    const localKey = toLocalKey(k);
+    if (localKey && (r === "owner" || r === "admin" || r === "member")) {
+      memberRoles[localKey] = r;
+    }
+  }
+
+  const memberGrants: Record<string, TeamPermissionDomain[]> = {};
+  for (const [k, domains] of Object.entries(perms.memberGrants ?? {})) {
+    const localKey = toLocalKey(k);
+    if (localKey && Array.isArray(domains)) {
+      memberGrants[localKey] = [...new Set(domains)];
+    }
+  }
+
+  const multisigRules: TeamPermissionsConfig["multisigRules"] = {};
+  for (const [domain, rule] of Object.entries(perms.multisigRules ?? {})) {
+    if (!rule) continue;
+    multisigRules[domain as TeamPermissionDomain] = {
+      requiredApprovals: rule.requiredApprovals,
+      ...(Array.isArray(rule.approverIds)
+        ? {
+            approverIds: [
+              ...new Set(rule.approverIds.map((id) => toLocalKey(String(id))).filter(Boolean)),
+            ],
+          }
+        : {}),
+    };
+  }
+
+  return {
+    memberRoles,
+    memberGrants,
+    multisigRules,
+    ...(Array.isArray(perms.customRules) ? { customRules: perms.customRules.map((r) => ({ ...r })) } : {}),
+    ...(typeof perms.updatedAt === "number" ? { updatedAt: perms.updatedAt } : {}),
+  };
 }
 
 export function DEFAULT_TEAM_PERMISSIONS(ownerKey = "me"): TeamPermissionsConfig {
@@ -330,25 +485,56 @@ export function resolveTeamMemberRole(
   project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
   memberKey: string,
   localNodeId?: string | null,
+  friendsOrMemberNodeId?: string | null | TeamFriendNodeRef[],
 ): TeamRole {
   if (!project) return memberKey === "me" ? "owner" : "member";
   const normLocal = normalizeNodeId(localNodeId);
   const normProjOwner = normalizeNodeId(project.ownerNodeId);
-  const normMember = normalizeNodeId(memberKey);
+  const normMember = memberKey === "me" ? normLocal : normalizeNodeId(memberKey);
+
+  const friends = Array.isArray(friendsOrMemberNodeId) ? friendsOrMemberNodeId : [];
+  const friendNodeById = new Map<string, string>();
+  for (const f of friends) {
+    const norm = normalizeNodeId(f.irohNodeId);
+    if (f.id && norm) friendNodeById.set(f.id, norm);
+  }
+  const memberNodeNorm =
+    memberKey === "me"
+      ? normLocal
+      : typeof friendsOrMemberNodeId === "string"
+        ? normalizeNodeId(friendsOrMemberNodeId)
+        : friendNodeById.get(memberKey) ?? normMember;
 
   if (memberKey === "me") {
     if (!normProjOwner || (normLocal && normProjOwner === normLocal)) {
       return "owner";
     }
-  } else if (normProjOwner && normMember && normProjOwner === normMember) {
+  } else if (
+    normProjOwner &&
+    ((normMember && normProjOwner === normMember) || (memberNodeNorm && normProjOwner === memberNodeNorm))
+  ) {
     return "owner";
   }
 
   const roles = project.permissions?.memberRoles ?? {};
-  if (roles[memberKey]) return roles[memberKey]!;
-  if (memberKey === "me" && normLocal) {
-    for (const [k, r] of Object.entries(roles)) {
-      if (normalizeNodeId(k) === normLocal) return r;
+  const directRole = roles[memberKey];
+  if (directRole) {
+    // Guard against un-translated remote "me": "owner" when project.ownerNodeId explicitly names another node
+    if (memberKey === "me" && directRole === "owner" && normProjOwner && normLocal && normProjOwner !== normLocal) {
+      // fall through to nodeId-based lookup
+    } else {
+      return directRole;
+    }
+  }
+
+  for (const [k, r] of Object.entries(roles)) {
+    if (k === "me") continue;
+    const kNorm = friendNodeById.get(k) ?? normalizeNodeId(k);
+    if (!kNorm) continue;
+    if (memberKey === "me") {
+      if (normLocal && kNorm === normLocal) return r;
+    } else if ((memberNodeNorm && kNorm === memberNodeNorm) || (normMember && kNorm === normMember)) {
+      return r;
     }
   }
   return "member";
@@ -379,20 +565,23 @@ export function canDissolveGroup(
   project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
   localNodeId?: string | null,
   actorKey = "me",
+  friends?: TeamFriendNodeRef[],
 ): boolean {
   if (!group) return false;
   const normLocal = normalizeNodeId(localNodeId);
   const normGroupOwner = normalizeNodeId(group.ownerNodeId);
-  const normActor = actorKey === "me" ? normLocal : normalizeNodeId(actorKey);
+  const normProjectOwner = normalizeNodeId(project?.ownerNodeId);
+  const friendNode = friends?.find((f) => f.id === actorKey)?.irohNodeId;
+  const normActor = actorKey === "me" ? normLocal : (normalizeNodeId(friendNode) || normalizeNodeId(actorKey));
 
   if (normGroupOwner) {
     if (normActor && normGroupOwner === normActor) return true;
-  } else if (!project && actorKey === "me") {
+  } else if (!normProjectOwner && actorKey === "me") {
     return true;
   }
 
   if (project) {
-    const role = resolveTeamMemberRole(project, actorKey, localNodeId);
+    const role = resolveTeamMemberRole(project, actorKey, localNodeId, friends);
     if (role === "owner") return true;
   }
 
@@ -433,6 +622,8 @@ export function evaluateTeamActionPermission(
   project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
   actorKey: string,
   domain: TeamPermissionDomain,
+  localNodeId?: string | null,
+  friends?: TeamFriendNodeRef[],
 ): TeamActionPermissionResult {
   if (domain === "read_chat") {
     return { allowed: true, requiresApproval: false, requiredApprovals: 0 };
@@ -469,7 +660,26 @@ export function evaluateTeamActionPermission(
     };
   }
 
-  const actorGrants = grants[actorKey];
+  let actorGrants = grants[actorKey];
+  if (!Array.isArray(actorGrants)) {
+    const normLocal = normalizeNodeId(localNodeId);
+    const friendNodeById = new Map<string, string>();
+    for (const f of friends ?? []) {
+      const n = normalizeNodeId(f.irohNodeId);
+      if (f.id && n) friendNodeById.set(f.id, n);
+    }
+    const actorNorm = actorKey === "me" ? normLocal : (friendNodeById.get(actorKey) ?? normalizeNodeId(actorKey));
+    if (actorNorm) {
+      for (const [k, domains] of Object.entries(grants)) {
+        if (!Array.isArray(domains)) continue;
+        const kNorm = k === "me" ? normLocal : (friendNodeById.get(k) ?? normalizeNodeId(k));
+        if (kNorm && kNorm === actorNorm) {
+          actorGrants = domains;
+          break;
+        }
+      }
+    }
+  }
   if (Array.isArray(actorGrants) && actorGrants.includes(domain)) {
     return { allowed: true, requiresApproval: false, requiredApprovals: 0 };
   }

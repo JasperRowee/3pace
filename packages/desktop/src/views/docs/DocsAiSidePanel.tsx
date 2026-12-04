@@ -2,6 +2,7 @@ import type { Bot, DocItem, FileContextCapsule, ServerEvent } from "@3pace/share
 import { ActionCardView, Badge, BotAvatar, Button, ContextCapsuleChip, SelectMenu } from "@3pace/ui";
 import { Paperclip, Send, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState, type SelectedLocalFile } from "../../state/AppStateContext.tsx";
 
@@ -26,7 +27,6 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     setCapsuleDetached,
     sendMessage,
     resolveActionCard,
-    updateDocOptimistic,
     refreshSnapshot,
   } = useAppState();
 
@@ -63,42 +63,30 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     setStreamsByMsgId({});
     if (!activeThreadId || typeof EventSource === "undefined") return;
 
-    const es = new EventSource("/api/events");
-    const handleRaw = (raw: string) => {
-      try {
-        const ev = JSON.parse(raw) as ServerEvent;
-        if (!ev || typeof ev !== "object" || !("type" in ev)) return;
-        if (ev.type === "stream_delta" && ev.threadId === activeThreadId) {
-          setStreamsByMsgId((prev) => {
-            const existing = prev[ev.messageId];
-            return {
-              ...prev,
-              [ev.messageId]: {
-                messageId: ev.messageId,
-                botId: ev.botId,
-                text: `${existing?.text ?? ""}${ev.delta}`,
-              },
-            };
-          });
-        } else if (ev.type === "stream_done" && ev.threadId === activeThreadId) {
-          setStreamsByMsgId((prev) => {
-            if (!(ev.messageId in prev)) return prev;
-            const next = { ...prev };
-            delete next[ev.messageId];
-            return next;
-          });
-          void refreshSnapshot();
-        }
-      } catch {
-        // Ignore heartbeat frames
+    const unsubscribe = desktopApi.subscribeEvents((ev: ServerEvent) => {
+      if (ev.type === "stream_delta" && ev.threadId === activeThreadId) {
+        setStreamsByMsgId((prev) => {
+          const existing = prev[ev.messageId];
+          return {
+            ...prev,
+            [ev.messageId]: {
+              messageId: ev.messageId,
+              botId: ev.botId,
+              text: `${existing?.text ?? ""}${ev.delta}`,
+            },
+          };
+        });
+      } else if (ev.type === "stream_done" && ev.threadId === activeThreadId) {
+        setStreamsByMsgId((prev) => {
+          if (!(ev.messageId in prev)) return prev;
+          const next = { ...prev };
+          delete next[ev.messageId];
+          return next;
+        });
+        void refreshSnapshot();
       }
-    };
-
-    es.onmessage = (e) => handleRaw(e.data);
-    for (const evtName of ["stream_delta", "stream_done"]) {
-      es.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
-    }
-    return () => es.close();
+    });
+    return unsubscribe;
   }, [activeThreadId, refreshSnapshot]);
 
   const activeStreams = useMemo(() => Object.values(streamsByMsgId), [streamsByMsgId]);
@@ -127,11 +115,7 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     if (!activeThreadId || stopping) return;
     setStopping(true);
     try {
-      await fetch(`/api/threads/${encodeURIComponent(activeThreadId)}/stop`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
+      await desktopApi.stopThread(activeThreadId);
       setStreamsByMsgId({});
       await refreshSnapshot();
     } catch {
@@ -166,23 +150,6 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     const text = draft.trim();
     if (!text || !activeThreadId) return;
     setDraft("");
-
-    // Live instant sheet alignment feedback when commanding AI with sheet capsule attached
-    if (liveCapsule && activeDoc?.kind === "sheet" && activeDoc.sheets) {
-      if (text.includes("居中") || /center/i.test(text)) {
-        const centered = activeDoc.sheets.map((tab) => ({
-          ...tab,
-          rows: tab.rows.map((r) => r.map((c) => ({ ...c, align: "center" as const }))),
-        }));
-        void updateDocOptimistic(activeDoc.id, { sheets: centered });
-      } else if (text.includes("左对齐")) {
-        const lefted = activeDoc.sheets.map((tab) => ({
-          ...tab,
-          rows: tab.rows.map((r) => r.map((c) => ({ ...c, align: "left" as const }))),
-        }));
-        void updateDocOptimistic(activeDoc.id, { sheets: lefted });
-      }
-    }
 
     await sendMessage(activeThreadId, text, { contextCapsule: liveCapsule });
   };

@@ -212,8 +212,6 @@ export function MobileFilePreviewSheet({
     };
   }, [target, lookupId, api, fileName, initialMime, rawUrl]);
 
-  if (!target) return null;
-
   const isJson = /\.json$/i.test(fileName) || effectiveMime.toLowerCase().includes("json");
   const formattedText = useMemo(() => {
     if (textBody === null) return null;
@@ -226,6 +224,8 @@ export function MobileFilePreviewSheet({
     }
     return textBody;
   }, [textBody, isJson]);
+
+  if (!target) return null;
 
   const handleCopyText = async () => {
     if (!formattedText) return;

@@ -408,7 +408,7 @@ export type GroupRecipientRouting = "auto" | "by_member" | `model:${string}`;
 
 export type WorkflowExecutionMode = "solo" | "parallel" | "self_claim" | "blind";
 
-export type LiveTaskCardPhase = "awaiting_approval" | "dispatching" | "running" | "summarizing" | "completed";
+export type LiveTaskCardPhase = "awaiting_approval" | "dispatching" | "running" | "summarizing" | "completed" | "cancelled";
 
 export interface LiveTaskWorkerSlot {
   id: string;
@@ -532,6 +532,7 @@ export interface Group {
   thinkingPresetId?: string | null;
   threadId: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ThreadSummary {
@@ -695,6 +696,10 @@ export interface ReviewDiffItem {
   deletions: number;
   beforeText: string;
   afterText: string;
+  /** Whether the local file existed before this edit (false = newly created file, safe to unlink on revert) */
+  existedBefore?: boolean;
+  /** Workspace root / cwd where the edit was executed (used to validate revert path boundary) */
+  workspaceRoot?: string | null;
   status: "pending" | "accepted" | "reverted";
   createdAt: number;
 }
@@ -781,6 +786,10 @@ export interface DocItem {
   kind: DocKind;
   ownerId: string;
   ownerName: string;
+  /** Canonical Iroh NodeId of the doc owner (used for P2P ownership & write-back routing) */
+  ownerNodeId?: string | null;
+  /** True when this doc originated from a remote P2P peer */
+  isRemoteShared?: boolean;
   projectId?: string | null;
   groupId?: string | null;
   /** Google Workspace model: default private, explicit grants for friends or projects */
@@ -1303,6 +1312,12 @@ export type ServerEvent =
   | {
       type: "terminal_activity";
       activity: TerminalActivityItem;
+      at: number;
+    }
+  | {
+      type: "engine_account_authenticated";
+      engine: AiEngineId;
+      accountId: string;
       at: number;
     };
 

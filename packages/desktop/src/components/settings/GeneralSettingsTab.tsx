@@ -943,7 +943,10 @@ export function GeneralSettingsTab({
           control={
             <Switch
               checked={settings.appearance.notifications}
-              onChange={(v) => void onPatch({ appearance: { notifications: v } })}
+              onChange={(v) => {
+                window.localStorage.setItem("3pace-notifications", String(v));
+                void onPatch({ appearance: { notifications: v } });
+              }}
             />
           }
         />
@@ -953,7 +956,10 @@ export function GeneralSettingsTab({
           control={
             <Switch
               checked={settings.appearance.sound}
-              onChange={(v) => void onPatch({ appearance: { sound: v } })}
+              onChange={(v) => {
+                window.localStorage.setItem("3pace-sound", String(v));
+                void onPatch({ appearance: { sound: v } });
+              }}
             />
           }
         />

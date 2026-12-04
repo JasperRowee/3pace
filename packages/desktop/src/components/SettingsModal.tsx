@@ -1,9 +1,10 @@
 import type { AiEngineId, EngineAccountStatus } from "@3pace/shared";
 import { Modal } from "@3pace/ui";
 import { Cpu, Database, Mic, Monitor, Shield, ShieldCheck, SlidersHorizontal, Smartphone } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   desktopApi,
+  type EnginesStatusResponse,
   type MaskedVaultKeyClient,
   type P2pSyncStatusClient,
   type PairingInfoClient,
@@ -54,11 +55,40 @@ const FALLBACK_SETTINGS: UserSettingsClient = {
   ai: { fallbackModel: "", cadencePreview: false, groupTimeoutSec: 90, maxConcurrency: 3 },
 };
 
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+async function fetchEnginesStatusWithForce(force = false): Promise<EnginesStatusResponse | null> {
+  if (!force) return desktopApi.fetchEnginesStatus();
+  try {
+    const res = await fetch(`${API_ORIGIN}/api/engines/status?force=1`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as EnginesStatusResponse | EngineAccountStatus[];
+    if (Array.isArray(data)) return { engines: data };
+    return {
+      engines: Array.isArray(data.engines) ? data.engines : [],
+      defaultEngine: data.defaultEngine,
+      telegram: data.telegram,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function applyAppearancePrefs(appearance: UserSettingsClient["appearance"]): void {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.fontSize = appearance.fontSize;
   document.documentElement.dataset.density = appearance.density;
   document.documentElement.dataset.chatWidth = appearance.chatWidth;
+}
+
+function syncLocalStoragePrefs(settings: UserSettingsClient): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem("3pace-send-key", settings.appearance.sendKey);
+  window.localStorage.setItem("3pace-notifications", String(settings.appearance.notifications));
+  window.localStorage.setItem("3pace-sound", String(settings.appearance.sound));
+  window.localStorage.setItem("3pace-tts-enabled", String(settings.voice.ttsEnabled));
+  window.localStorage.setItem("3pace-tts-autoread", String(settings.voice.ttsAutoRead));
 }
 
 export function SettingsModal() {
@@ -79,6 +109,8 @@ export function SettingsModal() {
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [configEngine, setConfigEngine] = useState<AiEngineId>("claude");
+  const configEngineRef = useRef<AiEngineId>("claude");
+  const configEngineInitializedRef = useRef(false);
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
@@ -119,18 +151,26 @@ export function SettingsModal() {
       setStats(res.stats ?? null);
       applyTtsPrefs({ rate: res.settings.voice.ttsRate, voiceName: res.settings.voice.ttsVoice });
       applyAppearancePrefs(res.settings.appearance);
-      window.localStorage.setItem("3pace-send-key", res.settings.appearance.sendKey);
+      syncLocalStoragePrefs(res.settings);
     }
   }, []);
 
-  const loadEnginesStatus = useCallback(async () => {
+  const loadEnginesStatus = useCallback(async (force = false) => {
     setEnginesLoading(true);
     try {
-      const res = await desktopApi.fetchEnginesStatus();
+      const res = await fetchEnginesStatusWithForce(force);
       if (res) {
         setEngines(res.engines);
-        if (res.defaultEngine) setConfigEngine(res.defaultEngine);
-        const matched = res.engines.find((e) => e.engine === (res.defaultEngine ?? configEngine)) ?? res.engines[0];
+        let activeEng = configEngineRef.current;
+        if (!configEngineInitializedRef.current) {
+          configEngineInitializedRef.current = true;
+          if (res.defaultEngine) {
+            activeEng = res.defaultEngine;
+            configEngineRef.current = res.defaultEngine;
+            setConfigEngine(res.defaultEngine);
+          }
+        }
+        const matched = res.engines.find((e) => e.engine === activeEng) ?? res.engines[0];
         if (matched) {
           setBaseUrl(matched.baseUrl ?? "");
           setDefaultModel(matched.defaultModel ?? "");
@@ -139,7 +179,7 @@ export function SettingsModal() {
     } finally {
       setEnginesLoading(false);
     }
-  }, [configEngine]);
+  }, []);
 
   const loadPairing = useCallback(async () => {
     const [pInfo, syncSt] = await Promise.all([desktopApi.fetchPairingInfo(), desktopApi.fetchP2pSyncStatus()]);
@@ -177,13 +217,15 @@ export function SettingsModal() {
       setSettings(res.settings);
       applyTtsPrefs({ rate: res.settings.voice.ttsRate, voiceName: res.settings.voice.ttsVoice });
       applyAppearancePrefs(res.settings.appearance);
-      window.localStorage.setItem("3pace-send-key", res.settings.appearance.sendKey);
+      syncLocalStoragePrefs(res.settings);
       if ("profile" in patch) await refreshSnapshot();
     }
   };
 
   const handleSelectEngine = (next: string) => {
     const eng = next as AiEngineId;
+    configEngineRef.current = eng;
+    configEngineInitializedRef.current = true;
     setConfigEngine(eng);
     const matched = engines.find((e) => e.engine === eng);
     if (matched) {
@@ -208,7 +250,7 @@ export function SettingsModal() {
       if (res.ok) {
         setApiKey("");
         setConfigFeedback("已保存配置并同步到本机引擎服务");
-        await loadEnginesStatus();
+        await loadEnginesStatus(true);
         await refreshSnapshot();
       } else {
         setConfigFeedback(res.error ?? "保存失败，请检查服务端连接");
@@ -325,7 +367,7 @@ export function SettingsModal() {
               defaultModel={defaultModel}
               saving={savingConfig}
               feedback={configFeedback}
-              onReload={() => void loadEnginesStatus()}
+              onReload={(force) => void loadEnginesStatus(Boolean(force))}
               onSelectEngine={handleSelectEngine}
               onApiKeyChange={setApiKey}
               onBaseUrlChange={setBaseUrl}

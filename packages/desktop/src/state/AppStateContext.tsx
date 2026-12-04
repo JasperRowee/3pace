@@ -1,6 +1,7 @@
 import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem } from "@3pace/shared";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
+import { applyTtsPrefs } from "../lib/tts.ts";
 import { EMPTY_SNAPSHOT, type AppStateValue, type NavSection, type SelectedLocalFile, type ThemeMode } from "./appTypes.ts";
 
 export type { AppStateValue, NavSection, SelectedLocalFile, ThemeMode } from "./appTypes.ts";
@@ -91,6 +92,49 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     document.documentElement.dataset.theme = theme;
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
+
+  // Preload persisted user settings on mount so appearance, notifications, sound, sendKey, and TTS take effect immediately
+  useEffect(() => {
+    let cancelled = false;
+    void desktopApi.fetchSettings().then((res) => {
+      if (cancelled || !res?.settings) return;
+      const { appearance, voice } = res.settings;
+      if (appearance) {
+        if (typeof document !== "undefined") {
+          if (appearance.fontSize) document.documentElement.dataset.fontSize = appearance.fontSize;
+          if (appearance.density) document.documentElement.dataset.density = appearance.density;
+          if (appearance.chatWidth) document.documentElement.dataset.chatWidth = appearance.chatWidth;
+        }
+        try {
+          if (appearance.sendKey) window.localStorage.setItem("3pace-send-key", appearance.sendKey);
+          if (typeof appearance.notifications === "boolean") {
+            window.localStorage.setItem("3pace-notifications", String(appearance.notifications));
+          }
+          if (typeof appearance.sound === "boolean") {
+            window.localStorage.setItem("3pace-sound", String(appearance.sound));
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+      if (voice) {
+        applyTtsPrefs({ rate: voice.ttsRate, voiceName: voice.ttsVoice });
+        try {
+          if (typeof voice.ttsEnabled === "boolean") {
+            window.localStorage.setItem("3pace-tts-enabled", String(voice.ttsEnabled));
+          }
+          if (typeof voice.ttsAutoRead === "boolean") {
+            window.localStorage.setItem("3pace-tts-autoread", String(voice.ttsAutoRead));
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const refreshSnapshot = useCallback(async () => {
     const data = await desktopApi.fetchBootstrap();
@@ -337,7 +381,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       ...prev,
       messagesByThread: { ...prev.messagesByThread, [threadId]: [...(prev.messagesByThread[threadId] ?? []), optimistic] },
     }));
-    await desktopApi.sendMessage({
+    const ok = await desktopApi.sendMessage({
       threadId,
       text,
       replyToId: opts?.replyToId ?? null,
@@ -351,6 +395,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       discussion: opts?.discussion,
       rhythmId: opts?.rhythmId,
     });
+    if (!ok) {
+      setSnapshot((prev) => ({
+        ...prev,
+        messagesByThread: {
+          ...prev.messagesByThread,
+          [threadId]: (prev.messagesByThread[threadId] ?? []).filter((m) => m.id !== optimistic.id),
+        },
+      }));
+      throw new Error("发送消息失败");
+    }
     await refreshSnapshot();
   };
 
@@ -418,10 +472,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     await refreshSnapshot();
   };
 
-  const updateDocOptimistic = async (docId: string, patch: Partial<DocItem>) => {
+  const updateDocOptimistic = useCallback(async (docId: string, patch: Partial<DocItem>) => {
     setSnapshot((prev) => ({ ...prev, docs: prev.docs.map((d) => (d.id === docId ? { ...d, ...patch, updatedAt: Date.now() } : d)) }));
     await desktopApi.patchDoc(docId, patch);
-  };
+  }, []);
 
   const createNewDoc = async (kind: DocItem["kind"], title: string, projectId?: string | null) => {
     const created = await desktopApi.createDoc({ title, kind, projectId: projectId ?? null, visibility: "private" });

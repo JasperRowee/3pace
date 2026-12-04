@@ -4,6 +4,7 @@ import type {
   Bot,
   DefaultResponderMode,
   DocItem,
+  Group,
   GroupSharedScreenState,
   Project,
   ReviewDiffItem,
@@ -64,7 +65,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
@@ -138,18 +139,38 @@ function formatRelativeTime(ts?: number | null): string {
   return `${hh}:${mm}`;
 }
 
+function lookupRoleNormalized(
+  roles: Record<string, TeamRole>,
+  ...candidates: Array<string | null | undefined>
+): TeamRole | undefined {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const direct = roles[raw];
+    if (direct === "owner" || direct === "admin" || direct === "member") return direct;
+  }
+  const normalizedCandidates = new Set(
+    candidates.map((c) => normalizeNodeId(c)).filter(Boolean),
+  );
+  if (normalizedCandidates.size === 0) return undefined;
+  for (const [key, role] of Object.entries(roles)) {
+    if (role !== "owner" && role !== "admin" && role !== "member") continue;
+    const normKey = normalizeNodeId(key);
+    if (normKey && normalizedCandidates.has(normKey)) return role;
+  }
+  return undefined;
+}
+
 function resolveLocalTeamRole(
   project: Project | undefined,
   me: { id?: string | null; irohNodeId?: string | null } | undefined,
 ): TeamRole {
   if (!project) return "owner";
   const roles = project.permissions?.memberRoles ?? {};
-  const keys = ["me", me?.id, me?.irohNodeId].filter((v): v is string => Boolean(v && v.trim()));
-  for (const key of keys) {
-    const r = roles[key];
-    if (r === "owner" || r === "admin" || r === "member") return r;
-  }
-  if (!project.ownerNodeId || (me?.irohNodeId && project.ownerNodeId === me.irohNodeId)) {
+  const explicit = lookupRoleNormalized(roles, "me", me?.id, me?.irohNodeId);
+  if (explicit) return explicit;
+  const normProjectOwner = normalizeNodeId(project.ownerNodeId);
+  const normMeNode = normalizeNodeId(me?.irohNodeId);
+  if (!normProjectOwner || (normMeNode && normProjectOwner === normMeNode)) {
     return "owner";
   }
   return "member";
@@ -162,14 +183,28 @@ function resolveTeamMemberRole(
 ): TeamRole {
   if (!project) return "member";
   const roles = project.permissions?.memberRoles ?? {};
-  const explicit = roles[memberId] ?? (nodeId ? roles[nodeId] : undefined);
-  if (explicit === "owner" || explicit === "admin" || explicit === "member") {
-    return explicit;
-  }
-  if (project.ownerNodeId && nodeId && project.ownerNodeId === nodeId) {
+  const explicit = lookupRoleNormalized(roles, memberId, nodeId);
+  if (explicit) return explicit;
+  const normProjectOwner = normalizeNodeId(project.ownerNodeId);
+  const normMemberNode = normalizeNodeId(nodeId);
+  if (normProjectOwner && normMemberNode && normProjectOwner === normMemberNode) {
     return "owner";
   }
   return "member";
+}
+
+function resolveIsGroupOwner(
+  group: Group | undefined,
+  project: Project | undefined,
+  me: { id?: string | null; irohNodeId?: string | null } | undefined,
+): boolean {
+  if (!group) return true;
+  if (project) {
+    return resolveLocalTeamRole(project, me) === "owner";
+  }
+  const normGroupOwner = normalizeNodeId(group.ownerNodeId);
+  const normMeNode = normalizeNodeId(me?.irohNodeId);
+  return !normGroupOwner || !normMeNode || normGroupOwner === normMeNode;
 }
 
 function teamRoleLabel(role: TeamRole): string {
@@ -645,6 +680,8 @@ function InlineTerminalPanel({
   const [activities, setActivities] = useState<TerminalActivityItem[]>([]);
   const logViewportRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeThreadIdRef = useRef(threadId);
+  activeThreadIdRef.current = threadId;
 
   const upsertActivity = useCallback((incoming: TerminalActivityItem) => {
     setActivities((prev) => {
@@ -662,8 +699,9 @@ function InlineTerminalPanel({
   useEffect(() => {
     let cancelled = false;
     setResetEpoch(0);
+    setRunningCmd(false);
     void desktopApi.fetchThreadTerminalActivity(threadId).then((items) => {
-      if (!cancelled) {
+      if (!cancelled && activeThreadIdRef.current === threadId) {
         setActivities(items);
       }
     });
@@ -732,12 +770,19 @@ function InlineTerminalPanel({
   // Gentle fallback sync while an agent command is actively running
   useEffect(() => {
     if (!agentRunning) return;
+    let cancelled = false;
+    const pollThreadId = threadId;
     const timer = window.setInterval(() => {
-      void desktopApi.fetchThreadTerminalActivity(threadId).then((items) => {
-        if (items.length > 0) setActivities(items);
+      void desktopApi.fetchThreadTerminalActivity(pollThreadId).then((items) => {
+        if (!cancelled && activeThreadIdRef.current === pollThreadId && items.length > 0) {
+          setActivities(items);
+        }
       });
     }, 3000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [agentRunning, threadId]);
 
   useEffect(() => {
@@ -748,6 +793,7 @@ function InlineTerminalPanel({
   const handleExec = async () => {
     const raw = cmdInput.trim();
     if (!raw || runningCmd) return;
+    const execThreadId = threadId;
     setCmdInput("");
     setRunningCmd(true);
 
@@ -761,7 +807,7 @@ function InlineTerminalPanel({
 
     upsertActivity({
       id: tempId,
-      threadId,
+      threadId: execThreadId,
       actor: "user",
       actorName,
       command: raw,
@@ -777,7 +823,7 @@ function InlineTerminalPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           command: raw,
-          threadId,
+          threadId: execThreadId,
           title: firstNonComment.slice(0, 80),
           actor: "user",
           actorName,
@@ -791,45 +837,51 @@ function InlineTerminalPanel({
         activity?: TerminalActivityItem;
       } | null;
 
-      if (data?.activity) {
-        setActivities((prev) => {
-          const withoutTemp = prev.filter((item) => item.id !== tempId);
-          const existingIdx = withoutTemp.findIndex((item) => item.id === data.activity!.id);
-          if (existingIdx >= 0) {
-            const copy = [...withoutTemp];
-            copy[existingIdx] = data.activity!;
-            return copy;
-          }
-          return [...withoutTemp, data.activity!].slice(-80);
-        });
-      } else {
-        upsertActivity({
-          id: tempId,
-          threadId,
-          actor: "user",
-          actorName,
-          command: raw,
-          output: data?.output || data?.error || (res.ok ? "" : "命令执行失败"),
-          exitCode: typeof data?.exitCode === "number" ? data.exitCode : res.ok ? 0 : 1,
-          status: res.ok && data?.ok !== false ? "done" : "error",
-          at: Date.now(),
-        });
+      if (activeThreadIdRef.current === execThreadId) {
+        if (data?.activity) {
+          setActivities((prev) => {
+            const withoutTemp = prev.filter((item) => item.id !== tempId);
+            const existingIdx = withoutTemp.findIndex((item) => item.id === data.activity!.id);
+            if (existingIdx >= 0) {
+              const copy = [...withoutTemp];
+              copy[existingIdx] = data.activity!;
+              return copy;
+            }
+            return [...withoutTemp, data.activity!].slice(-80);
+          });
+        } else {
+          upsertActivity({
+            id: tempId,
+            threadId: execThreadId,
+            actor: "user",
+            actorName,
+            command: raw,
+            output: data?.output || data?.error || (res.ok ? "" : "命令执行失败"),
+            exitCode: typeof data?.exitCode === "number" ? data.exitCode : res.ok ? 0 : 1,
+            status: res.ok && data?.ok !== false ? "done" : "error",
+            at: Date.now(),
+          });
+        }
       }
       await refreshSnapshot();
     } catch {
-      upsertActivity({
-        id: tempId,
-        threadId,
-        actor: "user",
-        actorName,
-        command: raw,
-        output: "命令执行失败，请检查本地服务连接",
-        exitCode: 1,
-        status: "error",
-        at: Date.now(),
-      });
+      if (activeThreadIdRef.current === execThreadId) {
+        upsertActivity({
+          id: tempId,
+          threadId: execThreadId,
+          actor: "user",
+          actorName,
+          command: raw,
+          output: "命令执行失败，请检查本地服务连接",
+          exitCode: 1,
+          status: "error",
+          at: Date.now(),
+        });
+      }
     } finally {
-      setRunningCmd(false);
+      if (activeThreadIdRef.current === execThreadId) {
+        setRunningCmd(false);
+      }
     }
   };
 
@@ -2370,7 +2422,7 @@ function DockMembersTab({
   threadId: string;
   onMentionBot?: (botName: string) => void;
 }) {
-  const { snapshot, updateGroup, refreshSnapshot, openThread } = useAppState();
+  const { snapshot, updateGroup, updateProject, refreshSnapshot, openThread } = useAppState();
   const [showAddExisting, setShowAddExisting] = useState(false);
   const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
 
@@ -2416,6 +2468,10 @@ function DockMembersTab({
     () => resolveLocalTeamRole(project, snapshot.me),
     [project, snapshot.me],
   );
+  const isGroupOwner = useMemo(
+    () => resolveIsGroupOwner(group, project, snapshot.me),
+    [group, project, snapshot.me],
+  );
   const canInviteHumans = !isTeamGroup || localTeamRole === "owner" || localTeamRole === "admin";
   const canKickHuman = useCallback(
     (friendId: string, friendNodeId?: string | null) => {
@@ -2448,24 +2504,61 @@ function DockMembersTab({
     [memberBots],
   );
 
+  const acceptedFriends = useMemo(
+    () =>
+      snapshot.friends.filter(
+        (f) => f.status !== "pending_in" && f.status !== "pending_out",
+      ),
+    [snapshot.friends],
+  );
+
   const scopedHumanCandidates = useMemo(() => {
     if (!group) return [];
+    const inGroupSet = new Set(group.memberFriendIds);
     if (isTeamGroup && project) {
+      if (canInviteHumans) {
+        // Owner/admin can pull any accepted friend (and auto-add them to the team if not already a member)
+        return snapshot.friends.filter(
+          (f) => inGroupSet.has(f.id) || (f.status !== "pending_in" && f.status !== "pending_out"),
+        );
+      }
       const allowedSet = new Set(project.memberFriendIds);
-      return snapshot.friends.filter((f) => allowedSet.has(f.id));
+      return snapshot.friends.filter((f) => inGroupSet.has(f.id) || allowedSet.has(f.id));
     }
-    return snapshot.friends;
-  }, [group, isTeamGroup, project, snapshot.friends]);
+    return snapshot.friends.filter(
+      (f) => inGroupSet.has(f.id) || (f.status !== "pending_in" && f.status !== "pending_out"),
+    );
+  }, [group, isTeamGroup, project, canInviteHumans, snapshot.friends]);
 
   const groupFriends = useMemo(
-    () => (group ? scopedHumanCandidates.filter((f) => group.memberFriendIds.includes(f.id)) : []),
-    [group, scopedHumanCandidates],
+    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, snapshot.friends],
   );
 
   const availableFriendsToPull = useMemo(() => {
     if (!group || !canInviteHumans) return [];
-    return scopedHumanCandidates.filter((f) => !group.memberFriendIds.includes(f.id));
-  }, [group, canInviteHumans, scopedHumanCandidates]);
+    return acceptedFriends.filter((f) => !group.memberFriendIds.includes(f.id));
+  }, [group, canInviteHumans, acceptedFriends]);
+
+  const handleInviteFriendToGroup = useCallback(
+    async (friendId: string) => {
+      if (!group) return;
+      if (
+        isTeamGroup &&
+        project &&
+        canInviteHumans &&
+        !(project.memberFriendIds ?? []).includes(friendId)
+      ) {
+        await updateProject(project.id, {
+          memberFriendIds: Array.from(new Set([...(project.memberFriendIds ?? []), friendId])),
+        });
+      }
+      await updateGroup(group.id, {
+        memberFriendIds: Array.from(new Set([...group.memberFriendIds, friendId])),
+      });
+    },
+    [group, isTeamGroup, project, canInviteHumans, updateProject, updateGroup],
+  );
 
   const availableBotsToPull = useMemo(() => {
     if (!group) return [];
@@ -2852,11 +2945,7 @@ function DockMembersTab({
                     <Button
                       size="xs"
                       variant="secondary"
-                      onClick={() =>
-                        void updateGroup(group.id, {
-                          memberFriendIds: [...group.memberFriendIds, fr.id],
-                        })
-                      }
+                      onClick={() => void handleInviteFriendToGroup(fr.id)}
                     >
                       <Plus size={11} /> 邀请
                     </Button>
@@ -3001,11 +3090,7 @@ function DockMembersTab({
                       <Button
                         size="xs"
                         variant="secondary"
-                        onClick={() =>
-                          void updateGroup(group.id, {
-                            memberFriendIds: [...group.memberFriendIds, fr.id],
-                          })
-                        }
+                        onClick={() => void handleInviteFriendToGroup(fr.id)}
                       >
                         邀请
                       </Button>
@@ -3142,11 +3227,28 @@ function DockMembersTab({
                   </div>
                 </div>
 
-                {onMentionBot ? (
-                  <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
-                    <AtSign size={11} /> TA
-                  </Button>
-                ) : null}
+                <div className="flex shrink-0 items-center gap-1">
+                  {onMentionBot ? (
+                    <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
+                      <AtSign size={11} /> TA
+                    </Button>
+                  ) : null}
+                  {isGroupOwner ? (
+                    <button
+                      type="button"
+                      aria-label={`移出 ${bot.name}`}
+                      title="移出群聊"
+                      onClick={() =>
+                        void updateGroup(group.id, {
+                          memberBotIds: group.memberBotIds.filter((id) => id !== bot.id),
+                        })
+                      }
+                      className="tp-icon-btn tp-icon-btn-sm"
+                    >
+                      <UserMinus size={13} />
+                    </button>
+                  ) : null}
+                </div>
               </div>
             ))}
           </div>
@@ -3213,6 +3315,7 @@ function DockSettingsTab({
   const [clearing, setClearing] = useState(false);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
+  const [groupActionError, setGroupActionError] = useState<string | null>(null);
 
   // Personal Assistant Proactive Heartbeat state
   const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
@@ -3225,6 +3328,7 @@ function DockSettingsTab({
     setEditingTitle(false);
     setConfirmClear(false);
     setConfirmDeleteGroup(false);
+    setGroupActionError(null);
   }, [threadId]);
 
   const thread = useMemo(
@@ -3275,11 +3379,7 @@ function DockSettingsTab({
   const project = resolvedProjectId
     ? snapshot.projects.find((p) => p.id === resolvedProjectId)
     : undefined;
-  const isGroupOwner = group
-    ? project
-      ? resolveLocalTeamRole(project, snapshot.me) === "owner"
-      : !group.ownerNodeId || !snapshot.me.irohNodeId || group.ownerNodeId === snapshot.me.irohNodeId
-    : true;
+  const isGroupOwner = resolveIsGroupOwner(group, project, snapshot.me);
   const memberBots = group
     ? group.memberBotIds
         .map((id) => snapshot.bots.find((b) => b.id === id))
@@ -3814,50 +3914,86 @@ function DockSettingsTab({
       {/* Danger Zone: Owner sees 解散群聊; Non-owner sees 退出群聊 */}
       {group ? (
         <div
-          className="flex items-center justify-between gap-2 rounded-[13px] px-3 py-2.5"
+          className="flex flex-col gap-2 rounded-[13px] px-3 py-2.5"
           style={{
             background: "var(--bg-elevated)",
             border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, var(--edge-hairline))",
           }}
         >
-          <div>
-            <div className="text-[12.5px] font-medium" style={{ color: "var(--status-danger)" }}>
-              {isGroupOwner ? "解散群聊" : "退出群聊"}
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[12.5px] font-medium" style={{ color: "var(--status-danger)" }}>
+                {isGroupOwner ? "解散群聊" : "退出群聊"}
+              </div>
+              <div className="text-[11px] text-[var(--ink-tertiary)]">
+                {isGroupOwner
+                  ? "永久移除该群聊会话（项目文档不受影响）"
+                  : "退出当前群聊会话（不影响其他成员）"}
+              </div>
             </div>
-            <div className="text-[11px] text-[var(--ink-tertiary)]">
-              {isGroupOwner
-                ? "永久移除该群聊会话（项目文档不受影响）"
-                : "退出当前群聊会话（不影响其他成员）"}
-            </div>
-          </div>
-          {confirmDeleteGroup ? (
-            <div className="flex shrink-0 items-center gap-1">
-              <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteGroup(false)}>
-                取消
-              </Button>
+            {confirmDeleteGroup ? (
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setConfirmDeleteGroup(false);
+                    setGroupActionError(null);
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={deletingGroup}
+                  onClick={async () => {
+                    setDeletingGroup(true);
+                    setGroupActionError(null);
+                    try {
+                      if (isGroupOwner) {
+                        const ok = await desktopApi.deleteGroup(group.id);
+                        if (!ok) {
+                          setGroupActionError("解散群聊失败，请确认权限或稍后重试");
+                          return;
+                        }
+                      } else {
+                        const res = await desktopApi.leaveGroup(group.id);
+                        if (!res.ok) {
+                          setGroupActionError(res.error || "退出群聊失败，请稍后重试");
+                          return;
+                        }
+                      }
+                      await refreshSnapshot();
+                      onClose();
+                    } catch {
+                      setGroupActionError(isGroupOwner ? "解散群聊失败，请检查网络连接" : "退出群聊失败，请检查网络连接");
+                    } finally {
+                      setDeletingGroup(false);
+                    }
+                  }}
+                >
+                  {isGroupOwner ? "确认解散" : "确认退出"}
+                </Button>
+              </div>
+            ) : (
               <Button
                 size="xs"
                 variant="danger"
-                disabled={deletingGroup}
-                onClick={async () => {
-                  setDeletingGroup(true);
-                  try {
-                    await desktopApi.deleteGroup(group.id);
-                    await refreshSnapshot();
-                    onClose();
-                  } finally {
-                    setDeletingGroup(false);
-                  }
+                onClick={() => {
+                  setGroupActionError(null);
+                  setConfirmDeleteGroup(true);
                 }}
               >
-                {isGroupOwner ? "确认解散" : "确认退出"}
+                {isGroupOwner ? "解散群聊" : "退出群聊"}
               </Button>
+            )}
+          </div>
+          {groupActionError ? (
+            <div className="text-[11.5px]" style={{ color: "var(--status-danger)" }}>
+              {groupActionError}
             </div>
-          ) : (
-            <Button size="xs" variant="danger" onClick={() => setConfirmDeleteGroup(true)}>
-              {isGroupOwner ? "解散群聊" : "退出群聊"}
-            </Button>
-          )}
+          ) : null}
         </div>
       ) : null}
     </div>

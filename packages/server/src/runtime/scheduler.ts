@@ -1,31 +1,54 @@
 import type { Message, RoutineItem } from "@3pace/shared";
 import { loadStoredEngines } from "../ai/engines.ts";
 import { buildSystemContext, runSinglePrompt } from "../ai/runner.ts";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { checkPlanRemindersAndResets } from "./plans.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./push-notify.ts";
 
-function matchCronField(expr: string, value: number): boolean {
+function matchCronField(expr: string, value: number, isDow = false): boolean {
   const trimmed = expr.trim();
   if (trimmed === "*") return true;
+  const candidateValues = isDow && value === 0 ? [0, 7] : [value];
   for (const part of trimmed.split(",")) {
     const token = part.trim();
     if (!token) continue;
-    if (token.startsWith("*/")) {
-      const step = Number(token.slice(2));
-      if (Number.isInteger(step) && step > 0 && value % step === 0) return true;
+    const slashParts = token.split("/");
+    if (slashParts.length > 2) continue;
+    const rangePart = slashParts[0]!.trim();
+    const stepStr = slashParts[1]?.trim();
+    let step = 1;
+    if (stepStr !== undefined) {
+      step = Number(stepStr);
+      if (!Number.isInteger(step) || step <= 0) continue;
+    }
+
+    if (rangePart === "*") {
+      if (step === 1 || value % step === 0) return true;
       continue;
     }
-    if (token.includes("-")) {
-      const [loStr, hiStr] = token.split("-");
-      const lo = Number(loStr);
-      const hi = Number(hiStr);
-      if (Number.isInteger(lo) && Number.isInteger(hi) && value >= lo && value <= hi) return true;
+
+    if (rangePart.includes("-")) {
+      const bounds = rangePart.split("-");
+      if (bounds.length !== 2) continue;
+      const lo = Number(bounds[0]);
+      const hi = Number(bounds[1]);
+      if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo > hi) continue;
+      for (const v of candidateValues) {
+        if (v >= lo && v <= hi && (v - lo) % step === 0) return true;
+      }
       continue;
     }
-    const exact = Number(token);
-    if (Number.isInteger(exact) && exact === value) return true;
+
+    const exact = Number(rangePart);
+    if (!Number.isInteger(exact)) continue;
+    const normalizedExact = isDow && exact === 7 ? 0 : exact;
+    if (stepStr !== undefined) {
+      if (value >= normalizedExact && (value - normalizedExact) % step === 0) return true;
+    } else if (normalizedExact === value || (isDow && exact === 7 && value === 0)) {
+      return true;
+    }
   }
   return false;
 }
@@ -69,7 +92,7 @@ export function matchesCronInTimezone(cronExpr: string, timezone: string, now = 
     matchCronField(hourF, parts.hour) &&
     matchCronField(domF, parts.day) &&
     matchCronField(monthF, parts.month) &&
-    matchCronField(dowF, parts.dow);
+    matchCronField(dowF, parts.dow, true);
   return { matched, minuteKey: parts.minuteKey };
 }
 
@@ -95,7 +118,8 @@ export async function executeRoutineNow(
   const snap = store.getSnapshot();
   const routine = snap.routines.find((r) => r.id === routineId);
   if (!routine) throw new Error(`Routine not found: ${routineId}`);
-  const bot = snap.bots.find((b) => b.id === routine.botId) ?? snap.bots[0]!;
+  const bot = snap.bots.find((b) => b.id === routine.botId) ?? snap.bots[0];
+  if (!bot) throw new Error(`No available bot to execute routine: ${routineId}`);
   const group = routine.targetGroupId ? snap.groups.find((g) => g.id === routine.targetGroupId) : null;
   const threadId = group?.threadId ?? bot.dmThreadId;
 
@@ -133,26 +157,36 @@ export async function executeRoutineNow(
   }
 
   const saved = store.mutate("routine_ran", (draft, helpers) => {
-    const r = draft.routines.find((x) => x.id === routineId)!;
-    r.lastRunAt = now;
-    r.lastStatus = status;
-    r.lastSummary = summary.slice(0, 280);
+    const r = draft.routines.find((x) => x.id === routineId);
     const msg: Message = {
       id: makeId("msg"), threadId, role: "bot", senderBotId: bot.id, senderName: bot.name,
       kind: "text", text: messageText, createdAt: now,
     };
+    if (!r) {
+      return {
+        routine: { ...routine, lastRunAt: now, lastStatus: status, lastSummary: summary.slice(0, 280) },
+        message: msg,
+        deleted: true,
+      };
+    }
+    r.lastRunAt = now;
+    r.lastStatus = status;
+    r.lastSummary = summary.slice(0, 280);
     (draft.messagesByThread[threadId] ??= []).push(msg);
     const thread = draft.threads.find((t) => t.id === threadId);
     if (thread) { thread.hidden = false; thread.lastMessagePreview = msg.text.slice(0, 120); thread.lastMessageAt = now; }
     helpers.emitMessage(msg);
-    return { routine: r, message: msg };
+    return { routine: r, message: msg, deleted: false };
   });
 
-  const myName = store.getSnapshot().me.name;
-  void notifyPairedMobiles(
-    { kind: classifyMessagePushKind(saved.message.text, myName), threadId: saved.message.threadId },
-    { baseDir: store.dataDir },
-  ).catch(() => {});
+  if (!saved.deleted) {
+    pushMessageToP2pIfRegistered(store, saved.message.threadId, saved.message);
+    const myName = store.getSnapshot().me.name;
+    void notifyPairedMobiles(
+      { kind: classifyMessagePushKind(saved.message.text, myName), threadId: saved.message.threadId },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
+  }
 
   return { ok: true, routine: saved.routine, message: saved.message, telegramSent };
 }

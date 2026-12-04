@@ -170,7 +170,9 @@ export function CreateGroupOrBotSheet({
   useEffect(() => {
     if (mode !== "friend") return;
     let cancelled = false;
-    void fetch(`${base}/api/p2p/status`)
+    void fetch(`${base}/api/p2p/status`, {
+      headers: { ...getAuthHeaders() },
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { shareCard?: string; nodeId?: string } | null) => {
         if (!cancelled && data) {
@@ -208,7 +210,7 @@ export function CreateGroupOrBotSheet({
         try {
           const res = await fetch(`${base}/api/p2p/profile/lookup`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...getAuthHeaders() },
             body: JSON.stringify({ nodeCard: trimmed, nodeId: trimmed, irohNodeId: trimmed }),
           });
           if (seq !== lookupSeqRef.current) return;
@@ -405,7 +407,7 @@ export function CreateGroupOrBotSheet({
     try {
       const res = await fetch(`${base}/api/friends`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           name: finalName,
           irohNodeId: rawInput,

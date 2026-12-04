@@ -35,6 +35,7 @@ import {
   startThreadAiRun,
   stopAiRunByTaskLineId,
 } from "../ai/runner.ts";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
@@ -848,7 +849,7 @@ function syncTaskCardMessageInDraft(
   draft: AppBootstrapSnapshot,
   threadId: string,
   card: LiveTaskCardPayload,
-): void {
+): Message | null {
   const list = draft.messagesByThread[threadId] ?? [];
   const existing = list.find(
     (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === card.taskLineId,
@@ -856,6 +857,32 @@ function syncTaskCardMessageInDraft(
   if (existing) {
     existing.text = card.title;
     existing.liveTaskCard = structuredClone(card);
+    return structuredClone(existing);
+  }
+  return null;
+}
+
+function markWorkerAssignmentsCancelledInDisk(
+  dataDir: string,
+  workerIds: ReadonlySet<string>,
+  now: number,
+): void {
+  if (workerIds.size === 0) return;
+  const all = readAssignments(dataDir);
+  let changed = false;
+  for (const rec of all) {
+    if (
+      workerIds.has(rec.id) &&
+      (rec.status === "queued" || rec.status === "running" || rec.status === "waiting_user")
+    ) {
+      rec.status = "cancelled";
+      rec.completedAt = now;
+      rec.updatedAt = now;
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeAssignments(dataDir, all);
   }
 }
 
@@ -964,9 +991,12 @@ function finalizeLiveTaskCardOnLeadComplete(
   },
 ): void {
   const completedAt = Date.now();
-  store.mutate("live_task_card_completed", (draft) => {
-    removeLiveTaskCardMessageInDraft(draft, params.parentThreadId, params.taskLineId);
+  const p2pToPush = store.mutate("live_task_card_completed", (draft) => {
+    const out: Message[] = [];
+    // Always clear any stale approval/task needsYou for this taskLine before adding blind_pick (if any)
+    removeTaskNeedsYouInDraft(draft, params.taskLineId);
     const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+    let finalizedCardMsg: Message | null = null;
     if (tl) {
       tl.status = params.aborted ? "failed" : "done";
       tl.progressPct = 100;
@@ -978,8 +1008,13 @@ function finalizeLiveTaskCardOnLeadComplete(
         if (params.blindResult) {
           tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
         }
+        finalizedCardMsg = syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
       }
     }
+    if (finalizedCardMsg) {
+      out.push(finalizedCardMsg);
+    }
+    removeLiveTaskCardMessageInDraft(draft, params.parentThreadId, params.taskLineId);
     if (params.blindResult) {
       const msgs = draft.messagesByThread[params.parentThreadId] ?? [];
       const targetMsg =
@@ -987,6 +1022,7 @@ function finalizeLiveTaskCardOnLeadComplete(
         [...msgs].reverse().find((m) => m.role === "bot" && m.senderBotId === params.leadBotId && m.kind === "text");
       if (targetMsg) {
         targetMsg.blindResult = structuredClone(params.blindResult);
+        out.push(structuredClone(targetMsg));
       }
       if (!params.blindResult.winnerWorkerId && !params.aborted) {
         upsertTaskNeedsYouInDraft(draft, {
@@ -999,8 +1035,21 @@ function finalizeLiveTaskCardOnLeadComplete(
         });
       }
     }
-    releaseLeadInDraft(draft, params.leadBotId);
+    const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
+      (other) =>
+        other.id !== params.taskLineId &&
+        other.leadBotId === params.leadBotId &&
+        other.status === "running",
+    );
+    if (!leadHasOtherActiveTask) {
+      releaseLeadInDraft(draft, params.leadBotId);
+    }
+    return out;
   });
+
+  for (const msg of p2pToPush) {
+    pushMessageToP2pIfRegistered(store, params.parentThreadId, msg);
+  }
 }
 
 function buildWorkerSystemContext(params: {
@@ -1244,17 +1293,18 @@ function silentlyResumeLeadForTaskCard(
   const targetPhase = params.resumePhase ?? "summarizing";
 
   // Transition liveTaskCard phase WITHOUT inserting any visible system message
-  store.mutate(
+  const syncedCardMsg = store.mutate(
     targetPhase === "running" ? "live_task_card_running" : "live_task_card_summarizing",
     (draft) => {
       const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+      let updatedMsg: Message | null = null;
       if (tl?.liveTaskCard) {
         tl.liveTaskCard.phase = targetPhase;
         tl.liveTaskCard.updatedAt = now;
         if (params.blindResult) {
           tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
         }
-        syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
+        updatedMsg = syncTaskCardMessageInDraft(draft, params.parentThreadId, tl.liveTaskCard);
       }
       const bot = draft.bots.find((b) => b.id === params.leadBotId);
       if (bot) {
@@ -1262,8 +1312,12 @@ function silentlyResumeLeadForTaskCard(
         bot.turnPhase = "thinking";
         bot.currentActivity = targetPhase === "running" ? "正在执行已批准方案…" : "正在汇总交付结果…";
       }
+      return updatedMsg;
     },
   );
+  if (syncedCardMsg) {
+    pushMessageToP2pIfRegistered(store, params.parentThreadId, syncedCardMsg);
+  }
 
   // Synthetic ephemeral userMsg (NOT persisted in messagesByThread, omitReplyTo: true)
   const syntheticUserMsg: Message = {
@@ -1352,6 +1406,7 @@ function launchWorkersExecutionAsync(
 
   setImmediate(() => {
     void (async () => {
+      try {
       if (mode === "self_claim") {
         // Atomic self-claim pool loop: pool workers concurrently pull pending tasks until empty
         const snapNow = store.getSnapshot();
@@ -1365,6 +1420,7 @@ function launchWorkersExecutionAsync(
         const claimOutcomes: Array<{
           taskId: string;
           title: string;
+          workerId: string;
           workerRole: string;
           model: string;
           status: "done" | "failed";
@@ -1379,7 +1435,7 @@ function launchWorkersExecutionAsync(
               // Atomically find next unclaimed pending task
               const curSnap = store.getSnapshot();
               const curTl = (curSnap.taskLines ?? []).find((t) => t.id === taskLineId);
-              if (!curTl || curTl.status === "failed" || curTl.liveTaskCard?.phase === "completed") {
+              if (!curTl || curTl.status === "failed" || curTl.status === "done" || curTl.liveTaskCard?.phase === "completed") {
                 return;
               }
               const nextTask = (curTl.liveTaskCard?.claimPool?.tasks ?? []).find(
@@ -1388,9 +1444,10 @@ function launchWorkersExecutionAsync(
               if (!nextTask) {
                 store.mutate("claim_worker_done", (draft) => {
                   const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                  const w = tl?.liveTaskCard?.claimPool?.workers.find((x) => x.id === pw.id);
+                  if (!tl || tl.status === "failed" || tl.status === "done" || tl.liveTaskCard?.phase === "completed") return;
+                  const w = tl.liveTaskCard?.claimPool?.workers.find((x) => x.id === pw.id);
                   if (w) w.status = "done";
-                  if (tl?.liveTaskCard) {
+                  if (tl.liveTaskCard) {
                     tl.liveTaskCard.updatedAt = Date.now();
                     syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
                   }
@@ -1402,9 +1459,10 @@ function launchWorkersExecutionAsync(
               const claimedAt = Date.now();
               const workerLabel = `${pw.role} (${pw.model})`;
 
-              store.mutate("claim_task_claimed", (draft) => {
+              const claimedCardMsg = store.mutate("claim_task_claimed", (draft) => {
                 const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                if (!tl?.liveTaskCard?.claimPool) return;
+                if (!tl?.liveTaskCard?.claimPool) return null;
+                if (tl.status === "failed" || tl.status === "done" || tl.liveTaskCard.phase === "completed") return null;
                 const taskItem = tl.liveTaskCard.claimPool.tasks.find((t) => t.id === nextTask.id);
                 if (taskItem) {
                   taskItem.status = "claimed";
@@ -1416,13 +1474,17 @@ function launchWorkersExecutionAsync(
                 if (w) w.status = "running";
                 tl.liveTaskCard.updatedAt = claimedAt;
                 tl.updatedAt = claimedAt;
-                syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+                const msg = syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
                 setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalTasks);
+                return msg;
               });
+              if (claimedCardMsg) {
+                pushMessageToP2pIfRegistered(store, parentThreadId, claimedCardMsg);
+              }
 
               const outcome = await runSingleWorkerExecution(store, {
                 taskLineId,
-                assignmentId: nextTask.id,
+                assignmentId: pw.id,
                 workerBotId: `worker_${pw.id}_${nextTask.id}`,
                 role: pw.role,
                 engine: pw.engine,
@@ -1444,6 +1506,7 @@ function launchWorkersExecutionAsync(
               claimOutcomes.push({
                 taskId: nextTask.id,
                 title: nextTask.title,
+                workerId: pw.id,
                 workerRole: pw.role,
                 model: pw.model,
                 status: outcome.status,
@@ -1451,9 +1514,16 @@ function launchWorkersExecutionAsync(
                 output: outcome.output,
               });
 
-              store.mutate("claim_task_settled", (draft) => {
+              updateWorkerRecordInDisk(store.dataDir, pw.id, {
+                resultSummary: `${nextTask.title}：${outcome.output}`.slice(0, 1200),
+                ...(outcome.workerSessionId ? { workerSessionId: outcome.workerSessionId } : {}),
+              });
+
+              const settledCardMsg = store.mutate("claim_task_settled", (draft) => {
                 const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-                if (!tl?.liveTaskCard?.claimPool) return;
+                if (!tl?.liveTaskCard?.claimPool) return null;
+                const isTerminated =
+                  tl.status === "failed" || tl.status === "done" || tl.liveTaskCard.phase === "completed";
                 const taskItem = tl.liveTaskCard.claimPool.tasks.find((t) => t.id === nextTask.id);
                 if (taskItem) {
                   taskItem.status = outcome.status;
@@ -1462,7 +1532,7 @@ function launchWorkersExecutionAsync(
                   taskItem.output = outcome.output;
                 }
                 const w = tl.liveTaskCard.claimPool.workers.find((x) => x.id === pw.id);
-                if (w) w.status = "idle";
+                if (w) w.status = isTerminated ? "done" : "idle";
                 const sub = tl.subagents.find((s) => s.id === pw.id);
                 if (sub) {
                   sub.summary = stripFileMarkdownLinks(`${nextTask.title}：${outcome.summary}`).slice(0, 180);
@@ -1470,9 +1540,15 @@ function launchWorkersExecutionAsync(
                 tl.progressPct = totalTasks > 0 ? Math.round((completedCount / totalTasks) * 100) : 100;
                 tl.liveTaskCard.updatedAt = settledAt;
                 tl.updatedAt = settledAt;
-                syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
-                setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalTasks);
+                const msg = syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+                if (!isTerminated) {
+                  setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalTasks);
+                }
+                return isTerminated ? null : msg;
               });
+              if (settledCardMsg) {
+                pushMessageToP2pIfRegistered(store, parentThreadId, settledCardMsg);
+              }
             }
           }),
         );
@@ -1480,8 +1556,24 @@ function launchWorkersExecutionAsync(
         // Check if cancelled mid-flight
         const postSnap = store.getSnapshot();
         const postTl = (postSnap.taskLines ?? []).find((t) => t.id === taskLineId);
-        if (!postTl || postTl.status === "failed" || postTl.liveTaskCard?.phase === "completed") {
+        if (!postTl || postTl.status === "failed" || postTl.status === "done" || postTl.liveTaskCard?.phase === "completed") {
           return;
+        }
+
+        // Persist final pool worker statuses to assignments.json
+        const poolSettledAt = Date.now();
+        for (const pw of poolWorkers) {
+          const workerRuns = claimOutcomes.filter((o) => o.workerId === pw.id);
+          const allFailed = workerRuns.length > 0 && workerRuns.every((o) => o.status === "failed");
+          const combinedSummary = workerRuns
+            .map((o) => `${o.title} (${o.status}): ${o.summary}`)
+            .join(" | ")
+            .slice(0, 1200);
+          updateWorkerRecordInDisk(store.dataDir, pw.id, {
+            status: allFailed ? "failed" : "done",
+            ...(combinedSummary ? { resultSummary: combinedSummary } : {}),
+            completedAt: poolSettledAt,
+          });
         }
 
         // Mark all pool subagents done
@@ -1560,9 +1652,11 @@ function launchWorkersExecutionAsync(
             completedAt: settledAt,
           });
 
-          store.mutate("worker_settled", (draft) => {
+          const settledCardMsg = store.mutate("worker_settled", (draft) => {
             const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-            if (!tl) return;
+            if (!tl) return null;
+            const isTerminated =
+              tl.status === "failed" || tl.status === "done" || tl.liveTaskCard?.phase === "completed";
             const sub = tl.subagents.find((s) => s.id === desc.record.id) as WorkerSubagentRun | undefined;
             if (sub) {
               sub.status = outcome.status;
@@ -1583,12 +1677,19 @@ function launchWorkersExecutionAsync(
               tl.progressPct = Math.round((settledSub / totalSub) * 100);
             }
             tl.updatedAt = settledAt;
+            let cardMsg: Message | null = null;
             if (tl.liveTaskCard) {
               tl.liveTaskCard.updatedAt = settledAt;
-              syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+              cardMsg = syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
             }
-            setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalWorkers);
+            if (!isTerminated) {
+              setLeadOccupiedInDraft(draft, effectiveFromBotId, completedCount, totalWorkers);
+            }
+            return isTerminated ? null : cardMsg;
           });
+          if (settledCardMsg) {
+            pushMessageToP2pIfRegistered(store, parentThreadId, settledCardMsg);
+          }
 
           return outcome;
         }),
@@ -1597,7 +1698,7 @@ function launchWorkersExecutionAsync(
       // Check if cancelled mid-flight
       const postSnap = store.getSnapshot();
       const postTl = (postSnap.taskLines ?? []).find((t) => t.id === taskLineId);
-      if (!postTl || postTl.status === "failed" || postTl.liveTaskCard?.phase === "completed") {
+      if (!postTl || postTl.status === "failed" || postTl.status === "done" || postTl.liveTaskCard?.phase === "completed") {
         return;
       }
 
@@ -1646,6 +1747,48 @@ function launchWorkersExecutionAsync(
         blindResult,
         customRunner: leadCustomRunner,
       });
+      } catch (unexpectedErr) {
+        const errNow = Date.now();
+        console.error("[3pace assignments] launchWorkersExecutionAsync failed:", unexpectedErr);
+        const failedCardMsg = store.mutate("workers_execution_failed", (draft) => {
+          const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+          removeTaskNeedsYouInDraft(draft, taskLineId);
+          let cardMsg: Message | null = null;
+          if (tl && tl.status !== "done") {
+            tl.status = "failed";
+            tl.completedAt = errNow;
+            tl.updatedAt = errNow;
+            for (const sub of tl.subagents) {
+              if (sub.status === "running") sub.status = "failed";
+            }
+            if (tl.liveTaskCard) {
+              tl.liveTaskCard.phase = "completed";
+              tl.liveTaskCard.updatedAt = errNow;
+              for (const w of tl.liveTaskCard.workers ?? []) {
+                if (w.status === "running" || w.status === "pending") {
+                  w.status = "failed";
+                  w.completedAt = errNow;
+                }
+              }
+              cardMsg = syncTaskCardMessageInDraft(draft, parentThreadId, tl.liveTaskCard);
+            }
+            removeLiveTaskCardMessageInDraft(draft, parentThreadId, taskLineId);
+          }
+          const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
+            (other) =>
+              other.id !== taskLineId &&
+              other.leadBotId === effectiveFromBotId &&
+              other.status === "running",
+          );
+          if (!leadHasOtherActiveTask) {
+            releaseLeadInDraft(draft, effectiveFromBotId);
+          }
+          return cardMsg;
+        });
+        if (failedCardMsg) {
+          pushMessageToP2pIfRegistered(store, parentThreadId, failedCardMsg);
+        }
+      }
     })();
   });
 }
@@ -1935,7 +2078,7 @@ export function spawnWorkers(
       activeTaskLine.liveTaskCard = structuredClone(liveCard);
       activeTaskLine.updatedAt = now;
 
-      upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, liveCard);
+      const cardMsg = upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, liveCard);
       upsertTaskNeedsYouInDraft(draft, {
         taskLineId: activeTaskLine.id,
         kind: "approval",
@@ -1946,8 +2089,10 @@ export function spawnWorkers(
         createdAt: now,
       });
       releaseLeadInDraft(draft, effectiveFromBotId);
-      return { taskLineId: activeTaskLine.id, liveCard };
+      return { taskLineId: activeTaskLine.id, liveCard, cardMsg: structuredClone(cardMsg) };
     });
+
+    pushMessageToP2pIfRegistered(store, parentThreadId, gated.cardMsg);
 
     void notifyPairedMobiles(
       {
@@ -1983,7 +2128,7 @@ export function spawnWorkers(
   writeAssignments(store.dataDir, existingAssignments);
 
   // Strictly match TaskLineItem belonging to THIS Lead bot in THIS thread (prevent cross-contamination!)
-  const { taskLineId, liveTaskCard } = store.mutate("workers_spawned", (draft, helpers) => {
+  const { taskLineId, liveTaskCard, cardMsg: spawnedCardMsg } = store.mutate("workers_spawned", (draft, helpers) => {
     let activeTaskLine: TaskLineItem | undefined = input.taskLineId
       ? (draft.taskLines ?? []).find((tl) => tl.id === input.taskLineId)
       : (draft.taskLines ?? []).find(
@@ -2067,16 +2212,20 @@ export function spawnWorkers(
     activeTaskLine.liveTaskCard = structuredClone(card);
     activeTaskLine.updatedAt = now;
 
-    upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, card);
+    const cardMsg = upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, card);
     const totalCount = mode === "self_claim" ? claimPoolTasks.length || workerDescriptors.length : workerDescriptors.length;
     setLeadOccupiedInDraft(draft, effectiveFromBotId, 0, totalCount);
 
-    return { taskLineId: activeTaskLine.id, liveTaskCard: card };
+    return { taskLineId: activeTaskLine.id, liveTaskCard: card, cardMsg: structuredClone(cardMsg) };
   });
 
+  pushMessageToP2pIfRegistered(store, parentThreadId, spawnedCardMsg);
+
   const shouldTriggerAsync =
-    input.triggerAsync === true ||
-    (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+    input.triggerAsync === false
+      ? false
+      : input.triggerAsync === true ||
+        (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
   if (shouldTriggerAsync) {
     launchWorkersExecutionAsync(store, {
@@ -2164,14 +2313,17 @@ export function patchLiveTaskCard(
     }
     card.updatedAt = now;
     tl.updatedAt = now;
-    syncTaskCardMessageInDraft(draft, tl.threadId, card);
-    return { taskLine: structuredClone(tl), liveTaskCard: structuredClone(card) };
+    const cardMsg = syncTaskCardMessageInDraft(draft, tl.threadId, card);
+    return { taskLine: structuredClone(tl), liveTaskCard: structuredClone(card), cardMsg, threadId: tl.threadId };
   });
 
   if (!updated) {
     return { ok: false, error: `TaskLine not found: ${taskLineId}` };
   }
-  return { ok: true, ...updated };
+  if (updated.cardMsg) {
+    pushMessageToP2pIfRegistered(store, updated.threadId, updated.cardMsg);
+  }
+  return { ok: true, taskLine: updated.taskLine, liveTaskCard: updated.liveTaskCard };
 }
 
 export function approveLiveTaskCard(
@@ -2195,6 +2347,16 @@ export function approveLiveTaskCard(
     return { ok: false, error: `Live task card not found: ${taskLineId}` };
   }
 
+  // Idempotent approve guard: only transition when awaiting_approval
+  if (tl.liveTaskCard.phase !== "awaiting_approval") {
+    return {
+      ok: true,
+      taskLineId,
+      phase: tl.liveTaskCard.phase,
+      liveTaskCard: structuredClone(tl.liveTaskCard),
+    };
+  }
+
   const card = structuredClone(tl.liveTaskCard);
   const mode = card.mode;
   const now = Date.now();
@@ -2203,25 +2365,40 @@ export function approveLiveTaskCard(
   const leadBotName = leadBot?.name ?? "Lead";
 
   const shouldTriggerAsync =
-    opts?.triggerAsync === true ||
-    Boolean(opts?.customWorkerRunner || opts?.leadCustomRunner) ||
-    (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+    opts?.triggerAsync === false
+      ? false
+      : opts?.triggerAsync === true ||
+        Boolean(opts?.customWorkerRunner || opts?.leadCustomRunner) ||
+        (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
   if (mode === "solo") {
-    const nextCard = store.mutate("live_task_card_approved", (draft, helpers) => {
+    const soloRes = store.mutate("live_task_card_approved", (draft, helpers) => {
       const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-      if (!targetTl?.liveTaskCard) return null;
+      if (!targetTl?.liveTaskCard || targetTl.liveTaskCard.phase !== "awaiting_approval") return null;
       targetTl.status = "running";
       targetTl.updatedAt = now;
       targetTl.liveTaskCard.approvalRequired = false;
       targetTl.liveTaskCard.phase = "running";
       targetTl.liveTaskCard.updatedAt = now;
-      upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+      const cardMsg = upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
       removeTaskNeedsYouInDraft(draft, taskLineId);
       setLeadOccupiedInDraft(draft, leadBotId, 0, Math.max(1, targetTl.liveTaskCard.steps?.length ?? 1));
-      return structuredClone(targetTl.liveTaskCard);
+      return { card: structuredClone(targetTl.liveTaskCard), cardMsg: structuredClone(cardMsg) };
     });
 
+    if (!soloRes) {
+      const latestTl = (store.getSnapshot().taskLines ?? []).find((t) => t.id === taskLineId);
+      return {
+        ok: true,
+        taskLineId,
+        phase: latestTl?.liveTaskCard?.phase ?? "running",
+        liveTaskCard: latestTl?.liveTaskCard ? structuredClone(latestTl.liveTaskCard) : undefined,
+      };
+    }
+
+    pushMessageToP2pIfRegistered(store, tl.threadId, soloRes.cardMsg);
+
+    const nextCard = soloRes.card;
     if (shouldTriggerAsync && nextCard) {
       const stepsList = (nextCard.steps ?? [])
         .map((s, idx) => `${idx + 1}. ${s.title}${s.prompt ? `：${s.prompt}` : ""}`)
@@ -2247,8 +2424,8 @@ export function approveLiveTaskCard(
     return {
       ok: true,
       taskLineId,
-      phase: nextCard?.phase ?? "running",
-      liveTaskCard: nextCard ?? undefined,
+      phase: nextCard.phase,
+      liveTaskCard: nextCard,
     };
   }
 
@@ -2332,13 +2509,9 @@ export function approveLiveTaskCard(
     });
   }
 
-  const existingAssignments = readAssignments(store.dataDir);
-  existingAssignments.push(...createdRecords);
-  writeAssignments(store.dataDir, existingAssignments);
-
-  const nextCard = store.mutate("live_task_card_approved", (draft, helpers) => {
+  const approveTx = store.mutate("live_task_card_approved", (draft, helpers) => {
     const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-    if (!targetTl?.liveTaskCard) return null;
+    if (!targetTl?.liveTaskCard || targetTl.liveTaskCard.phase !== "awaiting_approval") return null;
     targetTl.status = "running";
     targetTl.updatedAt = now;
     targetTl.liveTaskCard.approvalRequired = false;
@@ -2370,16 +2543,33 @@ export function approveLiveTaskCard(
       }
     }
 
-    upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+    const cardMsg = upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
     removeTaskNeedsYouInDraft(draft, taskLineId);
     const totalCount =
       mode === "self_claim"
         ? targetTl.liveTaskCard.claimPool?.tasks.length || workerDescriptors.length
         : workerDescriptors.length;
     setLeadOccupiedInDraft(draft, leadBotId, 0, totalCount);
-    return structuredClone(targetTl.liveTaskCard);
+    return { card: structuredClone(targetTl.liveTaskCard), cardMsg: structuredClone(cardMsg) };
   });
 
+  if (!approveTx) {
+    const latestTl = (store.getSnapshot().taskLines ?? []).find((t) => t.id === taskLineId);
+    return {
+      ok: true,
+      taskLineId,
+      phase: latestTl?.liveTaskCard?.phase ?? "running",
+      liveTaskCard: latestTl?.liveTaskCard ? structuredClone(latestTl.liveTaskCard) : undefined,
+    };
+  }
+
+  const existingAssignments = readAssignments(store.dataDir);
+  existingAssignments.push(...createdRecords);
+  writeAssignments(store.dataDir, existingAssignments);
+
+  pushMessageToP2pIfRegistered(store, tl.threadId, approveTx.cardMsg);
+
+  const nextCard = approveTx.card;
   if (shouldTriggerAsync && nextCard) {
     launchWorkersExecutionAsync(store, {
       taskLineId,
@@ -2401,8 +2591,8 @@ export function approveLiveTaskCard(
   return {
     ok: true,
     taskLineId,
-    phase: nextCard?.phase ?? "running",
-    liveTaskCard: nextCard ?? undefined,
+    phase: nextCard.phase,
+    liveTaskCard: nextCard,
   };
 }
 
@@ -2411,28 +2601,80 @@ export function cancelLiveTaskCard(
   taskLineId: string,
 ): { ok: boolean; error?: string; taskLineId?: string; cancelled?: boolean } {
   abortTaskLineWorkers(taskLineId);
+  stopAiRunByTaskLineId(store, taskLineId);
   const now = Date.now();
   const res = store.mutate("live_task_card_cancelled", (draft) => {
     const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
     if (!tl) return null;
-    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
     removeTaskNeedsYouInDraft(draft, taskLineId);
+    const workerIds = new Set<string>();
     tl.status = "failed";
     tl.completedAt = now;
     tl.updatedAt = now;
+    for (const st of tl.steps) {
+      if (st.status === "running" || st.status === "pending") st.status = "blocked";
+    }
     for (const sub of tl.subagents) {
+      workerIds.add(sub.id);
       if (sub.status === "running") sub.status = "failed";
     }
+    let cancelledCardMsg: Message | null = null;
     if (tl.liveTaskCard) {
       tl.liveTaskCard.phase = "completed";
+      tl.liveTaskCard.approvalRequired = false;
       tl.liveTaskCard.updatedAt = now;
+      if (tl.liveTaskCard.steps) {
+        for (const st of tl.liveTaskCard.steps) {
+          if (st.status === "running" || st.status === "pending") {
+            st.status = "blocked";
+            st.completedAt = now;
+          }
+        }
+      }
+      if (tl.liveTaskCard.workers) {
+        for (const w of tl.liveTaskCard.workers) {
+          workerIds.add(w.id);
+          if (w.status === "running" || w.status === "pending") {
+            w.status = "failed";
+            w.completedAt = now;
+            w.summary = w.summary || "已取消";
+          }
+        }
+      }
+      if (tl.liveTaskCard.claimPool) {
+        for (const w of tl.liveTaskCard.claimPool.workers) {
+          workerIds.add(w.id);
+          w.status = "done";
+        }
+        for (const t of tl.liveTaskCard.claimPool.tasks) {
+          if (t.status === "pending" || t.status === "claimed") {
+            t.status = "failed";
+            t.completedAt = now;
+            t.summary = t.summary || "已取消";
+          }
+        }
+      }
+      cancelledCardMsg = syncTaskCardMessageInDraft(draft, tl.threadId, tl.liveTaskCard);
     }
-    releaseLeadInDraft(draft, tl.leadBotId);
-    return { taskLineId: tl.id };
+    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
+    const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
+      (other) =>
+        other.id !== taskLineId &&
+        other.leadBotId === tl.leadBotId &&
+        other.status === "running",
+    );
+    if (!leadHasOtherActiveTask) {
+      releaseLeadInDraft(draft, tl.leadBotId);
+    }
+    return { taskLineId: tl.id, threadId: tl.threadId, workerIds: Array.from(workerIds), cancelledCardMsg };
   });
 
   if (!res) {
     return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+  markWorkerAssignmentsCancelledInDisk(store.dataDir, new Set(res.workerIds), now);
+  if (res.cancelledCardMsg) {
+    pushMessageToP2pIfRegistered(store, res.threadId, res.cancelledCardMsg);
   }
   return { ok: true, taskLineId: res.taskLineId, cancelled: true };
 }
@@ -2487,7 +2729,12 @@ export function adoptBlindContender(
       thread.lastMessageAt = now;
     }
     helpers.emitMessage(confirmMsg);
-    return { notFoundContender: false as const, message: confirmMsg };
+    return {
+      notFoundContender: false as const,
+      threadId: tl.threadId,
+      message: confirmMsg,
+      updatedBlindMsg: blindMsg ? structuredClone(blindMsg) : null,
+    };
   });
 
   if (!res) {
@@ -2496,6 +2743,10 @@ export function adoptBlindContender(
   if (res.notFoundContender) {
     return { ok: false, error: `Blind contender not found: ${cleanWorkerId}` };
   }
+  if (res.updatedBlindMsg) {
+    pushMessageToP2pIfRegistered(store, res.threadId, res.updatedBlindMsg);
+  }
+  pushMessageToP2pIfRegistered(store, res.threadId, res.message);
   return {
     ok: true,
     taskLineId,
@@ -2580,7 +2831,7 @@ export function saveBlindReferenceToModelLab(
   saveModelLabRun(store.dataDir, record);
 
   const now = Date.now();
-  store.mutate("blind_reference_saved", (draft) => {
+  const updatedBlindMsg = store.mutate("blind_reference_saved", (draft) => {
     const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
     if (targetTl?.liveTaskCard?.blindResult) {
       targetTl.liveTaskCard.blindResult.labRunId = labRunId;
@@ -2594,8 +2845,14 @@ export function saveBlindReferenceToModelLab(
     if (targetMsg?.blindResult) {
       targetMsg.blindResult.labRunId = labRunId;
       targetMsg.blindResult.savedAsReference = true;
+      return structuredClone(targetMsg);
     }
+    return null;
   });
+
+  if (updatedBlindMsg) {
+    pushMessageToP2pIfRegistered(store, tl.threadId, updatedBlindMsg);
+  }
 
   return {
     ok: true,
@@ -2619,11 +2876,11 @@ export function stopTaskLineById(
   stopAiRunByTaskLineId(store, taskLineId);
 
   const now = Date.now();
-  store.mutate("task_line_stopped", (draft) => {
+  const stopMeta = store.mutate("task_line_stopped", (draft) => {
     const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-    if (!tl) return;
-    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
+    if (!tl) return null;
     removeTaskNeedsYouInDraft(draft, taskLineId);
+    const workerIds = new Set<string>();
     tl.status = "failed";
     tl.completedAt = now;
     tl.updatedAt = now;
@@ -2631,20 +2888,32 @@ export function stopTaskLineById(
       if (st.status === "running") st.status = "blocked";
     }
     for (const sub of tl.subagents) {
+      workerIds.add(sub.id);
       if (sub.status === "running") sub.status = "failed";
     }
+    let stoppedCardMsg: Message | null = null;
     if (tl.liveTaskCard) {
       tl.liveTaskCard.phase = "completed";
+      tl.liveTaskCard.approvalRequired = false;
       tl.liveTaskCard.updatedAt = now;
       if (tl.liveTaskCard.workers) {
         for (const w of tl.liveTaskCard.workers) {
+          workerIds.add(w.id);
           if (w.status === "running" || w.status === "pending") {
             w.status = "failed";
             w.completedAt = now;
           }
         }
       }
+      if (tl.liveTaskCard.claimPool) {
+        for (const w of tl.liveTaskCard.claimPool.workers) {
+          workerIds.add(w.id);
+          w.status = "done";
+        }
+      }
+      stoppedCardMsg = syncTaskCardMessageInDraft(draft, tl.threadId, tl.liveTaskCard);
     }
+    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
     const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
       (other) =>
         other.id !== taskLineId &&
@@ -2654,7 +2923,15 @@ export function stopTaskLineById(
     if (!leadHasOtherActiveTask) {
       releaseLeadInDraft(draft, tl.leadBotId);
     }
+    return { threadId: tl.threadId, workerIds: Array.from(workerIds), stoppedCardMsg };
   });
+
+  if (stopMeta) {
+    markWorkerAssignmentsCancelledInDisk(store.dataDir, new Set(stopMeta.workerIds), now);
+    if (stopMeta.stoppedCardMsg) {
+      pushMessageToP2pIfRegistered(store, stopMeta.threadId, stopMeta.stoppedCardMsg);
+    }
+  }
 
   return { ok: true, taskLineId, stopped: true };
 }

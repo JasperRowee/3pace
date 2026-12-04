@@ -291,13 +291,63 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
   }
 
   snap.taskLines ??= [];
+  snap.inbox ??= [];
   return migratedPresetsOrSkills;
+}
+
+function safeParseJson<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function pruneOrphanedNeedsYou(snap: AppBootstrapSnapshot): boolean {
+  if (!Array.isArray(snap.needsYou) || snap.needsYou.length === 0) return false;
+  const threadIds = new Set((snap.threads ?? []).map((t) => t.id));
+  const actionCardStatusById = new Map<string, string>();
+  for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+    if (!Array.isArray(msgs)) continue;
+    for (const m of msgs) {
+      if (m?.actionCard?.id) {
+        actionCardStatusById.set(m.actionCard.id, m.actionCard.status);
+      }
+    }
+  }
+  const taskLineById = new Map<string, TaskLineItem>();
+  for (const tl of snap.taskLines ?? []) {
+    if (tl?.id) taskLineById.set(tl.id, tl);
+  }
+
+  const prevLen = snap.needsYou.length;
+  snap.needsYou = snap.needsYou.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (!item.threadId || !threadIds.has(item.threadId)) return false;
+    if (item.actionCardId) {
+      const cardStatus = actionCardStatusById.get(item.actionCardId);
+      if (!cardStatus || cardStatus !== "pending") return false;
+    }
+    if (item.taskLineId) {
+      const tl = taskLineById.get(item.taskLineId);
+      if (!tl) return false;
+      if (item.kind === "blind_pick") {
+        // Keep blind_pick actionable after the taskLine finishes until a winner is selected
+        if (tl.status === "failed") return false;
+        if (tl.status === "done" && tl.liveTaskCard?.blindResult?.winnerWorkerId) return false;
+      } else if (tl.status === "done" || tl.status === "failed") {
+        return false;
+      }
+    }
+    return true;
+  });
+  return snap.needsYou.length !== prevLen;
 }
 
 const ENTITY_COLLECTIONS = [
   "friends", "projects", "bots", "groups", "threads", "needsYou", "taskLines",
   "reviewDiffs", "artifacts", "processes", "docs", "mountedFolders",
-  "miniApps", "routines", "skills", "thinkingPresets", "workflows", "mcpServers", "models",
+  "miniApps", "routines", "skills", "thinkingPresets", "workflows", "mcpServers", "models", "inbox",
 ] as const;
 
 export interface PendingCardOp {
@@ -307,7 +357,8 @@ export interface PendingCardOp {
     | "project_policy_override"
     | "bot_call_override"
     | "permission_block"
-    | "os_control_exec";
+    | "os_control_exec"
+    | "execution_plan_resume";
   docId?: string;
   targetKind?: "friend" | "project";
   targetId?: string;
@@ -332,6 +383,12 @@ export interface PendingCardOp {
   requiredAccess?: "read" | "write";
   resumeSheetCenter?: boolean;
   selectionLabel?: string;
+  legacyWorkflowId?: string | null;
+  legacyWorkflowStepIndex?: number;
+  parentTaskLineId?: string | null;
+  taskStepId?: string | null;
+  handoffDepth?: number;
+  senderUserId?: string;
   summary: string;
 }
 
@@ -361,6 +418,7 @@ export class ThreePaceStore {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS kv_state (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -415,19 +473,24 @@ export class ThreePaceStore {
       getReviewSheets: (reviewId) => {
         if (stagedReviewSheets.has(reviewId)) return structuredClone(stagedReviewSheets.get(reviewId)!);
         const row = this.db.prepare("SELECT before_sheets_json FROM review_snapshots WHERE review_id = ?").get(reviewId) as { before_sheets_json: string } | undefined;
-        return row ? (JSON.parse(row.before_sheets_json) as SheetTab[]) : null;
+        return row ? safeParseJson<SheetTab[]>(row.before_sheets_json) : null;
       },
-      saveCardOp: (cardId, op) => stagedCardOps.set(cardId, structuredClone(op)),
+      saveCardOp: (cardId, op) => {
+        poppedCardIds.delete(cardId);
+        stagedCardOps.set(cardId, structuredClone(op));
+      },
       popCardOp: (cardId) => {
+        if (poppedCardIds.has(cardId)) return null;
         if (stagedCardOps.has(cardId)) {
           const val = stagedCardOps.get(cardId)!;
           stagedCardOps.delete(cardId);
+          poppedCardIds.add(cardId);
           return structuredClone(val);
         }
         const row = this.db.prepare("SELECT op_json FROM card_pending_ops WHERE card_id = ?").get(cardId) as { op_json: string } | undefined;
         if (!row) return null;
         poppedCardIds.add(cardId);
-        return JSON.parse(row.op_json) as PendingCardOp;
+        return safeParseJson<PendingCardOp>(row.op_json);
       },
     };
 
@@ -453,9 +516,9 @@ export class ThreePaceStore {
     const now = Date.now();
     const upsertKv = this.db.prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)");
     const deleteCol = this.db.prepare("DELETE FROM entities WHERE collection = ?");
-    const insertEntity = this.db.prepare("INSERT INTO entities (collection, id, position, data_json, updated_at) VALUES (?, ?, ?, ?, ?)");
+    const insertEntity = this.db.prepare("INSERT OR REPLACE INTO entities (collection, id, position, data_json, updated_at) VALUES (?, ?, ?, ?, ?)");
     const clearMessages = this.db.prepare("DELETE FROM messages");
-    const insertMessage = this.db.prepare("INSERT INTO messages (id, thread_id, position, created_at, data_json) VALUES (?, ?, ?, ?, ?)");
+    const insertMessage = this.db.prepare("INSERT OR REPLACE INTO messages (id, thread_id, position, created_at, data_json) VALUES (?, ?, ?, ?, ?)");
     const upsertReviewSnap = this.db.prepare("INSERT OR REPLACE INTO review_snapshots (review_id, before_sheets_json, created_at) VALUES (?, ?, ?)");
     const upsertCardOp = this.db.prepare("INSERT OR REPLACE INTO card_pending_ops (card_id, op_json, created_at) VALUES (?, ?, ?)");
     const deleteCardOp = this.db.prepare("DELETE FROM card_pending_ops WHERE card_id = ?");
@@ -489,7 +552,14 @@ export class ThreePaceStore {
       for (const cardId of poppedCardIds) deleteCardOp.run(cardId);
       this.db.exec("COMMIT");
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        const dbWithTx = this.db as unknown as { isTransaction?: boolean };
+        if (dbWithTx.isTransaction !== false) {
+          this.db.exec("ROLLBACK");
+        }
+      } catch {
+        // ignore rollback error if transaction already ended
+      }
       throw err;
     }
   }
@@ -578,8 +648,13 @@ export class ThreePaceStore {
       }
     }
 
+    const parsedMe = safeParseJson<AppBootstrapSnapshot["me"]>(meRow.value_json);
+    const safeMe = parsedMe && typeof parsedMe === "object"
+      ? parsedMe
+      : createInitialSeed(this.dataDir).snapshot.me;
+
     const partial: Record<string, unknown> = {
-      me: JSON.parse(meRow.value_json),
+      me: safeMe,
       activeThinkingPresetId,
       customThinkingCategories,
       ...(coreWorkflows ? { coreWorkflows } : {}),
@@ -589,13 +664,25 @@ export class ThreePaceStore {
     };
     const selectCol = this.db.prepare("SELECT data_json FROM entities WHERE collection = ? ORDER BY position ASC");
     for (const col of ENTITY_COLLECTIONS) {
-      partial[col] = (selectCol.all(col) as Array<{ data_json: string }>).map((r) => JSON.parse(r.data_json));
+      const parsedItems: unknown[] = [];
+      for (const row of selectCol.all(col) as Array<{ data_json: string }>) {
+        const item = safeParseJson<unknown>(row.data_json);
+        if (item && typeof item === "object") {
+          parsedItems.push(item);
+        }
+      }
+      partial[col] = parsedItems;
     }
     const messagesByThread: Record<string, Message[]> = {};
-    for (const t of partial.threads as Array<{ id: string }>) messagesByThread[t.id] = [];
+    for (const t of partial.threads as Array<{ id: string }>) {
+      if (t && typeof t.id === "string") messagesByThread[t.id] = [];
+    }
     const msgRows = this.db.prepare("SELECT thread_id, data_json FROM messages ORDER BY thread_id ASC, position ASC").all() as Array<{ thread_id: string; data_json: string }>;
     for (const row of msgRows) {
-      (messagesByThread[row.thread_id] ??= []).push(JSON.parse(row.data_json) as Message);
+      const parsedMsg = safeParseJson<Message>(row.data_json);
+      if (parsedMsg && typeof parsedMsg === "object" && typeof parsedMsg.id === "string") {
+        (messagesByThread[row.thread_id] ??= []).push(parsedMsg);
+      }
     }
     partial.messagesByThread = messagesByThread;
 
@@ -629,6 +716,7 @@ export class ThreePaceStore {
     const lackedNorms = (loaded.projects ?? []).some((p) => !Array.isArray(p.normDocs) || p.normDocs.length === 0);
     const hadNoHistoryTasks = (loaded.taskLines ?? []).filter((t) => t.source === "history").length === 0;
     const migratedPresetsOrSkills = normalizeSnapshotEntities(loaded, this.dataDir);
+    const prunedNeedsYou = pruneOrphanedNeedsYou(loaded);
     const importedHistoryNow =
       hadNoHistoryTasks && (loaded.taskLines ?? []).some((t) => t.source === "history");
     if (
@@ -638,7 +726,8 @@ export class ThreePaceStore {
       lackedNorms ||
       !modelDomainPrefsRow ||
       importedHistoryNow ||
-      migratedPresetsOrSkills
+      migratedPresetsOrSkills ||
+      prunedNeedsYou
     ) {
       this.persistFullSnapshot(loaded);
     }

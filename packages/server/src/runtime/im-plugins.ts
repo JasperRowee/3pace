@@ -422,10 +422,52 @@ function sanitizeCliMessage(raw: string, fallback: string): string {
   return firstMeaningful.length > 160 ? `${firstMeaningful.slice(0, 160)}…` : firstMeaningful;
 }
 
+const LARK_OAUTH_HOSTS = new Set([
+  "open.feishu.cn",
+  "open.larksuite.com",
+  "accounts.feishu.cn",
+  "passport.feishu.cn",
+  "login.larksuite.com",
+  "accounts.larksuite.com",
+  "passport.larksuite.com",
+]);
+
+function isLarkOAuthAuthorizeUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    const fullLower = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    // Never treat documentation, package registry, or issue links as OAuth login URLs
+    if (
+      host === "github.com" ||
+      host.endsWith(".github.com") ||
+      host === "npmjs.com" ||
+      host.endsWith(".npmjs.com") ||
+      host === "nodejs.org" ||
+      fullLower.includes("/document/") ||
+      fullLower.includes("/docs/") ||
+      fullLower.includes("/issues/")
+    ) {
+      return false;
+    }
+    if (LARK_OAUTH_HOSTS.has(host)) return true;
+    return fullLower.includes("/oauth") || fullLower.includes("authorize");
+  } catch {
+    return false;
+  }
+}
+
 function extractFirstHttpUrl(raw: string): string | undefined {
   const stripped = raw.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
-  const match = stripped.match(/https?:\/\/[^\s"'<>)\]]+/i);
-  return match?.[0];
+  const matches = stripped.matchAll(/https?:\/\/[^\s"'<>)\]]+/gi);
+  for (const m of matches) {
+    const candidate = m[0].replace(/[.,;!?]+$/, "");
+    if (isLarkOAuthAuthorizeUrl(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 function runCommandWithOutput(
@@ -629,6 +671,51 @@ export function toggleImPlugin(dataDir: string, id: ImPluginId, enabled: boolean
   return buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
 }
 
+function clearImPluginSecrets(dataDir: string, id: ImPluginId): void {
+  const secretsFile = loadImPluginSecrets(dataDir);
+  if (secretsFile.secrets[id] !== undefined) {
+    delete secretsFile.secrets[id];
+    saveImPluginSecrets(dataDir, secretsFile);
+  }
+}
+
+async function logoutLarkCliBestEffort(binary: string | null, domain: "feishu" | "lark"): Promise<void> {
+  if (!binary || process.env.THREE_PACE_TEST_MODE === "1") return;
+  try {
+    await execFileAsync(binary, ["auth", "logout", "--profile", domain], {
+      timeout: 5_000,
+      encoding: "utf8",
+      env: { ...process.env, PATH: resolveUserShellPath() || process.env.PATH || "" },
+    });
+  } catch {
+    // Best-effort logout
+  }
+}
+
+export async function disconnectImPlugin(dataDir: string, id: ImPluginId): Promise<ImPluginStatus> {
+  const def = getDefinitionOrThrow(id);
+  const persisted = loadPersistedImPlugins(dataDir);
+  const prev = persisted.plugins[def.id] ?? {};
+
+  if (def.id === "feishu" || def.id === "lark") {
+    const domain: "feishu" | "lark" = def.domain ?? def.id;
+    const binary = prev.binaryPath || resolveBinaryAcrossCommonDirs("lark-cli");
+    await logoutLarkCliBestEffort(binary, domain);
+  }
+
+  clearImPluginSecrets(dataDir, def.id);
+
+  persisted.plugins[def.id] = {
+    ...prev,
+    connected: false,
+    accountLabel: null,
+    credential: null,
+    lastCheckedAt: Date.now(),
+  };
+  savePersistedImPlugins(dataDir, persisted);
+  return buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
+}
+
 export function updateImPluginAuth(
   dataDir: string,
   id: ImPluginId,
@@ -645,10 +732,21 @@ export function updateImPluginAuth(
         : String(auth.accountLabel).trim();
   const nextConnected =
     typeof auth.connected === "boolean" ? auth.connected : Boolean(prev.connected);
+
+  if (auth.connected === false) {
+    clearImPluginSecrets(dataDir, def.id);
+    if (def.id === "feishu" || def.id === "lark") {
+      const domain: "feishu" | "lark" = def.domain ?? def.id;
+      const binary = prev.binaryPath || resolveBinaryAcrossCommonDirs("lark-cli");
+      void logoutLarkCliBestEffort(binary, domain);
+    }
+  }
+
   persisted.plugins[def.id] = {
     ...prev,
-    accountLabel: nextLabel,
+    accountLabel: auth.connected === false ? null : nextLabel,
     connected: nextConnected,
+    ...(auth.connected === false ? { credential: null } : {}),
     ...(nextConnected ? { enabled: true } : {}),
     lastCheckedAt: Date.now(),
   };
@@ -672,7 +770,7 @@ function extractLoginUrlFromOutput(raw: string): string | undefined {
         (parsed.data as Record<string, unknown> | undefined)?.verification_uri,
       ];
       for (const c of candidates) {
-        if (typeof c === "string" && /^https?:\/\//i.test(c.trim())) {
+        if (typeof c === "string" && isLarkOAuthAuthorizeUrl(c.trim())) {
           return c.trim();
         }
       }
@@ -685,10 +783,11 @@ function extractLoginUrlFromOutput(raw: string): string | undefined {
 
 async function isLarkCliConfigured(
   binary: string,
+  domain: "feishu" | "lark",
   extraEnv?: Record<string, string>,
 ): Promise<boolean> {
   try {
-    const { stdout, stderr } = await execFileAsync(binary, ["config", "show"], {
+    const { stdout, stderr } = await execFileAsync(binary, ["config", "show", "--profile", domain], {
       timeout: 5_000,
       encoding: "utf8",
       env: {
@@ -699,7 +798,7 @@ async function isLarkCliConfigured(
     });
     const combined = `${stdout}\n${stderr}`.trim();
     if (!combined) return false;
-    if (/not_configured|not configured/i.test(combined)) return false;
+    if (/not_configured|not configured|profile.*not found/i.test(combined)) return false;
     try {
       const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
       if (parsed.ok === false) return false;
@@ -728,43 +827,69 @@ async function configureLarkCliApp(
     LARK_APP_SECRET: appSecret,
   };
 
-  // Primary: lark-cli config init --app-id <id> --app-secret-stdin --brand <feishu|lark>
-  const initOk = await new Promise<boolean>((resolve) => {
-    const child = spawn(
-      binary,
-      ["config", "init", "--app-id", appId, "--app-secret-stdin", "--brand", domain, "--name", domain, "--force-init"],
-      { env, stdio: ["pipe", "pipe", "pipe"] },
-    );
-    const timer = setTimeout(() => {
+  const runInitWithArgs = (args: string[]): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      const child = spawn(binary, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        resolve(false);
+      }, 10_000);
+      timer.unref?.();
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolve(false);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code === 0);
+      });
       try {
-        child.kill("SIGTERM");
+        child.stdin.write(`${appSecret}\n`);
+        child.stdin.end();
       } catch {
         // ignore
       }
-      resolve(false);
-    }, 10_000);
-    timer.unref?.();
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve(false);
     });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve(code === 0);
-    });
-    try {
-      child.stdin.write(`${appSecret}\n`);
-      child.stdin.end();
-    } catch {
-      // ignore
-    }
-  });
 
+  // Primary: isolated --profile <domain> so Feishu & Lark never overwrite each other
+  const initOk = await runInitWithArgs([
+    "config",
+    "init",
+    "--profile",
+    domain,
+    "--app-id",
+    appId,
+    "--app-secret-stdin",
+    "--brand",
+    domain,
+    "--name",
+    domain,
+    "--force-init",
+  ]);
   if (initOk) return;
 
-  // Fallback for older lark-cli versions supporting `lark-cli config set`
+  // Fallback 1: without --profile flag (in case an older lark-cli rejects --profile on init)
+  const legacyInitOk = await runInitWithArgs([
+    "config",
+    "init",
+    "--app-id",
+    appId,
+    "--app-secret-stdin",
+    "--brand",
+    domain,
+    "--name",
+    domain,
+    "--force-init",
+  ]);
+  if (legacyInitOk) return;
+
+  // Fallback 2: older lark-cli versions supporting `lark-cli config set`
   try {
-    await execFileAsync(binary, ["config", "set", "--domain", domain], {
+    await execFileAsync(binary, ["config", "set", "--profile", domain, "--domain", domain], {
       timeout: 8_000,
       env,
     });
@@ -814,7 +939,7 @@ function launchLarkCliAuthLogin(
       savePersistedImPlugins(dataDir, persisted);
     };
 
-    const spawnArgs = options?.argsOverride ?? ["auth", "login", "--domain", domain];
+    const spawnArgs = options?.argsOverride ?? ["auth", "login", "--profile", domain, "--domain", "im"];
     const child = spawn(binary, spawnArgs, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -884,10 +1009,10 @@ function launchLarkCliAuthLogin(
         return;
       }
 
-      // Some newer lark-cli versions treat --domain as business scope (im/calendar/all) rather than brand.
+      // Fallback if an older lark-cli rejects --profile
       if (
         !options?.argsOverride &&
-        /unknown domain|invalid.*domain|available:.*im/i.test(combined)
+        /unknown (flag|option).*profile|unexpected.*--profile/i.test(combined)
       ) {
         clearTimeout(initialTimer);
         if (!settled) {
@@ -912,7 +1037,7 @@ function launchLarkCliAuthLogin(
 
       const cleanErr = sanitizeCliMessage(
         combined,
-        `登录授权未完成，请重试或在终端执行 lark-cli auth login --domain ${domain}`,
+        `登录授权未完成，请重试或在终端执行 lark-cli auth login --profile ${domain} --domain im`,
       );
       finish({
         ok: false,
@@ -967,6 +1092,12 @@ export async function startImPluginLogin(
     }
     try {
       fs.accessSync(dbPath, fs.constants.R_OK);
+      const sqliteBin = fs.existsSync("/usr/bin/sqlite3")
+        ? "/usr/bin/sqlite3"
+        : (resolveCliBinary("sqlite3") ?? "sqlite3");
+      await execFileAsync(sqliteBin, ["-readonly", "-json", dbPath, "SELECT COUNT(*) AS total FROM message LIMIT 1;"], {
+        timeout: 5_000,
+      });
       persisted.plugins.imessage = {
         ...persisted.plugins.imessage,
         installed: true,
@@ -979,7 +1110,7 @@ export async function startImPluginLogin(
       savePersistedImPlugins(dataDir, persisted);
       return {
         ok: true,
-        message: "已验证本机信息数据库可读，本机 iMessage 连接成功。",
+        message: "已通过 sqlite3 只读探针验证本机信息数据库可读，本机 iMessage 连接成功。",
         plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
       };
     } catch {
@@ -1072,7 +1203,7 @@ export async function startImPluginLogin(
     if (effectiveAppId && effectiveAppSecret) {
       await configureLarkCliApp(binary, domain, effectiveAppId, effectiveAppSecret);
     } else {
-      const configured = await isLarkCliConfigured(binary);
+      const configured = await isLarkCliConfigured(binary, domain);
       if (!configured) {
         return {
           ok: false,
@@ -1282,7 +1413,8 @@ export async function startImPluginLogin(
     const prev = persisted.plugins.telegram ?? {};
     const apiId = typeof payload?.apiId === "string" ? payload.apiId.trim() : "";
     const apiHash = typeof payload?.apiHash === "string" ? payload.apiHash.trim() : "";
-    const phone = typeof payload?.phone === "string" ? payload.phone.trim() : "";
+    const rawPhone = typeof payload?.phone === "string" ? payload.phone.trim() : "";
+    const phone = rawPhone.replace(/[\s\-()]+/g, "");
 
     if (!apiId || !/^\d+$/.test(apiId)) {
       return {
@@ -1338,12 +1470,54 @@ export async function startImPluginLogin(
     };
   }
 
-  // WhatsApp local pairing bridge
+  // WhatsApp local pairing bridge — verify real local bridge & paired QR session exist; never fake connected=true
   const persisted = loadPersistedImPlugins(dataDir);
   const prev = persisted.plugins.whatsapp ?? {};
   const bridgePkgPath = resolveInstalledMcpPackagePath(dataDir, def);
-  const deviceLabel = labelInput || prev.accountLabel || "WhatsApp 已配对设备";
+  const sessionCandidates = [
+    path.join(dataDir, "whatsapp-session", "whatsapp.db"),
+    path.join(dataDir, "whatsapp-session", "messages.db"),
+    path.join(os.homedir(), ".whatsapp-mcp", "store", "whatsapp.db"),
+    path.join(os.homedir(), ".whatsapp-mcp", "store", "messages.db"),
+    ...(bridgePkgPath
+      ? [
+          path.join(bridgePkgPath, "store", "whatsapp.db"),
+          path.join(bridgePkgPath, "store", "messages.db"),
+        ]
+      : []),
+  ];
+  const hasPairedSession = Boolean(
+    bridgePkgPath &&
+      sessionCandidates.some((fp) => {
+        try {
+          return fs.existsSync(fp) && fs.statSync(fp).size > 0;
+        } catch {
+          return false;
+        }
+      }),
+  );
 
+  if (!hasPairedSession) {
+    persisted.plugins.whatsapp = {
+      ...prev,
+      ...(bridgePkgPath ? { installed: true, binaryPath: bridgePkgPath } : {}),
+      connected: false,
+      lastCheckedAt: now,
+    };
+    savePersistedImPlugins(dataDir, persisted);
+    const missingHint = bridgePkgPath
+      ? "未检测到已扫码配对的 WhatsApp 本地桥接会话。请先在终端启动本地 WhatsApp MCP 桥接并完成手机扫码配对后再点击连接。"
+      : "尚未安装 WhatsApp 本地 MCP 桥接且无已扫码会话。请先点击「安装」，启动本地 WhatsApp 桥接完成手机扫码配对后再连接。";
+    return {
+      ok: false,
+      needsConfig: true,
+      message: missingHint,
+      error: "whatsapp_qr_bridge_required",
+      plugin: buildPluginStatus(dataDir, def, persisted.plugins.whatsapp),
+    };
+  }
+
+  const deviceLabel = labelInput || prev.accountLabel || "WhatsApp 已配对设备";
   const secretsFile = loadImPluginSecrets(dataDir);
   secretsFile.secrets.whatsapp = {
     ...secretsFile.secrets.whatsapp,
@@ -1355,7 +1529,8 @@ export async function startImPluginLogin(
 
   persisted.plugins.whatsapp = {
     ...prev,
-    ...(bridgePkgPath ? { installed: true, binaryPath: bridgePkgPath } : {}),
+    installed: true,
+    binaryPath: bridgePkgPath,
     enabled: true,
     connected: true,
     accountLabel: deviceLabel,
@@ -1365,11 +1540,60 @@ export async function startImPluginLogin(
 
   return {
     ok: true,
-    message: bridgePkgPath
-      ? `WhatsApp 本地配对桥接已就绪（${deviceLabel}），可在手机端「已关联设备」保持连接。`
-      : `WhatsApp 配对状态已保存（${deviceLabel}）；首次调用时将自动拉起本地 MCP 桥接并等待扫码确认。`,
+    message: `WhatsApp 本地配对桥接已验证并连接（${deviceLabel}）。`,
     plugin: buildPluginStatus(dataDir, def, persisted.plugins.whatsapp),
   };
+}
+
+export function extractTextFromAttributedBodyHex(rawHex: unknown): string {
+  if (typeof rawHex !== "string") return "";
+  const cleanedHex = rawHex.trim();
+  if (!cleanedHex || cleanedHex.length < 4 || cleanedHex.length % 2 !== 0) return "";
+  try {
+    const buf = Buffer.from(cleanedHex, "hex");
+    if (buf.length === 0) return "";
+
+    // Apple NSArchiver streamtyped format: "NSString" ... 0x2b ('+') <length> <utf8-bytes>
+    const nsStringIdx = buf.indexOf(Buffer.from("NSString", "ascii"));
+    if (nsStringIdx >= 0) {
+      const plusIdx = buf.indexOf(0x2b, nsStringIdx + 8);
+      if (plusIdx >= 0 && plusIdx + 2 < buf.length) {
+        const lenMarker = buf[plusIdx + 1]!;
+        let strStart = plusIdx + 2;
+        let strLen = lenMarker;
+        if (lenMarker === 0x81 && plusIdx + 3 < buf.length) {
+          strLen = buf.readUInt16LE(plusIdx + 2);
+          strStart = plusIdx + 4;
+        } else if (lenMarker === 0x82 && plusIdx + 5 < buf.length) {
+          strLen = buf.readUInt32LE(plusIdx + 2);
+          strStart = plusIdx + 6;
+        }
+        if (strLen > 0 && strStart + strLen <= buf.length) {
+          const decoded = buf.subarray(strStart, strStart + strLen).toString("utf8").replace(/\u0000/g, "").trim();
+          if (decoded) return decoded;
+        }
+      }
+    }
+
+    // Fallback: extract printable UTF-8 segment between NSString and NSDictionary/NSAttributes markers
+    const asUtf8 = buf.toString("utf8");
+    const nsIdx = asUtf8.indexOf("NSString");
+    if (nsIdx >= 0) {
+      let slice = asUtf8.slice(nsIdx + 8);
+      const endMarkers = ["NSDictionary", "NSNumber", "NSValue", "iI"];
+      for (const marker of endMarkers) {
+        const mIdx = slice.indexOf(marker);
+        if (mIdx > 0) slice = slice.slice(0, mIdx);
+      }
+      const plusPos = slice.indexOf("+");
+      if (plusPos >= 0) slice = slice.slice(plusPos + 2);
+      const cleaned = slice.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uFFFD]+/g, " ").trim();
+      if (cleaned) return cleaned;
+    }
+    return "";
+  } catch {
+    return "";
+  }
 }
 
 function escapeSqlLiteral(raw: string): string {
@@ -1415,14 +1639,19 @@ async function queryMacOsIMessages(
   }
 
   const trimmedQuery = query.trim();
+  const sqlLimit = trimmedQuery ? Math.min(500, Math.max(limit * 10, 150)) : limit;
   const whereClause = trimmedQuery
-    ? `WHERE m.text IS NOT NULL AND m.text != '' AND (m.text LIKE '%${escapeSqlLiteral(trimmedQuery)}%' OR COALESCE(h.id, '') LIKE '%${escapeSqlLiteral(trimmedQuery)}%' OR COALESCE(c.display_name, '') LIKE '%${escapeSqlLiteral(trimmedQuery)}%')`
-    : `WHERE m.text IS NOT NULL AND m.text != ''`;
+    ? `WHERE (
+        (m.text IS NOT NULL AND m.text != '' AND (m.text LIKE '%${escapeSqlLiteral(trimmedQuery)}%' OR COALESCE(h.id, '') LIKE '%${escapeSqlLiteral(trimmedQuery)}%' OR COALESCE(c.display_name, '') LIKE '%${escapeSqlLiteral(trimmedQuery)}%'))
+        OR m.attributedBody IS NOT NULL
+      )`
+    : `WHERE ((m.text IS NOT NULL AND m.text != '') OR m.attributedBody IS NOT NULL)`;
 
   const sql = `
     SELECT
       m.ROWID AS id,
       m.text AS text,
+      CASE WHEN (m.text IS NULL OR m.text = '') AND m.attributedBody IS NOT NULL THEN HEX(m.attributedBody) ELSE '' END AS attributed_body_hex,
       m.is_from_me AS is_from_me,
       COALESCE(h.id, c.chat_identifier, 'unknown') AS sender,
       COALESCE(NULLIF(c.display_name, ''), c.chat_identifier, h.id, '') AS chat,
@@ -1437,7 +1666,7 @@ async function queryMacOsIMessages(
     LEFT JOIN chat c ON c.ROWID = cmj.chat_id
     ${whereClause}
     ORDER BY m.date DESC
-    LIMIT ${limit};
+    LIMIT ${sqlLimit};
   `.trim();
 
   const sqliteBin = fs.existsSync("/usr/bin/sqlite3")
@@ -1447,19 +1676,33 @@ async function queryMacOsIMessages(
   try {
     const { stdout } = await execFileAsync(sqliteBin, ["-readonly", "-json", dbPath, sql], {
       timeout: 8_000,
-      maxBuffer: 2 * 1024 * 1024,
+      maxBuffer: 4 * 1024 * 1024,
     });
     const rawText = stdout.trim();
     const rows = rawText ? (JSON.parse(rawText) as Array<Record<string, unknown>>) : [];
-    const messages: ImPluginMessageItem[] = rows.map((row) => ({
-      id: String(row.id ?? ""),
-      sender: row.is_from_me === 1 ? "Me" : String(row.sender ?? "unknown"),
-      chat: typeof row.chat === "string" && row.chat.trim() ? row.chat.trim() : null,
-      text: String(row.text ?? ""),
-      isFromMe: row.is_from_me === 1,
-      timestamp: typeof row.timestamp === "string" ? row.timestamp : null,
-      source: "imessage",
-    }));
+    const lowerQuery = trimmedQuery.toLowerCase();
+    const messages: ImPluginMessageItem[] = [];
+    for (const row of rows) {
+      const directText = typeof row.text === "string" ? row.text.trim() : "";
+      const decodedText = directText || extractTextFromAttributedBodyHex(row.attributed_body_hex);
+      if (!decodedText) continue;
+      const sender = row.is_from_me === 1 ? "Me" : String(row.sender ?? "unknown");
+      const chat = typeof row.chat === "string" && row.chat.trim() ? row.chat.trim() : null;
+      if (lowerQuery) {
+        const hay = `${decodedText} ${sender} ${chat ?? ""}`.toLowerCase();
+        if (!hay.includes(lowerQuery)) continue;
+      }
+      messages.push({
+        id: String(row.id ?? ""),
+        sender,
+        chat,
+        text: decodedText,
+        isFromMe: row.is_from_me === 1,
+        timestamp: typeof row.timestamp === "string" ? row.timestamp : null,
+        source: "imessage",
+      });
+      if (messages.length >= limit) break;
+    }
     return {
       ok: true,
       pluginId: "imessage",
@@ -1507,14 +1750,14 @@ async function queryLarkCliMessages(
       connected: false,
       messages: [],
       count: 0,
-      hint: `请先安装 ${status.name} 插件（${status.installCommand ?? "npm install -g @larksuite/cli"}），然后运行 lark-cli auth login --domain ${domain}`,
+      hint: `请先安装 ${status.name} 插件（${status.installCommand ?? "npm install -g @larksuite/cli"}），然后运行 lark-cli auth login --profile ${domain} --domain im`,
     };
   }
 
   const trimmedQuery = query.trim();
   const args = trimmedQuery
-    ? ["im", "messages", "search", "--domain", domain, "--query", trimmedQuery, "--limit", String(limit), "--json"]
-    : ["im", "messages", "list", "--domain", domain, "--limit", String(limit), "--json"];
+    ? ["im", "+messages-search", "--profile", domain, "--query", trimmedQuery, "--limit", String(limit), "--json"]
+    : ["im", "+chat-messages-list", "--profile", domain, "--limit", String(limit), "--json"];
 
   try {
     const { stdout } = await execFileAsync(binary, args, {
@@ -1581,7 +1824,7 @@ async function queryLarkCliMessages(
       messages: [],
       count: 0,
       error: msg,
-      hint: `请确认已完成 ${status.name} 登录授权：lark-cli auth login --domain ${domain}`,
+      hint: `请确认已完成 ${status.name} 登录授权：lark-cli auth login --profile ${domain} --domain im`,
     };
   }
 }

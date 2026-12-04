@@ -20,7 +20,7 @@ import {
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
-import { createSandboxSession } from "../runtime/linux-sandbox.ts";
+import { cleanupSandboxSession, createSandboxSession } from "../runtime/linux-sandbox.ts";
 import { formatModelDisplayName, resolveAccountExecutionContext } from "./engines.ts";
 import { runSinglePrompt } from "./runner.ts";
 import type { StreamRunHandle } from "./stream-exec.ts";
@@ -1034,12 +1034,80 @@ interface DynamicMediaGenModule {
   generateVideo?: (...args: unknown[]) => Promise<unknown>;
 }
 
+interface ArenaV2SandboxRef {
+  sandboxId?: string;
+  workDir: string;
+  isFallbackTmpdir: boolean;
+  baselineFiles: Map<string, string>;
+}
+
 const liveArenaV2Sessions = new Map<string, ArenaV2Session>();
 const arenaV2AccountOverrides = new Map<string, string | null>();
+const arenaV2SandboxRefs = new Map<string, ArenaV2SandboxRef>();
 const arenaV2JudgingStarted = new Set<string>();
 const arenaV2ActiveHandles = new Map<string, Set<StreamRunHandle>>();
 const arenaV2ContestantHandles = new Map<string, { handle: StreamRunHandle; manualStop: boolean }>();
 const arenaV2LastStreamPersist = new Map<string, number>();
+
+function cleanupArenaV2AccountOverridesForSession(sessionId: string): void {
+  const prefix = `${sessionId}::`;
+  for (const key of Array.from(arenaV2AccountOverrides.keys())) {
+    if (key.startsWith(prefix)) {
+      arenaV2AccountOverrides.delete(key);
+    }
+  }
+}
+
+async function cleanupContestantSandbox(
+  sessionId: string,
+  contestantId: string,
+  fallbackWorkDir?: string | null,
+): Promise<void> {
+  const refKey = `${sessionId}::${contestantId}`;
+  const ref = arenaV2SandboxRefs.get(refKey);
+  arenaV2SandboxRefs.delete(refKey);
+  if (ref?.sandboxId) {
+    await cleanupSandboxSession(ref.sandboxId).catch(() => {});
+    return;
+  }
+  const dirToClean = ref?.isFallbackTmpdir ? ref.workDir : fallbackWorkDir;
+  if (dirToClean) {
+    const resolvedDir = path.resolve(dirToClean);
+    const tmpRoot = path.resolve(os.tmpdir());
+    if (
+      resolvedDir.startsWith(tmpRoot + path.sep) &&
+      path.basename(resolvedDir).startsWith("3pace-arena-code-")
+    ) {
+      try {
+        fs.rmSync(resolvedDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+function cleanupAllSessionSandboxes(sessionId: string, session?: ArenaV2Session | null): void {
+  const prefix = `${sessionId}::`;
+  const contestantIds = new Set<string>();
+  for (const key of Array.from(arenaV2SandboxRefs.keys())) {
+    if (key.startsWith(prefix)) {
+      contestantIds.add(key.slice(prefix.length));
+    }
+  }
+  if (session) {
+    for (const [cid, run] of Object.entries(session.runs ?? {})) {
+      if (run?.worktreeDir) contestantIds.add(cid);
+    }
+  }
+  for (const cid of contestantIds) {
+    const workDir = session?.runs?.[cid]?.worktreeDir ?? null;
+    if (session?.runs?.[cid]) {
+      session.runs[cid]!.worktreeDir = null;
+    }
+    void cleanupContestantSandbox(sessionId, cid, workDir).catch(() => {});
+  }
+}
 
 function arenaV2ContestantKey(sessionId: string, contestantId: string): string {
   return `${sessionId}:${contestantId}`;
@@ -1185,9 +1253,12 @@ export function deleteArenaV2Session(dataDir: string, id: string): boolean {
     }
   }
 
+  const liveSession = liveArenaV2Sessions.get(key) ?? null;
   const hadLive = liveArenaV2Sessions.delete(key);
   arenaV2JudgingStarted.delete(key);
   arenaV2LastStreamPersist.delete(key);
+  cleanupArenaV2AccountOverridesForSession(cleanId);
+  cleanupAllSessionSandboxes(cleanId, liveSession);
 
   const existing = readPersistedArenaV2Sessions(dataDir);
   const next = existing.filter((s) => s.id !== cleanId);
@@ -1439,7 +1510,30 @@ function extractHtmlFromOutput(outputText: string): string | null {
   return null;
 }
 
-async function prepareArenaCodeSandbox(store: ThreePaceStore): Promise<{ workDir: string; isGitWorktree: boolean }> {
+function snapshotDirBaseline(rootDir: string): Map<string, string> {
+  const baseline = new Map<string, string>();
+  if (!rootDir || !fs.existsSync(rootDir)) return baseline;
+  const files = walkFilesLimited(rootDir, 3, 200);
+  for (const abs of files) {
+    try {
+      const st = fs.statSync(abs);
+      baseline.set(path.relative(rootDir, abs), `${st.size}:${Math.floor(st.mtimeMs)}`);
+    } catch {
+      // ignore stat errors
+    }
+  }
+  return baseline;
+}
+
+async function prepareArenaCodeSandbox(
+  store: ThreePaceStore,
+): Promise<{
+  workDir: string;
+  isGitWorktree: boolean;
+  sandboxId?: string;
+  isFallbackTmpdir: boolean;
+  baselineFiles: Map<string, string>;
+}> {
   const snap = store.getSnapshot();
   const mountedRepo = (snap.mountedFolders ?? [])
     .map((f) => f.rootPath)
@@ -1452,10 +1546,21 @@ async function prepareArenaCodeSandbox(store: ThreePaceStore): Promise<{ workDir
       dataDir: store.dataDir,
     });
     const isGit = fs.existsSync(path.join(sbx.workDir, ".git"));
-    return { workDir: sbx.workDir, isGitWorktree: isGit };
+    return {
+      workDir: sbx.workDir,
+      isGitWorktree: isGit,
+      sandboxId: sbx.id,
+      isFallbackTmpdir: false,
+      baselineFiles: isGit ? new Map() : snapshotDirBaseline(sbx.workDir),
+    };
   } catch {
     const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-arena-code-"));
-    return { workDir: fallbackDir, isGitWorktree: false };
+    return {
+      workDir: fallbackDir,
+      isGitWorktree: false,
+      isFallbackTmpdir: true,
+      baselineFiles: new Map(),
+    };
   }
 }
 
@@ -1472,17 +1577,131 @@ const COLLECTIBLE_TEXT_EXT_RE =
 export async function collectSandboxArtifacts(
   worktreeDir: string | null,
   outputText = "",
+  opts?: { baselineFiles?: ReadonlyMap<string, string> },
 ): Promise<CollectedSandboxArtifacts> {
   let codeDiff: string | null = null;
   let previewHtml: string | null = null;
   let relFiles: string[] = [];
 
   if (worktreeDir && fs.existsSync(worktreeDir)) {
-    const files = walkFilesLimited(worktreeDir, 2, 40);
-    relFiles = files.map((f) => path.relative(worktreeDir, f));
+    const diffChunks: string[] = [];
+    let totalDiffBytes = 0;
+    const pushChunk = (chunk: string) => {
+      if (!chunk || totalDiffBytes >= MAX_CODE_DIFF_BYTES) return;
+      const remaining = MAX_CODE_DIFF_BYTES - totalDiffBytes;
+      const clipped = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+      diffChunks.push(clipped);
+      totalDiffBytes += clipped.length;
+    };
 
-    // 1. Look for generated HTML files (prefer index.html)
-    const htmlFiles = files.filter((f) => /\.(html|htm)$/i.test(f));
+    let isGitRepo = false;
+    const changedAbsFiles: string[] = [];
+
+    // 1. Check git status --porcelain + git diff HEAD when inside a git repo
+    try {
+      const { stdout: statusOut } = await execFileAsync(
+        "git",
+        ["-C", worktreeDir, "status", "--porcelain"],
+        { timeout: 10_000, encoding: "utf8" },
+      );
+      isGitRepo = true;
+      const statusLines = statusOut.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      const untracked: string[] = [];
+      const changedSet = new Set<string>();
+      for (const line of statusLines) {
+        const code = line.slice(0, 2);
+        const rawPath = line.slice(3).trim();
+        if (!rawPath) continue;
+        const normalizedRel = rawPath.includes(" -> ") ? rawPath.split(" -> ").pop()!.trim() : rawPath;
+        const cleanRel = normalizedRel.replace(/^"|"$/g, "");
+        if (!cleanRel) continue;
+        changedSet.add(cleanRel);
+        if (code === "??") {
+          untracked.push(cleanRel);
+        }
+      }
+      relFiles = Array.from(changedSet);
+      for (const rel of relFiles) {
+        const abs = path.join(worktreeDir, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          changedAbsFiles.push(abs);
+        }
+      }
+
+      const { stdout: trackedDiff } = await execFileAsync("git", ["-C", worktreeDir, "diff", "HEAD"], {
+        timeout: 10_000,
+        maxBuffer: 2 * 1024 * 1024,
+        encoding: "utf8",
+      });
+      if (trackedDiff.trim()) {
+        pushChunk(trackedDiff.trim());
+      }
+
+      for (const rel of untracked.slice(0, 16)) {
+        if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
+        const abs = path.join(worktreeDir, rel);
+        try {
+          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+          const stat = fs.statSync(abs);
+          if (stat.size > 128 * 1024) continue;
+          const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
+          const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
+          const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
+          pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+        } catch {
+          // skip unreadable/binary
+        }
+      }
+    } catch {
+      isGitRepo = false;
+    }
+
+    // 2. Non-git sandbox: compare against baseline snapshot so untouched files are never falsely counted
+    if (!isGitRepo) {
+      const files = walkFilesLimited(worktreeDir, 2, 40);
+      const baseline = opts?.baselineFiles;
+      for (const abs of files) {
+        const rel = path.relative(worktreeDir, abs);
+        if (baseline) {
+          try {
+            const st = fs.statSync(abs);
+            const sig = `${st.size}:${Math.floor(st.mtimeMs)}`;
+            if (baseline.get(rel) === sig) continue;
+          } catch {
+            continue;
+          }
+        }
+        changedAbsFiles.push(abs);
+        relFiles.push(rel);
+      }
+
+      if (changedAbsFiles.length > 0) {
+        const sortedFiles = changedAbsFiles.slice().sort((a, b) => {
+          const aScore = path.basename(a).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(a) ? 1 : 2;
+          const bScore = path.basename(b).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(b) ? 1 : 2;
+          return aScore - bScore || a.length - b.length;
+        });
+        for (const abs of sortedFiles.slice(0, 16)) {
+          if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
+          const rel = path.relative(worktreeDir, abs);
+          try {
+            const stat = fs.statSync(abs);
+            if (stat.size > 128 * 1024) continue;
+            if (!COLLECTIBLE_TEXT_EXT_RE.test(abs) && stat.size > 16 * 1024) continue;
+            const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
+            const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
+            if (content.includes("\u0000")) continue; // skip binary
+            const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
+            pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // 3. Look for newly created/modified HTML files ONLY (never untouched baseline repo files)
+    const htmlFiles = changedAbsFiles.filter((f) => /\.(html|htm)$/i.test(f));
     htmlFiles.sort((a, b) => {
       const aIndex = path.basename(a).toLowerCase() === "index.html" ? 0 : 1;
       const bIndex = path.basename(b).toLowerCase() === "index.html" ? 0 : 1;
@@ -1496,83 +1715,6 @@ export async function collectSandboxArtifacts(
         }
       } catch {
         // ignore read error
-      }
-    }
-
-    // 2. Capture git diff + untracked files if worktreeDir is inside a git repo
-    const diffChunks: string[] = [];
-    let totalDiffBytes = 0;
-    let gotGitDiff = false;
-    const pushChunk = (chunk: string) => {
-      if (!chunk || totalDiffBytes >= MAX_CODE_DIFF_BYTES) return;
-      const remaining = MAX_CODE_DIFF_BYTES - totalDiffBytes;
-      const clipped = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
-      diffChunks.push(clipped);
-      totalDiffBytes += clipped.length;
-    };
-
-    try {
-      const { stdout: trackedDiff } = await execFileAsync("git", ["-C", worktreeDir, "diff", "HEAD"], {
-        timeout: 10_000,
-        maxBuffer: 2 * 1024 * 1024,
-        encoding: "utf8",
-      });
-      if (trackedDiff.trim()) {
-        pushChunk(trackedDiff.trim());
-        gotGitDiff = true;
-      }
-      const { stdout: statusOut } = await execFileAsync(
-        "git",
-        ["-C", worktreeDir, "status", "--porcelain"],
-        { timeout: 10_000, encoding: "utf8" },
-      );
-      const untracked = statusOut
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("?? "))
-        .map((line) => line.slice(3).trim())
-        .filter(Boolean);
-      for (const rel of untracked.slice(0, 16)) {
-        if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
-        const abs = path.join(worktreeDir, rel);
-        try {
-          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-          const stat = fs.statSync(abs);
-          if (stat.size > 128 * 1024) continue;
-          const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
-          const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
-          const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
-          pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
-          gotGitDiff = true;
-        } catch {
-          // skip unreadable/binary
-        }
-      }
-    } catch {
-      // not a git repo — fall back to created files scan
-    }
-
-    // 3. Fallback: read key generated source files directly (e.g. non-git sandbox or empty git diff)
-    if (!gotGitDiff && files.length > 0) {
-      const sortedFiles = files.slice().sort((a, b) => {
-        const aScore = path.basename(a).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(a) ? 1 : 2;
-        const bScore = path.basename(b).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(b) ? 1 : 2;
-        return aScore - bScore || a.length - b.length;
-      });
-      for (const abs of sortedFiles.slice(0, 16)) {
-        if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
-        const rel = path.relative(worktreeDir, abs);
-        try {
-          const stat = fs.statSync(abs);
-          if (stat.size > 128 * 1024) continue;
-          if (!COLLECTIBLE_TEXT_EXT_RE.test(abs) && stat.size > 16 * 1024) continue;
-          const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
-          const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
-          if (content.includes("\u0000")) continue; // skip binary
-          const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
-          pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
-        } catch {
-          // ignore
-        }
       }
     }
 
@@ -1766,6 +1908,9 @@ async function runContestantPlanForApproval(
 
   const inputTokens = estimateTokenCount(`${systemContext}\n\n${planPrompt}`);
   const runHandle: StreamRunHandle = { controller: new AbortController() };
+  const contestantKey = arenaV2ContestantKey(session.id, contestant.id);
+  const contestantEntry = { handle: runHandle, manualStop: false };
+  arenaV2ContestantHandles.set(contestantKey, contestantEntry);
   const unregister = registerArenaV2Handle(store.dataDir, session.id, runHandle);
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1807,6 +1952,10 @@ async function runContestantPlanForApproval(
       planText = (await Promise.race([workPromise, timeoutPromise])).trim();
     }
 
+    if (contestantEntry.manualStop) {
+      return;
+    }
+
     const outTokens = estimateTokenCount(planText);
     run.approvalNote = planText || "已生成执行计划，等待人工确认后开始正式执行。";
     run.durationMs = Math.max(1, Date.now() - startedAt);
@@ -1816,6 +1965,9 @@ async function runContestantPlanForApproval(
     appendRunStep(run, "等待人工审批", "running", "点击批准后继续执行");
     run.status = "awaiting_approval";
   } catch (err) {
+    if (contestantEntry.manualStop) {
+      return;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     run.status = "failed";
     run.error = errMsg;
@@ -1824,6 +1976,9 @@ async function runContestantPlanForApproval(
     updateRunStepStatus(run, planStepId, "failed", errMsg);
   } finally {
     if (timer) clearTimeout(timer);
+    if (arenaV2ContestantHandles.get(contestantKey) === contestantEntry) {
+      arenaV2ContestantHandles.delete(contestantKey);
+    }
     unregister();
   }
 
@@ -1862,12 +2017,19 @@ async function executeArenaV2Contestant(
   const isLocalMock = isLocalMockOpenAiForContestant(store, contestant.engine, accountProfileId);
 
   let workDir: string | null = run.worktreeDir ?? null;
+  const sandboxRefKey = `${session.id}::${contestant.id}`;
   if (session.mediaKind === "code" && !workDir) {
     const sbxStepId = appendRunStep(run, "创建独立代码沙箱", "running");
     persistArenaV2Session(store.dataDir, session, store, "arena_v2_progress");
     const prepared = await prepareArenaCodeSandbox(store);
     workDir = prepared.workDir;
     run.worktreeDir = workDir;
+    arenaV2SandboxRefs.set(sandboxRefKey, {
+      sandboxId: prepared.sandboxId,
+      workDir: prepared.workDir,
+      isFallbackTmpdir: prepared.isFallbackTmpdir,
+      baselineFiles: prepared.baselineFiles,
+    });
     updateRunStepStatus(run, sbxStepId, "done", prepared.isGitWorktree ? "Git Worktree 就绪" : "独立工作目录就绪");
   }
 
@@ -1980,7 +2142,10 @@ async function executeArenaV2Contestant(
     }
 
     if (session.mediaKind === "code" || workDir) {
-      const artifacts = await collectSandboxArtifacts(workDir, run.outputText);
+      const sbxRef = arenaV2SandboxRefs.get(sandboxRefKey);
+      const artifacts = await collectSandboxArtifacts(workDir, run.outputText, {
+        baselineFiles: sbxRef?.baselineFiles,
+      });
       run.codeDiff = artifacts.codeDiff;
       run.previewHtml = artifacts.previewHtml;
     }
@@ -2005,9 +2170,12 @@ async function executeArenaV2Contestant(
         ? err.message
         : String(err);
 
+    const sbxRef = arenaV2SandboxRefs.get(sandboxRefKey);
     const artifacts =
       session.mediaKind === "code" || workDir
-        ? await collectSandboxArtifacts(workDir, run.outputText)
+        ? await collectSandboxArtifacts(workDir, run.outputText, {
+            baselineFiles: sbxRef?.baselineFiles,
+          })
         : { codeDiff: null, previewHtml: null, files: [], fileSummary: null };
 
     if (artifacts.codeDiff) run.codeDiff = artifacts.codeDiff;
@@ -2046,6 +2214,10 @@ async function executeArenaV2Contestant(
       arenaV2ContestantHandles.delete(contestantKey);
     }
     unregister();
+    if (!contestantEntry.manualStop && (workDir || arenaV2SandboxRefs.has(sandboxRefKey))) {
+      await cleanupContestantSandbox(session.id, contestant.id, workDir);
+      run.worktreeDir = null;
+    }
   }
 
   if (isArenaV2SessionAlive(store.dataDir, session.id)) {
@@ -2369,6 +2541,8 @@ async function maybeTransitionArenaV2ToJudging(store: ThreePaceStore, session: A
   if (aiJudges.length === 0) {
     if (!hasPendingHumanJudge(session) && session.phase === "judging") {
       session.phase = "revealed";
+      cleanupArenaV2AccountOverridesForSession(session.id);
+      cleanupAllSessionSandboxes(session.id, session);
       persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
     } else {
       persistArenaV2Session(store.dataDir, session, store, "arena_v2_judging");
@@ -2422,6 +2596,8 @@ async function maybeTransitionArenaV2ToJudging(store: ThreePaceStore, session: A
   if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
   if (session.phase === "judging" && !hasPendingHumanJudge(session)) {
     session.phase = "revealed";
+    cleanupArenaV2AccountOverridesForSession(session.id);
+    cleanupAllSessionSandboxes(session.id, session);
     persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
   }
 }
@@ -2637,10 +2813,18 @@ export async function stopArenaV2Contestant(
     }
   }
 
+  const sbxRef = arenaV2SandboxRefs.get(`${sessionId}::${contestantId}`);
+  const workDirToClean = run.worktreeDir ?? null;
   const artifacts =
-    session.mediaKind === "code" || run.worktreeDir
-      ? await collectSandboxArtifacts(run.worktreeDir ?? null, run.outputText)
+    session.mediaKind === "code" || workDirToClean
+      ? await collectSandboxArtifacts(workDirToClean, run.outputText, {
+          baselineFiles: sbxRef?.baselineFiles,
+        })
       : { codeDiff: null, previewHtml: null, files: [], fileSummary: null };
+  if (workDirToClean || sbxRef) {
+    await cleanupContestantSandbox(sessionId, contestantId, workDirToClean);
+    run.worktreeDir = null;
+  }
 
   if (artifacts.codeDiff) run.codeDiff = artifacts.codeDiff;
   if (artifacts.previewHtml) run.previewHtml = artifacts.previewHtml;
@@ -2753,8 +2937,18 @@ export function submitArenaV2HumanScores(
 
   session.judgeStatuses[humanJudge.id] = "done";
 
-  if (options?.revealNow === true || (areAllAiJudgesSettled(session) && !hasPendingHumanJudge(session))) {
+  const allContestantsSettled = session.contestants.every((c) => {
+    const st = session.runs[c.id]?.status;
+    return st === "done" || st === "failed";
+  });
+
+  if (
+    allContestantsSettled &&
+    (options?.revealNow === true || (areAllAiJudgesSettled(session) && !hasPendingHumanJudge(session)))
+  ) {
     session.phase = "revealed";
+    cleanupArenaV2AccountOverridesForSession(session.id);
+    cleanupAllSessionSandboxes(session.id, session);
   }
 
   persistArenaV2Session(

@@ -1,7 +1,7 @@
 import type { DocItem, SlidePage } from "@3pace/shared";
 import { Button } from "@3pace/ui";
 import { Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
 export { BoardEditor } from "./BoardEditor.tsx";
@@ -9,27 +9,97 @@ export { BoardEditor } from "./BoardEditor.tsx";
 const FALLBACK_SLIDES: SlidePage[] = [
   {
     id: "s1",
-    title: "3pace 双端协同阶段复盘",
-    subtitle: "极简黑白高质感 · 本地优先 P2P 架构",
-    bullets: ["桌面端与手机端实时互联", "群聊、表格、轻 IDE 统一单色工作台", "双层权限护栏，零静默 403"],
-    notes: "开场强调为什么不照搬云端 IM 权限，而以本机与共享文件为边界。",
+    title: "未命名幻灯片",
+    subtitle: "点击编辑副标题",
+    bullets: ["要点一", "要点二"],
+    notes: "",
   },
 ];
 
-export function SlideEditor({ doc }: { doc: DocItem }) {
+export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const { updateDocOptimistic, setDocsSelectionLabel } = useAppState();
-  const slides = doc.slides && doc.slides.length > 0 ? doc.slides : FALLBACK_SLIDES;
+  const initialSlides = doc.slides && doc.slides.length > 0 ? doc.slides : FALLBACK_SLIDES;
+  const [slides, setSlides] = useState<SlidePage[]>(initialSlides);
   const [idx, setIdx] = useState(0);
-  const current = slides[idx] ?? slides[0]!;
+  const slidesRef = useRef<SlidePage[]>(slides);
+  slidesRef.current = slides;
+  const docIdRef = useRef(doc.id);
+  const prevReadOnlyRef = useRef(readOnly);
+  const saveTimerRef = useRef<number | null>(null);
+  const dirtyRef = useRef(false);
+
+  const flushSave = useCallback(
+    (targetDocId: string, payload: SlidePage[]) => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      void updateDocOptimistic(targetDocId, { slides: payload });
+    },
+    [updateDocOptimistic],
+  );
+
+  // Reset idx to 0 whenever doc.id changes, and sync incoming slides cleanly
+  useEffect(() => {
+    const incoming = doc.slides && doc.slides.length > 0 ? doc.slides : FALLBACK_SLIDES;
+    if (docIdRef.current !== doc.id) {
+      if (dirtyRef.current && !prevReadOnlyRef.current) {
+        flushSave(docIdRef.current, slidesRef.current);
+      } else if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        dirtyRef.current = false;
+      }
+      docIdRef.current = doc.id;
+      prevReadOnlyRef.current = readOnly;
+      setSlides(incoming);
+      setIdx(0);
+      return;
+    }
+    if (readOnly && !prevReadOnlyRef.current && dirtyRef.current) {
+      flushSave(docIdRef.current, slidesRef.current);
+    }
+    prevReadOnlyRef.current = readOnly;
+    if (!dirtyRef.current && saveTimerRef.current === null) {
+      setSlides(incoming);
+      setIdx((prev) => (prev >= incoming.length ? 0 : prev));
+    }
+  }, [doc.id, doc.slides, flushSave, readOnly]);
 
   useEffect(() => {
-    setDocsSelectionLabel(`第 ${idx + 1} 页`);
-  }, [idx, setDocsSelectionLabel]);
+    return () => {
+      if (dirtyRef.current && !prevReadOnlyRef.current) {
+        flushSave(docIdRef.current, slidesRef.current);
+      } else if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [flushSave]);
+
+  const safeIdx = Math.min(idx, Math.max(0, slides.length - 1));
+  const current = slides[safeIdx] ?? slides[0]!;
+
+  useEffect(() => {
+    setDocsSelectionLabel(`第 ${safeIdx + 1} 页`);
+  }, [safeIdx, setDocsSelectionLabel]);
 
   const patchSlide = (patch: Partial<SlidePage>) => {
-    void updateDocOptimistic(doc.id, {
-      slides: slides.map((s, i) => (i === idx ? { ...s, ...patch } : s)),
-    });
+    if (readOnly) return;
+    const nextSlides = slidesRef.current.map((s, i) => (i === safeIdx ? { ...s, ...patch } : s));
+    setSlides(nextSlides);
+    slidesRef.current = nextSlides;
+    dirtyRef.current = true;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    const targetDocId = doc.id;
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      dirtyRef.current = false;
+      void updateDocOptimistic(targetDocId, { slides: slidesRef.current });
+    }, 250);
   };
 
   return (
@@ -45,8 +115,8 @@ export function SlideEditor({ doc }: { doc: DocItem }) {
             onClick={() => setIdx(i)}
             className="rounded-lg p-2.5 text-left"
             style={{
-              background: i === idx ? "var(--bg-elevated)" : "var(--bg-subtle)",
-              border: i === idx ? "1.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+              background: i === safeIdx ? "var(--bg-elevated)" : "var(--bg-subtle)",
+              border: i === safeIdx ? "1.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
             }}
           >
             <div className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
@@ -57,23 +127,28 @@ export function SlideEditor({ doc }: { doc: DocItem }) {
             </div>
           </button>
         ))}
-        <Button
-          size="xs"
-          variant="secondary"
-          onClick={() => {
-            const next: SlidePage = {
-              id: `sl-${Date.now()}`,
-              title: `新幻灯片 ${slides.length + 1}`,
-              subtitle: "点击编辑副标题",
-              bullets: ["核心结论一", "核心结论二"],
-              notes: "",
-            };
-            void updateDocOptimistic(doc.id, { slides: [...slides, next] });
-            setIdx(slides.length);
-          }}
-        >
-          <Plus size={12} /> 新建页
-        </Button>
+        {!readOnly ? (
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => {
+              const next: SlidePage = {
+                id: `sl-${Date.now()}`,
+                title: `新幻灯片 ${slides.length + 1}`,
+                subtitle: "点击编辑副标题",
+                bullets: ["核心结论一", "核心结论二"],
+                notes: "",
+              };
+              const updated = [...slidesRef.current, next];
+              setSlides(updated);
+              slidesRef.current = updated;
+              flushSave(doc.id, updated);
+              setIdx(updated.length - 1);
+            }}
+          >
+            <Plus size={12} /> 新建页
+          </Button>
+        ) : null}
       </div>
 
       <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-6" style={{ background: "var(--bg-subtle)" }}>
@@ -90,6 +165,7 @@ export function SlideEditor({ doc }: { doc: DocItem }) {
             <input
               type="text"
               value={current.title}
+              readOnly={readOnly}
               onChange={(e) => patchSlide({ title: e.target.value })}
               className="w-full border-0 bg-transparent outline-none"
               style={{ fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", color: "var(--ink-primary)" }}
@@ -97,23 +173,25 @@ export function SlideEditor({ doc }: { doc: DocItem }) {
             <input
               type="text"
               value={current.subtitle ?? ""}
+              readOnly={readOnly}
               onChange={(e) => patchSlide({ subtitle: e.target.value })}
-              placeholder="添加副标题…"
+              placeholder={readOnly ? "" : "添加副标题…"}
               className="mt-2 w-full border-0 bg-transparent outline-none"
               style={{ fontSize: 14.5, color: "var(--ink-tertiary)" }}
             />
             <textarea
               rows={5}
               value={current.bullets.join("\n")}
+              readOnly={readOnly}
               onChange={(e) => patchSlide({ bullets: e.target.value.split("\n") })}
               className="mt-6 w-full resize-none border-0 bg-transparent outline-none"
               style={{ fontSize: 15, lineHeight: 1.85, color: "var(--ink-secondary)" }}
             />
           </div>
           <div className="flex items-center justify-between pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)", fontSize: 11, color: "var(--ink-muted)" }}>
-            <span>3pace Monochrome Deck</span>
+            <span>{readOnly ? "3pace Monochrome Deck · 只读" : "3pace Monochrome Deck"}</span>
             <span className="tp-tabular">
-              {idx + 1} / {slides.length}
+              {safeIdx + 1} / {slides.length}
             </span>
           </div>
         </div>
@@ -123,8 +201,9 @@ export function SlideEditor({ doc }: { doc: DocItem }) {
           <textarea
             rows={2}
             value={current.notes ?? ""}
+            readOnly={readOnly}
             onChange={(e) => patchSlide({ notes: e.target.value })}
-            placeholder="记录本页讲解要点…"
+            placeholder={readOnly ? "无备注" : "记录本页讲解要点…"}
             className="w-full resize-none border-0 bg-transparent outline-none"
             style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}
           />

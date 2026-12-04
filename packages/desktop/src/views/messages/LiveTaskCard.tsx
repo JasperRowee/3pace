@@ -1074,7 +1074,7 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   onRefresh,
 }: LiveTaskCardProps) {
   const isApproval = card.phase === "awaiting_approval";
-  const isActiveExecution = card.phase !== "completed" && card.phase !== "awaiting_approval";
+  const isActiveExecution = card.phase !== "completed" && card.phase !== "cancelled" && card.phase !== "awaiting_approval";
 
   // ALL hooks declared unconditionally at top
   const [expanded, setExpanded] = useState<boolean>(isApproval || card.phase === "running");
@@ -1282,7 +1282,9 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   const stageLabel =
     card.phase === "awaiting_approval"
       ? "待你审批"
-      : card.phase === "completed"
+      : card.phase === "cancelled"
+        ? "已取消"
+        : card.phase === "completed"
         ? card.mode === "blind" && card.blindResult
           ? "盲选对比"
           : "已完成"

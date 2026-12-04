@@ -26,6 +26,7 @@ import {
   createActionCardAndNeedsYou,
   getUserProjectIds,
   makeId,
+  normalizeNodeId,
 } from "./permissions.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
@@ -126,15 +127,24 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
       return store.mutate("doc_created", (snap) => {
         const now = Date.now();
         const grants = body.grants ?? [];
+        const hasWorkspaceGrant = grants.some(
+          (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
+        );
         const doc: DocItem = {
           id: body.id ?? makeId("doc"),
           title: body.title ?? "未命名文稿",
           kind: body.kind ?? "doc",
           ownerId: body.ownerId ?? snap.me.id,
           ownerName: body.ownerName ?? snap.me.name,
+          ...(body.ownerNodeId !== undefined
+            ? { ownerNodeId: body.ownerNodeId }
+            : snap.me.irohNodeId && !body.isRemoteShared && (!body.ownerId || body.ownerId === snap.me.id)
+              ? { ownerNodeId: snap.me.irohNodeId }
+              : {}),
+          ...(body.isRemoteShared !== undefined ? { isRemoteShared: body.isRemoteShared } : {}),
           projectId: body.projectId ?? null,
           groupId: body.groupId ?? null,
-          visibility: body.visibility ?? (grants.length > 0 ? "shared" : "private"),
+          visibility: body.visibility ?? (hasWorkspaceGrant ? "shared" : "private"),
           grants,
           content: body.content ?? "",
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
@@ -155,39 +165,84 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         const doc = snap.docs.find((d) => d.id === docId);
         if (!doc) throw new Error(`Doc not found: ${docId}`);
 
-        const actorId = body.actorUserId;
-        if (actorId) {
-          const bot = resolveSafeBot(snap, body.botId);
-          const threadId = body.threadId ?? snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
-          if (doc.projectId) {
-            const proj = snap.projects.find((p) => p.id === doc.projectId);
-            if (proj) {
-              const action = doc.kind === "sheet" ? "sheet_write" : "doc_edit";
-              const pp = checkProjectContentPolicy({ project: proj, actorUserId: actorId, bot, action });
-              if (!pp.allowed) {
-                const created = createActionCardAndNeedsYou(snap, helpers, {
-                  threadId,
-                  bot,
-                  kind: "permission_confirm",
-                  surface: "file_share",
-                  targetName: doc.title,
-                  actionSummary: pp.reason,
-                  pendingOp: {
-                    kind: "project_policy_override",
-                    docId: doc.id,
-                    projectId: proj.id,
-                    botId: bot.id,
-                    callerUserId: actorId,
-                    blockedCode: "PROJECT_CONTENT_POLICY",
-                    blockedProjectAction: action,
-                    summary: pp.reason,
-                  },
-                });
-                return { ok: false, status: "confirmation_required", reason: pp.reason, actionCard: created.card, needsYou: created.needsYou };
-              }
+        const actorId = (typeof body.actorUserId === "string" && body.actorUserId.trim())
+          ? body.actorUserId.trim()
+          : (snap.me.id || snap.me.irohNodeId || "u_me");
+        const isLocalActor =
+          actorId === snap.me.id ||
+          actorId === "me" ||
+          (Boolean(snap.me.irohNodeId) && normalizeNodeId(actorId) === normalizeNodeId(snap.me.irohNodeId));
+        const normMyNode = normalizeNodeId(snap.me.irohNodeId);
+        const normDocOwner = normalizeNodeId(doc.ownerId);
+        const normDocOwnerNode = normalizeNodeId(doc.ownerNodeId ?? "");
+
+        const bot = resolveSafeBot(snap, body.botId);
+        const threadId = body.threadId ?? snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+        if (doc.projectId) {
+          const proj = snap.projects.find((p) => p.id === doc.projectId);
+          if (proj) {
+            const action = doc.kind === "sheet" ? "sheet_write" : "doc_edit";
+            const pp = checkProjectContentPolicy({ project: proj, actorUserId: actorId, bot, action });
+            if (!pp.allowed) {
+              const created = createActionCardAndNeedsYou(snap, helpers, {
+                threadId,
+                bot,
+                kind: "permission_confirm",
+                surface: "file_share",
+                targetName: doc.title,
+                actionSummary: pp.reason,
+                pendingOp: {
+                  kind: "project_policy_override",
+                  docId: doc.id,
+                  projectId: proj.id,
+                  botId: bot.id,
+                  callerUserId: actorId,
+                  blockedCode: "PROJECT_CONTENT_POLICY",
+                  blockedProjectAction: action,
+                  summary: pp.reason,
+                },
+              });
+              return { ok: false, status: "confirmation_required", reason: pp.reason, actionCard: created.card, needsYou: created.needsYou };
             }
           }
-          const fa = checkFileAccess({ doc, userId: actorId, userProjectIds: getUserProjectIds(snap, actorId), requiredAccess: "write" });
+        }
+
+        const isRemoteOwnedDoc =
+          doc.isRemoteShared === true ||
+          (Boolean(normDocOwnerNode) && (!normMyNode || normDocOwnerNode !== normMyNode));
+        const isOwner = isLocalActor
+          ? !isRemoteOwnedDoc &&
+            (doc.ownerId === actorId ||
+              Boolean(normMyNode && normDocOwner && normMyNode === normDocOwner) ||
+              Boolean(normMyNode && normDocOwnerNode && normMyNode === normDocOwnerNode))
+          : doc.ownerId === actorId ||
+            (Boolean(normDocOwnerNode) && normalizeNodeId(actorId) === normDocOwnerNode);
+        const userProjectIds = getUserProjectIds(snap, actorId);
+        const explicitSelfGrants = (doc.grants ?? []).filter(
+          (g) =>
+            g.targetKind === "friend" &&
+            (g.targetId === actorId ||
+              (isLocalActor && (g.targetId === snap.me.id || g.targetId === "me" || (normMyNode && normalizeNodeId(g.targetId) === normMyNode)))),
+        );
+        const hasExplicitReadOnlySelfGrant =
+          explicitSelfGrants.length > 0 && !explicitSelfGrants.some((g) => g.access === "write");
+        const isSharedWorkspaceDocForLocal =
+          isLocalActor &&
+          doc.visibility === "shared" &&
+          !hasExplicitReadOnlySelfGrant &&
+          (Boolean(doc.projectId && snap.projects.some((p) => p.id === doc.projectId)) ||
+            Boolean(doc.groupId && snap.groups.some((g) => g.id === doc.groupId && !g.removedByPeer)));
+
+        if (!isOwner && !isSharedWorkspaceDocForLocal) {
+          let fa = checkFileAccess({ doc, userId: actorId, userProjectIds, requiredAccess: "write" });
+          if (!fa.allowed && isLocalActor && normMyNode) {
+            const nodeGrant = (doc.grants ?? []).some(
+              (g) => g.targetKind === "friend" && g.access === "write" && normalizeNodeId(g.targetId) === normMyNode,
+            );
+            if (nodeGrant) {
+              fa = { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Granted" };
+            }
+          }
           if (!fa.allowed) {
             const created = createActionCardAndNeedsYou(snap, helpers, {
               threadId,
@@ -217,7 +272,14 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         const { actorUserId: _a, botId: _b, threadId: _t, ...patch } = body;
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
         if (patch.grants && !patch.visibility) {
-          doc.visibility = patch.grants.length > 0 ? "shared" : "private";
+          const hasWorkspaceGrant = patch.grants.some(
+            (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
+          );
+          if (hasWorkspaceGrant) {
+            doc.visibility = "shared";
+          } else if (patch.grants.length === 0) {
+            doc.visibility = "private";
+          }
         }
         return { ok: true, doc };
       });
@@ -247,6 +309,19 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         };
         snap.mountedFolders.push(folder);
         return { ok: true, folder };
+      });
+    },
+
+    deleteFolder(folderId: string) {
+      return store.mutate("folder_unmounted", (snap) => {
+        const idx = snap.mountedFolders.findIndex((f) => f.id === folderId);
+        if (idx === -1) {
+          const err = new Error(`Folder not found: ${folderId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        snap.mountedFolders.splice(idx, 1);
+        return { ok: true, deletedId: folderId };
       });
     },
 
@@ -374,6 +449,19 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         if (!srv) throw new Error(`MCP server not found: ${serverId}`);
         Object.assign(srv, body, { id: srv.id });
         return { ok: true, mcpServer: srv };
+      });
+    },
+
+    deleteMcpServer(serverId: string) {
+      return store.mutate("mcp_deleted", (snap) => {
+        const idx = snap.mcpServers.findIndex((m) => m.id === serverId);
+        if (idx === -1) {
+          const err = new Error(`MCP server not found: ${serverId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        snap.mcpServers.splice(idx, 1);
+        return { ok: true, deletedId: serverId };
       });
     },
 

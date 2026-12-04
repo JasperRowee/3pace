@@ -1,8 +1,9 @@
 import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
+  detectModelFamily,
+  type AiEngineId,
   type EngineAccountStatus,
-  type ModelFamily,
 } from "@3pace/shared";
 import { BotAvatar, Button, botInk, cn } from "@3pace/ui";
 import { AlertCircle, Check, ChevronDown, ChevronUp, Dices } from "lucide-react";
@@ -10,13 +11,13 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { checkNameConflict, pickUniqueBotName } from "../../views/contacts/nameRegistry.ts";
+import { isEngineConnected } from "../../views/messages/ComposerControls.tsx";
 import {
-  buildDedupedFamilyModels,
-  engineToModelFamily,
-  ModelFamilyIcon,
-  resolveConnectedFamilies,
-} from "../../views/messages/ComposerControls.tsx";
-import { buildLiveModelOptions, type QuickModelOption } from "../../views/messages/modelHelpers.ts";
+  buildLiveModelOptions,
+  formatModelLabel,
+  type QuickModelOption,
+} from "../../views/messages/modelHelpers.ts";
+import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 
 function pickRandom<T>(list: readonly T[], exclude?: T): T {
   if (list.length <= 1) return list[0]!;
@@ -55,11 +56,61 @@ const SHAPE_LABELS: Record<string, string> = {
   star: "五角星",
 };
 
-const FAMILY_TABS: ReadonlyArray<{ id: ModelFamily; label: string }> = [
-  { id: "claude", label: "Claude" },
-  { id: "gpt", label: "GPT" },
-  { id: "gemini", label: "Antigravity" },
-];
+interface DynamicBrandMeta {
+  id: string;
+  label: string;
+  slug: string;
+  order: number;
+}
+
+const KNOWN_BRANDS: Record<string, DynamicBrandMeta> = {
+  claude: { id: "claude", label: "Claude", slug: "claude", order: 0 },
+  openai: { id: "openai", label: "GPT", slug: "chatgpt", order: 1 },
+  gemini: { id: "gemini", label: "Gemini", slug: "gemini", order: 2 },
+  grok: { id: "grok", label: "Grok", slug: "grok", order: 3 },
+  deepseek: { id: "deepseek", label: "DeepSeek", slug: "deepseek", order: 4 },
+  kimi: { id: "kimi", label: "Kimi", slug: "kimi", order: 5 },
+  qwen: { id: "qwen", label: "Qwen", slug: "qwen", order: 6 },
+  glm: { id: "glm", label: "GLM", slug: "glm", order: 7 },
+  minimax: { id: "minimax", label: "MiniMax", slug: "minimax", order: 8 },
+  muse: { id: "muse", label: "Muse", slug: "muse", order: 9 },
+  step: { id: "step", label: "Step", slug: "step", order: 10 },
+  hunyuan: { id: "hunyuan", label: "混元", slug: "hunyuan", order: 11 },
+  doubao: { id: "doubao", label: "豆包", slug: "doubao", order: 12 },
+};
+
+function resolveBrandId(engine: AiEngineId | string, model?: string | null): string {
+  const e = (engine ?? "").trim().toLowerCase();
+  const m = (model ?? "").trim().toLowerCase();
+  if (e === "claude") return "claude";
+  if (e === "codex" || e === "openai") return "openai";
+  if (e === "gemini" || e === "antigravity" || e === "antigravity-acp") return "gemini";
+  if (e && KNOWN_BRANDS[e]) return e;
+  if (/(grok|\bxai\b)/.test(m)) return "grok";
+  if (m.includes("deepseek")) return "deepseek";
+  if (/(kimi|moonshot)/.test(m)) return "kimi";
+  if (/(qwen|qwq|tongyi)/.test(m)) return "qwen";
+  if (/(\bglm\b|glm[-_\s.]?\d|chatglm|zhipu)/.test(m)) return "glm";
+  if (m.includes("minimax")) return "minimax";
+  if (/(claude|opus|sonnet|haiku)/.test(m)) return "claude";
+  if (/(gemini|gemma|antigravity)/.test(m)) return "gemini";
+  return e || "openai";
+}
+
+function getBrandMeta(brandId: string, fallbackLabel?: string): DynamicBrandMeta {
+  const known = KNOWN_BRANDS[brandId];
+  if (known) return known;
+  return {
+    id: brandId,
+    label: fallbackLabel?.trim() || brandId,
+    slug: brandId,
+    order: 99,
+  };
+}
+
+interface ConnectedBrandTab extends DynamicBrandMeta {
+  models: QuickModelOption[];
+}
 
 const CRISP_INPUT_CLS =
   "w-full rounded-[10px] border border-[#E5E7EB] bg-white px-3 text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none transition-colors focus:border-[#111315] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)] [.dark_&]:focus:border-[var(--ink-primary)]";
@@ -83,7 +134,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
-  const [activeFamily, setActiveFamily] = useState<ModelFamily>("claude");
+  const [activeBrandId, setActiveBrandId] = useState<string>("");
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
   const [affiliationMode, setAffiliationMode] = useState<"resident" | "exclusive">("resident");
@@ -91,6 +142,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     () => snapshot.projects[0]?.id ?? "",
   );
   const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -108,73 +160,125 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     };
   }, []);
 
-  const connectedFamilies = useMemo(() => {
-    if (enginesLoaded) {
-      return resolveConnectedFamilies(engines);
-    }
-    const tentative = new Set<ModelFamily>();
-    for (const m of snapshot.models ?? []) {
-      if (m.connected) tentative.add(engineToModelFamily(m.engine));
-    }
-    return tentative;
-  }, [engines, enginesLoaded, snapshot.models]);
-
-  const noEnginesConnected = enginesLoaded && connectedFamilies.size === 0;
-
-  const visibleTabs = useMemo(() => {
-    if (connectedFamilies.size === 0) {
-      return FAMILY_TABS.map((tab) => ({ ...tab, connected: false }));
-    }
-    return FAMILY_TABS.filter((tab) => connectedFamilies.has(tab.id)).map((tab) => ({
-      ...tab,
-      connected: true,
-    }));
-  }, [connectedFamilies]);
-
   const allModelOptions = useMemo(
     () => buildLiveModelOptions(engines, snapshot.models ?? []),
     [engines, snapshot.models],
   );
 
-  const modelsByFamily = useMemo<Record<ModelFamily, QuickModelOption[]>>(
-    () => ({
-      claude: buildDedupedFamilyModels("claude", allModelOptions, engines, {
-        familyConnected: connectedFamilies.has("claude"),
-      }),
-      gpt: buildDedupedFamilyModels("gpt", allModelOptions, engines, {
-        familyConnected: connectedFamilies.has("gpt"),
-      }),
-      gemini: buildDedupedFamilyModels("gemini", allModelOptions, engines, {
-        familyConnected: connectedFamilies.has("gemini"),
-      }),
-    }),
-    [allModelOptions, engines, connectedFamilies],
-  );
+  // Dynamically group ALL connected engine brands (Claude, GPT, Gemini, Grok, DeepSeek, Kimi, Qwen, GLM, MiniMax, etc.)
+  const connectedBrandTabs = useMemo<ConnectedBrandTab[]>(() => {
+    const byBrand = new Map<string, { meta: DynamicBrandMeta; models: QuickModelOption[]; seen: Set<string> }>();
+    const ensureBucket = (brandId: string, fallbackLabel?: string) => {
+      let bucket = byBrand.get(brandId);
+      if (!bucket) {
+        bucket = { meta: getBrandMeta(brandId, fallbackLabel), models: [], seen: new Set<string>() };
+        byBrand.set(brandId, bucket);
+      }
+      return bucket;
+    };
+
+    const pushOption = (brandId: string, opt: QuickModelOption, fallbackLabel?: string) => {
+      const modelNorm = opt.model.trim().toLowerCase();
+      if (!modelNorm) return;
+      const bucket = ensureBucket(brandId, fallbackLabel);
+      if (bucket.seen.has(modelNorm)) return;
+      bucket.seen.add(modelNorm);
+      bucket.models.push(opt);
+    };
+
+    const connectedEngineList = enginesLoaded ? engines.filter(isEngineConnected) : [];
+
+    if (connectedEngineList.length > 0) {
+      for (const eng of connectedEngineList) {
+        const brandId = resolveBrandId(eng.engine, eng.defaultModel);
+        const bucket = ensureBucket(brandId, eng.label);
+        const candidates =
+          eng.models && eng.models.length > 0
+            ? eng.models
+            : eng.defaultModel
+              ? [{ id: eng.defaultModel, label: eng.defaultModelLabel }]
+              : [];
+        for (const m of candidates) {
+          const cleanId = m.id.trim();
+          if (!cleanId) continue;
+          pushOption(
+            brandId,
+            {
+              key: `${eng.engine}:${cleanId}`,
+              engine: eng.engine,
+              family: detectModelFamily(cleanId, eng.engine),
+              model: cleanId,
+              label: formatModelLabel(cleanId, m.label),
+              engineLabel: eng.label || eng.engine,
+              available: true,
+            },
+            eng.label,
+          );
+        }
+        // Also pull any matching connected options from allModelOptions for this engine
+        for (const opt of allModelOptions) {
+          if (opt.engine === eng.engine && opt.available) {
+            pushOption(brandId, opt, eng.label);
+          }
+        }
+        // Keep brand bucket even if engine reports no explicit model list yet
+        if (bucket.models.length === 0 && eng.defaultModel) {
+          pushOption(
+            brandId,
+            {
+              key: `${eng.engine}:${eng.defaultModel}`,
+              engine: eng.engine,
+              family: detectModelFamily(eng.defaultModel, eng.engine),
+              model: eng.defaultModel,
+              label: formatModelLabel(eng.defaultModel, eng.defaultModelLabel),
+              engineLabel: eng.label || eng.engine,
+              available: true,
+            },
+            eng.label,
+          );
+        }
+      }
+    } else if (!enginesLoaded) {
+      for (const opt of allModelOptions) {
+        if (!opt.available) continue;
+        const brandId = resolveBrandId(opt.engine, opt.model);
+        pushOption(brandId, opt, opt.engineLabel);
+      }
+    }
+
+    return Array.from(byBrand.values())
+      .filter((b) => b.models.length > 0)
+      .sort((a, b) => a.meta.order - b.meta.order || a.meta.label.localeCompare(b.meta.label))
+      .map((b) => ({ ...b.meta, models: b.models }));
+  }, [engines, enginesLoaded, allModelOptions]);
+
+  const noEnginesConnected = enginesLoaded && connectedBrandTabs.length === 0;
 
   const visibleFlatModels = useMemo(
-    () => visibleTabs.flatMap((tab) => modelsByFamily[tab.id]),
-    [visibleTabs, modelsByFamily],
+    () => connectedBrandTabs.flatMap((tab) => tab.models),
+    [connectedBrandTabs],
   );
 
-  // Initialize or keep a valid selected model strictly within currently visible families
+  // Initialize or keep a valid selected model strictly within currently connected brands
   useEffect(() => {
+    if (connectedBrandTabs.length === 0) {
+      if (selectedModelKey) setSelectedModelKey("");
+      return;
+    }
     if (
       selectedModelKey &&
-      visibleTabs.some((t) => t.id === activeFamily) &&
+      connectedBrandTabs.some((t) => t.id === activeBrandId) &&
       visibleFlatModels.some((m) => m.key === selectedModelKey)
     ) {
       return;
     }
-    const preferred =
-      visibleFlatModels.find((m) => m.available) ??
-      visibleFlatModels[0];
-    if (preferred) {
-      setSelectedModelKey(preferred.key);
-      setActiveFamily(preferred.family);
-    } else if (visibleTabs[0] && !visibleTabs.some((t) => t.id === activeFamily)) {
-      setActiveFamily(visibleTabs[0].id);
+    const preferredTab = connectedBrandTabs[0]!;
+    const preferredModel = preferredTab.models[0];
+    setActiveBrandId(preferredTab.id);
+    if (preferredModel) {
+      setSelectedModelKey(preferredModel.key);
     }
-  }, [visibleTabs, visibleFlatModels, activeFamily, selectedModelKey]);
+  }, [connectedBrandTabs, visibleFlatModels, activeBrandId, selectedModelKey]);
 
   // Keep exclusiveProjectId synced if projects exist and none selected
   useEffect(() => {
@@ -183,36 +287,35 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     }
   }, [affiliationMode, exclusiveProjectId, snapshot.projects]);
 
-  const effectiveFamily: ModelFamily = visibleTabs.some((t) => t.id === activeFamily)
-    ? activeFamily
-    : (visibleTabs[0]?.id ?? activeFamily);
+  const effectiveBrandTab =
+    connectedBrandTabs.find((t) => t.id === activeBrandId) ?? connectedBrandTabs[0] ?? null;
 
   const currentChoice =
     visibleFlatModels.find((m) => m.key === selectedModelKey) ??
-    modelsByFamily[effectiveFamily][0] ??
-    visibleFlatModels[0];
+    effectiveBrandTab?.models[0] ??
+    visibleFlatModels[0] ??
+    null;
 
-  const activeFamilyModels = modelsByFamily[effectiveFamily];
-  const showTabBar = visibleTabs.length > 1;
+  const activeBrandModels = effectiveBrandTab?.models ?? [];
+  const showTabBar = connectedBrandTabs.length > 1;
 
   const nameConflict = useMemo(() => checkNameConflict(name, snapshot), [name, snapshot]);
 
+  // NEVER disable submit when 0 engines are connected
   const canSubmit =
     name.trim().length > 0 &&
     !nameConflict &&
-    Boolean(currentChoice) &&
     (affiliationMode === "resident" || Boolean(exclusiveProjectId));
 
   useEffect(() => {
     onValidityChange(canSubmit);
   }, [canSubmit, onValidityChange]);
 
-  const handleSelectFamily = (fam: ModelFamily) => {
-    setActiveFamily(fam);
-    const list = modelsByFamily[fam];
-    if (list.length > 0 && !list.some((m) => m.key === selectedModelKey)) {
-      const firstAvail = list.find((m) => m.available) ?? list[0]!;
-      setSelectedModelKey(firstAvail.key);
+  const handleSelectBrand = (brandId: string) => {
+    setActiveBrandId(brandId);
+    const tab = connectedBrandTabs.find((t) => t.id === brandId);
+    if (tab && tab.models.length > 0 && !tab.models.some((m) => m.key === selectedModelKey)) {
+      setSelectedModelKey(tab.models[0]!.key);
     }
   };
 
@@ -225,21 +328,28 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = name.trim();
-    if (!trimmed || !canSubmit || !currentChoice || busy) return;
+    if (!trimmed || !canSubmit || busy) return;
     setBusy(true);
+    setSubmitError(null);
     onSubmittingChange(true);
     try {
-      await desktopApi.createBot({
+      const ok = await desktopApi.createBot({
         name: trimmed,
         title: title.trim() || "AI 助手",
-        engine: currentChoice.engine,
-        model: currentChoice.model,
+        engine: currentChoice?.engine ?? "codex",
+        model: currentChoice?.model ?? "",
         avatarShape: shape,
         avatarColor: color,
         exclusiveProjectId: affiliationMode === "exclusive" ? exclusiveProjectId || null : null,
       });
+      if (!ok) {
+        setSubmitError("创建机器人失败，请确认名称未重复且本机服务正常后重试。");
+        return;
+      }
       await refreshSnapshot();
       onClose();
+    } catch {
+      setSubmitError("创建机器人失败，请检查本机服务连接后重试。");
     } finally {
       setBusy(false);
       onSubmittingChange(false);
@@ -322,38 +432,35 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
                 className="h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{ background: currentChoice.available ? "var(--status-online)" : "var(--ink-muted)" }}
               />
-              <ModelFamilyIcon family={currentChoice.family} size={11.5} />
+              <BrandLogo slug={getBrandMeta(resolveBrandId(currentChoice.engine, currentChoice.model)).slug} iconSize={11.5} bare />
               <span>{currentChoice.label}</span>
               <span>· {currentChoice.available ? "已就绪" : "未连接"}</span>
             </span>
-          ) : null}
+          ) : (
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>创建后可随时切换</span>
+          )}
         </div>
 
         <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
-          {/* Dynamic Brand Tab Bar — hidden altogether when only 1 family is connected */}
+          {/* Dynamic Brand Tab Bar — hidden altogether when 0 or 1 brand is connected */}
           {showTabBar ? (
-            <div
-              className={cn(
-                "grid border-b border-[#EBECEF] px-2 [.dark_&]:border-[var(--edge-hairline)]",
-                visibleTabs.length === 2 ? "grid-cols-2" : "grid-cols-3",
-              )}
-            >
-              {visibleTabs.map((tab) => {
-                const active = effectiveFamily === tab.id;
+            <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[#EBECEF] px-2 [.dark_&]:border-[var(--edge-hairline)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              {connectedBrandTabs.map((tab) => {
+                const active = effectiveBrandTab?.id === tab.id;
                 return (
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => handleSelectFamily(tab.id)}
+                    onClick={() => handleSelectBrand(tab.id)}
                     className={cn(
-                      "inline-flex h-9 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2 text-[12px] cursor-pointer outline-none transition-colors -mb-[1px]",
+                      "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2.5 text-[12px] cursor-pointer outline-none transition-colors -mb-[1px]",
                       active
                         ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
                         : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                     )}
                   >
-                    <ModelFamilyIcon family={tab.id} size={12.5} />
-                    <span className="truncate">{tab.label}</span>
+                    <BrandLogo slug={tab.slug} iconSize={12.5} bare />
+                    <span className="whitespace-nowrap">{tab.label}</span>
                   </button>
                 );
               })}
@@ -361,38 +468,52 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
           ) : null}
 
           {noEnginesConnected ? (
-            <div className="border-b border-[#EBECEF] px-3 py-2 text-[11.5px] text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)]">
-              未检测到本机已连接引擎，请前往设置登录
+            <div className="px-3.5 py-3 text-[12px] leading-[1.55] text-[var(--ink-tertiary)]">
+              暂未连接模型账号，创建后可随时在顶部切换模型
             </div>
-          ) : null}
-
-          {/* Compact Model Pills for Active Brand */}
-          <div className="flex max-h-[112px] flex-wrap gap-1.5 overflow-y-auto p-3">
-            {activeFamilyModels.map((opt) => {
-              const selected = currentChoice?.key === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setSelectedModelKey(opt.key)}
-                  className={cn(
-                    "tp-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
-                    selected
-                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <span className="truncate">{opt.label}</span>
-                  {!opt.available && !selected ? (
-                    <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>未连接</span>
-                  ) : null}
-                  {selected ? <Check size={11.5} strokeWidth={2.5} /> : null}
-                </button>
-              );
-            })}
-          </div>
+          ) : activeBrandModels.length === 0 ? (
+            <div className="px-3.5 py-3 text-[12px] text-[var(--ink-tertiary)]">
+              正在读取已连接引擎…
+            </div>
+          ) : (
+            <div className="flex max-h-[112px] flex-wrap gap-1.5 overflow-y-auto p-3">
+              {activeBrandModels.map((opt) => {
+                const selected = currentChoice?.key === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setSelectedModelKey(opt.key)}
+                    className={cn(
+                      "tp-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
+                      selected
+                        ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                        : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <span className="truncate">{opt.label}</span>
+                    {selected ? <Check size={11.5} strokeWidth={2.5} /> : null}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
+
+      {submitError ? (
+        <div
+          className="flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-[12px]"
+          style={{
+            background: "color-mix(in srgb, var(--status-danger, #dc2626) 10%, transparent)",
+            border: "0.5px solid color-mix(in srgb, var(--status-danger, #dc2626) 28%, transparent)",
+            color: "var(--status-danger, #dc2626)",
+          }}
+        >
+          <AlertCircle size={13} className="shrink-0" />
+          <span>{submitError}</span>
+        </div>
+      ) : null}
 
       {/* Affiliation Mode Row: 全局常驻 vs 项目专属 */}
       <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">

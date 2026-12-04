@@ -170,7 +170,7 @@ export function PlansTab({
     accountId: string,
     patch: {
       engine?: string;
-      renewalDay: number | null;
+      renewalDay?: number | null;
       monthlyCostUsd: number | null;
       billingCycle: "monthly" | "yearly" | "payg" | null;
     },
@@ -368,10 +368,16 @@ export function PlansTab({
     void api.patchRoutine(routineId, { scheduleLabel, cronExpr });
   };
 
-  const handleDeleteRoutine = (routineId: string) => {
+  const handleDeleteRoutine = async (routineId: string) => {
     setHiddenRoutineIds((prev) => ({ ...prev, [routineId]: true }));
-    onToggleRoutineLocal(routineId, false);
-    void api.toggleRoutine(routineId, false);
+    const ok = await api.deleteRoutine(routineId);
+    if (!ok) {
+      setHiddenRoutineIds((prev) => {
+        const next = { ...prev };
+        delete next[routineId];
+        return next;
+      });
+    }
   };
 
   const segments: Array<{ id: PlansSubTab; label: string; Icon: typeof ListChecks; count?: number }> = [

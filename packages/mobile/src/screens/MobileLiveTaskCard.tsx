@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { LiveTaskCardPayload, WorkflowExecutionMode } from "@3pace/shared";
+import type { LiveTaskBlindResult, LiveTaskCardPayload, WorkflowExecutionMode } from "@3pace/shared";
 import {
   AlertCircle,
   Bookmark,
@@ -27,6 +27,7 @@ const PHASE_LABELS: Record<LiveTaskCardPayload["phase"], string> = {
   running: "执行中",
   summarizing: "汇总结果中",
   completed: "已完成",
+  cancelled: "已取消",
 };
 
 export function isTaskCardConfirmed(card?: LiveTaskCardPayload | null, bodyText?: string): boolean {
@@ -70,11 +71,13 @@ interface BlindContenderView {
   durationMs?: number;
 }
 
+export type TaskCardActionResult = { ok: boolean; error?: string };
+
 export interface MobileLiveTaskCardProps {
   card: LiveTaskCardPayload;
-  onApprove?: (taskLineId: string) => Promise<void> | void;
-  onCancel?: (taskLineId: string) => Promise<void> | void;
-  onStop?: (taskLineId: string) => Promise<void> | void;
+  onApprove?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onCancel?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onStop?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
   onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
 }
@@ -89,6 +92,7 @@ export function MobileLiveTaskCard({
 }: MobileLiveTaskCardProps) {
   const [busyAction, setBusyAction] = useState<"approve" | "cancel" | "stop" | "adopt" | "save_ref" | null>(null);
   const [localResolved, setLocalResolved] = useState<"approved" | "cancelled" | "stopped" | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
   const [localSavedRef, setLocalSavedRef] = useState<boolean>(false);
   const [expanded, setExpanded] = useState(card.phase !== "completed");
@@ -150,9 +154,16 @@ export function MobileLiveTaskCard({
   const handleApprove = async () => {
     if (!onApprove || busyAction) return;
     setBusyAction("approve");
+    setActionError(null);
     try {
-      await onApprove(card.taskLineId);
-      setLocalResolved("approved");
+      const res = await onApprove(card.taskLineId);
+      if (res?.ok === true) {
+        setLocalResolved("approved");
+      } else {
+        setActionError(res?.error || "确认启动失败，请重试");
+      }
+    } catch {
+      setActionError("网络异常，确认启动失败");
     } finally {
       setBusyAction(null);
     }
@@ -161,9 +172,16 @@ export function MobileLiveTaskCard({
   const handleCancel = async () => {
     if (!onCancel || busyAction) return;
     setBusyAction("cancel");
+    setActionError(null);
     try {
-      await onCancel(card.taskLineId);
-      setLocalResolved("cancelled");
+      const res = await onCancel(card.taskLineId);
+      if (res?.ok === true) {
+        setLocalResolved("cancelled");
+      } else {
+        setActionError(res?.error || "取消任务失败，请重试");
+      }
+    } catch {
+      setActionError("网络异常，取消任务失败");
     } finally {
       setBusyAction(null);
     }
@@ -172,9 +190,16 @@ export function MobileLiveTaskCard({
   const handleStop = async () => {
     if (!onStop || busyAction) return;
     setBusyAction("stop");
+    setActionError(null);
     try {
-      await onStop(card.taskLineId);
-      setLocalResolved("stopped");
+      const res = await onStop(card.taskLineId);
+      if (res?.ok === true) {
+        setLocalResolved("stopped");
+      } else {
+        setActionError(res?.error || "停止任务失败，请重试");
+      }
+    } catch {
+      setActionError("网络异常，停止任务失败");
     } finally {
       setBusyAction(null);
     }
@@ -590,6 +615,27 @@ export function MobileLiveTaskCard({
           </div>
         )}
 
+        {/* Action Error Banner */}
+        {actionError && (
+          <div
+            style={{
+              padding: "6px 9px",
+              borderRadius: 9,
+              border: "0.5px solid rgba(220, 38, 38, 0.28)",
+              background: "rgba(220, 38, 38, 0.08)",
+              color: "#DC2626",
+              fontSize: 11.5,
+              lineHeight: 1.4,
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <AlertCircle size={12.5} style={{ flexShrink: 0 }} />
+            <span>{actionError}</span>
+          </div>
+        )}
+
         {/* Slim Approval / Cancel Footer */}
         {isAwaiting && (onApprove || onCancel) && (
           <div
@@ -815,6 +861,500 @@ export function MobileLiveTaskCard({
 
             {/* Sheet Footer Actions: 一键采用 + 保存为参考 */}
             {activeContender && (
+              <div
+                className="tp-hairline-t"
+                style={{
+                  padding: "10px 16px 4px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                {onSaveBlindReference ? (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || isSavedReference}
+                    onClick={() => void handleSaveReference()}
+                    className="tp-tap"
+                    style={{
+                      height: 36,
+                      minHeight: 36,
+                      padding: "0 13px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: isSavedReference ? "var(--m-ink-3)" : "var(--m-ink-2)",
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      gap: 5,
+                    }}
+                  >
+                    <Bookmark size={13} />
+                    <span>
+                      {isSavedReference
+                        ? "已保存为参考"
+                        : busyAction === "save_ref"
+                          ? "保存中…"
+                          : "保存为参考"}
+                    </span>
+                  </button>
+                ) : (
+                  <div />
+                )}
+
+                {onAdoptBlind && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || effectiveWinnerId === activeContender.workerId}
+                    onClick={() => void handleAdopt(activeContender.workerId)}
+                    className="tp-tap"
+                    style={{
+                      height: 36,
+                      minHeight: 36,
+                      padding: "0 18px",
+                      borderRadius: 999,
+                      border: "none",
+                      background:
+                        effectiveWinnerId === activeContender.workerId
+                          ? "var(--m-subtle)"
+                          : "var(--m-capsule-bg)",
+                      color:
+                        effectiveWinnerId === activeContender.workerId
+                          ? "var(--m-ink-2)"
+                          : "var(--m-capsule-ink)",
+                      fontSize: 13,
+                      fontWeight: 500,
+                      gap: 5,
+                    }}
+                  >
+                    <Check size={14} strokeWidth={2.2} />
+                    <span>
+                      {effectiveWinnerId === activeContender.workerId
+                        ? "已采用此方案"
+                        : busyAction === "adopt"
+                          ? "采用中…"
+                          : `一键采用 ${activeContender.anonLabel}`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+export interface MobileBlindResultCardProps {
+  blindResult: LiveTaskBlindResult;
+  taskLineId?: string | null;
+  onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
+  onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
+}
+
+/**
+ * Standalone Mobile BlindResult summary & Adopt card rendered when `msg.blindResult`
+ * is present on a completed message (even after `liveTaskCard` has been cleared).
+ */
+export function MobileBlindResultCard({
+  blindResult,
+  taskLineId,
+  onAdoptBlind,
+  onSaveBlindReference,
+}: MobileBlindResultCardProps) {
+  const [busyAction, setBusyAction] = useState<"adopt" | "save_ref" | null>(null);
+  const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
+  const [localSavedRef, setLocalSavedRef] = useState<boolean>(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const contenders = useMemo<BlindContenderView[]>(() => {
+    const rankings = blindResult.rankings ?? [];
+    return rankings.map((r, idx) => ({
+      workerId: r.workerId,
+      anonLabel: `方案 ${String.fromCharCode(65 + idx)}`,
+      role: r.role || `候选 ${idx + 1}`,
+      model: r.model || "",
+      score: r.score,
+      comment: r.comment,
+      output: (r.output || "").trim(),
+      durationMs: r.durationMs,
+    }));
+  }, [blindResult.rankings]);
+
+  const effectiveWinnerId = localWinnerId ?? blindResult.winnerWorkerId ?? null;
+  const isSavedReference = localSavedRef || Boolean(blindResult.savedAsReference);
+  const isRevealed = Boolean(effectiveWinnerId);
+  const activeContender = contenders[activeIdx] ?? contenders[0] ?? null;
+
+  if (contenders.length === 0 && !blindResult.summary) {
+    return null;
+  }
+
+  const handleAdopt = async (workerId: string) => {
+    if (!taskLineId || !onAdoptBlind || busyAction) return;
+    setBusyAction("adopt");
+    setActionError(null);
+    try {
+      const ok = await onAdoptBlind(taskLineId, workerId);
+      if (ok !== false) {
+        setLocalWinnerId(workerId);
+      } else {
+        setActionError("采用方案失败，请重试");
+      }
+    } catch {
+      setActionError("网络异常，采用方案失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveReference = async () => {
+    if (!taskLineId || !onSaveBlindReference || busyAction || isSavedReference) return;
+    setBusyAction("save_ref");
+    setActionError(null);
+    try {
+      const res = await onSaveBlindReference(taskLineId);
+      if (res === true || (res && typeof res === "object" && res.ok)) {
+        setLocalSavedRef(true);
+      } else {
+        setActionError(
+          res && typeof res === "object" && res.error ? res.error : "保存为参考失败，请重试",
+        );
+      }
+    } catch {
+      setActionError("网络异常，保存参考失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const winnerContender = effectiveWinnerId
+    ? contenders.find((c) => c.workerId === effectiveWinnerId)
+    : undefined;
+
+  return (
+    <>
+      <div
+        className="tp-action-card"
+        style={{
+          width: "100%",
+          padding: "10px 12px",
+          borderRadius: 14,
+          border: "0.5px solid var(--m-border)",
+          background: "var(--m-surface)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--m-ink)" }}>
+              {isRevealed
+                ? `已采用 ${winnerContender ? `${winnerContender.anonLabel}${winnerContender.model ? ` · ${winnerContender.model}` : ""}` : "优选方案"}`
+                : `盲选对比 · ${contenders.length} 个候选方案`}
+            </div>
+            {blindResult.summary && (
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--m-ink-3)",
+                  marginTop: 2,
+                  lineHeight: 1.45,
+                }}
+              >
+                {blindResult.summary}
+              </div>
+            )}
+          </div>
+          {contenders.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveIdx(0);
+                setSheetOpen(true);
+              }}
+              className="tp-tap"
+              style={{
+                height: 28,
+                minHeight: 28,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-card-soft)",
+                color: "var(--m-ink)",
+                fontSize: 11.5,
+                fontWeight: 500,
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <Eye size={12} />
+              <span>{isRevealed ? "查看对比" : "对比详情"}</span>
+            </button>
+          )}
+        </div>
+
+        {contenders.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              borderRadius: 10,
+              background: "var(--m-card-soft)",
+              border: "0.5px solid var(--m-hairline)",
+              overflow: "hidden",
+            }}
+          >
+            {contenders.map((c, idx) => {
+              const isWinner = effectiveWinnerId === c.workerId;
+              return (
+                <div
+                  key={c.workerId}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  style={{
+                    padding: "7px 10px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveIdx(idx);
+                      setSheetOpen(true);
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        {isRevealed && c.model ? `${c.anonLabel} · ${c.model}` : c.anonLabel}
+                      </span>
+                      {typeof c.score === "number" && (
+                        <span className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                          {c.score}分
+                        </span>
+                      )}
+                    </div>
+                    {c.comment && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--m-ink-3)",
+                          marginTop: 1,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {c.comment}
+                      </div>
+                    )}
+                  </button>
+
+                  {taskLineId && onAdoptBlind && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null || isWinner}
+                      onClick={() => void handleAdopt(c.workerId)}
+                      className="tp-tap"
+                      style={{
+                        height: 26,
+                        minHeight: 26,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: isWinner ? "0.5px solid var(--m-border)" : "none",
+                        background: isWinner ? "var(--m-subtle)" : "var(--m-capsule-bg)",
+                        color: isWinner ? "var(--m-ink-2)" : "var(--m-capsule-ink)",
+                        fontSize: 11.5,
+                        fontWeight: 500,
+                        gap: 4,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isWinner && <Check size={11} strokeWidth={2.4} />}
+                      <span>{isWinner ? "已采用" : "采用"}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {actionError && (
+          <div style={{ fontSize: 11.5, color: "#DC2626", display: "flex", alignItems: "center", gap: 5 }}>
+            <AlertCircle size={12} />
+            <span>{actionError}</span>
+          </div>
+        )}
+      </div>
+
+      {sheetOpen && contenders.length > 0 && (
+        <div
+          onClick={() => setSheetOpen(false)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 95,
+            background: "rgba(0, 0, 0, 0.42)",
+            backdropFilter: "blur(3px)",
+            WebkitBackdropFilter: "blur(3px)",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "flex-end",
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: "var(--m-canvas)",
+              borderTopLeftRadius: 22,
+              borderTopRightRadius: 22,
+              borderTop: "0.5px solid var(--m-border)",
+              maxHeight: "84vh",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              paddingBottom: "max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 14px)",
+            }}
+          >
+            <div
+              className="tp-hairline-b"
+              style={{
+                padding: "13px 16px 11px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)" }}>盲选对比预览</div>
+                <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                  {isRevealed ? "已揭晓模型归属 · 可随时保存为参考" : "匿名对比各方案输出，采用后揭晓模型"}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setSheetOpen(false)}
+                className="tp-tap"
+                style={{
+                  width: 30,
+                  minWidth: 30,
+                  height: 30,
+                  minHeight: 30,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div
+              className="tp-no-scrollbar tp-hairline-b"
+              style={{
+                padding: "9px 14px",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                overflowX: "auto",
+                flexShrink: 0,
+              }}
+            >
+              {contenders.map((c, idx) => {
+                const selected = idx === activeIdx;
+                const isWinner = effectiveWinnerId === c.workerId;
+                return (
+                  <button
+                    key={c.workerId}
+                    type="button"
+                    onClick={() => setActiveIdx(idx)}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: selected ? "0.5px solid var(--m-capsule-bg)" : "0.5px solid var(--m-border)",
+                      background: selected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                      color: selected ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      gap: 5,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span>{isRevealed && c.model ? `${c.anonLabel} · ${c.model}` : c.anonLabel}</span>
+                    {typeof c.score === "number" && (
+                      <span className="tp-tabular" style={{ fontSize: 11, opacity: 0.78 }}>
+                        {c.score}分
+                      </span>
+                    )}
+                    {isWinner && <Check size={12} strokeWidth={2.4} />}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="tp-scroll-y" style={{ flex: 1, minHeight: 160, padding: "14px 16px" }}>
+              {activeContender && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {activeContender.comment && (
+                    <div
+                      style={{
+                        padding: "9px 11px",
+                        borderRadius: 12,
+                        background: "var(--m-card-soft)",
+                        border: "0.5px solid var(--m-hairline)",
+                        fontSize: 12,
+                        color: "var(--m-ink-2)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      评审备注：{activeContender.comment}
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: 14,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid var(--m-border)",
+                      fontSize: 13.5,
+                      lineHeight: 1.65,
+                      color: "var(--m-ink)",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {activeContender.output || "该方案暂无可预览正文"}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {activeContender && taskLineId && (onSaveBlindReference || onAdoptBlind) && (
               <div
                 className="tp-hairline-t"
                 style={{

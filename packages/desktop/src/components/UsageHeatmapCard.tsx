@@ -8,6 +8,7 @@ export interface UsageHeatmapCardProps {
   days?: number;
   title?: string;
   compact?: boolean;
+  provider?: string | null;
 }
 
 function formatCompactTokens(n: number): string {
@@ -21,7 +22,7 @@ function formatCompactTokens(n: number): string {
 function formatProviderMeta(raw: string): { label: string; slug: string } {
   const key = raw.trim().toLowerCase();
   if (key === "codex" || key === "chatgpt" || key === "openai") {
-    return { label: "ChatGPT / OpenAI", slug: "chatgpt" };
+    return { label: "ChatGPT", slug: "chatgpt" };
   }
   if (key === "claude" || key === "anthropic") {
     return { label: "Claude", slug: "claude" };
@@ -44,7 +45,31 @@ function formatProviderMeta(raw: string): { label: string; slug: string } {
   if (key === "glm" || key === "zhipu") {
     return { label: "GLM", slug: "glm" };
   }
+  if (key === "minimax") {
+    return { label: "MiniMax", slug: "minimax" };
+  }
+  if (key === "muse") {
+    return { label: "Muse", slug: "muse" };
+  }
+  if (key === "step" || key === "stepfun") {
+    return { label: "Step", slug: "step" };
+  }
+  if (key === "hunyuan" || key === "tencent") {
+    return { label: "混元", slug: "hunyuan" };
+  }
+  if (key === "doubao" || key === "bytedance" || key === "volcengine") {
+    return { label: "豆包", slug: "doubao" };
+  }
   return { label: raw || "Other", slug: key || "openai" };
+}
+
+function resolveDayEffectiveTokens(day: UsageHeatmapDay): number {
+  if (typeof day.effectiveTokens === "number" && Number.isFinite(day.effectiveTokens)) {
+    return Math.max(0, day.effectiveTokens);
+  }
+  const io = (day.inputTokens ?? 0) + (day.outputTokens ?? 0);
+  if (io > 0) return io;
+  return Math.max(0, (day.totalTokens ?? 0) - (day.cacheReadTokens ?? 0));
 }
 
 function getLevelBackground(level: 0 | 1 | 2 | 3 | 4): string {
@@ -147,20 +172,28 @@ function buildHeatmapColumns(series: UsageHeatmapDay[], targetDays: number): Mat
 export function UsageHeatmapCard({
   defaultScope = "all",
   days = 182,
-  title = "用量热力图",
+  title,
   compact = false,
+  provider = null,
 }: UsageHeatmapCardProps) {
   const [scope, setScope] = useState<"all" | "3pace">(defaultScope);
   const [data, setData] = useState<UsageHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [hoveredDay, setHoveredDay] = useState<UsageHeatmapDay | null>(null);
 
+  const normalizedProvider = provider?.trim() || null;
+  const providerMeta = useMemo(
+    () => (normalizedProvider ? formatProviderMeta(normalizedProvider) : null),
+    [normalizedProvider],
+  );
+  const resolvedTitle = title ?? (providerMeta ? `${providerMeta.label} 活跃热力图` : "用量热力图");
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setHoveredDay(null);
     void desktopApi
-      .fetchUsageHeatmap({ scope, days })
+      .fetchUsageHeatmap({ scope, days, provider: normalizedProvider })
       .then((res) => {
         if (!cancelled) {
           setData(res);
@@ -172,7 +205,7 @@ export function UsageHeatmapCard({
     return () => {
       cancelled = true;
     };
-  }, [scope, days]);
+  }, [scope, days, normalizedProvider]);
 
   const columns = useMemo(
     () => buildHeatmapColumns(data?.series ?? [], days),
@@ -180,8 +213,25 @@ export function UsageHeatmapCard({
   );
 
   const summary = data?.summary;
+  const summaryEffectiveTokens = useMemo(() => {
+    if (!summary) return 0;
+    if (typeof summary.effectiveTokens === "number" && Number.isFinite(summary.effectiveTokens)) {
+      return Math.max(0, summary.effectiveTokens);
+    }
+    return Math.max(0, (summary.totalTokens ?? 0) - (summary.cacheReadTokens ?? 0));
+  }, [summary]);
+  const summaryCacheReadTokens = summary?.cacheReadTokens ?? 0;
+  const last7dEffective =
+    typeof summary?.last7dEffectiveTokens === "number"
+      ? summary.last7dEffectiveTokens
+      : (summary?.last7dTokens ?? 0);
+  const last30dEffective =
+    typeof summary?.last30dEffectiveTokens === "number"
+      ? summary.last30dEffectiveTokens
+      : (summary?.last30dTokens ?? 0);
+
   const topModels = (summary?.topModels ?? []).slice(0, compact ? 3 : 4);
-  const maxModelTokens = topModels.length > 0 ? Math.max(1, topModels[0]!.tokens) : 1;
+  const maxModelTokens = topModels.length > 0 ? Math.max(1, topModels[0]!.effectiveTokens ?? topModels[0]!.tokens) : 1;
   const providers = (summary?.byProvider ?? []).filter((p) => p.totalTokens > 0 || p.turns > 0);
 
   return (
@@ -194,9 +244,12 @@ export function UsageHeatmapCard({
     >
       {/* Header + Scope Segmented Toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-baseline gap-2">
+        <div className="flex items-center gap-2">
+          {providerMeta ? (
+            <BrandLogo slug={providerMeta.slug} name={providerMeta.label} size={18} iconSize={11.5} />
+          ) : null}
           <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {title}
+            {resolvedTitle}
           </span>
           <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
             {loading && !data
@@ -282,7 +335,9 @@ export function UsageHeatmapCard({
                       );
                     }
                     const isHovered = hoveredDay?.date === cell.date;
-                    const tooltipText = `${cell.date} · ${formatCompactTokens(cell.totalTokens)} tokens · ${cell.turns} 轮 · 约 $${cell.estimatedUsd.toFixed(2)}`;
+                    const effTokens = resolveDayEffectiveTokens(cell);
+                    const cacheTokens = cell.cacheReadTokens ?? 0;
+                    const tooltipText = `${cell.date} · 有效 ${formatCompactTokens(effTokens)} · 缓存复用 ${formatCompactTokens(cacheTokens)} · ${cell.turns} 轮 · 按 API 折算价值 $${cell.estimatedUsd.toFixed(2)}`;
                     return (
                       <button
                         key={cell.date}
@@ -325,10 +380,12 @@ export function UsageHeatmapCard({
             }}
           >
             {hoveredDay
-              ? `${hoveredDay.date} · ${formatCompactTokens(hoveredDay.totalTokens)} tokens · ${hoveredDay.turns} 轮 · 约 $${hoveredDay.estimatedUsd.toFixed(2)}`
-              : summary && summary.totalTokens > 0
-                ? `累计 ${formatCompactTokens(summary.totalTokens)} tokens · 约 $${summary.estimatedTotalUsd.toFixed(2)}`
-                : "悬停任意日期方块查看单日用量"}
+              ? `${hoveredDay.date} · 有效 ${formatCompactTokens(resolveDayEffectiveTokens(hoveredDay))} · 缓存复用 ${formatCompactTokens(hoveredDay.cacheReadTokens ?? 0)} · ${hoveredDay.turns} 轮 · 按 API 折算价值 $${hoveredDay.estimatedUsd.toFixed(2)}`
+              : summary && (summaryEffectiveTokens > 0 || summaryCacheReadTokens > 0)
+                ? `有效 ${formatCompactTokens(summaryEffectiveTokens)} · 缓存复用 ${formatCompactTokens(summaryCacheReadTokens)} · 按 API 折算价值 $${summary.estimatedTotalUsd.toFixed(2)}`
+                : providerMeta
+                  ? `暂无 ${providerMeta.label} 用量记录`
+                  : "悬停任意日期方块查看单日用量"}
           </span>
 
           <div className="flex shrink-0 items-center gap-1" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
@@ -351,33 +408,45 @@ export function UsageHeatmapCard({
         </div>
       </div>
 
-      {/* 4-Column Metric Strip */}
+      {/* 4-Column Metric Strip: Effective vs Cache Read + API-Equivalent Value */}
       <div
         className="grid grid-cols-2 gap-2.5 pt-3 sm:grid-cols-4"
         style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-col gap-0.5">
-          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>近 7 天 Token</span>
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>有效 Token（输入+输出）</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {formatCompactTokens(summary?.last7dTokens ?? 0)}
+            {formatCompactTokens(summaryEffectiveTokens)}
+          </span>
+          <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+            近 7 天 {formatCompactTokens(last7dEffective)}
           </span>
         </div>
         <div className="flex flex-col gap-0.5">
-          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>近 30 天 Token</span>
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>缓存复用（Cache Read）</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {formatCompactTokens(summary?.last30dTokens ?? 0)}
+            {formatCompactTokens(summaryCacheReadTokens)}
+          </span>
+          <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+            命中率 {summary ? `${summary.cacheHitRate.toFixed(1)}%` : "0.0%"}
           </span>
         </div>
         <div className="flex flex-col gap-0.5">
-          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>缓存命中率</span>
+          <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>按 API 折算价值</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {summary ? `${summary.cacheHitRate.toFixed(1)}%` : "0.0%"}
+            ${(summary?.estimatedTotalUsd ?? 0).toFixed(2)}
+          </span>
+          <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+            近 30 天 {formatCompactTokens(last30dEffective)}
           </span>
         </div>
         <div className="flex flex-col gap-0.5">
           <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>连续活跃 / 轮次</span>
           <span className="font-mono-code tp-tabular" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             {summary?.currentStreak ?? 0} 天 · {summary?.totalTurns ?? 0} 轮
+          </span>
+          <span className="tp-tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+            最长 {summary?.longestStreak ?? 0} 天
           </span>
         </div>
       </div>
@@ -393,7 +462,8 @@ export function UsageHeatmapCard({
           </span>
           <div className="flex flex-col gap-1.5">
             {topModels.map((item) => {
-              const pct = Math.max(4, Math.min(100, Math.round((item.tokens / maxModelTokens) * 100)));
+              const displayTok = item.effectiveTokens ?? item.tokens;
+              const pct = Math.max(4, Math.min(100, Math.round((displayTok / maxModelTokens) * 100)));
               return (
                 <div key={item.model} className="flex items-center gap-2.5">
                   <span
@@ -420,7 +490,7 @@ export function UsageHeatmapCard({
                     className="font-mono-code tp-tabular shrink-0 text-right"
                     style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 82 }}
                   >
-                    {formatCompactTokens(item.tokens)} · {item.turns}轮
+                    {formatCompactTokens(displayTok)} · {item.turns}轮
                   </span>
                 </div>
               );
@@ -429,18 +499,22 @@ export function UsageHeatmapCard({
         </div>
       ) : null}
 
-      {/* Per-Provider Summary */}
-      {providers.length > 0 ? (
+      {/* Per-Provider Summary (only when showing global unfiltered view) */}
+      {!normalizedProvider && providers.length > 0 ? (
         <div
           className="flex flex-col gap-2 pt-3"
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-            按平台汇总
+            按平台汇总（有效 Token · 按 API 折算价值）
           </span>
           <div className="flex flex-wrap gap-1.5">
             {providers.map((prov) => {
               const meta = formatProviderMeta(prov.provider);
+              const provEff =
+                typeof prov.effectiveTokens === "number"
+                  ? prov.effectiveTokens
+                  : Math.max(0, prov.totalTokens - (prov.cacheReadTokens ?? 0));
               return (
                 <div
                   key={prov.provider}
@@ -450,11 +524,12 @@ export function UsageHeatmapCard({
                     border: "0.5px solid var(--edge-hairline)",
                     fontSize: 11,
                   }}
+                  title={`${meta.label} · 有效 ${formatCompactTokens(provEff)} · 缓存复用 ${formatCompactTokens(prov.cacheReadTokens ?? 0)} · 按 API 折算价值 $${prov.estimatedUsd.toFixed(2)}`}
                 >
                   <BrandLogo slug={meta.slug} name={meta.label} size={16} iconSize={10.5} />
                   <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>{meta.label}</span>
                   <span className="font-mono-code" style={{ color: "var(--ink-tertiary)" }}>
-                    {formatCompactTokens(prov.totalTokens)}
+                    {formatCompactTokens(provEff)}
                   </span>
                   <span className="font-mono-code" style={{ color: "var(--ink-muted)" }}>
                     · ${prov.estimatedUsd.toFixed(2)}

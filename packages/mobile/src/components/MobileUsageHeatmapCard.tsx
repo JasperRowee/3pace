@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { UsageHeatmapDay, UsageHeatmapResponse } from "@3pace/shared";
+import { X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
 function formatCompactTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
@@ -14,6 +16,27 @@ function formatCacheRate(rate: number): string {
   if (!Number.isFinite(rate) || rate <= 0) return "0%";
   const pct = rate <= 1 ? rate * 100 : rate;
   return `${Math.min(100, Math.round(pct))}%`;
+}
+
+function formatUsdCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
+  if (usd < 0.01) return "<$0.01";
+  return `$${usd.toFixed(2)}`;
+}
+
+function getEffectiveTokensForDay(day: UsageHeatmapDay): number {
+  if (typeof day.effectiveTokens === "number" && Number.isFinite(day.effectiveTokens)) {
+    return Math.max(0, day.effectiveTokens);
+  }
+  const io = (day.inputTokens ?? 0) + (day.outputTokens ?? 0);
+  if (io > 0) return io;
+  return Math.max(0, (day.totalTokens ?? 0) - (day.cacheReadTokens ?? 0));
+}
+
+function getProviderLabel(raw: string): string {
+  const brand = engineToBrand(raw);
+  if (brand) return brandDisplayName(brand);
+  return raw;
 }
 
 function getLevelFill(level: 0 | 1 | 2 | 3 | 4): string {
@@ -34,20 +57,35 @@ function getLevelFill(level: 0 | 1 | 2 | 3 | 4): string {
 export interface MobileUsageHeatmapCardProps {
   api?: MobileApiClient;
   refreshSignal?: number;
+  provider?: string | null;
+  providerLabel?: string | null;
+  title?: string;
+  onSelectProvider?: (provider: { key: string; label: string } | null) => void;
+  onClearProvider?: () => void;
 }
 
-export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHeatmapCardProps) {
+export function MobileUsageHeatmapCard({
+  api,
+  refreshSignal = 0,
+  provider = null,
+  providerLabel = null,
+  title,
+  onSelectProvider,
+  onClearProvider,
+}: MobileUsageHeatmapCardProps) {
   const [scope, setScope] = useState<"all" | "3pace">("all");
   const [data, setData] = useState<UsageHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedDay, setSelectedDay] = useState<UsageHeatmapDay | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
 
+  const normalizedProvider = provider?.trim() || null;
+
   const loadHeatmap = useCallback(async () => {
     if (!api) return;
     setLoading(true);
     try {
-      const res = await api.fetchUsageHeatmap(scope, 140);
+      const res = await api.fetchUsageHeatmap(scope, 140, normalizedProvider);
       if (res) {
         setData(res);
         setSelectedDay((prev) => {
@@ -61,7 +99,7 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
     } finally {
       setLoading(false);
     }
-  }, [api, scope]);
+  }, [api, scope, normalizedProvider]);
 
   useEffect(() => {
     void loadHeatmap();
@@ -96,9 +134,57 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
     const el = scrollerRef.current;
     if (!el || weeks.length === 0) return;
     el.scrollLeft = el.scrollWidth;
-  }, [weeks.length, scope]);
+  }, [weeks.length, scope, normalizedProvider]);
 
   const summary = data?.summary;
+
+  const tokenMetrics = useMemo(() => {
+    if (!summary) return null;
+    const series = data?.series ?? [];
+    const effectiveTokens =
+      typeof summary.effectiveTokens === "number" && Number.isFinite(summary.effectiveTokens)
+        ? summary.effectiveTokens
+        : Math.max(0, summary.totalTokens - (summary.cacheReadTokens ?? 0));
+    const cacheReadTokens =
+      typeof summary.cacheReadTokens === "number" && Number.isFinite(summary.cacheReadTokens)
+        ? summary.cacheReadTokens
+        : Math.max(0, summary.totalTokens - effectiveTokens);
+
+    const last7dEffective =
+      typeof summary.last7dEffectiveTokens === "number" && Number.isFinite(summary.last7dEffectiveTokens)
+        ? summary.last7dEffectiveTokens
+        : series.length > 0
+          ? series.slice(-7).reduce((sum, day) => sum + getEffectiveTokensForDay(day), 0)
+          : summary.last7dTokens;
+
+    const last30dEffective =
+      typeof summary.last30dEffectiveTokens === "number" && Number.isFinite(summary.last30dEffectiveTokens)
+        ? summary.last30dEffectiveTokens
+        : series.length > 0
+          ? series.slice(-30).reduce((sum, day) => sum + getEffectiveTokensForDay(day), 0)
+          : summary.last30dTokens;
+
+    return {
+      effectiveTokens,
+      cacheReadTokens,
+      last7dEffective,
+      last30dEffective,
+      estimatedTotalUsd: summary.estimatedTotalUsd ?? 0,
+      cacheHitRate: summary.cacheHitRate ?? 0,
+    };
+  }, [summary, data?.series]);
+
+  const activeProviderBrand = normalizedProvider ? engineToBrand(normalizedProvider) : null;
+  const displayProviderName =
+    providerLabel || (normalizedProvider ? getProviderLabel(normalizedProvider) : null);
+
+  const visibleProviders = useMemo(() => {
+    if (normalizedProvider) return [];
+    return (summary?.byProvider ?? []).filter((p) => p.totalTokens > 0 || p.turns > 0);
+  }, [summary?.byProvider, normalizedProvider]);
+
+  const headerTitle =
+    title || (displayProviderName ? `${displayProviderName} 用量` : "每日 Token 用量");
 
   return (
     <section
@@ -120,9 +206,51 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
           gap: 8,
         }}
       >
-        <div>
-          <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>每日 Token 用量</div>
-          <div className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            {activeProviderBrand && <BrandLogoIcon brand={activeProviderBrand} size={14} />}
+            <span
+              style={{
+                fontSize: 13.5,
+                fontWeight: 500,
+                color: "var(--m-ink)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {headerTitle}
+            </span>
+            {normalizedProvider && (onClearProvider || onSelectProvider) && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClearProvider?.();
+                  onSelectProvider?.(null);
+                }}
+                className="tp-tap"
+                style={{
+                  height: 20,
+                  minHeight: 20,
+                  padding: "0 6px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 10,
+                  fontWeight: 500,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 2,
+                  flexShrink: 0,
+                }}
+              >
+                <span>全部</span>
+                <X size={10} />
+              </button>
+            )}
+          </div>
+          <div className="tp-tabular" style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 1 }}>
             {summary
               ? `近 140 天 · 活跃 ${summary.activeDays} 天 · 连续 ${summary.currentStreak} 天`
               : loading
@@ -161,7 +289,7 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
                   background: active ? "var(--m-capsule-bg)" : "transparent",
                   color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
                   fontSize: 11,
-                  fontWeight: 500,
+                  fontWeight: active ? 500 : 400,
                   cursor: "pointer",
                   whiteSpace: "nowrap",
                 }}
@@ -173,32 +301,55 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
         </div>
       </div>
 
-      {/* 3-Column Metrics Row: 7d / 30d / Cache Hit Rate */}
+      {/* Effective Token (Input+Output) vs Cache Read Split */}
       <div
         className="tp-hairline-t"
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
           padding: "10px 15px",
-          gap: 8,
+          gap: 10,
         }}
       >
-        <div>
-          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>近 7 天</div>
-          <div className="tp-tabular" style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)", marginTop: 2 }}>
-            {summary ? formatCompactTokens(summary.last7dTokens) : "—"}
+        <div
+          style={{
+            padding: "8px 10px",
+            borderRadius: 12,
+            background: "var(--m-card-soft)",
+            border: "0.5px solid var(--m-hairline)",
+          }}
+        >
+          <div style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+            有效 Token（输入+输出）
+          </div>
+          <div className="tp-tabular" style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)", marginTop: 2 }}>
+            {tokenMetrics ? formatCompactTokens(tokenMetrics.effectiveTokens) : "—"}
+          </div>
+          <div className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 3 }}>
+            {tokenMetrics
+              ? `7天 ${formatCompactTokens(tokenMetrics.last7dEffective)} · 30天 ${formatCompactTokens(tokenMetrics.last30dEffective)}`
+              : "7天 — · 30天 —"}
           </div>
         </div>
-        <div>
-          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>近 30 天</div>
-          <div className="tp-tabular" style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)", marginTop: 2 }}>
-            {summary ? formatCompactTokens(summary.last30dTokens) : "—"}
+
+        <div
+          style={{
+            padding: "8px 10px",
+            borderRadius: 12,
+            background: "var(--m-card-soft)",
+            border: "0.5px solid var(--m-hairline)",
+          }}
+        >
+          <div style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+            缓存复用（Cache Read）
           </div>
-        </div>
-        <div>
-          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>缓存命中率</div>
-          <div className="tp-tabular" style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)", marginTop: 2 }}>
-            {summary ? formatCacheRate(summary.cacheHitRate) : "—"}
+          <div className="tp-tabular" style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink-2)", marginTop: 2 }}>
+            {tokenMetrics ? formatCompactTokens(tokenMetrics.cacheReadTokens) : "—"}
+          </div>
+          <div className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 3 }}>
+            {tokenMetrics
+              ? `命中率 ${formatCacheRate(tokenMetrics.cacheHitRate)} · 按 API 折算 ${formatUsdCost(tokenMetrics.estimatedTotalUsd)}`
+              : "按 API 折算 —"}
           </div>
         </div>
       </div>
@@ -222,20 +373,18 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
             >
               <div style={{ display: "inline-flex", gap: 3 }}>
                 {weeks.map((col, colIdx) => (
-                  <div
-                    key={colIdx}
-                    style={{ display: "flex", flexDirection: "column", gap: 3 }}
-                  >
+                  <div key={colIdx} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                     {col.map((cell, rowIdx) => {
                       if (!cell) {
                         return <span key={rowIdx} style={{ width: 10, height: 10 }} />;
                       }
                       const isSelected = selectedDay?.date === cell.date;
+                      const dayEff = getEffectiveTokensForDay(cell);
                       return (
                         <button
                           key={cell.date}
                           type="button"
-                          aria-label={`${cell.date}: ${cell.totalTokens} tokens`}
+                          aria-label={`${cell.date}: 有效 ${dayEff} tokens`}
                           onClick={() => setSelectedDay((prev) => (prev?.date === cell.date ? null : cell))}
                           style={{
                             width: 10,
@@ -264,15 +413,18 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
                 justifyContent: "space-between",
                 gap: 8,
                 fontSize: 11,
+                fontWeight: 400,
                 color: "var(--m-ink-3)",
               }}
             >
               {selectedDay ? (
-                <span className="tp-tabular" style={{ color: "var(--m-ink-2)" }}>
-                  {selectedDay.date} · {formatCompactTokens(selectedDay.totalTokens)} tokens · {selectedDay.turns} 轮
+                <span className="tp-tabular" style={{ color: "var(--m-ink-2)", minWidth: 0 }}>
+                  {selectedDay.date} · 有效 {formatCompactTokens(getEffectiveTokensForDay(selectedDay))} · 缓存复用{" "}
+                  {formatCompactTokens(selectedDay.cacheReadTokens ?? 0)} · {selectedDay.turns} 轮 · 按 API 折算{" "}
+                  {formatUsdCost(selectedDay.estimatedUsd)}
                 </span>
               ) : (
-                <span>轻点方格查看单日明细</span>
+                <span>轻点方格查看单日有效 Token 与缓存复用</span>
               )}
 
               <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
@@ -294,6 +446,63 @@ export function MobileUsageHeatmapCard({ api, refreshSignal = 0 }: MobileUsageHe
           </>
         )}
       </div>
+
+      {/* Per-Provider Breakdown Pills (tap to drill into single-provider heatmap) */}
+      {visibleProviders.length > 0 && (
+        <div
+          className="tp-hairline-t"
+          style={{
+            padding: "9px 15px 11px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 7,
+          }}
+        >
+          <div style={{ fontSize: 10.5, fontWeight: 500, color: "var(--m-ink-3)" }}>
+            按平台查看（按 API 折算）
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {visibleProviders.map((prov) => {
+              const brand = engineToBrand(prov.provider);
+              const label = getProviderLabel(prov.provider);
+              const eff =
+                typeof prov.effectiveTokens === "number" && Number.isFinite(prov.effectiveTokens)
+                  ? prov.effectiveTokens
+                  : Math.max(0, prov.totalTokens - (prov.cacheReadTokens ?? 0));
+              const interactive = Boolean(onSelectProvider);
+              return (
+                <button
+                  key={prov.provider}
+                  type="button"
+                  disabled={!interactive}
+                  onClick={() => onSelectProvider?.({ key: prov.provider, label })}
+                  className={interactive ? "tp-tap tp-tabular" : "tp-tabular"}
+                  style={{
+                    height: 26,
+                    minHeight: 26,
+                    padding: "0 8px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-card-soft)",
+                    color: "var(--m-ink)",
+                    fontSize: 11,
+                    fontWeight: 400,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    cursor: interactive ? "pointer" : "default",
+                  }}
+                >
+                  {brand && <BrandLogoIcon brand={brand} size={12} />}
+                  <span style={{ fontWeight: 500 }}>{label}</span>
+                  <span style={{ color: "var(--m-ink-3)" }}>{formatCompactTokens(eff)}</span>
+                  <span style={{ color: "var(--m-ink-3)" }}>· {formatUsdCost(prov.estimatedUsd)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </section>
   );
 }

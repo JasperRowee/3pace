@@ -1,4 +1,9 @@
 import type { AppBootstrapSnapshot, Bot, CellAlign, CellFormat, Message } from "@3pace/shared";
+import {
+  generateImage,
+  generateVideo,
+  listAvailableMediaCapabilities,
+} from "./ai/media-gen.ts";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
 import {
   type PermissionDecision,
@@ -26,6 +31,11 @@ import {
 
 export { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 export {
+  generateImage,
+  generateVideo,
+  listAvailableMediaCapabilities,
+} from "./ai/media-gen.ts";
+export {
   dispatchMiniAppDomCommand,
   invokeMiniAppDomToolAsync,
   resolveMiniAppDomResult,
@@ -33,7 +43,7 @@ export {
 
 export interface ToolDescriptor {
   name: string;
-  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os";
+  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os" | "media";
   description: string;
   surface: "doc_write" | "sheet_write" | "mini_app_read" | "mini_app_write" | "read" | "shell" | "os_control";
 }
@@ -59,6 +69,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "os_screenshot", category: "os", description: "静默截取屏幕快照保存至 ~/.3pace/screenshots/shot-<ts>.png（只读）", surface: "read" },
   { name: "os_open_app", category: "os", description: "唤起或切换 macOS 应用程序（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
   { name: "os_applescript", category: "os", description: "执行 macOS AppleScript 系统控制脚本（未始终允许时强制生成 ActionCard）", surface: "os_control" },
+  { name: "generate_image", category: "media", description: "调用已绑定的多模态模型（OpenAI / Gemini / Grok / 豆包 / GLM / Qwen / 混元 / Fal 等）生成图片并保存到本地附件目录", surface: "read" },
+  { name: "generate_video", category: "media", description: "调用已绑定的视频生成模型（Sora / Veo / 豆包 Seedance / MiniMax 海螺 / GLM CogVideoX / Fal 等）生成视频并保存到本地附件目录", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -424,6 +436,80 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         return { ok: true, status: "executed", code: "OK", data: resScript };
       }
 
+      case "generate_image": {
+        const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        if (!prompt) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "请提供图片生成提示词 (prompt)" };
+        }
+        const provider = typeof args.provider === "string" ? args.provider.trim() : undefined;
+        const model = typeof args.model === "string" ? args.model.trim() : undefined;
+        const size = typeof args.size === "string" ? args.size.trim() : undefined;
+        const caps = listAvailableMediaCapabilities(store.dataDir);
+        const targetCap = provider
+          ? caps.imageModels.find((m) => m.provider === provider.toLowerCase() && m.available)
+          : caps.imageModels.find((m) => m.available);
+        if (!targetCap) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: "MEDIA_API_KEY_REQUIRED",
+            reason: provider
+              ? `未配置 ${provider} 的生图 API Key，请在「设置 → AI 引擎账号」或密钥保险箱中配置。`
+              : "未配置任何支持生图的 API Key，请在「设置 → AI 引擎账号」或密钥保险箱中配置。",
+          };
+        }
+        void generateImage(store.dataDir, { prompt, provider: targetCap.provider, model, size }).catch(() => {});
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            dispatched: true,
+            kind: "image",
+            prompt,
+            provider: targetCap.provider,
+            model: model || targetCap.model,
+          },
+        };
+      }
+
+      case "generate_video": {
+        const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        if (!prompt) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "请提供视频生成提示词 (prompt)" };
+        }
+        const provider = typeof args.provider === "string" ? args.provider.trim() : undefined;
+        const model = typeof args.model === "string" ? args.model.trim() : undefined;
+        const durationSec = typeof args.durationSec === "number" ? args.durationSec : undefined;
+        const caps = listAvailableMediaCapabilities(store.dataDir);
+        const targetCap = provider
+          ? caps.videoModels.find((m) => m.provider === provider.toLowerCase() && m.available)
+          : caps.videoModels.find((m) => m.available);
+        if (!targetCap) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: "MEDIA_API_KEY_REQUIRED",
+            reason: provider
+              ? `未配置 ${provider} 的视频生成 API Key，请在「设置 → AI 引擎账号」或密钥保险箱中配置。`
+              : "未配置任何支持视频生成的 API Key，请在「设置 → AI 引擎账号」或密钥保险箱中配置。",
+          };
+        }
+        void generateVideo(store.dataDir, { prompt, provider: targetCap.provider, model, durationSec }).catch(() => {});
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            dispatched: true,
+            kind: "video",
+            prompt,
+            provider: targetCap.provider,
+            model: model || targetCap.model,
+          },
+        };
+      }
+
       default:
         return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
     }
@@ -434,4 +520,40 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     void notifyPairedMobiles({ kind: "approval", threadId: targetThreadId }, { baseDir: store.dataDir }).catch(() => {});
   }
   return result;
+}
+
+export async function invokeMediaToolAsync(
+  store: ThreePaceStore,
+  input: Pick<ToolInvokeInput, "tool" | "args">,
+): Promise<ToolInvokeResult> {
+  const args = input.args ?? {};
+  const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+  if (!prompt) {
+    return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "请提供生成提示词 (prompt)" };
+  }
+  if (input.tool === "generate_image") {
+    const res = await generateImage(store.dataDir, {
+      prompt,
+      provider: typeof args.provider === "string" ? args.provider : undefined,
+      model: typeof args.model === "string" ? args.model : undefined,
+      size: typeof args.size === "string" ? args.size : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "MEDIA_GEN_FAILED", reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: { ...res } };
+  }
+  if (input.tool === "generate_video") {
+    const res = await generateVideo(store.dataDir, {
+      prompt,
+      provider: typeof args.provider === "string" ? args.provider : undefined,
+      model: typeof args.model === "string" ? args.model : undefined,
+      durationSec: typeof args.durationSec === "number" ? args.durationSec : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "MEDIA_GEN_FAILED", reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: { ...res } };
+  }
+  return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持媒体工具 ${input.tool}` };
 }

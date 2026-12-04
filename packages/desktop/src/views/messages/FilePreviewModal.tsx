@@ -11,15 +11,17 @@ import {
   FileCode2,
   FileSpreadsheet,
   FileText,
+  Film,
   FolderOpen,
   Forward,
   Loader2,
+  Share,
   Table2,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
@@ -45,9 +47,21 @@ export interface FilePreviewModalProps {
   onRefresh?: () => Promise<void>;
 }
 
-type PreviewKind = "image" | "pdf" | "html" | "markdown" | "csv" | "json" | "code" | "binary";
+type NativeShareBridge = NonNullable<Window["threePace"]> & {
+  showNativeShareMenu?: (payload: {
+    filePath?: string;
+    filePaths?: string[];
+    texts?: string[];
+    urls?: string[];
+    x?: number;
+    y?: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
+};
+
+type PreviewKind = "image" | "video" | "pdf" | "html" | "markdown" | "csv" | "json" | "code" | "binary";
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|ogv)$/i;
 const PDF_EXT_RE = /\.pdf$/i;
 const HTML_EXT_RE = /\.html?$/i;
 const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i;
@@ -77,6 +91,9 @@ function detectPreviewKind(
   const lowerMime = (mimeType || "").toLowerCase();
   if (kindHint === "image" || lowerMime.startsWith("image/") || IMAGE_EXT_RE.test(name)) {
     return "image";
+  }
+  if (kindHint === "video" || lowerMime.startsWith("video/") || VIDEO_EXT_RE.test(name)) {
+    return "video";
   }
   if (kindHint === "pdf" || lowerMime === "application/pdf" || PDF_EXT_RE.test(name)) {
     return "pdf";
@@ -401,10 +418,15 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
     typeof textContent === "string" &&
     textContent.length > 0 &&
     previewKind !== "image" &&
+    previewKind !== "video" &&
     previewKind !== "pdf" &&
     previewKind !== "binary";
-  const canReveal = Boolean(resolvedLocalPath && window.threePace?.revealInFinder);
-  const canCopyFile = Boolean(resolvedLocalPath && window.threePace?.copyFileToClipboard);
+  const nativeBridge = typeof window !== "undefined" ? (window.threePace as NativeShareBridge | undefined) : undefined;
+  const canReveal = Boolean(resolvedLocalPath && nativeBridge?.revealInFinder);
+  const canCopyFile = Boolean(resolvedLocalPath && nativeBridge?.copyFileToClipboard);
+  const canNativeShare = Boolean(
+    nativeBridge?.showNativeShareMenu && (resolvedLocalPath || (textContent && textContent.trim().length > 0)),
+  );
 
   const effectiveRawUrl =
     resolvedRawUrl ||
@@ -484,6 +506,27 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
     }
   };
 
+  const handleNativeShare = async (e: MouseEvent<HTMLButtonElement>) => {
+    const shareFn = nativeBridge?.showNativeShareMenu;
+    if (!shareFn) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.bottom + 4);
+    try {
+      const res = await shareFn({
+        ...(resolvedLocalPath ? { filePath: resolvedLocalPath } : {}),
+        ...(!resolvedLocalPath && textContent?.trim() ? { texts: [textContent.trim().slice(0, 4000)] } : {}),
+        x,
+        y,
+      });
+      if (res && !res.ok && res.error) {
+        showToast(res.error, "error");
+      }
+    } catch {
+      showToast("无法打开 macOS 系统分享菜单", "error");
+    }
+  };
+
   const handleOpenForward = () => {
     setForwardTarget({
       sourceThreadId: target.sourceThreadId,
@@ -496,6 +539,7 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
   };
 
   const renderKindIcon = () => {
+    if (previewKind === "video") return <Film size={15} className="shrink-0 text-[var(--ink-secondary)]" />;
     if (previewKind === "csv") return <FileSpreadsheet size={15} className="shrink-0 text-[var(--ink-secondary)]" />;
     if (previewKind === "code" || previewKind === "json" || previewKind === "html") {
       return <FileCode2 size={15} className="shrink-0 text-[var(--ink-secondary)]" />;
@@ -669,6 +713,22 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                 <span>转发</span>
               </button>
 
+              {canNativeShare ? (
+                <button
+                  type="button"
+                  onClick={(e) => void handleNativeShare(e)}
+                  title="调用 macOS 系统分享（隔空投送、信息、备忘录等）"
+                  className="tp-press inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  style={{
+                    background: "transparent",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <Share size={12} />
+                  <span>系统分享</span>
+                </button>
+              ) : null}
+
               {canCopyFile ? (
                 <button
                   type="button"
@@ -784,6 +844,20 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                   <div className="text-[12.5px] text-[var(--ink-tertiary)]">图片地址不可用</div>
                 )}
               </div>
+            ) : previewKind === "video" ? (
+              <div className="flex flex-1 items-center justify-center overflow-auto p-6">
+                {effectiveRawUrl ? (
+                  <video
+                    src={effectiveRawUrl}
+                    controls
+                    playsInline
+                    onError={() => setLoadError("视频文件在磁盘上不存在或格式不受支持")}
+                    className="max-h-full max-w-full rounded-[10px] bg-black"
+                  />
+                ) : (
+                  <div className="text-[12.5px] text-[var(--ink-tertiary)]">视频地址不可用</div>
+                )}
+              </div>
             ) : previewKind === "pdf" ? (
               effectiveRawUrl ? (
                 <iframe
@@ -896,6 +970,20 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                     >
                       <Download size={12.5} />
                       <span>下载文件</span>
+                    </button>
+                  ) : null}
+                  {canNativeShare ? (
+                    <button
+                      type="button"
+                      onClick={(e) => void handleNativeShare(e)}
+                      className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full px-3.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{
+                        background: "transparent",
+                        border: "0.5px solid var(--edge-strong)",
+                      }}
+                    >
+                      <Share size={12.5} />
+                      <span>系统分享</span>
                     </button>
                   ) : null}
                   {canCopyFile ? (

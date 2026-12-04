@@ -59,9 +59,11 @@ export function ContactsView() {
       aff.joinedGroups.some((g) => (g.name ?? "").toLowerCase().includes(q))
     );
   });
-  const residentBots = filteredBots.filter((b) => !isExclusiveBot(b));
-  const exclusiveBots = filteredBots.filter((b) => isExclusiveBot(b));
-  const orderedBots = [...residentBots, ...exclusiveBots];
+  const localBots = filteredBots.filter((b) => !b.isRemoteFriendBot);
+  const remoteFriendBots = filteredBots.filter((b) => Boolean(b.isRemoteFriendBot));
+  const residentBots = localBots.filter((b) => !isExclusiveBot(b));
+  const exclusiveBots = localBots.filter((b) => isExclusiveBot(b));
+  const orderedBots = [...residentBots, ...exclusiveBots, ...remoteFriendBots];
 
   const filteredFriends = snapshot.friends.filter(
     (f) =>
@@ -78,6 +80,7 @@ export function ContactsView() {
     snapshot.friends.find((f) => f.id === selectedId) ?? filteredFriends[0] ?? snapshot.friends[0];
 
   const renderBotRow = (b: Bot) => {
+    const isRemote = Boolean(b.isRemoteFriendBot);
     const roleLabel = b.id === snapshot.me.assistantBotId ? "我的助理" : b.title || "AI 成员";
     const aff = resolveBotAffiliation(b, snapshot.projects, snapshot.groups);
     return (
@@ -100,7 +103,21 @@ export function ContactsView() {
             <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
               {b.name}
             </span>
-            {aff.isExclusive ? (
+            {isRemote ? (
+              <span
+                className="shrink-0 truncate rounded-full px-1.5 py-0.5"
+                style={{
+                  maxWidth: 120,
+                  fontSize: 10,
+                  fontWeight: 500,
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                好友机器人 · 来自 {b.ownerName || "好友"}
+              </span>
+            ) : aff.isExclusive ? (
               <span
                 className="shrink-0 truncate rounded-full px-1.5 py-0.5"
                 style={{
@@ -116,27 +133,33 @@ export function ContactsView() {
             ) : null}
           </span>
           <span className="mt-0.5 block truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-            {aff.isExclusive ? `${roleLabel} · ${b.model}` : `${aff.compactLabel} · ${roleLabel}`}
+            {isRemote
+              ? `${roleLabel} · ${b.model}`
+              : aff.isExclusive
+                ? `${roleLabel} · ${b.model}`
+                : `${aff.compactLabel} · ${roleLabel}`}
           </span>
         </span>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            openThread(b.dmThreadId);
-          }}
-          className="tp-press shrink-0 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-          style={{
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-            fontSize: 11,
-            fontWeight: 500,
-            color: "var(--ink-primary)",
-          }}
-          title={`给 ${b.name} 发私聊消息`}
-        >
-          发消息
-        </button>
+        {!isRemote ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openThread(b.dmThreadId);
+            }}
+            className="tp-press shrink-0 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              fontSize: 11,
+              fontWeight: 500,
+              color: "var(--ink-primary)",
+            }}
+            title={`给 ${b.name} 发私聊消息`}
+          >
+            发消息
+          </button>
+        ) : null}
       </div>
     );
   };
@@ -278,27 +301,54 @@ export function ContactsView() {
 
           {section === "bots" ? (
             orderedBots.length > 0 ? (
-              residentBots.length > 0 && exclusiveBots.length > 0 ? (
+              (residentBots.length > 0 && exclusiveBots.length > 0) || remoteFriendBots.length > 0 ? (
                 <>
-                  <div
-                    className="tp-tabular px-2.5 pt-1.5 pb-1"
-                    style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
-                  >
-                    全局常驻 ({residentBots.length})
-                  </div>
-                  {residentBots.map(renderBotRow)}
-                  <div
-                    className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: "var(--ink-tertiary)",
-                      borderTop: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    项目专属 ({exclusiveBots.length})
-                  </div>
-                  {exclusiveBots.map(renderBotRow)}
+                  {residentBots.length > 0 ? (
+                    <>
+                      <div
+                        className="tp-tabular px-2.5 pt-1.5 pb-1"
+                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
+                      >
+                        全局常驻 ({residentBots.length})
+                      </div>
+                      {residentBots.map(renderBotRow)}
+                    </>
+                  ) : null}
+                  {exclusiveBots.length > 0 ? (
+                    <>
+                      <div
+                        className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 500,
+                          color: "var(--ink-tertiary)",
+                          borderTop: residentBots.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                        }}
+                      >
+                        项目专属 ({exclusiveBots.length})
+                      </div>
+                      {exclusiveBots.map(renderBotRow)}
+                    </>
+                  ) : null}
+                  {remoteFriendBots.length > 0 ? (
+                    <>
+                      <div
+                        className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 500,
+                          color: "var(--ink-tertiary)",
+                          borderTop:
+                            residentBots.length > 0 || exclusiveBots.length > 0
+                              ? "0.5px solid var(--edge-hairline)"
+                              : undefined,
+                        }}
+                      >
+                        好友机器人 ({remoteFriendBots.length})
+                      </div>
+                      {remoteFriendBots.map(renderBotRow)}
+                    </>
+                  ) : null}
                 </>
               ) : (
                 orderedBots.map(renderBotRow)

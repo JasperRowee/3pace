@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   type AiEngineId,
   type AppBootstrapSnapshot,
@@ -44,19 +46,28 @@ import {
 } from "./aa-sync.ts";
 import { isCadencePreviewEnabled, runCadencePreview } from "./cadence-preview.ts";
 import {
+  evaluateAccountQuotaGuard,
   resolveAccountExecutionContext,
   resolveAntigravityAcpBinary,
   resolveApiCredentials,
   resolveCliBinary,
   resolveGrokCliBinary,
+  resolveOpenCodeBinary,
 } from "./engines.ts";
+import { generateImage, generateVideo } from "./media-gen.ts";
 import {
   type CliEngineId,
+  type OpenAiToolDefinition,
+  type OpenAiToolExecutor,
   type StreamRunHandle,
+  isApiOnlyHarnessEngine,
   isOpenAiCompatibleEngine,
   runCliEngine,
   runOpenAiStream,
+  runOpenCodeHarness,
 } from "./stream-exec.ts";
+
+const execFileAsync = promisify(execFile);
 
 export interface RecordedToolCall {
   id: string;
@@ -339,6 +350,11 @@ const VALID_PLAN_ENGINES = new Set<string>([
   "kimi",
   "qwen",
   "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
 ]);
 
 function extractJsonObjectFromText(rawText: string): Record<string, unknown> | null {
@@ -1430,6 +1446,11 @@ function parseFallbackSpec(spec: string): { engine?: AiEngineId; cliEngine?: Cli
     "kimi",
     "qwen",
     "glm",
+    "minimax",
+    "muse",
+    "step",
+    "hunyuan",
+    "doubao",
   ]);
   if (knownEngines.has(raw)) {
     const eng = raw as AiEngineId;
@@ -1451,7 +1472,321 @@ function parseFallbackSpec(spec: string): { engine?: AiEngineId; cliEngine?: Cli
   if (lower.startsWith("kimi")) return { engine: "kimi", model: raw };
   if (lower.startsWith("qwen")) return { engine: "qwen", model: raw };
   if (lower.startsWith("glm")) return { engine: "glm", model: raw };
+  if (lower.startsWith("minimax") || lower.startsWith("hailuo")) return { engine: "minimax", model: raw };
+  if (lower.startsWith("muse")) return { engine: "muse", model: raw };
+  if (lower.startsWith("step")) return { engine: "step", model: raw };
+  if (lower.startsWith("hunyuan") || lower.startsWith("hy4")) return { engine: "hunyuan", model: raw };
+  if (lower.startsWith("doubao") || lower.startsWith("seed")) return { engine: "doubao", model: raw };
   return { model: raw };
+}
+
+export const BUILTIN_AGENTIC_TOOLS: OpenAiToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read UTF-8 text content from a file (supports optional 1-based startLine/endLine).",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative or absolute file path." },
+          startLine: { type: "integer", description: "Optional 1-based start line." },
+          endLine: { type: "integer", description: "Optional 1-based end line (inclusive)." },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description: "Create or overwrite a UTF-8 text file at the given path.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative or absolute file path." },
+          content: { type: "string", description: "Full file content to write." },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_dir",
+      description: "List files and directories inside a folder.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Directory path (defaults to current working directory)." },
+          depth: { type: "integer", description: "Max recursion depth (1-3, default 1)." },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_code",
+      description: "Search for text or regex pattern across files in the workspace.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search substring or regular expression." },
+          path: { type: "string", description: "Optional subdirectory to search." },
+          maxResults: { type: "integer", description: "Maximum matches to return (default 40)." },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_command",
+      description: "Run a shell command inside the active working directory.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command to execute." },
+          timeoutMs: { type: "integer", description: "Timeout in milliseconds (default 30000)." },
+        },
+        required: ["command"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_image",
+      description: "Generate an image using bound multimodal providers and save it to attachments.",
+      parameters: {
+        type: "object",
+        properties: {
+          prompt: { type: "string", description: "Detailed image generation prompt." },
+          provider: { type: "string", description: "Optional provider (openai, gemini, grok, doubao, glm, qwen, hunyuan, fal, bfl, replicate)." },
+          model: { type: "string", description: "Optional model ID override." },
+          size: { type: "string", description: "Optional image size (e.g. 1024x1024)." },
+        },
+        required: ["prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_video",
+      description: "Generate a video using bound video providers (Sora, Veo, Seedance, Hailuo, CogVideoX, Fal, Kling) and save MP4 to attachments.",
+      parameters: {
+        type: "object",
+        properties: {
+          prompt: { type: "string", description: "Detailed video generation prompt." },
+          provider: { type: "string", description: "Optional provider (openai, gemini, doubao, minimax, glm, fal, kling, replicate)." },
+          model: { type: "string", description: "Optional model ID override." },
+          durationSec: { type: "integer", description: "Optional duration in seconds (default 5)." },
+        },
+        required: ["prompt"],
+      },
+    },
+  },
+];
+
+const IGNORED_SEARCH_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", "coverage"]);
+
+export function createBuiltinAgenticToolExecutor(
+  store: ThreePaceStore,
+  cwd: string,
+  autoApprove: boolean,
+): OpenAiToolExecutor {
+  const resolveTargetPath = (rawPath?: unknown): string => {
+    const p = typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : ".";
+    return path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p);
+  };
+
+  return async (name: string, args: Record<string, unknown>): Promise<string> => {
+    if (name === "read_file") {
+      const target = resolveTargetPath(args.path);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return JSON.stringify({ ok: false, error: `File not found: ${target}` });
+      }
+      const stat = fs.statSync(target);
+      if (stat.size > 1024 * 1024) {
+        return JSON.stringify({ ok: false, error: `File too large (${stat.size} bytes)` });
+      }
+      const lines = fs.readFileSync(target, "utf8").split(/\r?\n/);
+      const start = Math.max(1, typeof args.startLine === "number" ? Math.floor(args.startLine) : 1);
+      const end = Math.min(
+        lines.length,
+        typeof args.endLine === "number" ? Math.floor(args.endLine) : Math.min(lines.length, start + 399),
+      );
+      const body = lines
+        .slice(start - 1, end)
+        .map((line, i) => `${start + i}: ${line}`)
+        .join("\n");
+      return JSON.stringify({ ok: true, path: target, totalLines: lines.length, startLine: start, endLine: end, content: body });
+    }
+
+    if (name === "write_file") {
+      if (!autoApprove) {
+        return JSON.stringify({ ok: false, error: "Write operations are disabled by this bot's call policy." });
+      }
+      const target = resolveTargetPath(args.path);
+      const content = typeof args.content === "string" ? args.content : String(args.content ?? "");
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content, "utf8");
+      return JSON.stringify({ ok: true, path: target, bytesWritten: Buffer.byteLength(content, "utf8") });
+    }
+
+    if (name === "list_dir") {
+      const target = resolveTargetPath(args.path);
+      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+        return JSON.stringify({ ok: false, error: `Directory not found: ${target}` });
+      }
+      const maxDepth = Math.max(1, Math.min(3, typeof args.depth === "number" ? Math.floor(args.depth) : 1));
+      const entries: string[] = [];
+      const walk = (dir: string, relPrefix: string, depth: number) => {
+        if (entries.length >= 200) return;
+        let items: fs.Dirent[];
+        try {
+          items = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const item of items) {
+          if (entries.length >= 200) break;
+          if (IGNORED_SEARCH_DIRS.has(item.name)) continue;
+          const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+          entries.push(item.isDirectory() ? `${rel}/` : rel);
+          if (item.isDirectory() && depth < maxDepth) {
+            walk(path.join(dir, item.name), rel, depth + 1);
+          }
+        }
+      };
+      walk(target, "", 1);
+      return JSON.stringify({ ok: true, path: target, entries });
+    }
+
+    if (name === "search_code") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      if (!query) return JSON.stringify({ ok: false, error: "Empty search query." });
+      const target = resolveTargetPath(args.path);
+      if (!fs.existsSync(target)) return JSON.stringify({ ok: false, error: `Path not found: ${target}` });
+      const maxResults = Math.max(1, Math.min(100, typeof args.maxResults === "number" ? Math.floor(args.maxResults) : 40));
+      let regex: RegExp | null = null;
+      try {
+        regex = new RegExp(query, "i");
+      } catch {
+        regex = null;
+      }
+      const lowerQuery = query.toLowerCase();
+      const matches: Array<{ file: string; line: number; text: string }> = [];
+      let scannedFiles = 0;
+
+      const scanFile = (filePath: string) => {
+        if (matches.length >= maxResults || scannedFiles >= 400) return;
+        scannedFiles += 1;
+        try {
+          const st = fs.statSync(filePath);
+          if (!st.isFile() || st.size > 512 * 1024) return;
+          const content = fs.readFileSync(filePath, "utf8");
+          if (content.includes("\u0000")) return;
+          const lines = content.split(/\r?\n/);
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i]!;
+            const hit = regex ? regex.test(line) : line.toLowerCase().includes(lowerQuery);
+            if (hit) {
+              matches.push({
+                file: path.relative(cwd, filePath) || filePath,
+                line: i + 1,
+                text: line.trim().slice(0, 200),
+              });
+              if (matches.length >= maxResults) return;
+            }
+          }
+        } catch {
+          // ignore unreadable files
+        }
+      };
+
+      const walkSearch = (dir: string, depth: number) => {
+        if (matches.length >= maxResults || scannedFiles >= 400 || depth > 6) return;
+        let items: fs.Dirent[];
+        try {
+          items = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const item of items) {
+          if (matches.length >= maxResults || scannedFiles >= 400) break;
+          if (IGNORED_SEARCH_DIRS.has(item.name)) continue;
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) walkSearch(full, depth + 1);
+          else if (item.isFile()) scanFile(full);
+        }
+      };
+
+      if (fs.statSync(target).isFile()) scanFile(target);
+      else walkSearch(target, 0);
+      return JSON.stringify({ ok: true, query, count: matches.length, matches });
+    }
+
+    if (name === "run_command") {
+      if (!autoApprove) {
+        return JSON.stringify({ ok: false, error: "Shell command execution is disabled by this bot's call policy." });
+      }
+      const command = typeof args.command === "string" ? args.command.trim() : "";
+      if (!command) return JSON.stringify({ ok: false, error: "Empty command." });
+      const timeoutMs = Math.max(1_000, Math.min(120_000, typeof args.timeoutMs === "number" ? Math.floor(args.timeoutMs) : 30_000));
+      const shell = process.platform === "win32" ? "cmd.exe" : "/bin/zsh";
+      const shellArgs = process.platform === "win32" ? ["/c", command] : ["-lc", command];
+      try {
+        const { stdout, stderr } = await execFileAsync(shell, shellArgs, {
+          cwd,
+          timeout: timeoutMs,
+          maxBuffer: 2 * 1024 * 1024,
+          encoding: "utf8",
+        });
+        return JSON.stringify({
+          ok: true,
+          exitCode: 0,
+          stdout: (stdout || "").slice(0, 12_000),
+          stderr: (stderr || "").slice(0, 4_000),
+        });
+      } catch (err) {
+        const execErr = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+        return JSON.stringify({
+          ok: false,
+          exitCode: typeof execErr.code === "number" ? execErr.code : 1,
+          stdout: String(execErr.stdout ?? "").slice(0, 8_000),
+          stderr: String(execErr.stderr ?? execErr.message ?? "").slice(0, 4_000),
+        });
+      }
+    }
+
+    if (name === "generate_image") {
+      const res = await generateImage(store.dataDir, {
+        prompt: String(args.prompt ?? ""),
+        provider: typeof args.provider === "string" ? args.provider : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
+        size: typeof args.size === "string" ? args.size : undefined,
+      });
+      return JSON.stringify(res);
+    }
+
+    if (name === "generate_video") {
+      const res = await generateVideo(store.dataDir, {
+        prompt: String(args.prompt ?? ""),
+        provider: typeof args.provider === "string" ? args.provider : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
+        durationSec: typeof args.durationSec === "number" ? args.durationSec : undefined,
+      });
+      return JSON.stringify(res);
+    }
+
+    return JSON.stringify({ ok: false, error: `Unknown tool: ${name}` });
+  };
 }
 
 export async function runSinglePrompt(
@@ -1504,17 +1839,77 @@ export async function runSinglePrompt(
     ? opts.userPrompt
     : `${effectiveSystemContext}\n\n[User Request]\n${opts.userPrompt}`;
 
+  // Per-account Quota Guard enforcement before executing a turn
+  let effectiveBot: Bot = opts.bot;
+  let guardMaxSingleTurnTokens: number | null = null;
+  const primaryGuard = evaluateAccountQuotaGuard(
+    store.dataDir,
+    effectiveBot.engine,
+    effectiveBot.accountProfileId,
+    store,
+  );
+  guardMaxSingleTurnTokens = primaryGuard.maxSingleTurnTokens ?? null;
+
+  if (!primaryGuard.allowed) {
+    if (primaryGuard.action === "block") {
+      return `⚠️ 已触发账号配额护栏（已阻止本次执行）：${primaryGuard.reason ?? "达到配额上限"}。请前往「设置 → AI 引擎账号」调整配额护栏或切换其他账号。`;
+    }
+    if (primaryGuard.action === "fallback") {
+      const promptDomain = detectPromptScoreboardDomain(opts.userPrompt);
+      const tierCandidates = [
+        ...resolveTopModelsForTier(store, promptDomain, "sub_flagship", 6),
+        ...resolveTopModelsForTier(store, promptDomain, "mainstream", 6),
+      ];
+      const fallbackSlot = tierCandidates.find((slot) => {
+        if (
+          slot.engine === effectiveBot.engine &&
+          (slot.accountProfileId ?? null) === (effectiveBot.accountProfileId ?? null)
+        ) {
+          return false;
+        }
+        const altGuard = evaluateAccountQuotaGuard(
+          store.dataDir,
+          slot.engine,
+          slot.accountProfileId ?? null,
+          store,
+        );
+        return altGuard.allowed;
+      });
+      if (fallbackSlot) {
+        effectiveBot = {
+          ...effectiveBot,
+          engine: fallbackSlot.engine,
+          model: fallbackSlot.model,
+          accountProfileId: fallbackSlot.accountProfileId ?? null,
+        };
+        const fbGuard = evaluateAccountQuotaGuard(
+          store.dataDir,
+          effectiveBot.engine,
+          effectiveBot.accountProfileId,
+          store,
+        );
+        guardMaxSingleTurnTokens = fbGuard.maxSingleTurnTokens ?? null;
+        opts.onStatus?.(`配额护栏触发，已自动切换至 ${fallbackSlot.label}`);
+      } else {
+        return `⚠️ 已触发账号配额护栏（尝试自动回退但暂无可用备选通道）：${primaryGuard.reason ?? "达到配额上限"}。请前往「设置 → AI 引擎账号」检查配额或切换账号。`;
+      }
+    }
+  } else if (primaryGuard.action === "warn" && primaryGuard.reason) {
+    opts.onStatus?.(`⚠️ 配额护栏提醒：${primaryGuard.reason}`);
+    console.warn(`[3pace quota-guard warn] ${primaryGuard.reason}`);
+  }
+
   const cliCandidates: CliEngineId[] = [];
   if (
-    opts.bot.engine === "codex" ||
-    opts.bot.engine === "claude" ||
-    opts.bot.engine === "gemini" ||
-    opts.bot.engine === "antigravity-acp"
+    effectiveBot.engine === "codex" ||
+    effectiveBot.engine === "claude" ||
+    effectiveBot.engine === "gemini" ||
+    effectiveBot.engine === "antigravity-acp"
   ) {
-    cliCandidates.push(opts.bot.engine);
-  } else if (opts.bot.engine === "antigravity") {
+    cliCandidates.push(effectiveBot.engine);
+  } else if (effectiveBot.engine === "antigravity") {
     cliCandidates.push("antigravity-acp");
-  } else if (opts.bot.engine === "grok") {
+  } else if (effectiveBot.engine === "grok") {
     cliCandidates.push("grok");
   }
   if (fallbackSpec.cliEngine && !cliCandidates.includes(fallbackSpec.cliEngine)) {
@@ -1526,19 +1921,60 @@ export async function runSinglePrompt(
 
   const primaryAccountCtx = resolveAccountExecutionContext(
     store.dataDir,
-    opts.bot.engine,
-    opts.bot.accountProfileId,
+    effectiveBot.engine,
+    effectiveBot.accountProfileId,
   );
   const collabBridge = opts.disableCollabMcp
     ? null
-    : prepareCollabMcpBridge(store.dataDir, opts.threadId, opts.bot.id);
+    : prepareCollabMcpBridge(store.dataDir, opts.threadId, effectiveBot.id);
 
   const errors: string[] = [];
-  if (isOpenAiCompatibleEngine(opts.bot.engine)) {
-    const compatEngine = opts.bot.engine;
+  if (isOpenAiCompatibleEngine(effectiveBot.engine)) {
+    const compatEngine = effectiveBot.engine;
     const creds = primaryAccountCtx.apiCreds ?? resolveApiCredentials(store.dataDir, compatEngine);
     if (creds) {
-      const primaryModel = opts.bot.model || creds.model;
+      const primaryModel = effectiveBot.model || creds.model;
+      const agenticCwdActive = Boolean(!opts.rawPromptMode && effectiveCwd && fs.existsSync(effectiveCwd));
+
+      // 1) OpenCode Harness for API-only engines when opencode CLI is installed & working directory is active
+      if (agenticCwdActive && isApiOnlyHarnessEngine(compatEngine)) {
+        const openCodeBin = resolveOpenCodeBinary();
+        if (openCodeBin && !run.controller.signal.aborted) {
+          try {
+            const openCodeEnv = collabBridge
+              ? { ...primaryAccountCtx.env, ...collabBridge.env }
+              : { ...primaryAccountCtx.env };
+            const openCodeOut = await runOpenCodeHarness(
+              openCodeBin,
+              compatEngine,
+              { ...creds, model: primaryModel },
+              fullPrompt,
+              run,
+              onDelta,
+              {
+                cwd: effectiveCwd,
+                env: openCodeEnv,
+                onStatus: opts.onStatus,
+                onActivity: opts.onActivity,
+              },
+            );
+            if (openCodeOut) return openCodeOut;
+          } catch (ocErr) {
+            errors.push(ocErr instanceof Error ? ocErr.message : String(ocErr));
+          }
+        }
+      }
+
+      // 2) Built-in OpenAI-Compatible Agentic Tool-Use Loop (zero-dependency fallback)
+      const toolOptions = agenticCwdActive
+        ? {
+            tools: BUILTIN_AGENTIC_TOOLS,
+            toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove),
+            maxToolIterations: 12,
+            onStatus: opts.onStatus,
+          }
+        : {};
+
       try {
         return await runOpenAiStream(
           { ...creds, model: primaryModel },
@@ -1547,7 +1983,12 @@ export async function runSinglePrompt(
           run.controller.signal,
           onDelta,
           opts.onActivity,
-          { effortLevel: opts.bot.effortLevel, engine: compatEngine },
+          {
+            effortLevel: effectiveBot.effortLevel,
+            engine: compatEngine,
+            maxTokens: guardMaxSingleTurnTokens,
+            ...toolOptions,
+          },
         );
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -1560,7 +2001,12 @@ export async function runSinglePrompt(
               run.controller.signal,
               onDelta,
               opts.onActivity,
-              { effortLevel: opts.bot.effortLevel, engine: compatEngine },
+              {
+                effortLevel: effectiveBot.effortLevel,
+                engine: compatEngine,
+                maxTokens: guardMaxSingleTurnTokens,
+                ...toolOptions,
+              },
             );
           } catch (fbErr) {
             errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
@@ -1586,7 +2032,7 @@ export async function runSinglePrompt(
         ? primaryAccountCtx.env
         : resolveAccountExecutionContext(store.dataDir, eng, undefined).env;
     const cliEnv = collabBridge ? { ...baseCliEnv, ...collabBridge.env } : { ...baseCliEnv };
-    const primaryModelForEng = idx === 0 ? opts.bot.model : (fallbackSpec.model ?? opts.bot.model);
+    const primaryModelForEng = idx === 0 ? effectiveBot.model : (fallbackSpec.model ?? effectiveBot.model);
     const canResume = Boolean(opts.threadId && supportsCliSessionResume(eng));
     const onSessionId =
       canResume || opts.onSessionId
@@ -1725,7 +2171,7 @@ export async function runSinglePrompt(
   const fallbackCreds =
     (fallbackSpec.engine ? resolveApiCredentials(store.dataDir, fallbackSpec.engine) : null) ??
     primaryAccountCtx.apiCreds ??
-    resolveApiCredentials(store.dataDir, opts.bot.engine);
+    resolveApiCredentials(store.dataDir, effectiveBot.engine);
   if (fallbackCreds && !run.controller.signal.aborted) {
     const apiModel = fallbackSpec.model || fallbackCreds.model;
     try {
@@ -1736,14 +2182,14 @@ export async function runSinglePrompt(
         run.controller.signal,
         onDelta,
         opts.onActivity,
-        { effortLevel: opts.bot.effortLevel },
+        { effortLevel: effectiveBot.effortLevel, maxTokens: guardMaxSingleTurnTokens },
       );
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }
 
-  return `当前未能连接到 ${opts.bot.engine} 引擎${errors.length ? `（${errors[0]}）` : ""}。请前往「设置 → AI 引擎账号」检查本地 CLI（agy / codex / claude / gemini）登录状态或配置 API Key。`;
+  return `当前未能连接到 ${effectiveBot.engine} 引擎${errors.length ? `（${errors[0]}）` : ""}。请前往「设置 → AI 引擎账号」检查本地 CLI（agy / codex / claude / gemini）登录状态或配置 API Key。`;
 }
 
 export function stopAiRunByTaskLineId(

@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
+import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { desktopApi, type P2pSyncStatusClient } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
@@ -135,6 +136,7 @@ export function ProjectInspector({
 
   // Project Logo modal state
   const [logoModalOpen, setLogoModalOpen] = useState(false);
+  const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
 
   // Formal Friend invite / remove confirmation modal state
   const [inviteFriendsOpen, setInviteFriendsOpen] = useState(false);
@@ -591,13 +593,19 @@ export function ProjectInspector({
 
         {/* Section 2 (MIDDLE): 全局常驻成员 */}
         <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-          <div className="mb-2 flex items-center justify-between">
+          <div className="mb-2 flex items-center justify-between gap-2">
             <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
               全局常驻成员 ({selectedResidentBotIds.length}/{eligibleBots.filter((b) => !b.exclusiveProjectId).length})
             </span>
-            <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-              轻点勾选加入本项目，或设为本项目专属
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="hidden sm:inline" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                轻点勾选加入本项目，或设为本项目专属
+              </span>
+              <Button size="xs" variant="secondary" onClick={() => setQuickCreateBotOpen(true)}>
+                <Plus size={11.5} />
+                <span>+ 快捷新建机器人</span>
+              </Button>
+            </div>
           </div>
 
           {visibleResidentBots.length === 0 ? (
@@ -1042,6 +1050,17 @@ export function ProjectInspector({
         onClose={() => setLogoModalOpen(false)}
         onSave={async (patch) => {
           await updateProject(project.id, patch);
+        }}
+      />
+
+      {/* Quick Create Bot Modal (auto-adds newly created bot into this project) */}
+      <QuickCreateBotModal
+        open={quickCreateBotOpen}
+        onClose={() => setQuickCreateBotOpen(false)}
+        subtitle={`创建后将自动加入「${project.name}」项目成员。`}
+        onCreated={async (newBot) => {
+          const nextAllIds = Array.from(new Set<string>([...effectiveProjectBotIds, newBot.id]));
+          await updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
         }}
       />
 

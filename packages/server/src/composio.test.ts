@@ -161,11 +161,12 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
         });
       }
 
-      if (req.method === "POST" && pathname === "/api/v3.1/tool_router/session/trs_mock_1/link") {
+      const linkMatch = matchPath(pathname, "/api/v3.1/tool_router/session/:sid/link");
+      if (req.method === "POST" && linkMatch?.sid) {
         lastLinkPayload = body;
         const slug = String(body.toolkit ?? "");
         return send(200, {
-          connected_account_id: `ca_${slug}_pending`,
+          connected_account_id: `ca_${slug}_${linkMatch.sid}_pending`,
           redirect_url: `${mockOrigin}/oauth/authorize?toolkit=${encodeURIComponent(slug)}`,
         });
       }
@@ -275,8 +276,14 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     const attio = status.apps.find((a) => a.slug === "attio");
     expect(gmail?.connected).toBe(true);
     expect(gmail?.status).toBe("ACTIVE");
-    expect(gmail?.accounts).toEqual([
-      { id: "ca_gmail_001", alias: "work@example.com", status: "ACTIVE" },
+    expect(gmail?.accounts).toMatchObject([
+      {
+        id: "ca_gmail_001",
+        appSlug: "gmail",
+        label: "work@example.com",
+        alias: "work@example.com",
+        status: "connected",
+      },
     ]);
     expect(github?.connected).toBe(false);
     expect(github?.status).toBe("DISCONNECTED");
@@ -383,5 +390,126 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     expect(fallbackStatus.error).toBeUndefined();
     expect(fallbackStatus.apps.find((a) => a.slug === "github")?.connected).toBe(true);
     expect(loadComposioConfig(store).userId).toBe("3pace_project_owner_99");
+  });
+
+  it("supports multi-account slots via POST /api/composio/connect, syncs status across scoped userIds, renames via PATCH, and deletes a single slot via DELETE", async () => {
+    await saveComposioConfig(store, { apiKey: "ak_multi_account_5566" });
+    const baseUserId = loadComposioConfig(store).userId;
+
+    // Seed primary connected account for gmail under baseUserId
+    activeAccounts = [
+      {
+        id: "ca_gmail_primary",
+        user_id: baseUserId,
+        toolkit: { slug: "gmail" },
+        status: "ACTIVE",
+        alias: "工作主号",
+      },
+    ];
+
+    // 1. Connect a second Gmail account with custom label via POST /api/composio/connect
+    const connect2Res = await handleComposioMutationRoute(
+      store,
+      "POST",
+      "/api/composio/connect",
+      { appSlug: "gmail", label: "个人邮箱", createNewAccount: true },
+      matchPath,
+    );
+    expect(connect2Res.handled).toBe(true);
+    expect(connect2Res.status).toBe(200);
+    const connect2Payload = connect2Res.payload as {
+      ok: boolean;
+      slug: string;
+      redirectUrl: string;
+      slot: { id: string; appSlug: string; label: string; userId: string; status: string };
+    };
+    expect(connect2Payload.ok).toBe(true);
+    expect(connect2Payload.slug).toBe("gmail");
+    expect(connect2Payload.slot.id).toMatch(/^cacc_/);
+    expect(connect2Payload.slot.userId).toBe(`${baseUserId}__${connect2Payload.slot.id}`);
+    expect(connect2Payload.slot.label).toBe("个人邮箱");
+    expect(connect2Payload.slot.status).toBe("pending");
+
+    // Verify slot persisted in composio.json
+    const persistedAfterConnect = loadComposioConfig(store);
+    expect(persistedAfterConnect.accountSlots).toHaveLength(1);
+    expect(persistedAfterConnect.accountSlots?.[0]?.id).toBe(connect2Payload.slot.id);
+
+    // 2. Simulate OAuth completion for the scoped userId -> GET /api/composio/status checks ALL slot userIds and flips slot to "connected"
+    activeAccounts.push({
+      id: "ca_gmail_personal_active",
+      user_id: connect2Payload.slot.userId,
+      toolkit: { slug: "gmail" },
+      status: "ACTIVE",
+      alias: "personal@gmail.com",
+    });
+
+    const statusRes = await handleComposioGetRoute(store, "/api/composio/status");
+    expect(statusRes.status).toBe(200);
+    const statusPayload = statusRes.payload as Awaited<ReturnType<typeof getComposioStatus>>;
+    const gmailApp = statusPayload.apps.find((a) => a.slug === "gmail");
+    expect(gmailApp?.connected).toBe(true);
+    expect(gmailApp?.accounts).toHaveLength(2);
+    const personalSlot = gmailApp?.accounts.find((a) => a.id === connect2Payload.slot.id);
+    expect(personalSlot).toMatchObject({
+      id: connect2Payload.slot.id,
+      appSlug: "gmail",
+      label: "个人邮箱",
+      userId: connect2Payload.slot.userId,
+      connectedAccountId: "ca_gmail_personal_active",
+      status: "connected",
+    });
+    expect(typeof personalSlot?.connectedAt).toBe("number");
+
+    // 3. Connect a 3rd account without explicit label -> auto-names "账号 3" (even when createNewAccount omitted because app already has accounts)
+    const connect3Res = await handleComposioMutationRoute(
+      store,
+      "POST",
+      "/api/composio/connect",
+      { appSlug: "gmail" },
+      matchPath,
+    );
+    expect(connect3Res.status).toBe(200);
+    const connect3Payload = connect3Res.payload as {
+      ok: boolean;
+      slot: { id: string; label: string; userId: string };
+    };
+    expect(connect3Payload.slot.userId).toBe(`${baseUserId}__${connect3Payload.slot.id}`);
+    expect(connect3Payload.slot.label).toBe("账号 3"); // primary + personal slot = 2 -> n+1 = 3
+
+    // 4. Rename slot label via PATCH /api/composio/accounts/:slotId
+    const patchRes = await handleComposioMutationRoute(
+      store,
+      "PATCH",
+      `/api/composio/accounts/${encodeURIComponent(connect2Payload.slot.id)}`,
+      { label: "副号 · 个人" },
+      matchPath,
+    );
+    expect(patchRes.handled).toBe(true);
+    expect(patchRes.status).toBe(200);
+    expect((patchRes.payload as { slot: { label: string } }).slot.label).toBe("副号 · 个人");
+    expect(
+      loadComposioConfig(store).accountSlots?.find((s) => s.id === connect2Payload.slot.id)?.label,
+    ).toBe("副号 · 个人");
+
+    // 5. Delete specific slot via DELETE /api/composio/accounts/:slotId -> revokes remote account & removes only that slot
+    const delRes = await handleComposioMutationRoute(
+      store,
+      "DELETE",
+      `/api/composio/accounts/${encodeURIComponent(connect2Payload.slot.id)}`,
+      {},
+      matchPath,
+    );
+    expect(delRes.handled).toBe(true);
+    expect(delRes.status).toBe(200);
+    expect(deletedAccountIds).toContain("ca_gmail_personal_active");
+    expect(
+      loadComposioConfig(store).accountSlots?.some((s) => s.id === connect2Payload.slot.id),
+    ).toBe(false);
+    // Primary account remains connected
+    const statusAfterDel = await getComposioStatus(store);
+    const gmailAfterDel = statusAfterDel.apps.find((a) => a.slug === "gmail");
+    expect(gmailAfterDel?.connected).toBe(true);
+    expect(gmailAfterDel?.accounts.some((a) => a.id === "ca_gmail_primary")).toBe(true);
   });
 });

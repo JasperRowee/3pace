@@ -9,6 +9,7 @@ import {
   installAndRestartFromDownloadedDmg,
   openDownloadedInstaller,
   saveUpdaterConfig,
+  startBackgroundAutoUpdater,
   startInstallerDownload,
 } from "./runtime/updater.ts";
 import { computeUsageHeatmap } from "./runtime/usage-heatmap.ts";
@@ -59,7 +60,8 @@ export async function handleVoiceAndUpdaterGetRoute(
     const daysParam = ctx?.searchParams?.get("days");
     const parsedDays = daysParam ? Number(daysParam) : 182;
     const days = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 182;
-    const payload = await computeUsageHeatmap(ctx?.store, { scope, days });
+    const provider = ctx?.searchParams?.get("provider") || undefined;
+    const payload = await computeUsageHeatmap(ctx?.store, { scope, days, provider });
     return { handled: true, status: 200, payload };
   }
   if (pathname === "/api/updater/status") {
@@ -182,6 +184,8 @@ export function registerVoiceAndUpdaterRoutes(
   app?: RouteRegistrarLike | null,
   ctx?: VoiceUpdaterRouteContext,
 ): RegisteredVoiceUpdaterHandlers {
+  startBackgroundAutoUpdater(ctx?.updaterBaseDir);
+
   const handleGet = (pathname: string): Promise<ExtRouteResult> => handleVoiceAndUpdaterGetRoute(pathname, ctx);
   const handleMutation = (
     method: string,
@@ -202,4 +206,9 @@ export function registerVoiceAndUpdaterRoutes(
   if (app?.addMutationHandler) app.addMutationHandler(handleMutation);
 
   return { handleGet, handleMutation, handleRoute };
+}
+
+// Automatically start background silent update check/download once on boot in non-test mode
+if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+  startBackgroundAutoUpdater();
 }

@@ -911,7 +911,8 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     const invRes = sync.handleIncomingProjectInvite(invitePayload, inviterNodeId);
     expect(invRes.ok).toBe(true);
     expect(invRes.projectId).toBe("proj_p2p_team");
-    expect(invRes.groupIds).toEqual(["grp_proj_backend", "grp_proj_qa"]);
+    // Project/team invite never auto-creates or force-joins groups ("拉你进团队 ≠ 进一个群")
+    expect(invRes.groupIds).toEqual([]);
     expect(invRes.syncedDocsCount).toBe(1);
     expect(invRes.syncedMiniAppsCount).toBe(1);
     expect(sseReasons).toContain("p2p_project_invite_received");
@@ -921,9 +922,7 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     expect(syncedProj?.name).toBe("跨境结算 2.0");
     expect(syncedProj?.sharedMarkdown).toBe("# 结算规范\n所有变更需留痕。");
     expect(syncedProj?.normDocs?.length).toBe(2);
-    expect(snapAfterInv.groups.filter((g) => g.projectId === "proj_p2p_team")).toHaveLength(2);
-    expect(snapAfterInv.threads.some((t) => t.id === "thr_grp_proj_backend")).toBe(true);
-    expect(snapAfterInv.threads.some((t) => t.id === "thr_grp_proj_qa")).toBe(true);
+    expect(snapAfterInv.groups.filter((g) => g.projectId === "proj_p2p_team")).toHaveLength(0);
     expect(snapAfterInv.docs.find((d) => d.id === "doc_proj_spec")?.title).toBe("结算对账表");
     const syncedApp = snapAfterInv.miniApps.find((a) => a.id === "app_proj_dash");
     expect(syncedApp?.name).toBe("清算监控台");
@@ -934,9 +933,20 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
       (i) => i.projectId === "proj_p2p_team" && i.title === "受邀加入项目「跨境结算 2.0」",
     );
     expect(projInbox).toBeDefined();
-    expect(projInbox?.syncedSummary).toContain("2 个群聊");
     expect(projInbox?.syncedSummary).toContain("1 份文档");
     expect(projInbox?.syncedSummary).toContain("1 个应用");
+
+    // Groups are joined explicitly via handleIncomingGroupInvite
+    for (const grp of invitePayload.groups) {
+      const grpInv = sync.handleIncomingGroupInvite(
+        { inviter: invitePayload.inviter, group: grp, botProfiles: invitePayload.botProfiles },
+        inviterNodeId,
+      );
+      expect(grpInv.ok).toBe(true);
+    }
+    expect(store.getSnapshot().groups.filter((g) => g.projectId === "proj_p2p_team")).toHaveLength(2);
+    expect(store.getSnapshot().threads.some((t) => t.id === "thr_grp_proj_backend")).toBe(true);
+    expect(store.getSnapshot().threads.some((t) => t.id === "thr_grp_proj_qa")).toBe(true);
 
     // Remove from project: marks project groups removedByPeer = true, preserves history, appends system notice & InboxItem
     const remRes = sync.handleIncomingProjectRemove(
@@ -959,7 +969,7 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
       expect(g.removedByPeer).toBe(true);
       expect(typeof g.removedAt).toBe("number");
       const msgs = snapAfterRem.messagesByThread[g.threadId] ?? [];
-      expect(msgs.some((m) => m.text.includes("邀请你加入项目"))).toBe(true); // history preserved
+      expect(msgs.some((m) => m.text.includes("邀请你加入了群聊"))).toBe(true); // history preserved
       expect(msgs.some((m) => m.role === "system" && m.text.includes("你已被移出项目「跨境结算 2.0」"))).toBe(true);
     }
     expect(
@@ -1071,9 +1081,21 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
         srvB!.store.getSnapshot().projects.some((p) => p.id === "proj_live_sync"),
       );
       const snapB1 = srvB.store.getSnapshot();
-      expect(snapB1.groups.some((g) => g.id === "grp_live_sync" && g.projectId === "proj_live_sync")).toBe(true);
+      // Project invite does NOT force-join groups
+      expect(snapB1.groups.some((g) => g.id === "grp_live_sync")).toBe(false);
       expect(snapB1.docs.some((d) => d.id === "doc_live_sync")).toBe(true);
       expect(snapB1.miniApps.find((a) => a.id === "app_live_sync")?.sessionSignedIn).toBe(false);
+
+      // Explicitly invite PeerB into the project's group via PATCH /api/groups/:groupId
+      const addGrpRes = await fetch(`${srvA.baseUrl}/api/groups/grp_live_sync`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memberFriendIds: ["fr_peer_b"] }),
+      });
+      expect(addGrpRes.status).toBe(200);
+      await waitForCondition(() =>
+        srvB!.store.getSnapshot().groups.some((g) => g.id === "grp_live_sync" && g.projectId === "proj_live_sync"),
+      );
 
       // Remove fr_peer_b via PATCH /api/projects/:projectId -> triggers P2P project-remove to srvB!
       const remHttpRes = await fetch(`${srvA.baseUrl}/api/projects/proj_live_sync`, {

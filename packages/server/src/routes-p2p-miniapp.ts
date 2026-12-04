@@ -1895,6 +1895,18 @@ export function registerP2pAndMiniAppRoutes(
     const upper = method.toUpperCase();
 
     if (upper === "PATCH") {
+      const patchBotParams = matchPathFn(pathname, "/api/bots/:botId");
+      if (patchBotParams?.botId) {
+        const targetBot = ctx.store.getSnapshot().bots.find((b) => b.id === patchBotParams.botId);
+        if (targetBot?.isRemoteFriendBot === true) {
+          return {
+            handled: true,
+            status: 403,
+            payload: { ok: false, error: "这是好友的机器人，仅可查看与协作，无法修改或删除" },
+          };
+        }
+        return { handled: false };
+      }
       const patchFriendRcParams = matchPathFn(pathname, "/api/friends/:friendId/remote-control-policy");
       if (patchFriendRcParams?.friendId) {
         return onPatchFriendRemoteControlPolicy(patchFriendRcParams.friendId, body);
@@ -1907,6 +1919,18 @@ export function registerP2pAndMiniAppRoutes(
     }
 
     if (upper === "DELETE") {
+      const delBotParams = matchPathFn(pathname, "/api/bots/:botId");
+      if (delBotParams?.botId) {
+        const targetBot = ctx.store.getSnapshot().bots.find((b) => b.id === delBotParams.botId);
+        if (targetBot?.isRemoteFriendBot === true) {
+          return {
+            handled: true,
+            status: 403,
+            payload: { ok: false, error: "这是好友的机器人，仅可查看与协作，无法修改或删除" },
+          };
+        }
+        return { handled: false };
+      }
       const delAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (delAppParams?.id) return onDeleteMiniApp(delAppParams.id);
       const delPlanParams = matchPathFn(pathname, "/api/plans/:id");

@@ -1,5 +1,5 @@
 import type { Bot, RoutineItem, SubagentRun, TaskLineItem } from "@3pace/shared";
-import { BotAvatar, cn } from "@3pace/ui";
+import { BotAvatar, GroupAvatar, cn } from "@3pace/ui";
 import {
   AlertCircle,
   Check,
@@ -8,24 +8,28 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  Cpu,
   FileText,
-  LayoutGrid,
   ListChecks,
   Loader2,
-  Monitor,
   Play,
-  Terminal,
+  Settings,
+  Square,
+  Users,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { ThreadFace } from "../components/ThreadFace.tsx";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import type { RightPanelTab } from "./messages/DockTaskAndLive.tsx";
 import { stripMarkdownFileLinks } from "./messages/LiveTaskCard.tsx";
-import type { StageTabKind } from "./messages/StageSidebar.tsx";
+import { formatModelLabel } from "./messages/modelHelpers.ts";
 
 export type UpperDockTab = "file" | "terminal" | "web";
 export type WorkspaceToolKind = "terminal" | "browser" | "miniapp" | "screen" | "files";
 export type LowerDockTab = "tasks" | "approvals";
+export type StageTabKind = RightPanelTab;
 
 type TaskPanelTab = "active" | "routines" | "done";
 
@@ -116,14 +120,14 @@ export interface RightDockProps {
 export type FloatingTaskDockProps = RightDockProps;
 
 const MENU_TOOLS: Array<{
-  id: StageTabKind;
+  id: RightPanelTab;
   label: string;
-  icon: typeof Terminal;
+  icon: typeof Cpu;
 }> = [
-  { id: "terminal", label: "终端", icon: Terminal },
-  { id: "screen", label: "屏幕", icon: Monitor },
+  { id: "os", label: "操作系统", icon: Cpu },
   { id: "files", label: "文件", icon: FileText },
-  { id: "miniapp", label: "小程序", icon: LayoutGrid },
+  { id: "members", label: "成员", icon: Users },
+  { id: "settings", label: "设置", icon: Settings },
 ];
 
 function clampPct(n: number): number {
@@ -347,12 +351,30 @@ function RightMenuBody({
   const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
   const [expandedSubagentIds, setExpandedSubagentIds] = useState<Record<string, boolean>>({});
   const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
   const [togglingRoutineIds, setTogglingRoutineIds] = useState<Record<string, boolean>>({});
   const [runningRoutineIds, setRunningRoutineIds] = useState<Record<string, boolean>>({});
 
   const prevExpandedRef = useRef<boolean>(false);
 
   const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+  const dmFriend = useMemo(
+    () => (thread?.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
+    [thread, snapshot.friends],
+  );
+  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+  const project = useMemo(
+    () => (resolvedProjectId ? snapshot.projects.find((p) => p.id === resolvedProjectId) : undefined),
+    [resolvedProjectId, snapshot.projects],
+  );
 
   const botById = useMemo(() => {
     const map = new Map<string, Bot>();
@@ -534,15 +556,80 @@ function RightMenuBody({
     }
   };
 
+  const handleStopTaskLine = async (taskId: string) => {
+    if (stoppingTaskIds[taskId]) return;
+    setStoppingTaskIds((prev) => ({ ...prev, [taskId]: true }));
+    try {
+      await desktopApi.stopTaskLine(taskId);
+      await refreshSnapshot();
+    } finally {
+      setStoppingTaskIds((prev) => ({ ...prev, [taskId]: false }));
+    }
+  };
+
   const activeBadgeCount = activeTasks.length + pendingApprovals.length;
+
+  const groupMemberBots = useMemo(
+    () =>
+      group
+        ? group.memberBotIds.map((id) => botById.get(id)).filter((b): b is Bot => Boolean(b))
+        : [],
+    [group, botById],
+  );
+  const totalMemberCount = group
+    ? groupMemberBots.length + group.memberFriendIds.length
+    : dmBot || dmFriend
+      ? 1
+      : 0;
+  const headerTitle = group
+    ? group.name
+    : dmBot
+      ? dmBot.name
+      : dmFriend
+        ? dmFriend.name
+        : thread?.title ?? "协作空间";
+  const headerSubtitle = group
+    ? project
+      ? `${project.name} · ${totalMemberCount} 位成员`
+      : `${totalMemberCount} 位成员`
+    : dmBot
+      ? `${dmBot.title || "AI 成员"} · ${formatModelLabel(dmBot.model)}`
+      : dmFriend
+        ? dmFriend.status === "online"
+          ? "在线 · 好友直连"
+          : "离线 · 好友直连"
+        : thread?.subtitle ?? "";
+
+  const roomHeader = thread ? (
+    <div className="flex items-center gap-2.5 px-2.5 pt-2 pb-2.5">
+      <div className="shrink-0">
+        {group ? (
+          <GroupAvatar members={groupMemberBots} size={34} label={group.name} />
+        ) : (
+          <ThreadFace thread={thread} snapshot={snapshot} size={34} showOnline />
+        )}
+      </div>
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="truncate text-[13.5px] font-medium leading-[1.3] tracking-[-0.01em] text-[var(--ink-primary)]">
+          {headerTitle}
+        </span>
+        {headerSubtitle ? (
+          <span className="truncate text-[11px] font-normal leading-[1.3] text-[var(--ink-tertiary)]">
+            {headerSubtitle}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  ) : null;
 
   const toolGrid = (
     <nav aria-label="工作区工具" className="grid grid-cols-2 gap-1">
       {MENU_TOOLS.map((tool) => {
         const Icon = tool.icon;
         const isActive = activeStageTab === tool.id;
-        const showProcDot = tool.id === "terminal" && counts.runningProcCount > 0;
+        const showProcDot = tool.id === "os" && counts.runningProcCount > 0;
         const showDiffDot = tool.id === "files" && counts.pendingDiffCount > 0;
+        const showMemberCount = tool.id === "members" && totalMemberCount > 0;
 
         return (
           <button
@@ -553,7 +640,7 @@ function RightMenuBody({
               onClosePopover?.();
             }}
             className={cn(
-              "tp-press group flex h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border-0 px-3 text-left outline-none transition-colors focus:outline-none",
+              "tp-press group flex h-[42px] w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border-0 px-3 text-left outline-none transition-colors focus:outline-none",
               isActive
                 ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
                 : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
@@ -590,6 +677,13 @@ function RightMenuBody({
                 title={`${counts.pendingDiffCount} 项待审变更`}
               >
                 {counts.pendingDiffCount}
+              </span>
+            ) : showMemberCount ? (
+              <span
+                className="tp-tabular shrink-0 text-[10.5px] font-normal text-[var(--ink-muted)]"
+                title={`${totalMemberCount} 位成员`}
+              >
+                {totalMemberCount}
               </span>
             ) : null}
           </button>
@@ -647,86 +741,117 @@ function RightMenuBody({
         ? formatRelativeTime(task.completedAt ?? task.updatedAt ?? task.createdAt)
         : "";
 
+    const isActiveTask = task.status === "running" || task.status === "waiting_user";
+    const isStopping = Boolean(stoppingTaskIds[task.id]);
+
     return (
       <div key={task.id} className="flex flex-col">
-        <button
-          type="button"
-          onClick={() => {
-            if (!hasDetails) return;
-            setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
-          }}
+        <div
           className={cn(
-            "flex w-full items-start gap-2.5 rounded-[11px] border-0 bg-transparent px-2 py-2 text-left outline-none transition-colors focus:outline-none",
-            hasDetails ? "cursor-pointer hover:bg-[var(--bg-subtle)]" : "cursor-default",
+            "flex w-full items-start gap-2 rounded-[11px] px-2 py-2 transition-colors",
+            hasDetails && "hover:bg-[var(--bg-subtle)]",
           )}
         >
-          <div className="mt-0.5 shrink-0">
-            <TaskBotBadge bot={bot} status={task.status} />
-          </div>
-
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <div className="flex items-start justify-between gap-2">
-              <span
-                className={cn(
-                  "min-w-0 flex-1 text-[12.5px] leading-[1.38] text-[var(--ink-primary)]",
-                  variant === "done" ? "line-clamp-2" : "line-clamp-2 font-medium",
-                )}
-              >
-                {task.title}
-              </span>
-              <span className="mt-[2px] flex shrink-0 items-center gap-0.5">
-                <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                  {ratioLabel}
-                </span>
-                {hasDetails ? (
-                  isExpanded ? (
-                    <ChevronDown size={11.5} className="text-[var(--ink-muted)]" />
-                  ) : (
-                    <ChevronRight size={11.5} className="text-[var(--ink-muted)]" />
-                  )
-                ) : null}
-              </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (!hasDetails) return;
+              setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
+            }}
+            className={cn(
+              "flex min-w-0 flex-1 items-start gap-2.5 border-0 bg-transparent p-0 text-left outline-none focus:outline-none",
+              hasDetails ? "cursor-pointer" : "cursor-default",
+            )}
+          >
+            <div className="mt-0.5 shrink-0">
+              <TaskBotBadge bot={bot} status={task.status} />
             </div>
 
-            {variant === "done" ? (
-              <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
-                {bot?.name ? <span className="truncate">{bot.name}</span> : null}
-                {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
-                {hasSubagents ? <span className="tp-tabular shrink-0">{subagentProgressText}</span> : null}
-                {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
-                {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <div className="flex items-start justify-between gap-1.5">
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 text-[12.5px] leading-[1.38] text-[var(--ink-primary)]",
+                    variant === "done" ? "line-clamp-2" : "line-clamp-2 font-medium",
+                  )}
+                >
+                  {task.title}
+                </span>
+                <span className="mt-[2px] flex shrink-0 items-center gap-0.5">
+                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                    {ratioLabel}
+                  </span>
+                  {hasDetails ? (
+                    isExpanded ? (
+                      <ChevronDown size={11.5} className="text-[var(--ink-muted)]" />
+                    ) : (
+                      <ChevronRight size={11.5} className="text-[var(--ink-muted)]" />
+                    )
+                  ) : null}
+                </span>
               </div>
-            ) : (
-              <div className="flex flex-col gap-1">
+
+              {variant === "done" ? (
                 <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
                   {bot?.name ? <span className="truncate">{bot.name}</span> : null}
                   {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
-                  {hasSubagents ? (
-                    <span className="tp-tabular shrink-0">{subagentProgressText}</span>
-                  ) : null}
+                  {hasSubagents ? <span className="tp-tabular shrink-0">{subagentProgressText}</span> : null}
+                  {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
+                  {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
                 </div>
-                <div
-                  className="h-[2.5px] w-full overflow-hidden rounded-full"
-                  style={{ background: "var(--bg-subtle)" }}
-                >
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
+                    {bot?.name ? <span className="truncate">{bot.name}</span> : null}
+                    {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
+                    {hasSubagents ? (
+                      <span className="tp-tabular shrink-0">{subagentProgressText}</span>
+                    ) : null}
+                  </div>
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-all duration-300",
-                      task.status === "running" && "animate-pulse",
-                    )}
-                    style={{
-                      width: `${Math.max(pct, task.status === "running" ? 14 : 0)}%`,
-                      background:
-                        task.status === "waiting_user"
-                          ? "var(--status-warning)"
-                          : "var(--ink-primary)",
-                    }}
-                  />
+                    className="h-[2.5px] w-full overflow-hidden rounded-full"
+                    style={{ background: "var(--bg-subtle)" }}
+                  >
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-all duration-300",
+                        task.status === "running" && "animate-pulse",
+                      )}
+                      style={{
+                        width: `${Math.max(pct, task.status === "running" ? 14 : 0)}%`,
+                        background:
+                          task.status === "waiting_user"
+                            ? "var(--status-warning)"
+                            : "var(--ink-primary)",
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
-        </button>
+              )}
+            </div>
+          </button>
+
+          {variant === "active" && isActiveTask ? (
+            <button
+              type="button"
+              disabled={isStopping}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleStopTaskLine(task.id);
+              }}
+              title="停止此任务"
+              className="tp-press mt-0.5 inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium transition-colors disabled:opacity-50"
+              style={{
+                background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                color: "var(--status-danger)",
+              }}
+            >
+              <Square size={7} fill="currentColor" className="shrink-0" />
+              <span>{isStopping ? "停止中" : "停止"}</span>
+            </button>
+          ) : null}
+        </div>
 
         {hasDetails && isExpanded ? (
           <div
@@ -1254,10 +1379,19 @@ function RightMenuBody({
     </button>
   );
 
-  // Mode 2 (Popover): Unified pure-white card body
+  // Mode 2 (Popover): Unified pure-white card body with Room Header + 2×2 Grid + Tasks
   if (isPopover) {
     return (
       <div className="flex flex-col gap-1.5">
+        {roomHeader ? (
+          <>
+            {roomHeader}
+            <div
+              className="h-[0.5px] w-full shrink-0"
+              style={{ background: "var(--edge-hairline)" }}
+            />
+          </>
+        ) : null}
         {toolGrid}
         <div
           className="my-0.5 h-[0.5px] w-full shrink-0"
@@ -1276,18 +1410,27 @@ function RightMenuBody({
     );
   }
 
-  // Mode 1 (Floating on Canvas): Unified 296px Pure White 2×2 Tool Card + 296px Task Pill / Expanded 296px Card
+  // Mode 1 (Floating on Canvas): Unified 296px Card with Group Avatar+Name + 2×2 Grid + 296px Task Card
   return (
     <div className="flex w-full flex-col gap-2.5">
-      {/* Upper Widget: 296px 2×2 Pure White Floating Tool Card */}
+      {/* Upper Widget: 296px Floating Card with Prominent Room Avatar + Name Header & 2×2 Grid */}
       <div
-        className="pointer-events-auto w-full rounded-[16px] p-1.5"
+        className="pointer-events-auto flex w-full flex-col rounded-[16px] p-1.5"
         style={{
           background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
           boxShadow: "var(--shadow-float)",
         }}
       >
+        {roomHeader ? (
+          <>
+            {roomHeader}
+            <div
+              className="mx-1.5 mb-1.5 h-[0.5px] shrink-0"
+              style={{ background: "var(--edge-hairline)" }}
+            />
+          </>
+        ) : null}
         {toolGrid}
       </div>
 

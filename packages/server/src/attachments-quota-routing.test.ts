@@ -718,14 +718,19 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
   });
 
   it("supports all 8 official platforms, API-price base tiering, upward competition routing, OpenAI-compat execution, and billing metadata", async () => {
-    // 1) All 8 official vendors & alias normalization + dedicated engine mapping (never lumped under OpenAI)
+    // 1) All 13 official vendors & alias normalization + dedicated engine mapping (never lumped under OpenAI)
     expect(Array.from(SUPPORTED_VENDORS).sort()).toEqual([
       "Alibaba",
       "Anthropic",
+      "ByteDance",
       "DeepSeek",
       "Google",
+      "MiniMax",
       "Moonshot",
+      "Muse",
       "OpenAI",
+      "StepFun",
+      "Tencent",
       "Zhipu",
       "xAI",
     ]);

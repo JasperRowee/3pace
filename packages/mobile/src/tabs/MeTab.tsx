@@ -15,6 +15,7 @@ import {
   brandDisplayName,
   engineToBrand,
   isEngineLoggedIn,
+  resolveModelBrand,
   type UnifiedBrandId,
 } from "../lib/brandModels.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
@@ -210,6 +211,10 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
   // Dynamic connected engines state
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(false);
+  const [selectedHeatmapProvider, setSelectedHeatmapProvider] = useState<{
+    key: string;
+    label: string;
+  } | null>(null);
 
   // Native iOS APNs push bridge state
   const [pushSheetOpen, setPushSheetOpen] = useState(false);
@@ -344,7 +349,21 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
   }, [avatarPreview, snapshot.me.avatarUrl]);
 
   const engineAccountRows = useMemo(() => {
-    const order: UnifiedBrandId[] = ["claude", "chatgpt", "gemini"];
+    const order: UnifiedBrandId[] = [
+      "claude",
+      "chatgpt",
+      "gemini",
+      "grok",
+      "deepseek",
+      "kimi",
+      "qwen",
+      "glm",
+      "minimax",
+      "muse",
+      "step",
+      "hunyuan",
+      "doubao",
+    ];
     const byBrand = new Map<
       UnifiedBrandId,
       {
@@ -1062,10 +1081,35 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               }
 
               const resetText = quota?.resetLabel || (quota?.turnsToday ? `今日 ${quota.turnsToday} 轮` : "");
+              const isHeatmapFocused =
+                Boolean(selectedHeatmapProvider) &&
+                (selectedHeatmapProvider?.key === row.engine ||
+                  engineToBrand(selectedHeatmapProvider?.key ?? "") === row.brand);
 
               return (
                 <div
                   key={row.key}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() =>
+                    setSelectedHeatmapProvider((prev) =>
+                      prev &&
+                      (prev.key === row.engine || engineToBrand(prev.key) === row.brand)
+                        ? null
+                        : { key: row.engine, label: row.accountName },
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedHeatmapProvider((prev) =>
+                        prev &&
+                        (prev.key === row.engine || engineToBrand(prev.key) === row.brand)
+                          ? null
+                          : { key: row.engine, label: row.accountName },
+                      );
+                    }
+                  }}
                   className="tp-hairline-t"
                   style={{
                     padding: "10px 15px",
@@ -1073,6 +1117,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 12,
+                    cursor: "pointer",
+                    background: isHeatmapFocused ? "var(--m-card-soft)" : "transparent",
+                    transition: "background-color 140ms ease",
                   }}
                 >
                   {/* Left: Authentic Brand Logo + Account Name + CLI/API Tag + Reset Time */}
@@ -1222,8 +1269,15 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
           )}
         </div>
 
-        {/* 3.5 Codex-Style Daily Token Usage Heatmap */}
-        <MobileUsageHeatmapCard api={api} refreshSignal={heatmapRefreshSeq} />
+        {/* 3.5 Codex-Style Daily Token Usage Heatmap (supports single-provider drilldown) */}
+        <MobileUsageHeatmapCard
+          api={api}
+          refreshSignal={heatmapRefreshSeq}
+          provider={selectedHeatmapProvider?.key ?? null}
+          providerLabel={selectedHeatmapProvider?.label ?? null}
+          onSelectProvider={(prov) => setSelectedHeatmapProvider(prov)}
+          onClearProvider={() => setSelectedHeatmapProvider(null)}
+        />
 
         {/* 4. 远程能力与连接（远程控制 Mac + 宿主机连接） */}
         <div
@@ -2068,6 +2122,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                 rankedModels.map((m, idx) => {
                   const winPct = normalizeRatePercent(m.localApprovalRate);
                   const primary = renderPrimaryMetric(m);
+                  const modelBrand = resolveModelBrand(m.model, m.engine, m.vendor);
                   return (
                     <div
                       key={m.id}
@@ -2085,7 +2140,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                         style={{
                           width: 26,
                           fontSize: 12.5,
-                          fontWeight: idx < 3 ? 750 : 600,
+                          fontWeight: idx < 3 ? 500 : 400,
                           color: idx < 3 ? "var(--m-ink)" : "var(--m-ink-3)",
                           flexShrink: 0,
                         }}
@@ -2095,10 +2150,11 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
 
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {modelBrand && <BrandLogoIcon brand={modelBrand} size={13.5} />}
                           <span
                             style={{
                               fontSize: 13.5,
-                              fontWeight: 650,
+                              fontWeight: 500,
                               color: "var(--m-ink)",
                               overflow: "hidden",
                               textOverflow: "ellipsis",

@@ -1,4 +1,5 @@
 import type {
+  AccountQuotaGuard,
   AiEngineId,
   EngineAccountProfile,
   EngineAccountStatus,
@@ -6,7 +7,7 @@ import type {
   ModelFamily,
 } from "@3pace/shared";
 import { BotAvatar, Button } from "@3pace/ui";
-import { Check, Pencil, RefreshCw, Terminal, Trash2, X } from "lucide-react";
+import { Check, Pencil, RefreshCw, Shield, Terminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
@@ -42,6 +43,16 @@ export function getPlatformName(engine: AiEngineId): string {
       return "Qwen (通义千问)";
     case "glm":
       return "GLM (智谱)";
+    case "minimax":
+      return "MiniMax";
+    case "muse":
+      return "Muse";
+    case "step":
+      return "阶跃星辰 Step";
+    case "hunyuan":
+      return "腾讯混元 HY";
+    case "doubao":
+      return "豆包 Doubao";
     default:
       return String(engine);
   }
@@ -69,6 +80,16 @@ export function getPlatformLogoSlug(engine: AiEngineId): string {
       return "qwen";
     case "glm":
       return "glm";
+    case "minimax":
+      return "minimax";
+    case "muse":
+      return "muse";
+    case "step":
+      return "step";
+    case "hunyuan":
+      return "hunyuan";
+    case "doubao":
+      return "doubao";
     default:
       return String(engine);
   }
@@ -166,7 +187,12 @@ export function normalizeAccountDisplayName(
     engine === "deepseek" ||
     engine === "kimi" ||
     engine === "qwen" ||
-    engine === "glm"
+    engine === "glm" ||
+    engine === "minimax" ||
+    engine === "muse" ||
+    engine === "step" ||
+    engine === "hunyuan" ||
+    engine === "doubao"
   ) {
     if (lower === engine || lower === platform.toLowerCase() || (isDefault && trimmed.includes("默认"))) {
       return platform;
@@ -291,7 +317,7 @@ export function AccountDetailModal({
   const [liveEngines, setLiveEngines] = useState<EngineAccountStatus[] | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState("");
-  const [busyAction, setBusyAction] = useState<null | "refresh" | "rename" | "login" | "default" | "delete" | "billing">(null);
+  const [busyAction, setBusyAction] = useState<null | "refresh" | "rename" | "login" | "default" | "delete" | "billing" | "guard">(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "neutral" | "error"; text: string } | null>(null);
 
@@ -300,6 +326,13 @@ export function AccountDetailModal({
   const [draftMonthlyCost, setDraftMonthlyCost] = useState<string>("");
   const [draftCurrency, setDraftCurrency] = useState<"USD" | "CNY">("USD");
   const [draftBillingCycle, setDraftBillingCycle] = useState<"monthly" | "yearly" | "payg">("monthly");
+
+  // Per-account Quota Guard state
+  const [draftMaxSingleTurnPct, setDraftMaxSingleTurnPct] = useState<string>("");
+  const [draftMaxDailyPct, setDraftMaxDailyPct] = useState<string>("");
+  const [draftMaxSingleTurnTokens, setDraftMaxSingleTurnTokens] = useState<string>("");
+  const [draftMaxDailyTokens, setDraftMaxDailyTokens] = useState<string>("");
+  const [draftOnLimitAction, setDraftOnLimitAction] = useState<"fallback" | "warn" | "block">("fallback");
 
   // Reset local modal state when opened or target account changes
   useEffect(() => {
@@ -361,6 +394,30 @@ export function AccountDetailModal({
         ? resolvedAccount.billingCycle
         : "monthly",
     );
+    const g = resolvedAccount.quotaGuard;
+    setDraftMaxSingleTurnPct(
+      typeof g?.maxSingleTurnPct === "number" && Number.isFinite(g.maxSingleTurnPct)
+        ? String(g.maxSingleTurnPct)
+        : "",
+    );
+    setDraftMaxDailyPct(
+      typeof g?.maxDailyPct === "number" && Number.isFinite(g.maxDailyPct)
+        ? String(g.maxDailyPct)
+        : "",
+    );
+    setDraftMaxSingleTurnTokens(
+      typeof g?.maxSingleTurnTokens === "number" && Number.isFinite(g.maxSingleTurnTokens)
+        ? String(g.maxSingleTurnTokens)
+        : "",
+    );
+    setDraftMaxDailyTokens(
+      typeof g?.maxDailyTokens === "number" && Number.isFinite(g.maxDailyTokens)
+        ? String(g.maxDailyTokens)
+        : "",
+    );
+    setDraftOnLimitAction(
+      g?.onLimitAction === "warn" || g?.onLimitAction === "block" ? g.onLimitAction : "fallback",
+    );
   }, [
     open,
     resolvedAccount?.id,
@@ -368,6 +425,7 @@ export function AccountDetailModal({
     resolvedAccount?.monthlyCostUsd,
     resolvedAccount?.currency,
     resolvedAccount?.billingCycle,
+    resolvedAccount?.quotaGuard,
   ]);
 
   const isActive = useMemo(() => {
@@ -634,6 +692,106 @@ export function AccountDetailModal({
         setFeedback({ tone: "neutral", text: "已保存订阅与账单设置" });
       } else {
         setFeedback({ tone: "error", text: res.error ?? "保存账单设置失败" });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const isSubscriptionAccount =
+    (resolvedEngine.engine === "codex" ||
+      resolvedEngine.engine === "claude" ||
+      resolvedEngine.engine === "gemini" ||
+      resolvedEngine.engine === "antigravity" ||
+      resolvedEngine.engine === "antigravity-acp" ||
+      resolvedEngine.engine === "grok") &&
+    draftBillingCycle !== "payg";
+
+  const handleSaveQuotaGuard = async (clearAll = false) => {
+    let quotaGuard: AccountQuotaGuard | null = null;
+    if (!clearAll) {
+      if (isSubscriptionAccount) {
+        let maxSingleTurnPct: number | null = null;
+        if (draftMaxSingleTurnPct.trim()) {
+          const n = Number(draftMaxSingleTurnPct.trim());
+          if (!Number.isFinite(n) || n <= 0 || n > 100) {
+            setFeedback({ tone: "error", text: "单次任务最高消耗占比请输入 1 至 100 之间的数字" });
+            return;
+          }
+          maxSingleTurnPct = Math.round(n * 10) / 10;
+        }
+        let maxDailyPct: number | null = null;
+        if (draftMaxDailyPct.trim()) {
+          const n = Number(draftMaxDailyPct.trim());
+          if (!Number.isFinite(n) || n <= 0 || n > 100) {
+            setFeedback({ tone: "error", text: "单日累计上限占比请输入 1 至 100 之间的数字" });
+            return;
+          }
+          maxDailyPct = Math.round(n * 10) / 10;
+        }
+        if (maxSingleTurnPct !== null || maxDailyPct !== null) {
+          quotaGuard = {
+            maxSingleTurnPct,
+            maxDailyPct,
+            maxSingleTurnTokens: null,
+            maxDailyTokens: null,
+            onLimitAction: draftOnLimitAction,
+          };
+        }
+      } else {
+        let maxSingleTurnTokens: number | null = null;
+        if (draftMaxSingleTurnTokens.trim()) {
+          const n = Math.floor(Number(draftMaxSingleTurnTokens.trim()));
+          if (!Number.isFinite(n) || n <= 0) {
+            setFeedback({ tone: "error", text: "单次输出/总 Token 上限请输入大于 0 的整数" });
+            return;
+          }
+          maxSingleTurnTokens = n;
+        }
+        let maxDailyTokens: number | null = null;
+        if (draftMaxDailyTokens.trim()) {
+          const n = Math.floor(Number(draftMaxDailyTokens.trim()));
+          if (!Number.isFinite(n) || n <= 0) {
+            setFeedback({ tone: "error", text: "单日 Token 上限请输入大于 0 的整数" });
+            return;
+          }
+          maxDailyTokens = n;
+        }
+        if (maxSingleTurnTokens !== null || maxDailyTokens !== null) {
+          quotaGuard = {
+            maxSingleTurnPct: null,
+            maxDailyPct: null,
+            maxSingleTurnTokens,
+            maxDailyTokens,
+            onLimitAction: draftOnLimitAction,
+          };
+        }
+      }
+    }
+
+    setBusyAction("guard");
+    setFeedback(null);
+    try {
+      const res = await desktopApi.updateEngineAccount(resolvedAccount.id, {
+        engine: resolvedEngine.engine,
+        quotaGuard,
+      });
+      if (res.ok) {
+        if (clearAll) {
+          setDraftMaxSingleTurnPct("");
+          setDraftMaxDailyPct("");
+          setDraftMaxSingleTurnTokens("");
+          setDraftMaxDailyTokens("");
+        }
+        const fresh = await desktopApi.fetchEnginesStatus();
+        if (fresh?.engines) setLiveEngines(fresh.engines);
+        await notifyUpdated();
+        setFeedback({
+          tone: "neutral",
+          text: quotaGuard ? "已保存额度保护策略" : "已清除额度保护上限",
+        });
+      } else {
+        setFeedback({ tone: "error", text: res.error ?? "保存额度保护设置失败" });
       }
     } finally {
       setBusyAction(null);
@@ -994,8 +1152,21 @@ export function AccountDetailModal({
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    续费日（每月 1–31 日）
+                  <span className="flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    <span>续费日（每月 1–31 日）</span>
+                    {resolvedAccount.renewalDaySource === "auto" ? (
+                      <span
+                        className="rounded-full px-1.5 py-0.5"
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 500,
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        自动读取
+                      </span>
+                    ) : null}
                   </span>
                   <input
                     type="number"
@@ -1129,9 +1300,172 @@ export function AccountDetailModal({
             </div>
           </section>
 
-          {/* Codex-style Daily Usage Heatmap */}
+          {/* Per-Account Quota Guard Editor */}
           <section className="flex flex-col gap-2.5">
-            <UsageHeatmapCard compact title="用量与活跃热力图" />
+            <div className="flex items-center justify-between">
+              <span
+                className="inline-flex items-center gap-1.5 font-medium"
+                style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}
+              >
+                <Shield size={12} />
+                <span>额度保护</span>
+              </span>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                {isSubscriptionAccount ? "按订阅窗口百分比约束单次与单日消耗" : "按 API Token 数量约束单次与单日上限"}
+              </span>
+            </div>
+
+            <div
+              className="flex flex-col gap-3 rounded-[13px] p-4"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {isSubscriptionAccount ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      单次任务最高消耗占比 (%)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      step="1"
+                      value={draftMaxSingleTurnPct}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftMaxSingleTurnPct(e.target.value)}
+                      placeholder="如 10（留空不限）"
+                      className="tp-input tp-tabular"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      单日累计上限占比 (%)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      step="1"
+                      value={draftMaxDailyPct}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftMaxDailyPct(e.target.value)}
+                      placeholder="如 30（留空不限）"
+                      className="tp-input tp-tabular"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  </label>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      单次输出/总 Token 上限
+                    </span>
+                    <input
+                      type="number"
+                      min={100}
+                      step={1000}
+                      value={draftMaxSingleTurnTokens}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftMaxSingleTurnTokens(e.target.value)}
+                      placeholder="如 50000（留空不限）"
+                      className="tp-input tp-tabular"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      单日 Token 上限
+                    </span>
+                    <input
+                      type="number"
+                      min={1000}
+                      step={10000}
+                      value={draftMaxDailyTokens}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftMaxDailyTokens(e.target.value)}
+                      placeholder="如 500000（留空不限）"
+                      className="tp-input tp-tabular"
+                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>触顶策略</span>
+                  <div
+                    className="inline-flex items-center rounded-[8px] p-0.5"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {(
+                      [
+                        { id: "fallback", label: "自动降级备选" },
+                        { id: "warn", label: "仅提示警告" },
+                        { id: "block", label: "拦截暂停" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = draftOnLimitAction === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setDraftOnLimitAction(opt.id)}
+                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? 500 : 400,
+                            background: active ? "var(--bg-elevated)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {resolvedAccount.quotaGuard ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={isBusy}
+                      onClick={() => void handleSaveQuotaGuard(true)}
+                    >
+                      重置不限
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={isBusy}
+                    onClick={() => void handleSaveQuotaGuard(false)}
+                  >
+                    {busyAction === "guard" ? "保存中…" : "保存保护"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Per-Provider Codex-style Daily Usage Heatmap */}
+          <section className="flex flex-col gap-2.5">
+            <UsageHeatmapCard
+              compact
+              provider={resolvedEngine.engine}
+              title={`${platformName} 活跃热力图`}
+            />
           </section>
 
           {/* Bound Bots Section */}

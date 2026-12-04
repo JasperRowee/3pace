@@ -1,5 +1,6 @@
+import type { ComposioAccountSlot } from "@3pace/shared";
 import { Button, Modal, Switch } from "@3pace/ui";
-import { Check, ExternalLink, KeyRound, Loader2, Plug, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import {
@@ -20,6 +21,41 @@ const BASE_CATEGORIES: readonly string[] = [
   "苹果与本地",
   "数据与云",
 ];
+
+type NormalizedComposioSlot = {
+  id: string;
+  appSlug: string;
+  label: string;
+  status: "connected" | "pending" | "disconnected";
+};
+
+function normalizeAppAccountSlots(app: ComposioAppItem): NormalizedComposioSlot[] {
+  const rawList = Array.isArray(app.accounts) ? app.accounts : [];
+  const out: NormalizedComposioSlot[] = [];
+  for (const raw of rawList) {
+    const slot = raw as Partial<ComposioAccountSlot> & { id?: string; alias?: string; status?: string };
+    const id = String(slot.id ?? "").trim();
+    if (!id) continue;
+    const lower = String(slot.status ?? "").trim().toLowerCase();
+    const status: NormalizedComposioSlot["status"] =
+      lower === "connected" || lower === "active"
+        ? "connected"
+        : lower === "pending" || lower === "initiated" || lower === "initializing"
+          ? "pending"
+          : "disconnected";
+    if (status === "disconnected") continue;
+    const label = String(slot.label ?? slot.alias ?? "").trim() || "默认账号";
+    out.push({
+      id,
+      appSlug: slot.appSlug || app.slug,
+      label,
+      status,
+    });
+  }
+  return out;
+}
+
+const QUICK_ACCOUNT_LABELS = ["工作", "个人", "测试"] as const;
 
 const COMPOSIO_ROUTER_MCP_ID = "mcp_composio_router";
 
@@ -48,8 +84,17 @@ export function ConnectAppsPanel() {
   const [activeFilter, setActiveFilter] = useState<string>("全部");
 
   const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [busySlotId, setBusySlotId] = useState<string | null>(null);
   const [authorizingUrls, setAuthorizingUrls] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Inline rename for a Composio account slot
+  const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
+  const [editingSlotLabel, setEditingSlotLabel] = useState("");
+
+  // Inline "+ 添加账号" form for an app
+  const [addingAccountSlug, setAddingAccountSlug] = useState<string | null>(null);
+  const [newAccountLabel, setNewAccountLabel] = useState("");
 
   const [customOpen, setCustomOpen] = useState(false);
   const [customName, setCustomName] = useState("");
@@ -162,7 +207,7 @@ export function ConnectAppsPanel() {
     }
   };
 
-  const handleConnectApp = async (app: ComposioAppItem) => {
+  const handleConnectApp = async (app: ComposioAppItem, opts?: { label?: string; createNewAccount?: boolean }) => {
     if (!status.configured) {
       focusKeySetupBanner(app.name);
       return;
@@ -170,15 +215,62 @@ export function ConnectAppsPanel() {
     setBusySlug(app.slug);
     setActionError(null);
     try {
-      const res = await composioApi.authorize(app.slug);
+      const cleanLabel = opts?.label?.trim() || undefined;
+      const res = await desktopApi.connectComposioAccount({
+        appSlug: app.slug,
+        ...(cleanLabel ? { label: cleanLabel } : {}),
+        ...(opts?.createNewAccount ? { createNewAccount: true } : {}),
+      });
       if (!res.ok || !res.redirectUrl) {
         setActionError(res.error ?? `无法获取 ${app.name} 的授权链接`);
         return;
       }
       setAuthorizingUrls((prev) => ({ ...prev, [app.slug]: res.redirectUrl! }));
+      setAddingAccountSlug(null);
+      setNewAccountLabel("");
       openExternalUrl(res.redirectUrl);
+      await loadStatus(true);
     } finally {
       setBusySlug(null);
+    }
+  };
+
+  const handleSaveSlotLabel = async (slotId: string) => {
+    const nextLabel = editingSlotLabel.trim();
+    if (!nextLabel) {
+      setEditingSlotId(null);
+      return;
+    }
+    setBusySlotId(slotId);
+    setActionError(null);
+    try {
+      const res = await desktopApi.updateComposioAccountLabel(slotId, nextLabel);
+      if (!res.ok) {
+        setActionError(res.error ?? "更新账号备注失败");
+        return;
+      }
+      setEditingSlotId(null);
+      setEditingSlotLabel("");
+      await loadStatus(true);
+      await refreshSnapshot();
+    } finally {
+      setBusySlotId(null);
+    }
+  };
+
+  const handleDeleteAccountSlot = async (app: ComposioAppItem, slotId: string) => {
+    setBusySlotId(slotId);
+    setActionError(null);
+    try {
+      const res = await desktopApi.deleteComposioAccountSlot(slotId);
+      if (!res.ok) {
+        setActionError(res.error ?? `断开 ${app.name} 账号失败`);
+        return;
+      }
+      await loadStatus(true);
+      await refreshSnapshot();
+    } finally {
+      setBusySlotId(null);
     }
   };
 
@@ -554,88 +646,306 @@ export function ConnectAppsPanel() {
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-x-8 gap-y-1 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-x-8 gap-y-1.5 md:grid-cols-2">
                 {items.map((app) => {
+                  const slots = normalizeAppAccountSlots(app);
                   const isAuthorizing = !app.connected && (Boolean(authorizingUrls[app.slug]) || app.pending);
                   const isBusy = busySlug === app.slug;
+                  const isAddingHere = addingAccountSlug === app.slug;
 
                   return (
                     <div
                       key={app.slug}
-                      className="group flex items-center justify-between gap-3 rounded-[11px] px-2.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+                      className="group flex flex-col gap-2 rounded-[11px] px-2.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <BrandLogo slug={app.slug} name={app.name} />
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className="truncate font-medium"
-                            style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            {app.name}
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <BrandLogo slug={app.slug} name={app.name} />
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className="truncate font-medium"
+                              style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                            >
+                              {app.name}
+                            </div>
+                            <div
+                              className="mt-0.5 truncate"
+                              title={app.description}
+                              style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                            >
+                              {app.description}
+                            </div>
                           </div>
-                          <div
-                            className="mt-0.5 truncate"
-                            title={app.description}
-                            style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
-                          >
-                            {app.description}
-                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {app.connected || slots.length > 0 ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  if (!status.configured) {
+                                    focusKeySetupBanner(app.name);
+                                    return;
+                                  }
+                                  setAddingAccountSlug(isAddingHere ? null : app.slug);
+                                  setNewAccountLabel("");
+                                }}
+                                title={`为 ${app.name} 添加另一个账号（如工作/个人）`}
+                                className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  color: "var(--ink-secondary)",
+                                  fontSize: 11,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                <Plus size={11} />
+                                <span>添加账号</span>
+                              </button>
+                              {slots.length === 0 ? (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleDisconnectApp(app)}
+                                  title="点击断开连接"
+                                  className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 font-medium transition-colors cursor-pointer"
+                                  style={{
+                                    background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
+                                    color: "var(--status-online)",
+                                    fontSize: 11.5,
+                                    fontWeight: 500,
+                                  }}
+                                >
+                                  <Check size={11} strokeWidth={2.4} />
+                                  <span>{isBusy ? "断开中" : "已连接"}</span>
+                                </button>
+                              ) : null}
+                            </>
+                          ) : isAuthorizing ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleReopenAuth(app)}
+                              title="重新打开浏览器授权页面"
+                              className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 font-medium cursor-pointer"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-secondary)",
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                              }}
+                            >
+                              <Loader2 size={11} className="animate-spin" />
+                              <span>授权中</span>
+                              <ExternalLink size={10.5} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleConnectApp(app)}
+                              className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-primary)",
+                                fontSize: 12,
+                                fontWeight: 500,
+                              }}
+                            >
+                              {isBusy ? "请求中…" : "连接"}
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center">
-                        {app.connected ? (
-                          <button
-                            type="button"
+                      {/* Multi-Account Slots Strip (工作 · 已连接 / 个人 · 已连接) */}
+                      {slots.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5 pl-[44px]">
+                          {slots.map((slot) => {
+                            const isEditingThis = editingSlotId === slot.id;
+                            const isSlotBusy = busySlotId === slot.id;
+                            const isConnectedSlot = slot.status === "connected";
+
+                            if (isEditingThis) {
+                              return (
+                                <div
+                                  key={slot.id}
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                                  style={{
+                                    background: "var(--bg-elevated)",
+                                    border: "0.5px solid var(--edge-strong)",
+                                  }}
+                                >
+                                  <input
+                                    autoFocus
+                                    type="text"
+                                    value={editingSlotLabel}
+                                    disabled={isSlotBusy}
+                                    onChange={(e) => setEditingSlotLabel(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        void handleSaveSlotLabel(slot.id);
+                                      } else if (e.key === "Escape") {
+                                        setEditingSlotId(null);
+                                      }
+                                    }}
+                                    placeholder="备注名称"
+                                    className="w-[76px] border-0 bg-transparent text-[11px] text-[var(--ink-primary)] outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label="保存备注"
+                                    disabled={isSlotBusy}
+                                    onClick={() => void handleSaveSlotLabel(slot.id)}
+                                    className="flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                  >
+                                    <Check size={10.5} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="取消编辑"
+                                    disabled={isSlotBusy}
+                                    onClick={() => setEditingSlotId(null)}
+                                    className="flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                  >
+                                    <X size={10.5} />
+                                  </button>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div
+                                key={slot.id}
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                                style={{
+                                  background: isConnectedSlot
+                                    ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                                    : "var(--bg-subtle)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 11,
+                                  color: isConnectedSlot ? "var(--status-online)" : "var(--ink-secondary)",
+                                }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{
+                                    background: isConnectedSlot ? "var(--status-online)" : "var(--ink-muted)",
+                                  }}
+                                />
+                                <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>
+                                  {slot.label}
+                                </span>
+                                <span style={{ opacity: 0.7 }}>·</span>
+                                <span>{isConnectedSlot ? "已连接" : "授权中"}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`重命名 ${slot.label}`}
+                                  title="重命名账号标签"
+                                  disabled={isSlotBusy}
+                                  onClick={() => {
+                                    setEditingSlotId(slot.id);
+                                    setEditingSlotLabel(slot.label);
+                                  }}
+                                  className="ml-0.5 flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  <Pencil size={9.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`断开 ${slot.label}`}
+                                  title="断开此账号"
+                                  disabled={isSlotBusy}
+                                  onClick={() => void handleDeleteAccountSlot(app, slot.id)}
+                                  className="flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] cursor-pointer"
+                                >
+                                  {isSlotBusy ? <Loader2 size={9.5} className="animate-spin" /> : <X size={10} />}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
+                      {/* Inline "+ 添加账号" Popover Bar */}
+                      {isAddingHere ? (
+                        <div
+                          className="ml-[44px] flex flex-wrap items-center gap-1.5 rounded-[10px] px-2.5 py-2"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <input
+                            autoFocus
+                            type="text"
+                            value={newAccountLabel}
                             disabled={isBusy}
-                            onClick={() => void handleDisconnectApp(app)}
-                            title="点击断开连接"
-                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 font-medium transition-colors"
-                            style={{
-                              background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
-                              color: "var(--status-online)",
-                              fontSize: 11.5,
-                              fontWeight: 500,
+                            onChange={(e) => setNewAccountLabel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleConnectApp(app, {
+                                  label: newAccountLabel,
+                                  createNewAccount: true,
+                                });
+                              } else if (e.key === "Escape") {
+                                setAddingAccountSlug(null);
+                              }
                             }}
-                          >
-                            <Check size={11.5} strokeWidth={2.4} />
-                            <span>{isBusy ? "断开中" : "已连接"}</span>
-                          </button>
-                        ) : isAuthorizing ? (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleReopenAuth(app)}
-                            title="重新打开浏览器授权页面"
-                            className="tp-press inline-flex h-[27px] items-center gap-1.5 rounded-full px-3 font-medium"
+                            placeholder="账号标签（如：工作 / 个人）"
+                            className="h-[26px] min-w-[128px] flex-1 rounded-[7px] px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                             style={{
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-secondary)",
-                              fontSize: 11.5,
-                              fontWeight: 500,
+                              background: "var(--bg-canvas)",
+                              border: "0.5px solid var(--edge-hairline)",
                             }}
-                          >
-                            <Loader2 size={11} className="animate-spin" />
-                            <span>授权中</span>
-                            <ExternalLink size={10.5} />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleConnectApp(app)}
-                            className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)]"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-primary)",
-                              fontSize: 12,
-                              fontWeight: 500,
-                            }}
-                          >
-                            {isBusy ? "请求中…" : "连接"}
-                          </button>
-                        )}
-                      </div>
+                          />
+                          <div className="flex items-center gap-1">
+                            {QUICK_ACCOUNT_LABELS.map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setNewAccountLabel(preset)}
+                                className="rounded-full border-0 px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                style={{ background: "var(--bg-subtle)" }}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="ml-auto flex items-center gap-1">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setAddingAccountSlug(null);
+                                setNewAccountLabel("");
+                              }}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleConnectApp(app, {
+                                  label: newAccountLabel,
+                                  createNewAccount: true,
+                                })
+                              }
+                            >
+                              {isBusy ? "请求中…" : "前往授权"}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}

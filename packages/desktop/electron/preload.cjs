@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld("threePace", {
   copyFileToClipboard: (absPath) => ipcRenderer.invoke("threePace:copyFileToClipboard", absPath),
   openExternalPath: (absPath) => ipcRenderer.invoke("threePace:openExternalPath", absPath),
   openWithApp: (absPath, appName) => ipcRenderer.invoke("threePace:openWithApp", absPath, appName),
+  showNativeShareMenu: (payload) => ipcRenderer.invoke("threePace:showNativeShareMenu", payload),
   ...macPermBridge,
   getPathForFile: (file) => {
     try {

@@ -9,8 +9,8 @@ import {
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, cn } from "@3pace/ui";
-import { AtSign, Check, MonitorPlay, Square } from "lucide-react";
+import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
+import { AtSign, Check, ChevronDown, MonitorPlay, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
@@ -256,6 +256,7 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     closeHoverCardImmediately();
+    if (bot.isRemoteFriendBot) return;
     setContextModelBot({
       bot,
       anchor: { x: e.clientX, y: e.clientY },
@@ -572,46 +573,115 @@ export function TopRoomPill({
   }, [hoveredBot, hoveredBotPlatform, effectiveHoverPlatform, modelOptions, liveEngines]);
 
   const hoveredEffort: NonNullable<Bot["effortLevel"]> = hoveredBot?.effortLevel ?? "medium";
+  const groupFriends = useMemo(
+    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, snapshot.friends],
+  );
+  const dmFriend = useMemo(
+    () => (thread.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
+    [thread.kind, thread.targetId, snapshot.friends],
+  );
+  // Keep `project` referenced cleanly for prop compatibility
+  void project;
 
   return (
     <>
       <div className="app-no-drag pointer-events-auto relative flex min-h-[42px] min-w-0 shrink items-center gap-2.5 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1 shadow-[var(--shadow-float)]">
-        {group && memberBots.length > 0 ? (
+        {group ? (
           <>
-            <div className="-my-1 flex min-w-0 shrink items-center gap-1.5 overflow-x-auto px-1.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {/* Group Top Bar: ONLY member avatars (H3 live status rings) — NO group name */}
+            <div className="-my-1 flex min-w-0 shrink items-center gap-1.5 overflow-x-auto px-1 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {memberBots.map((bot) => renderBotAvatarUnit(bot, true))}
+              {groupFriends.length > 0 && memberBots.length > 0 ? (
+                <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
+              ) : null}
+              {groupFriends.map((fr) => (
+                <button
+                  key={fr.id}
+                  type="button"
+                  onMouseDown={(e) => {
+                    if (composerActive) e.preventDefault();
+                  }}
+                  onClick={() => onMentionBot(fr.name)}
+                  title={`${fr.name} (${fr.status === "online" ? "在线" : "离线"}) — 点击 @${fr.name}`}
+                  className="tp-press relative flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+                >
+                  <PersonAvatar
+                    name={fr.name}
+                    avatarUrl={fr.avatarUrl}
+                    size={26}
+                    online={fr.status === "online"}
+                  />
+                </button>
+              ))}
+              {memberBots.length === 0 && groupFriends.length === 0 ? (
+                <span className="px-1.5 text-[12px] font-normal text-[var(--ink-tertiary)]">
+                  暂无成员
+                </span>
+              ) : null}
             </div>
-            <span className="h-4 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
           </>
         ) : dmBot ? (
           <>
             {renderBotAvatarUnit(dmBot, false)}
             <span className="h-4 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
+            <div className="flex min-w-0 shrink items-center gap-2">
+              <span
+                className="max-w-[140px] truncate"
+                style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+              >
+                {dmBot.name}
+              </span>
+              {dmBot.isRemoteFriendBot ? (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-normal text-[var(--ink-secondary)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  来自 {dmBot.ownerName || "好友"}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setContextModelBot({
+                      bot: dmBot,
+                      anchor: { x: rect.left, y: rect.bottom + 6 },
+                    });
+                  }}
+                  title="切换当前机器人模型"
+                  className="tp-press inline-flex h-[24px] max-w-[160px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11.5px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <BrandLogo slug={resolveQuickPlatformId(dmBot.model, dmBot.engine)} iconSize={11} bare />
+                  <span className="truncate">{formatModelLabel(dmBot.model)}</span>
+                  <ChevronDown size={10.5} className="shrink-0 text-[var(--ink-muted)]" />
+                </button>
+              )}
+            </div>
           </>
-        ) : null}
-
-        <button
-          type="button"
-          onClick={onOpenOverview}
-          title="查看概览、成员与设置"
-          className="tp-press flex min-w-0 shrink-0 items-center gap-2 border-0 bg-transparent p-0 cursor-pointer transition-opacity hover:opacity-80"
-        >
-          {!dmBot || group ? <ThreadFace thread={thread} snapshot={snapshot} size={26} /> : null}
-          <span
-            className="max-w-[160px] truncate"
-            style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
-          >
-            {thread.title}
-          </span>
-          {project && project.name !== thread.title ? (
+        ) : (
+          <div className="flex min-w-0 shrink items-center gap-2 px-0.5">
+            <ThreadFace thread={thread} snapshot={snapshot} size={26} showOnline />
             <span
-              className="hidden max-w-[100px] shrink-0 truncate lg:inline"
-              style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+              className="max-w-[160px] truncate"
+              style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
             >
-              · {project.name}
+              {dmFriend?.name ?? thread.title}
             </span>
-          ) : null}
-        </button>
+            {dmFriend ? (
+              <span className="text-[11px] font-normal text-[var(--ink-tertiary)]">
+                {dmFriend.status === "online" ? "在线" : "离线"}
+              </span>
+            ) : null}
+          </div>
+        )}
 
         {threadLiveStatus.badge ? (
           <>
@@ -741,139 +811,161 @@ export function TopRoomPill({
                 style={{ background: "var(--edge-hairline)" }}
               />
 
-              {/* Dynamic Connected Platform Segmented Tabs */}
-              {visibleHoverPlatformTabs.length > 1 ? (
-                <div
-                  role="tablist"
-                  aria-label="模型品牌切换"
-                  className="grid gap-0.5 rounded-[9px] p-0.5"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    gridTemplateColumns: `repeat(${Math.min(visibleHoverPlatformTabs.length, 4)}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {visibleHoverPlatformTabs.map((tab) => {
-                    const active = effectiveHoverPlatform === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onMouseDown={(e) => {
-                          if (composerActive) e.preventDefault();
-                        }}
-                        onClick={() => setHoverPlatformTab(tab.id)}
-                        className={cn(
-                          "tp-press flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
-                          active
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        <BrandLogo slug={tab.slug} iconSize={11} bare />
-                        <span className="truncate">{tab.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              {/* Models List for Active Family */}
-              {hoverModelOptions.length > 0 ? (
-                <div className="flex max-h-[176px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  {hoverModelOptions.map((opt) => {
-                    const isCurrent =
-                      opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
-                    return (
-                      <button
-                        key={`${opt.engine}:${opt.model}`}
-                        type="button"
-                        onMouseDown={(e) => {
-                          if (composerActive) e.preventDefault();
-                        }}
-                        onClick={() => {
-                          if (!isCurrent || opt.engine !== hoveredBot.engine) {
-                            void onUpdateBot(hoveredBot.id, {
-                              engine: opt.engine,
-                              model: opt.model,
-                            });
-                          }
-                        }}
-                        className={cn(
-                          "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px] outline-none transition-colors focus:outline-none",
-                          isCurrent
-                            ? "font-medium text-[var(--ink-primary)]"
-                            : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                        )}
-                        style={
-                          isCurrent
-                            ? { background: "var(--bg-active)" }
-                            : undefined
-                        }
-                      >
-                        <BrandLogo slug={resolveQuickPlatformId(opt.model, opt.engine)} iconSize={12} bare />
-                        <span className="min-w-0 flex-1 truncate">{opt.label}</span>
-                        {isCurrent ? (
-                          <Check
-                            size={12}
-                            strokeWidth={2.2}
-                            className="shrink-0 text-[var(--ink-primary)]"
-                          />
-                        ) : null}
-                      </button>
-                    );
-                  })}
+              {hoveredBot.isRemoteFriendBot ? (
+                <div className="flex flex-col gap-1.5 px-0.5 py-1">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="text-[var(--ink-tertiary)]">所属好友</span>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      来自 {hoveredBot.ownerName || "好友"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-[1.45] text-[var(--ink-muted)]">
+                    好友的机器人 · 仅可在群聊中 @ 协作，无法修改模型或思考深度
+                  </div>
                 </div>
               ) : (
-                <div className="px-2 py-2 text-center text-[11.5px] text-[var(--ink-muted)]">
-                  暂无已连接模型
-                </div>
+                <>
+                  {/* Dynamic Connected Platform Segmented Tabs */}
+                  {visibleHoverPlatformTabs.length > 1 ? (
+                    <div
+                      role="tablist"
+                      aria-label="模型品牌切换"
+                      className="grid gap-0.5 rounded-[9px] p-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        gridTemplateColumns: `repeat(${Math.min(visibleHoverPlatformTabs.length, 4)}, minmax(0, 1fr))`,
+                      }}
+                    >
+                      {visibleHoverPlatformTabs.map((tab) => {
+                        const active = effectiveHoverPlatform === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onMouseDown={(e) => {
+                              if (composerActive) e.preventDefault();
+                            }}
+                            onClick={() => setHoverPlatformTab(tab.id)}
+                            className={cn(
+                              "tp-press flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
+                              active
+                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                                : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                            )}
+                          >
+                            <BrandLogo slug={tab.slug} iconSize={11} bare />
+                            <span className="truncate">{tab.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {/* Models List for Active Family */}
+                  {hoverModelOptions.length > 0 ? (
+                    <div className="flex max-h-[176px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                      {hoverModelOptions.map((opt) => {
+                        const isCurrent =
+                          opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
+                        return (
+                          <button
+                            key={`${opt.engine}:${opt.model}`}
+                            type="button"
+                            onMouseDown={(e) => {
+                              if (composerActive) e.preventDefault();
+                            }}
+                            onClick={() => {
+                              if (!isCurrent || opt.engine !== hoveredBot.engine) {
+                                void onUpdateBot(hoveredBot.id, {
+                                  engine: opt.engine,
+                                  model: opt.model,
+                                });
+                              }
+                            }}
+                            className={cn(
+                              "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px] outline-none transition-colors focus:outline-none",
+                              isCurrent
+                                ? "font-medium text-[var(--ink-primary)]"
+                                : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                            )}
+                            style={
+                              isCurrent
+                                ? { background: "var(--bg-active)" }
+                                : undefined
+                            }
+                          >
+                            <BrandLogo slug={resolveQuickPlatformId(opt.model, opt.engine)} iconSize={12} bare />
+                            <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                            {isCurrent ? (
+                              <Check
+                                size={12}
+                                strokeWidth={2.2}
+                                className="shrink-0 text-[var(--ink-primary)]"
+                              />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="px-2 py-2 text-center text-[11.5px] text-[var(--ink-muted)]">
+                      暂无已连接模型
+                    </div>
+                  )}
+
+                  <div
+                    className="h-[0.5px] w-full shrink-0"
+                    style={{ background: "var(--edge-hairline)" }}
+                  />
+
+                  {/* Thinking Effort Segmented Control */}
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考深度</span>
+                    <div
+                      role="radiogroup"
+                      aria-label="思考深度"
+                      className="grid flex-1 grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
+                      style={{ background: "var(--bg-subtle)" }}
+                    >
+                      {EFFORT_OPTIONS.map((opt) => {
+                        const active = hoveredEffort === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onMouseDown={(e) => {
+                              if (composerActive) e.preventDefault();
+                            }}
+                            onClick={() => {
+                              if (hoveredEffort !== opt.value) {
+                                void onUpdateBot(hoveredBot.id, { effortLevel: opt.value });
+                              }
+                            }}
+                            className={cn(
+                              "tp-press flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 px-1 text-[11px] outline-none transition-all",
+                              active
+                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                                : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
               )}
-
-              <div
-                className="h-[0.5px] w-full shrink-0"
-                style={{ background: "var(--edge-hairline)" }}
-              />
-
-              {/* Thinking Effort Segmented Control */}
-              <div className="flex items-center justify-between gap-2 px-0.5">
-                <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考深度</span>
-                <div
-                  role="radiogroup"
-                  aria-label="思考深度"
-                  className="grid flex-1 grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
-                  style={{ background: "var(--bg-subtle)" }}
-                >
-                  {EFFORT_OPTIONS.map((opt) => {
-                    const active = hoveredEffort === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onMouseDown={(e) => {
-                          if (composerActive) e.preventDefault();
-                        }}
-                        onClick={() => {
-                          if (hoveredEffort !== opt.value) {
-                            void onUpdateBot(hoveredBot.id, { effortLevel: opt.value });
-                          }
-                        }}
-                        className={cn(
-                          "tp-press flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 px-1 text-[11px] outline-none transition-all",
-                          active
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
             </div>,
             document.body,
           )

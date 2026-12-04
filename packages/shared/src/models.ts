@@ -86,7 +86,12 @@ export type AiEngineId =
   | "deepseek"
   | "kimi"
   | "qwen"
-  | "glm";
+  | "glm"
+  | "minimax"
+  | "muse"
+  | "step"
+  | "hunyuan"
+  | "doubao";
 
 export type ModelPlatformId =
   | "chatgpt"
@@ -96,7 +101,12 @@ export type ModelPlatformId =
   | "deepseek"
   | "kimi"
   | "qwen"
-  | "glm";
+  | "glm"
+  | "minimax"
+  | "muse"
+  | "step"
+  | "hunyuan"
+  | "doubao";
 
 export type ModelFamily = "claude" | "gpt" | "gemini";
 
@@ -124,6 +134,21 @@ export function detectModelPlatform(model?: string | null, engine?: AiEngineId |
   }
   if (m.includes("glm") || e === "glm" || v.includes("zhipu") || v.includes("glm")) {
     return "glm";
+  }
+  if (m.includes("minimax") || m.includes("hailuo") || e === "minimax" || v.includes("minimax")) {
+    return "minimax";
+  }
+  if (m.includes("muse") || e === "muse" || v.includes("muse")) {
+    return "muse";
+  }
+  if (m.includes("step") || e === "step" || v.includes("stepfun")) {
+    return "step";
+  }
+  if (m.includes("hunyuan") || m.includes("hy4") || e === "hunyuan" || v.includes("tencent")) {
+    return "hunyuan";
+  }
+  if (m.includes("doubao") || m.includes("seed") || e === "doubao" || v.includes("bytedance") || v.includes("volc")) {
+    return "doubao";
   }
   return "chatgpt";
 }
@@ -223,6 +248,8 @@ export interface Bot {
   ownerDeviceName: string;
   /** True when this bot belongs to a remote P2P friend and only participates when pulled into a shared group */
   isRemoteFriendBot?: boolean;
+  /** Raw Iroh NodeId of the remote owner when isRemoteFriendBot is true */
+  ownerNodeId?: string | null;
   avatarShape?: string | null;
   avatarColor?: string | null;
   avatarCrop?: BotAvatarCrop;
@@ -972,6 +999,19 @@ export interface EngineModelOption {
   label: string;
 }
 
+export interface AccountQuotaGuard {
+  /** Subscription mode: max single-turn consumption % of total window quota (e.g. 10) */
+  maxSingleTurnPct?: number | null;
+  /** Subscription mode: max daily consumption % of total window quota (e.g. 30) */
+  maxDailyPct?: number | null;
+  /** API mode: max single-turn total tokens (e.g. 50000) */
+  maxSingleTurnTokens?: number | null;
+  /** API mode: max daily total tokens (e.g. 500000) */
+  maxDailyTokens?: number | null;
+  /** Action when limit is reached */
+  onLimitAction?: "fallback" | "warn" | "block";
+}
+
 export interface EngineAccountProfile {
   id: string;
   engine: AiEngineId;
@@ -986,16 +1026,19 @@ export interface EngineAccountProfile {
   quota?: EngineQuotaReading;
   /** Subscription billing metadata for Plans & Account overview */
   renewalDay?: number | null;
+  renewalDaySource?: "auto" | "custom" | null;
   monthlyCostUsd?: number | null;
   currency?: string | null;
   billingCycle?: "monthly" | "yearly" | "payg" | null;
   costSource?: "custom" | "plan" | null;
+  quotaGuard?: AccountQuotaGuard | null;
   createdAt: number;
 }
 
 export interface UsageHeatmapDay {
   date: string; // YYYY-MM-DD
   totalTokens: number;
+  effectiveTokens?: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -1007,6 +1050,8 @@ export interface UsageHeatmapDay {
 export interface UsageHeatmapProviderSummary {
   provider: string;
   totalTokens: number;
+  effectiveTokens?: number;
+  cacheReadTokens?: number;
   turns: number;
   estimatedUsd: number;
 }
@@ -1014,22 +1059,117 @@ export interface UsageHeatmapProviderSummary {
 export interface UsageHeatmapResponse {
   ok: true;
   scope: "all" | "3pace";
+  provider?: string | null;
   days: number;
   generatedAt: number;
   series: UsageHeatmapDay[];
   summary: {
     totalTokens: number;
+    effectiveTokens: number;
+    cacheReadTokens: number;
     last7dTokens: number;
+    last7dEffectiveTokens?: number;
     last30dTokens: number;
+    last30dEffectiveTokens?: number;
     totalTurns: number;
     cacheHitRate: number;
     estimatedTotalUsd: number;
     activeDays: number;
     currentStreak: number;
     longestStreak: number;
-    topModels: Array<{ model: string; tokens: number; turns: number }>;
+    topModels: Array<{ model: string; tokens: number; effectiveTokens?: number; turns: number }>;
     byProvider: UsageHeatmapProviderSummary[];
   };
+}
+
+export interface ComposioAccountSlot {
+  id: string;
+  appSlug: string;
+  label: string;
+  userId: string;
+  connectedAccountId?: string | null;
+  status: "connected" | "pending" | "disconnected";
+  connectedAt?: number | null;
+}
+
+export type ArenaMediaKind = "text" | "code" | "image" | "video";
+
+export interface ArenaContestantWorkflowConfig {
+  skillIds?: string[];
+  workMode?: "auto" | "solo" | "parallel" | "self_claim" | "blind";
+  specEnabled?: boolean;
+  approvalRequired?: boolean;
+  dispatchModelTier?: ModelTierId;
+  dispatchEffort?: Bot["effortLevel"];
+  executionStyle?: "auto" | "direct" | "tdd" | "verify_as_you_go";
+  verificationMode?: "auto" | "off" | "basic" | "full";
+  verifierModel?: string | null;
+}
+
+export interface ArenaContestantSpec {
+  id: string;
+  codename: string;
+  avatarColor: string;
+  avatarShape: string;
+  engine: AiEngineId;
+  model: string;
+  effortLevel: Bot["effortLevel"];
+  useSystemPrompt: boolean;
+  workflow?: ArenaContestantWorkflowConfig | null;
+}
+
+export interface ArenaJudgeSpec {
+  id: string;
+  codename: string;
+  avatarColor: string;
+  avatarShape: string;
+  kind: "human" | "ai";
+  engine?: AiEngineId;
+  model?: string;
+  effortLevel?: Bot["effortLevel"];
+}
+
+export interface ArenaJudgeScore {
+  judgeId: string;
+  contestantId: string;
+  /** 10-point scale (0.0 to 10.0) */
+  score: number;
+  comment: string;
+  scoredAt: number;
+}
+
+export interface ArenaContestantRunState {
+  contestantId: string;
+  status: "pending" | "running" | "awaiting_approval" | "done" | "failed";
+  startedAt?: number | null;
+  completedAt?: number | null;
+  durationMs: number;
+  tokens: number;
+  estimatedUsd: number;
+  title: string;
+  outputText: string;
+  stepsLog: Array<{ id: string; label: string; status: "running" | "done" | "failed"; detail?: string; at: number }>;
+  approvalNote?: string | null;
+  mediaUrl?: string | null;
+  mediaKind?: ArenaMediaKind;
+  codeDiff?: string | null;
+  previewHtml?: string | null;
+  worktreeDir?: string | null;
+  error?: string | null;
+}
+
+export interface ArenaV2Session {
+  id: string;
+  prompt: string;
+  mediaKind: ArenaMediaKind;
+  phase: "running" | "judging" | "revealed";
+  createdAt: number;
+  updatedAt: number;
+  contestants: ArenaContestantSpec[];
+  judges: ArenaJudgeSpec[];
+  runs: Record<string, ArenaContestantRunState>;
+  judgeStatuses: Record<string, "pending" | "judging" | "done" | "failed">;
+  scores: ArenaJudgeScore[];
 }
 
 export interface TtsVoiceOption {

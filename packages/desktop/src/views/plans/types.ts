@@ -64,6 +64,7 @@ export interface QuotaResetCardRow {
   isLow: boolean;
   /** Subscription billing metadata */
   renewalDay: number | null;
+  renewalDaySource?: "auto" | "custom" | null;
   monthlyCostUsd: number | null;
   currency: "USD" | "CNY";
   billingCycle: BillingCycle | null;
@@ -429,6 +430,16 @@ function getBrandSlugForEngine(engine: AiEngineId): string {
       return "qwen";
     case "glm":
       return "glm";
+    case "minimax":
+      return "minimax";
+    case "muse":
+      return "muse";
+    case "step":
+      return "step";
+    case "hunyuan":
+      return "hunyuan";
+    case "doubao":
+      return "doubao";
     default:
       return String(engine);
   }
@@ -478,6 +489,16 @@ function getEngineTag(engine: AiEngineId): string {
       return "Qwen";
     case "glm":
       return "GLM";
+    case "minimax":
+      return "MiniMax";
+    case "muse":
+      return "Muse";
+    case "step":
+      return "Step";
+    case "hunyuan":
+      return "混元";
+    case "doubao":
+      return "豆包";
     default:
       return String(engine);
   }
@@ -809,6 +830,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         resetLabel: q?.resetLabel ?? null,
         isLow,
         renewalDay: typeof acc.renewalDay === "number" && acc.renewalDay >= 1 && acc.renewalDay <= 31 ? acc.renewalDay : null,
+        renewalDaySource: acc.renewalDaySource ?? null,
         monthlyCostUsd: typeof acc.monthlyCostUsd === "number" && Number.isFinite(acc.monthlyCostUsd) ? acc.monthlyCostUsd : null,
         currency,
         billingCycle,
@@ -912,9 +934,10 @@ export function buildCalendarBillingEvents(
       const isPast = dateKey < todayKey;
       const isToday = dateKey === todayKey;
       const statusLabel = isPast ? "已续费" : isToday ? "今日续费" : "即将续费";
+      const autoSuffix = row.renewalDaySource === "auto" ? " · 自动读取" : "";
       const subtitle = shortAmount
-        ? `${statusLabel} · ${shortAmount}`
-        : `${statusLabel} · 每月 ${row.renewalDay} 日`;
+        ? `${statusLabel} · ${shortAmount}${autoSuffix}`
+        : `${statusLabel} · 每月 ${row.renewalDay} 日${autoSuffix}`;
 
       push({
         id: `renew:${row.id}:${dateKey}`,
@@ -936,31 +959,61 @@ export function buildCalendarBillingEvents(
     }
   }
 
-  // 2. 7-day weekly quota reset milestones only (omit noisy 5h resets)
-  const milestones = extractQuotaMilestones(quotaCards, nowMs);
-  for (const m of milestones) {
-    const matchedRow = quotaCards.find((r) => m.id.startsWith(`${r.id}:`));
-    push({
-      id: `reset:${m.id}`,
-      rowId: matchedRow?.id ?? m.id,
-      kind: "quota_reset",
-      dateKey: m.dateKey,
-      timestamp: m.timestamp,
-      timeLabel: m.timeLabel,
-      engineTag: m.engineTag,
-      brandSlug: m.brandSlug,
-      accountName: m.accountName,
-      title: `${m.accountName} 周额度重置`,
-      subtitle:
-        m.leftPct !== null
-          ? `7天额度剩余 ${m.leftPct}% · ${m.timeLabel} 重置`
-          : `7天额度 · ${m.timeLabel} 重置`,
-      statusLabel: "周重置",
-      isPast: m.dateKey < todayKey,
-      amountLabel: null,
-      shortAmount: null,
-      leftPct: m.leftPct,
-    });
+  // 2. 7-day weekly quota reset milestones projected forward & backward by exact 7-day steps across visibleDates
+  if (visibleDates.length > 0) {
+    const WEEK_MS = 7 * 86_400_000;
+    const visibleDateKeys = new Set<string>();
+    let minVisibleMs = Infinity;
+    let maxVisibleMs = -Infinity;
+    for (const d of visibleDates) {
+      visibleDateKeys.add(toDateKey(d));
+      const dayStartMs = startOfDay(d).getTime();
+      if (dayStartMs < minVisibleMs) minVisibleMs = dayStartMs;
+      const dayEndMs = dayStartMs + 86_400_000 - 1;
+      if (dayEndMs > maxVisibleMs) maxVisibleMs = dayEndMs;
+    }
+
+    for (const row of quotaCards) {
+      if (row.billingCycle === "payg") continue;
+      const anchorTs = parseResetTimestamp(row.sevenDayResetsAt);
+      if (!anchorTs) continue;
+
+      const kStart = Math.max(-52, Math.floor((minVisibleMs - anchorTs) / WEEK_MS) - 1);
+      const kEnd = Math.min(52, Math.ceil((maxVisibleMs - anchorTs) / WEEK_MS) + 1);
+
+      for (let k = kStart; k <= kEnd; k += 1) {
+        const ts = anchorTs + k * WEEK_MS;
+        const dateKey = toDateKey(new Date(ts));
+        if (!visibleDateKeys.has(dateKey)) continue;
+
+        const timeLabel = formatTimeHHMM(ts);
+        const isAnchor = k === 0;
+        const isPast = dateKey < todayKey;
+        const subtitle =
+          isAnchor && row.sevenDayLeft !== null
+            ? `每周额度重置 · 余 ${row.sevenDayLeft}% · ${timeLabel}`
+            : `每周额度重置 · ${timeLabel}`;
+
+        push({
+          id: `reset:${row.id}:7d:${dateKey}`,
+          rowId: row.id,
+          kind: "quota_reset",
+          dateKey,
+          timestamp: ts,
+          timeLabel,
+          engineTag: row.engineTag,
+          brandSlug: row.brandSlug,
+          accountName: row.accountName,
+          title: `${row.accountName} 每周额度重置`,
+          subtitle,
+          statusLabel: isPast ? "已重置" : "每周额度重置",
+          isPast,
+          amountLabel: null,
+          shortAmount: null,
+          leftPct: isAnchor ? row.sevenDayLeft : null,
+        });
+      }
+    }
   }
 
   for (const list of byDate.values()) {

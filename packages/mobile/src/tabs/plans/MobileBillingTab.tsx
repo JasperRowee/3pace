@@ -294,7 +294,7 @@ export function MobileSubscriptionSheet({
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 3.5 }}>
                           <Calendar size={11.5} />
                           {row.renewalDay
-                            ? `每月 ${row.renewalDay} 日续费${daysLeft !== null ? `（${daysLeft === 0 ? "今天" : `${daysLeft}天后`}）` : ""}`
+                            ? `每月 ${row.renewalDay} 日续费${row.renewalDaySource === "auto" ? " · 自动识别" : ""}${daysLeft !== null ? `（${daysLeft === 0 ? "今天" : `${daysLeft}天后`}）` : ""}`
                             : "未设续费日"}
                         </span>
                         {sevenDisp && (

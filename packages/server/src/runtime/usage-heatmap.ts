@@ -11,6 +11,7 @@ import type { ThreePaceStore } from "../db.ts";
 export interface ComputeUsageHeatmapOptions {
   scope?: "all" | "3pace";
   days?: number;
+  provider?: string | null;
 }
 
 interface DayBucket {
@@ -23,6 +24,7 @@ interface DayBucket {
 
 interface ModelBucket {
   tokens: number;
+  effectiveTokens: number;
   turns: number;
 }
 
@@ -32,6 +34,8 @@ interface FileDayBucket extends DayBucket {
 
 interface ProviderBucket {
   totalTokens: number;
+  effectiveTokens: number;
+  cacheReadTokens: number;
   turns: number;
   estimatedUsd: number;
 }
@@ -103,6 +107,8 @@ function estimateTokenCostUsd(
     rates = [0.3, 0.3, 0.03, 1.2];
   } else if (m.includes("gemini")) {
     rates = [1.25, 1.25, 0.31, 10.0];
+  } else if (m.includes("grok")) {
+    rates = [2.0, 2.0, 0.5, 10.0];
   } else if (m.includes("deepseek")) {
     rates = [0.27, 0.27, 0.07, 1.1];
   } else if (m.includes("gpt") || m.includes("codex") || m.includes("o3") || m.includes("o4")) {
@@ -147,13 +153,20 @@ function addToDayBucket(
   }
 }
 
-function addToModelBucket(map: Map<string, ModelBucket>, model: string, tokens: number, turns: number): void {
+function addToModelBucket(
+  map: Map<string, ModelBucket>,
+  model: string,
+  tokens: number,
+  effectiveTokens: number,
+  turns: number,
+): void {
   const existing = map.get(model);
   if (existing) {
     existing.tokens += tokens;
+    existing.effectiveTokens += effectiveTokens;
     existing.turns += turns;
   } else {
-    map.set(model, { tokens, turns });
+    map.set(model, { tokens, effectiveTokens, turns });
   }
 }
 
@@ -184,7 +197,8 @@ function addToFileDayBucket(
   bucket.cacheReadTokens += cacheReadTokens;
   bucket.turns += turns;
   bucket.estimatedUsd += estimatedUsd;
-  addToModelBucket(bucket.byModel, model, inputTokens + outputTokens + cacheReadTokens, turns);
+  const effectiveTokens = inputTokens + outputTokens;
+  addToModelBucket(bucket.byModel, model, effectiveTokens + cacheReadTokens, effectiveTokens, turns);
 }
 
 function walkJsonlFiles(rootDir: string, cutoffMtimeMs: number, out: Array<{ filePath: string; mtimeMs: number; size: number }>): void {
@@ -453,17 +467,214 @@ function parseCodexJsonlFile(filePath: string): ParsedFileSummary {
   };
 }
 
+function walkGrokUsageFiles(
+  rootDir: string,
+  cutoffMtimeMs: number,
+  out: Array<{ filePath: string; mtimeMs: number; size: number }>,
+): void {
+  if (!fs.existsSync(rootDir)) return;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name === "usage.json") {
+        try {
+          const st = fs.statSync(fullPath);
+          if (st.mtimeMs >= cutoffMtimeMs && st.size > 0) {
+            out.push({ filePath: fullPath, mtimeMs: st.mtimeMs, size: st.size });
+          }
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  }
+}
+
+function parseGrokUsageFile(filePath: string): ParsedFileSummary {
+  const byDate = new Map<string, FileDayBucket>();
+  const sessionDir = path.dirname(filePath);
+  let decodedPath = filePath;
+  try {
+    decodedPath = decodeURIComponent(filePath);
+  } catch {
+    // keep original path
+  }
+  let isThreePaceRelated = pathIndicatesThreePace(decodedPath);
+  let sessionId: string | null = path.basename(sessionDir) || null;
+
+  if (!isThreePaceRelated) {
+    const summaryPath = path.join(sessionDir, "summary.json");
+    try {
+      if (fs.existsSync(summaryPath)) {
+        const summaryObj = JSON.parse(fs.readFileSync(summaryPath, "utf8")) as {
+          info?: { cwd?: unknown; id?: unknown };
+        };
+        if (typeof summaryObj.info?.cwd === "string" && pathIndicatesThreePace(summaryObj.info.cwd)) {
+          isThreePaceRelated = true;
+        }
+        if (typeof summaryObj.info?.id === "string" && summaryObj.info.id.trim()) {
+          sessionId = summaryObj.info.id.trim();
+        }
+      }
+    } catch {
+      // ignore malformed summary.json
+    }
+  }
+
+  let rawObj: Record<string, unknown>;
+  try {
+    rawObj = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return { provider: "Grok", isThreePaceRelated, sessionId, byDate };
+  }
+
+  if (typeof rawObj.sessionId === "string" && rawObj.sessionId.trim()) {
+    sessionId = rawObj.sessionId.trim();
+  }
+
+  let fallbackTsMs = parseTimestampMs(rawObj.updatedAt);
+  if (!fallbackTsMs) {
+    try {
+      fallbackTsMs = fs.statSync(filePath).mtimeMs;
+    } catch {
+      fallbackTsMs = null;
+    }
+  }
+
+  const recordUsageBlock = (
+    block: Record<string, unknown>,
+    tsMs: number | null,
+    defaultTurns: number,
+  ): void => {
+    if (!tsMs) return;
+    const date = formatLocalDate(tsMs);
+    const primaryModel = normalizeModelName(block.primaryModelId ?? block.model, "grok");
+    const modelUsage =
+      block.modelUsage && typeof block.modelUsage === "object"
+        ? (block.modelUsage as Record<string, unknown>)
+        : null;
+    const modelEntries = modelUsage
+      ? Object.entries(modelUsage).filter(([, v]) => Boolean(v && typeof v === "object"))
+      : [];
+
+    if (modelEntries.length > 0) {
+      let assignedTurns = false;
+      for (const [modelKey, rawMetrics] of modelEntries) {
+        const m = rawMetrics as Record<string, unknown>;
+        const rawInput =
+          typeof m.inputTokens === "number" && Number.isFinite(m.inputTokens) ? Math.max(0, m.inputTokens) : 0;
+        const cachedRead =
+          typeof m.cachedReadTokens === "number" && Number.isFinite(m.cachedReadTokens)
+            ? Math.max(0, m.cachedReadTokens)
+            : 0;
+        const cacheWrite =
+          typeof m.cacheCreationTokens === "number" && Number.isFinite(m.cacheCreationTokens)
+            ? Math.max(0, m.cacheCreationTokens)
+            : 0;
+        const outputTokens =
+          typeof m.outputTokens === "number" && Number.isFinite(m.outputTokens) ? Math.max(0, m.outputTokens) : 0;
+
+        const uncachedInput = Math.max(0, rawInput - cachedRead);
+        const nonCachedInput = uncachedInput + cacheWrite;
+        if (nonCachedInput + cachedRead + outputTokens <= 0) continue;
+
+        const model = normalizeModelName(modelKey, primaryModel);
+        const ticks =
+          typeof m.costUsdTicks === "number" && Number.isFinite(m.costUsdTicks) && m.costUsdTicks > 0
+            ? m.costUsdTicks
+            : 0;
+        const usd =
+          ticks > 0
+            ? ticks / 1e10
+            : estimateTokenCostUsd(model, uncachedInput, cacheWrite, cachedRead, outputTokens);
+        const turns = !assignedTurns ? defaultTurns : 0;
+        assignedTurns = true;
+        addToFileDayBucket(byDate, date, model, nonCachedInput, outputTokens, cachedRead, turns, usd);
+      }
+      return;
+    }
+
+    const rawInput =
+      typeof block.inputTokens === "number" && Number.isFinite(block.inputTokens) ? Math.max(0, block.inputTokens) : 0;
+    const cachedRead =
+      typeof block.cachedReadTokens === "number" && Number.isFinite(block.cachedReadTokens)
+        ? Math.max(0, block.cachedReadTokens)
+        : 0;
+    const cacheWrite =
+      typeof block.cacheCreationTokens === "number" && Number.isFinite(block.cacheCreationTokens)
+        ? Math.max(0, block.cacheCreationTokens)
+        : 0;
+    const outputTokens =
+      typeof block.outputTokens === "number" && Number.isFinite(block.outputTokens)
+        ? Math.max(0, block.outputTokens)
+        : 0;
+
+    const uncachedInput = Math.max(0, rawInput - cachedRead);
+    const nonCachedInput = uncachedInput + cacheWrite;
+    if (nonCachedInput + cachedRead + outputTokens <= 0) return;
+
+    const ticks =
+      typeof block.costUsdTicks === "number" && Number.isFinite(block.costUsdTicks) && block.costUsdTicks > 0
+        ? block.costUsdTicks
+        : 0;
+    const usd =
+      ticks > 0
+        ? ticks / 1e10
+        : estimateTokenCostUsd(primaryModel, uncachedInput, cacheWrite, cachedRead, outputTokens);
+    addToFileDayBucket(byDate, date, primaryModel, nonCachedInput, outputTokens, cachedRead, defaultTurns, usd);
+  };
+
+  const turnsArr = Array.isArray(rawObj.turns) ? rawObj.turns : [];
+  if (turnsArr.length > 0) {
+    for (const rawTurn of turnsArr) {
+      if (!rawTurn || typeof rawTurn !== "object") continue;
+      const turn = rawTurn as Record<string, unknown>;
+      const tsMs = parseTimestampMs(turn.endedAt ?? turn.updatedAt) ?? fallbackTsMs;
+      recordUsageBlock(turn, tsMs, 1);
+    }
+  } else if (rawObj.session && typeof rawObj.session === "object") {
+    const sess = rawObj.session as Record<string, unknown>;
+    const turnCount =
+      typeof sess.turnCount === "number" && Number.isFinite(sess.turnCount) && sess.turnCount > 0
+        ? Math.round(sess.turnCount)
+        : 1;
+    recordUsageBlock(sess, fallbackTsMs, turnCount);
+  }
+
+  return {
+    provider: "Grok",
+    isThreePaceRelated,
+    sessionId,
+    byDate,
+  };
+}
+
 function getCachedFileSummary(
   filePath: string,
   mtimeMs: number,
   size: number,
-  kind: "claude" | "codex",
+  kind: "claude" | "codex" | "grok",
 ): ParsedFileSummary {
   const cached = fileSummaryCache.get(filePath);
   if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
     return cached.summary;
   }
-  const summary = kind === "claude" ? parseClaudeJsonlFile(filePath) : parseCodexJsonlFile(filePath);
+  const summary =
+    kind === "claude"
+      ? parseClaudeJsonlFile(filePath)
+      : kind === "codex"
+        ? parseCodexJsonlFile(filePath)
+        : parseGrokUsageFile(filePath);
   fileSummaryCache.set(filePath, { mtimeMs, size, summary });
   return summary;
 }
@@ -485,12 +696,17 @@ function loadThreePaceCliSessionIds(dataDir: string): Set<string> {
   return ids;
 }
 
-function collectExtraProfileDirs(dataDir: string): { claudeDirs: string[]; codexDirs: string[] } {
+function collectExtraProfileDirs(dataDir: string): {
+  claudeDirs: string[];
+  codexDirs: string[];
+  grokDirs: string[];
+} {
   const claudeDirs: string[] = [];
   const codexDirs: string[] = [];
+  const grokDirs: string[] = [];
   const accPath = path.join(dataDir, "engine-accounts.json");
   try {
-    if (!fs.existsSync(accPath)) return { claudeDirs, codexDirs };
+    if (!fs.existsSync(accPath)) return { claudeDirs, codexDirs, grokDirs };
     const parsed = JSON.parse(fs.readFileSync(accPath, "utf8")) as {
       accounts?: Array<{ engine?: string; profileDir?: string; isDefault?: boolean }>;
     };
@@ -500,42 +716,85 @@ function collectExtraProfileDirs(dataDir: string): { claudeDirs: string[]; codex
         claudeDirs.push(path.join(acc.profileDir, ".claude", "projects"));
       } else if (acc.engine === "codex") {
         codexDirs.push(path.join(acc.profileDir, ".codex", "sessions"));
+      } else if (acc.engine === "grok") {
+        grokDirs.push(path.join(acc.profileDir, ".grok", "sessions"));
       }
     }
   } catch {
     // ignore
   }
-  return { claudeDirs, codexDirs };
+  return { claudeDirs, codexDirs, grokDirs };
+}
+
+export function normalizeProviderKey(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (!v || v === "all" || v === "*") return null;
+  if (v === "claude" || v === "anthropic" || v.includes("claude")) return "claude";
+  if (v === "codex" || v === "openai" || v === "chatgpt" || v === "chatgpt/codex" || v.includes("codex")) {
+    return "codex";
+  }
+  if (v === "gemini" || v === "antigravity" || v === "antigravity-acp" || v === "google" || v.includes("gemini")) {
+    return "gemini";
+  }
+  if (v === "grok" || v === "xai" || v === "x.ai" || v.includes("grok")) return "grok";
+  if (v === "deepseek" || v.includes("deepseek")) return "deepseek";
+  if (v === "kimi" || v === "moonshot" || v.includes("kimi")) return "kimi";
+  if (v === "qwen" || v === "dashscope" || v.includes("qwen")) return "qwen";
+  if (v === "glm" || v === "zhipu" || v.includes("glm")) return "glm";
+  if (v === "minimax" || v.includes("minimax")) return "minimax";
+  if (v === "muse" || v.includes("muse")) return "muse";
+  if (v === "step" || v === "stepfun" || v.includes("step")) return "step";
+  if (v === "hunyuan" || v.includes("hunyuan")) return "hunyuan";
+  if (v === "doubao" || v === "volcengine" || v === "ark" || v.includes("doubao")) return "doubao";
+  return v;
 }
 
 function providerNameForEngine(engine?: string | null): string {
-  const e = (engine ?? "").toLowerCase();
-  if (e === "claude") return "Claude";
-  if (e === "codex" || e === "openai") return "ChatGPT/Codex";
-  if (e === "gemini" || e === "antigravity" || e === "antigravity-acp") return "Gemini";
-  if (e === "grok") return "Grok";
-  if (e === "deepseek") return "DeepSeek";
-  if (e === "kimi") return "Kimi";
-  if (e === "qwen") return "Qwen";
-  if (e === "glm") return "GLM";
+  const key = normalizeProviderKey(engine);
+  if (key === "claude") return "Claude";
+  if (key === "codex") return "ChatGPT/Codex";
+  if (key === "gemini") return "Gemini";
+  if (key === "grok") return "Grok";
+  if (key === "deepseek") return "DeepSeek";
+  if (key === "kimi") return "Kimi";
+  if (key === "qwen") return "Qwen";
+  if (key === "glm") return "GLM";
+  if (key === "minimax") return "MiniMax";
+  if (key === "muse") return "Muse";
+  if (key === "step") return "Step";
+  if (key === "hunyuan") return "Hunyuan";
+  if (key === "doubao") return "Doubao";
   return "Other";
 }
 
 function computeQuartileLevels(series: UsageHeatmapDay[]): void {
-  const nonZero = series
-    .map((d) => d.totalTokens)
+  const effectiveValues = series
+    .map((d) => d.effectiveTokens ?? d.inputTokens + d.outputTokens)
     .filter((t) => t > 0)
     .sort((a, b) => a - b);
 
+  const useEffective = effectiveValues.length > 0;
+  const nonZero = useEffective
+    ? effectiveValues
+    : series
+        .map((d) => d.totalTokens)
+        .filter((t) => t > 0)
+        .sort((a, b) => a - b);
+
   if (nonZero.length === 0) return;
+
+  const getMetric = (d: UsageHeatmapDay): number =>
+    useEffective ? (d.effectiveTokens ?? d.inputTokens + d.outputTokens) : d.totalTokens;
 
   if (nonZero.length <= 3) {
     const maxVal = nonZero[nonZero.length - 1]!;
     for (const d of series) {
-      if (d.totalTokens <= 0) {
-        d.level = 0;
+      const val = getMetric(d);
+      if (val <= 0) {
+        d.level = d.totalTokens > 0 ? 1 : 0;
       } else {
-        const ratio = d.totalTokens / maxVal;
+        const ratio = val / maxVal;
         d.level = ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.2 ? 2 : 1;
       }
     }
@@ -548,13 +807,14 @@ function computeQuartileLevels(series: UsageHeatmapDay[]): void {
   const p75 = pickPct(0.75);
 
   for (const d of series) {
-    if (d.totalTokens <= 0) {
-      d.level = 0;
-    } else if (d.totalTokens <= p25) {
+    const val = getMetric(d);
+    if (val <= 0) {
+      d.level = d.totalTokens > 0 ? 1 : 0;
+    } else if (val <= p25) {
       d.level = 1;
-    } else if (d.totalTokens <= p50) {
+    } else if (val <= p50) {
       d.level = 2;
-    } else if (d.totalTokens <= p75) {
+    } else if (val <= p75) {
       d.level = 3;
     } else {
       d.level = 4;
@@ -569,8 +829,9 @@ export async function computeUsageHeatmap(
   const scope: "all" | "3pace" = opts?.scope === "3pace" ? "3pace" : "all";
   const rawDays = typeof opts?.days === "number" && Number.isFinite(opts.days) ? Math.round(opts.days) : 182;
   const days = Math.max(28, Math.min(365, rawDays));
+  const providerFilter = normalizeProviderKey(opts?.provider);
 
-  const respCacheKey = `${store?.dataDir || "default"}:${scope}:${days}`;
+  const respCacheKey = `${store?.dataDir || "default"}:${scope}:${days}:${providerFilter ?? "all"}`;
   const cachedResp = responseCache.get(respCacheKey);
   if (cachedResp && cachedResp.expiresAt > Date.now()) {
     return cachedResp.data;
@@ -600,77 +861,113 @@ export async function computeUsageHeatmap(
   const modelTotals = new Map<string, ModelBucket>();
   const providerTotals = new Map<string, ProviderBucket>();
 
-  const mergeProvider = (provider: string, tokens: number, turns: number, usd: number) => {
+  const mergeProvider = (
+    provider: string,
+    totalTokens: number,
+    effectiveTokens: number,
+    cacheReadTokens: number,
+    turns: number,
+    usd: number,
+  ) => {
     const cur = providerTotals.get(provider);
     if (cur) {
-      cur.totalTokens += tokens;
+      cur.totalTokens += totalTokens;
+      cur.effectiveTokens += effectiveTokens;
+      cur.cacheReadTokens += cacheReadTokens;
       cur.turns += turns;
       cur.estimatedUsd += usd;
     } else {
-      providerTotals.set(provider, { totalTokens: tokens, turns, estimatedUsd: usd });
+      providerTotals.set(provider, { totalTokens, effectiveTokens, cacheReadTokens, turns, estimatedUsd: usd });
     }
   };
 
   const mergeFileSummary = (summary: ParsedFileSummary) => {
     let addedTokens = 0;
+    let addedEffective = 0;
+    let addedCacheRead = 0;
     let addedTurns = 0;
     let addedUsd = 0;
 
     for (const [date, b] of summary.byDate) {
       if (!validDates.has(date)) continue;
       addToDayBucket(dayTotals, date, b.inputTokens, b.outputTokens, b.cacheReadTokens, b.turns, b.estimatedUsd);
-      addedTokens += b.inputTokens + b.outputTokens + b.cacheReadTokens;
+      const eff = b.inputTokens + b.outputTokens;
+      addedEffective += eff;
+      addedCacheRead += b.cacheReadTokens;
+      addedTokens += eff + b.cacheReadTokens;
       addedTurns += b.turns;
       addedUsd += b.estimatedUsd;
       for (const [model, mb] of b.byModel) {
-        addToModelBucket(modelTotals, model, mb.tokens, mb.turns);
+        addToModelBucket(modelTotals, model, mb.tokens, mb.effectiveTokens, mb.turns);
       }
     }
 
     if (addedTokens > 0 || addedTurns > 0) {
-      mergeProvider(summary.provider, addedTokens, addedTurns, addedUsd);
+      mergeProvider(summary.provider, addedTokens, addedEffective, addedCacheRead, addedTurns, addedUsd);
     }
   };
 
   const homeDir = os.homedir();
   const dataDir = store?.dataDir || path.join(homeDir, ".3pace");
   const threePaceSessionIds = loadThreePaceCliSessionIds(dataDir);
-  const { claudeDirs: extraClaudeDirs, codexDirs: extraCodexDirs } = collectExtraProfileDirs(dataDir);
-
-  const claudeRoots = Array.from(new Set([path.join(homeDir, ".claude", "projects"), ...extraClaudeDirs]));
-  const codexRoots = Array.from(new Set([path.join(homeDir, ".codex", "sessions"), ...extraCodexDirs]));
-
-  const claudeFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
-  for (const root of claudeRoots) {
-    walkJsonlFiles(root, cutoffMtimeMs, claudeFiles);
-  }
-
-  const codexFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
-  for (const root of codexRoots) {
-    walkJsonlFiles(root, cutoffMtimeMs, codexFiles);
-  }
+  const { claudeDirs: extraClaudeDirs, codexDirs: extraCodexDirs, grokDirs: extraGrokDirs } =
+    collectExtraProfileDirs(dataDir);
 
   let matchedClaudeThreePace = false;
   let matchedCodexThreePace = false;
+  let matchedGrokThreePace = false;
 
-  for (const f of claudeFiles) {
-    const summary = getCachedFileSummary(f.filePath, f.mtimeMs, f.size, "claude");
-    const isThreePace = summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
-    if (scope === "3pace" && !isThreePace) continue;
-    if (isThreePace) matchedClaudeThreePace = true;
-    mergeFileSummary(summary);
+  if (!providerFilter || providerFilter === "claude") {
+    const claudeRoots = Array.from(new Set([path.join(homeDir, ".claude", "projects"), ...extraClaudeDirs]));
+    const claudeFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    for (const root of claudeRoots) {
+      walkJsonlFiles(root, cutoffMtimeMs, claudeFiles);
+    }
+    for (const f of claudeFiles) {
+      const summary = getCachedFileSummary(f.filePath, f.mtimeMs, f.size, "claude");
+      const isThreePace =
+        summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
+      if (scope === "3pace" && !isThreePace) continue;
+      if (isThreePace) matchedClaudeThreePace = true;
+      mergeFileSummary(summary);
+    }
   }
 
-  for (const f of codexFiles) {
-    const summary = getCachedFileSummary(f.filePath, f.mtimeMs, f.size, "codex");
-    const isThreePace = summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
-    if (scope === "3pace" && !isThreePace) continue;
-    if (isThreePace) matchedCodexThreePace = true;
-    mergeFileSummary(summary);
+  if (!providerFilter || providerFilter === "codex") {
+    const codexRoots = Array.from(new Set([path.join(homeDir, ".codex", "sessions"), ...extraCodexDirs]));
+    const codexFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    for (const root of codexRoots) {
+      walkJsonlFiles(root, cutoffMtimeMs, codexFiles);
+    }
+    for (const f of codexFiles) {
+      const summary = getCachedFileSummary(f.filePath, f.mtimeMs, f.size, "codex");
+      const isThreePace =
+        summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
+      if (scope === "3pace" && !isThreePace) continue;
+      if (isThreePace) matchedCodexThreePace = true;
+      mergeFileSummary(summary);
+    }
   }
 
-  // Merge 3pace internal store messages for engines without Claude/Codex JSONL logs
-  // (e.g. Gemini / Antigravity / OpenAI / DeepSeek / Grok), or as fallback for Claude/Codex when no 3pace JSONL logs matched
+  if (!providerFilter || providerFilter === "grok") {
+    const grokRoots = Array.from(new Set([path.join(homeDir, ".grok", "sessions"), ...extraGrokDirs]));
+    const grokFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    for (const root of grokRoots) {
+      walkGrokUsageFiles(root, cutoffMtimeMs, grokFiles);
+    }
+    for (const f of grokFiles) {
+      const summary = getCachedFileSummary(f.filePath, f.mtimeMs, f.size, "grok");
+      const isThreePace =
+        summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
+      if (scope === "3pace" && !isThreePace) continue;
+      if (isThreePace) matchedGrokThreePace = true;
+      mergeFileSummary(summary);
+    }
+  }
+
+  // Merge 3pace internal store messages for engines without CLI session logs
+  // (e.g. Gemini / Antigravity / OpenAI / DeepSeek / Kimi / Qwen / GLM / MiniMax / Grok API),
+  // or as fallback for Claude/Codex/Grok when no 3pace CLI logs matched
   if (store) {
     try {
       const snap = store.getSnapshot();
@@ -684,10 +981,13 @@ export async function computeUsageHeatmap(
 
           const bot = botById.get(msg.senderBotId);
           const engine = bot?.engine ?? "openai";
+          const canonicalProvider = normalizeProviderKey(engine);
+          if (providerFilter && canonicalProvider !== providerFilter) continue;
 
-          // Avoid double counting Claude/Codex turns that are already captured in CLI JSONL logs
+          // Avoid double counting Claude/Codex/Grok turns already captured in CLI logs
           if (engine === "claude" && (scope === "all" || matchedClaudeThreePace)) continue;
           if (engine === "codex" && (scope === "all" || matchedCodexThreePace)) continue;
+          if (engine === "grok" && matchedGrokThreePace) continue;
 
           const textLen = (msg.text || "").length;
           if (textLen === 0) continue;
@@ -700,8 +1000,8 @@ export async function computeUsageHeatmap(
           const usd = estimateTokenCostUsd(model, estIn, 0, 0, estOut);
 
           addToDayBucket(dayTotals, date, estIn, estOut, 0, 1, usd);
-          addToModelBucket(modelTotals, model, total, 1);
-          mergeProvider(provider, total, 1, usd);
+          addToModelBucket(modelTotals, model, total, total, 1);
+          mergeProvider(provider, total, total, 0, 1, usd);
         }
       }
     } catch {
@@ -715,6 +1015,7 @@ export async function computeUsageHeatmap(
       return {
         date,
         totalTokens: 0,
+        effectiveTokens: 0,
         inputTokens: 0,
         outputTokens: 0,
         cacheReadTokens: 0,
@@ -723,10 +1024,12 @@ export async function computeUsageHeatmap(
         level: 0,
       };
     }
-    const totalTokens = b.inputTokens + b.outputTokens + b.cacheReadTokens;
+    const effectiveTokens = b.inputTokens + b.outputTokens;
+    const totalTokens = effectiveTokens + b.cacheReadTokens;
     return {
       date,
       totalTokens,
+      effectiveTokens,
       inputTokens: b.inputTokens,
       outputTokens: b.outputTokens,
       cacheReadTokens: b.cacheReadTokens,
@@ -739,8 +1042,11 @@ export async function computeUsageHeatmap(
   computeQuartileLevels(series);
 
   let totalTokens = 0;
+  let effectiveTokens = 0;
   let last7dTokens = 0;
+  let last7dEffectiveTokens = 0;
   let last30dTokens = 0;
+  let last30dEffectiveTokens = 0;
   let totalTurns = 0;
   let totalInput = 0;
   let totalCacheRead = 0;
@@ -754,13 +1060,21 @@ export async function computeUsageHeatmap(
 
   for (let i = 0; i < series.length; i++) {
     const d = series[i]!;
+    const dayEff = d.effectiveTokens ?? d.inputTokens + d.outputTokens;
     totalTokens += d.totalTokens;
+    effectiveTokens += dayEff;
     totalTurns += d.turns;
     totalInput += d.inputTokens;
     totalCacheRead += d.cacheReadTokens;
     estimatedTotalUsd += d.estimatedUsd;
-    if (i >= idx7Start) last7dTokens += d.totalTokens;
-    if (i >= idx30Start) last30dTokens += d.totalTokens;
+    if (i >= idx7Start) {
+      last7dTokens += d.totalTokens;
+      last7dEffectiveTokens += dayEff;
+    }
+    if (i >= idx30Start) {
+      last30dTokens += d.totalTokens;
+      last30dEffectiveTokens += dayEff;
+    }
 
     if (d.totalTokens > 0) {
       activeDays += 1;
@@ -788,29 +1102,41 @@ export async function computeUsageHeatmap(
   const cacheHitRate = cacheDenom > 0 ? Number(((totalCacheRead / cacheDenom) * 100).toFixed(1)) : 0;
 
   const topModels = Array.from(modelTotals.entries())
-    .map(([model, v]) => ({ model, tokens: v.tokens, turns: v.turns }))
-    .sort((a, b) => b.tokens - a.tokens)
+    .map(([model, v]) => ({
+      model,
+      tokens: v.tokens,
+      effectiveTokens: v.effectiveTokens,
+      turns: v.turns,
+    }))
+    .sort((a, b) => b.effectiveTokens - a.effectiveTokens || b.tokens - a.tokens)
     .slice(0, 6);
 
   const byProvider: UsageHeatmapProviderSummary[] = Array.from(providerTotals.entries())
     .map(([provider, v]) => ({
       provider,
       totalTokens: v.totalTokens,
+      effectiveTokens: v.effectiveTokens,
+      cacheReadTokens: v.cacheReadTokens,
       turns: v.turns,
       estimatedUsd: Number(v.estimatedUsd.toFixed(2)),
     }))
-    .sort((a, b) => b.totalTokens - a.totalTokens);
+    .sort((a, b) => (b.effectiveTokens ?? b.totalTokens) - (a.effectiveTokens ?? a.totalTokens));
 
   const result: UsageHeatmapResponse = {
     ok: true,
     scope,
+    provider: providerFilter,
     days,
     generatedAt: Date.now(),
     series,
     summary: {
       totalTokens,
+      effectiveTokens,
+      cacheReadTokens: totalCacheRead,
       last7dTokens,
+      last7dEffectiveTokens,
       last30dTokens,
+      last30dEffectiveTokens,
       totalTurns,
       cacheHitRate,
       estimatedTotalUsd: Number(estimatedTotalUsd.toFixed(2)),

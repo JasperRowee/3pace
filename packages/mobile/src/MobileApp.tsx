@@ -10,7 +10,7 @@ import type {
   SheetTab,
 } from "@3pace/shared";
 import { cn } from "@3pace/ui";
-import { MessageSquare } from "lucide-react";
+import { MessageCircle } from "lucide-react";
 import { createMobileApi } from "./api.ts";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar.tsx";
 import { ChatDetailScreen } from "./screens/ChatDetailScreen.tsx";
@@ -344,7 +344,7 @@ export function MobileApp({
                         color: "var(--m-ink-2)",
                       }}
                     >
-                      <MessageSquare size={20} strokeWidth={1.75} />
+                      <MessageCircle size={20} strokeWidth={1.75} />
                     </span>
                     <span style={{ fontSize: 14, fontWeight: 550, color: "var(--m-ink-2)" }}>
                       选择一个会话开始聊天

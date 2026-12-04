@@ -1044,4 +1044,254 @@ describe("Friend QR card & mobile push HTTP endpoints", () => {
     expect(statusAfter.body.count).toBe(0);
     expect(statusAfter.body.devices).toHaveLength(0);
   });
+
+  it("root-fixes P2P team/group/bot sync: project invite never auto-creates groups, no loopback inbox invites, remote friend bots are read-only (403 on PATCH/DELETE) while local bots can still join groups", async () => {
+    const sync = new P2pSyncCoordinator(srv.store);
+    const now = Date.now();
+    const yakiNodeId = "iroh://yaki-peer-node-5555?relay=https%3A%2F%2Frelay.example.com&name=Yaki";
+
+    // Seed local identity, a local bot, an existing local project ("3pace"), and an existing local group
+    srv.store.mutate("seed_p2p_4bugs_fixture", (snap) => {
+      snap.me.irohNodeId = "iroh://sen-local-node-1111";
+      snap.me.name = "Sen";
+      snap.bots.push({
+        id: "bot_sen_local",
+        name: "SenLocalBot",
+        title: "Sen 的本地助手",
+        ownerId: snap.me.id,
+        ownerName: "Sen",
+        ownerDeviceName: snap.me.deviceName,
+        engine: "claude",
+        model: "claude-opus-4-6",
+        memoryGeneral: "",
+        memoryOwnerPrivate: "",
+        systemPrompt: "",
+        callPolicy: {
+          allowedCallers: ["*"],
+          allowChatAndRead: true,
+          allowDocAndSheetWrite: true,
+          allowShellExecution: false,
+          allowMiniAppWrite: false,
+          allowBrowserControl: false,
+          exposeOwnerPrivateMemoryInGroups: false,
+        },
+        skillIds: [],
+        busy: false,
+        dmThreadId: "thr_bot_sen_local",
+        createdAt: now,
+      });
+      snap.projects.push({
+        id: "proj_my_3pace",
+        name: "3pace",
+        description: "我自己的项目",
+        sharedMarkdown: "# 3pace",
+        memberFriendIds: [],
+        botIds: ["bot_sen_local"],
+        memberBotIds: ["bot_sen_local"],
+        contentPolicy: {
+          allowMemberDocEdit: true,
+          allowMemberSheetWrite: true,
+          allowMemberMiniAppWrite: false,
+          allowMemberExport: false,
+          allowExternalShare: false,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      snap.groups.push({
+        id: "grp_my_existing",
+        name: "已有项目群",
+        projectId: "proj_my_3pace",
+        memberFriendIds: [],
+        memberBotIds: ["bot_sen_local"],
+        defaultResponder: { kind: "auto" },
+        workflowMode: "chat",
+        threadId: "thr_grp_my_existing",
+        createdAt: now,
+      });
+      snap.threads.push({
+        id: "thr_grp_my_existing",
+        kind: "group",
+        targetId: "grp_my_existing",
+        title: "已有项目群",
+        projectId: "proj_my_3pace",
+        projectName: "3pace",
+        pinned: false,
+        hidden: false,
+        unreadCount: 0,
+        lastMessagePreview: "",
+        lastMessageAt: now,
+      });
+      snap.messagesByThread.thr_grp_my_existing = [];
+    });
+
+    // Bug 1: Incoming project invite with bundled groups must NOT auto-create or force-join groups,
+    // while upserting the project and Yaki's remote bot as isRemoteFriendBot: true
+    const projInvRes = sync.handleIncomingProjectInvite(
+      {
+        inviter: { nodeId: yakiNodeId, name: "Yaki", relayUrl: "https://relay.example.com", directAddrs: [] },
+        project: {
+          id: "proj_yaki_team",
+          name: "Yaki 设计团队",
+          description: "团队空间",
+          sharedMarkdown: "# Team Rules",
+          botIds: ["bot_yaki_designer"],
+        },
+        groups: [
+          {
+            id: "grp_uninvited_secret",
+            name: "未受邀的内部群",
+            threadId: "thr_grp_uninvited_secret",
+            projectId: "proj_yaki_team",
+            memberBotIds: ["bot_yaki_designer"],
+          },
+        ],
+        botProfiles: [
+          {
+            id: "bot_yaki_designer",
+            name: "Yaki DesignBot",
+            title: "UI 设计专家",
+            ownerId: "user_yaki",
+            ownerName: "Yaki",
+            ownerNodeId: "yaki-peer-node-5555",
+            engine: "gemini",
+            model: "gemini-2.5-pro",
+            avatarColor: "violet",
+            avatarShape: "hexagon",
+          },
+        ],
+      },
+      yakiNodeId,
+    );
+    expect(projInvRes.ok).toBe(true);
+    expect(projInvRes.groupIds).toEqual([]);
+
+    const snapAfterProj = srv.store.getSnapshot();
+    expect(snapAfterProj.projects.some((p) => p.id === "proj_yaki_team")).toBe(true);
+    expect(snapAfterProj.groups.some((g) => g.id === "grp_uninvited_secret")).toBe(false);
+    expect(snapAfterProj.threads.some((t) => t.id === "thr_grp_uninvited_secret")).toBe(false);
+
+    // Bug 3: Yaki's bot is immediately visible in snap.bots with isRemoteFriendBot: true
+    const yakiBot = snapAfterProj.bots.find((b) => b.id === "bot_yaki_designer");
+    expect(yakiBot).toBeDefined();
+    expect(yakiBot?.isRemoteFriendBot).toBe(true);
+    expect(yakiBot?.ownerNodeId).toBe("yaki-peer-node-5555");
+    expect(yakiBot?.ownerName).toBe("Yaki");
+    expect(yakiBot?.model).toBe("gemini-2.5-pro");
+    expect(yakiBot?.engine).toBe("gemini");
+
+    // Bug 2: Receiving a loopback project invite for our OWN existing project "proj_my_3pace"
+    // or existing group "grp_my_existing" must silently merge WITHOUT creating an Inbox invite notification
+    const inboxCountBeforeLoopback = (srv.store.getSnapshot().inbox ?? []).length;
+    const loopbackProjRes = sync.handleIncomingProjectInvite(
+      {
+        inviter: { nodeId: yakiNodeId, name: "Yaki", relayUrl: null, directAddrs: [] },
+        project: {
+          id: "proj_my_3pace",
+          name: "3pace",
+          description: "同步更新",
+          sharedMarkdown: "# 3pace updated",
+          botIds: ["bot_yaki_designer"],
+        },
+        groups: [],
+        botProfiles: [],
+      },
+      yakiNodeId,
+    );
+    expect(loopbackProjRes.ok).toBe(true);
+    expect((srv.store.getSnapshot().inbox ?? []).length).toBe(inboxCountBeforeLoopback);
+
+    const loopbackGrpRes = sync.handleIncomingGroupInvite(
+      {
+        inviter: { nodeId: yakiNodeId, name: "Yaki", relayUrl: null, directAddrs: [] },
+        group: {
+          id: "grp_my_existing",
+          name: "已有项目群",
+          threadId: "thr_grp_my_existing",
+          projectId: "proj_my_3pace",
+          memberBotIds: ["bot_yaki_designer"],
+        },
+        botProfiles: [],
+      },
+      yakiNodeId,
+    );
+    expect(loopbackGrpRes.ok).toBe(true);
+    expect((srv.store.getSnapshot().inbox ?? []).length).toBe(inboxCountBeforeLoopback);
+    // Preserves BOTH existing local bot AND incoming remote bot
+    const mergedExistingGrp = srv.store.getSnapshot().groups.find((g) => g.id === "grp_my_existing")!;
+    expect(mergedExistingGrp.memberBotIds).toContain("bot_sen_local");
+    expect(mergedExistingGrp.memberBotIds).toContain("bot_yaki_designer");
+
+    // Stray "协作群" or missing group name must be rejected
+    const strayGrpRes = sync.handleIncomingGroupInvite(
+      {
+        inviter: { nodeId: yakiNodeId, name: "Yaki", relayUrl: null, directAddrs: [] },
+        group: { id: "grp_stray", name: "协作群", threadId: "thr_grp_stray", memberBotIds: [] },
+        botProfiles: [],
+      },
+      yakiNodeId,
+    );
+    expect(strayGrpRes.ok).toBe(false);
+    expect(srv.store.getSnapshot().groups.some((g) => g.id === "grp_stray")).toBe(false);
+
+    // Bug 1 in handleIncomingReconcile: ONLY groups where friend is explicitly in memberFriendIds are returned,
+    // and project payloads in reconcile always have groups: []
+    const yakiFriend = srv.store.getSnapshot().friends.find((f) => f.name === "Yaki")!;
+    srv.store.mutate("add_private_project_group", (snap) => {
+      snap.projects.find((p) => p.id === "proj_my_3pace")!.memberFriendIds = [yakiFriend.id];
+      snap.groups.push({
+        id: "grp_private_inside_3pace",
+        name: "3pace 内部私密群",
+        projectId: "proj_my_3pace",
+        memberFriendIds: [], // Yaki is NOT a member!
+        memberBotIds: ["bot_sen_local"],
+        defaultResponder: { kind: "auto" },
+        workflowMode: "chat",
+        threadId: "thr_grp_private_inside_3pace",
+        createdAt: now,
+      });
+    });
+    const recBundle = sync.handleIncomingReconcile({ fromNodeId: yakiNodeId, sinceTs: 0 }, yakiNodeId);
+    expect(recBundle.isFriend).toBe(true);
+    expect(recBundle.groups.map((g) => g.group.id)).toContain("grp_my_existing");
+    expect(recBundle.groups.map((g) => g.group.id)).not.toContain("grp_private_inside_3pace");
+    const recProj3pace = recBundle.projects.find((p) => p.project.id === "proj_my_3pace");
+    expect(recProj3pace).toBeDefined();
+    expect(recProj3pace?.groups).toEqual([]);
+    expect(recProj3pace?.botProfiles.some((bp) => bp.id === "bot_sen_local" && bp.model === "claude-opus-4-6")).toBe(true);
+
+    // Bug 3 HTTP protection: PATCH & DELETE /api/bots/:id reject remote friend bot with 403
+    const patchRemote = await api<{ ok: boolean; error?: string }>("/api/bots/bot_yaki_designer", {
+      method: "PATCH",
+      body: JSON.stringify({ name: "HackedBot" }),
+    });
+    expect(patchRemote.status).toBe(403);
+    expect(patchRemote.body.ok).toBe(false);
+    expect(patchRemote.body.error).toContain("这是好友的机器人");
+
+    const delRemote = await api<{ ok: boolean; error?: string }>("/api/bots/bot_yaki_designer", {
+      method: "DELETE",
+    });
+    expect(delRemote.status).toBe(403);
+    expect(delRemote.body.ok).toBe(false);
+    expect(delRemote.body.error).toContain("这是好友的机器人");
+    expect(srv.store.getSnapshot().bots.some((b) => b.id === "bot_yaki_designer")).toBe(true);
+
+    // Local user CAN still add/remove their own local bots in any shared group via PATCH /api/groups/:groupId
+    const removeLocalFromGrp = await api<{ ok: boolean; group: Group }>("/api/groups/grp_my_existing", {
+      method: "PATCH",
+      body: JSON.stringify({ memberBotIds: ["bot_yaki_designer"] }),
+    });
+    expect(removeLocalFromGrp.status).toBe(200);
+    expect(removeLocalFromGrp.body.group.memberBotIds).toEqual(["bot_yaki_designer"]);
+
+    const addLocalBackToGrp = await api<{ ok: boolean; group: Group }>("/api/groups/grp_my_existing", {
+      method: "PATCH",
+      body: JSON.stringify({ memberBotIds: ["bot_yaki_designer", "bot_sen_local"] }),
+    });
+    expect(addLocalBackToGrp.status).toBe(200);
+    expect(addLocalBackToGrp.body.group.memberBotIds).toEqual(["bot_yaki_designer", "bot_sen_local"]);
+
+    sync.stopBackgroundPullSync();
+  });
 });

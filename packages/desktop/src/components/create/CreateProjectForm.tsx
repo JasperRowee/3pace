@@ -1,8 +1,9 @@
 import type { ProjectContentPolicy } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, Switch, cn } from "@3pace/ui";
-import { Check, ChevronDown, ChevronRight } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { QuickCreateBotModal } from "../QuickCreateBotModal.tsx";
 import type { CreateFormProps } from "./CreateBotForm.tsx";
 
 const CRISP_INPUT_CLS =
@@ -44,6 +45,7 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
   const [allowMemberDocEdit, setAllowMemberDocEdit] = useState(true);
   const [allowMemberSheetWrite, setAllowMemberSheetWrite] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
 
   const canSubmit = name.trim().length > 0 && !submitting;
 
@@ -154,9 +156,20 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
 
       {/* Project bots */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
-        <div className="flex items-center justify-between">
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
-          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberBotIds.length}</span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberBotIds.length}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setQuickCreateBotOpen(true)}
+            className="tp-btn tp-btn-ghost tp-btn-xs"
+            style={{ color: "var(--ink-primary)" }}
+          >
+            <Plus size={12} />
+            <span>+ 快捷新建机器人</span>
+          </button>
         </div>
         {snapshot.bots.length === 0 ? (
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无机器人</div>
@@ -229,6 +242,15 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
           </div>
         ) : null}
       </div>
+
+      <QuickCreateBotModal
+        open={quickCreateBotOpen}
+        onClose={() => setQuickCreateBotOpen(false)}
+        subtitle="创建完成后将自动勾选为本项目成员。"
+        onCreated={(newBot) => {
+          setMemberBotIds((prev) => (prev.includes(newBot.id) ? prev : [...prev, newBot.id]));
+        }}
+      />
     </form>
   );
 }

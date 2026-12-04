@@ -1,10 +1,16 @@
 import type {
   AboutMeMemoryItem,
+  AccountQuotaGuard,
   ActionCardPayload,
   AiEngineId,
   AppBootstrapSnapshot,
+  ArenaContestantSpec,
+  ArenaJudgeSpec,
+  ArenaMediaKind,
+  ArenaV2Session,
   Bot,
   ChatAttachment,
+  ComposioAccountSlot,
   CoreWorkflowRhythm,
   DiscussionChannelState,
   DocItem,
@@ -1153,6 +1159,7 @@ export const desktopApi = {
       monthlyCostUsd?: number | null;
       currency?: string | null;
       billingCycle?: "monthly" | "yearly" | "payg" | null;
+      quotaGuard?: AccountQuotaGuard | null;
     },
   ): Promise<{ ok: boolean; error?: string }> {
     const res = await reqJson<{ ok?: boolean; error?: string }>(
@@ -1179,11 +1186,12 @@ export const desktopApi = {
     return res.data ?? { ok: false, error: `TTS 合成失败 (HTTP ${res.status})` };
   },
 
-  async fetchUsageHeatmap(opts?: { scope?: "all" | "3pace"; days?: number }): Promise<UsageHeatmapResponse | null> {
+  async fetchUsageHeatmap(opts?: { scope?: "all" | "3pace"; days?: number; provider?: string | null }): Promise<UsageHeatmapResponse | null> {
     const scope = opts?.scope ?? "all";
     const days = opts?.days ?? 182;
+    const providerQuery = opts?.provider ? `&provider=${encodeURIComponent(opts.provider)}` : "";
     const res = await reqJson<UsageHeatmapResponse>(
-      `/api/usage/heatmap?scope=${encodeURIComponent(scope)}&days=${encodeURIComponent(String(days))}`,
+      `/api/usage/heatmap?scope=${encodeURIComponent(scope)}&days=${encodeURIComponent(String(days))}${providerQuery}`,
     );
     return res.ok && res.data ? res.data : null;
   },
@@ -1382,6 +1390,89 @@ export const desktopApi = {
       "/api/mobile/push/apns-config",
     );
     return res.ok && res.data ? res.data : null;
+  },
+
+  async fetchArenaV2Sessions(): Promise<ArenaV2Session[]> {
+    const res = await reqJson<{ ok?: boolean; sessions?: ArenaV2Session[] }>("/api/arena/sessions");
+    return res.ok && Array.isArray(res.data?.sessions) ? res.data.sessions : [];
+  },
+
+  async fetchArenaV2Session(sessionId: string): Promise<ArenaV2Session | null> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session }>(`/api/arena/sessions/${encodeURIComponent(sessionId)}`);
+    return res.ok && res.data?.session ? res.data.session : null;
+  },
+
+  async createArenaV2Session(payload: {
+    prompt: string;
+    mediaKind?: ArenaMediaKind;
+    contestants: ArenaContestantSpec[];
+    judges: ArenaJudgeSpec[];
+  }): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>("/api/arena/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async approveArenaV2Contestant(sessionId: string, contestantId: string): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+      `/api/arena/sessions/${encodeURIComponent(sessionId)}/contestants/${encodeURIComponent(contestantId)}/approve`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async submitArenaV2HumanScores(
+    sessionId: string,
+    scores: Array<{ contestantId: string; score: number; comment?: string }>,
+  ): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+      `/api/arena/sessions/${encodeURIComponent(sessionId)}/human-scores`,
+      { method: "POST", body: JSON.stringify({ scores }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async revealArenaV2Session(sessionId: string): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+      `/api/arena/sessions/${encodeURIComponent(sessionId)}/reveal`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async deleteArenaV2Session(sessionId: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(`/api/arena/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    return res.ok;
+  },
+
+  async connectComposioAccount(payload: {
+    appSlug: string;
+    label?: string;
+    createNewAccount?: boolean;
+  }): Promise<{ ok: boolean; redirectUrl?: string; slot?: ComposioAccountSlot; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; redirectUrl?: string; slot?: ComposioAccountSlot; error?: string }>(
+      "/api/composio/connect",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, redirectUrl: res.data?.redirectUrl, slot: res.data?.slot, error: res.data?.error };
+  },
+
+  async updateComposioAccountLabel(slotId: string, label: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/composio/accounts/${encodeURIComponent(slotId)}`,
+      { method: "PATCH", body: JSON.stringify({ label }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async deleteComposioAccountSlot(slotId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/composio/accounts/${encodeURIComponent(slotId)}`,
+      { method: "DELETE" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
 };
 

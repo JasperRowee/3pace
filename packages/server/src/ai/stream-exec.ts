@@ -490,7 +490,18 @@ export function parseCliLine(engine: AiEngineId, line: string): string {
 
 export type CliEngineId = "codex" | "claude" | "gemini" | "antigravity-acp" | "antigravity" | "grok";
 
-export type OpenAiCompatEngineId = "openai" | "grok" | "deepseek" | "kimi" | "qwen" | "glm";
+export type OpenAiCompatEngineId =
+  | "openai"
+  | "grok"
+  | "deepseek"
+  | "kimi"
+  | "qwen"
+  | "glm"
+  | "minimax"
+  | "muse"
+  | "step"
+  | "hunyuan"
+  | "doubao";
 
 export const OPENAI_COMPAT_ENGINE_IDS = new Set<OpenAiCompatEngineId>([
   "openai",
@@ -499,10 +510,31 @@ export const OPENAI_COMPAT_ENGINE_IDS = new Set<OpenAiCompatEngineId>([
   "kimi",
   "qwen",
   "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
+]);
+
+export const API_ONLY_HARNESS_ENGINE_IDS = new Set<OpenAiCompatEngineId>([
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
 ]);
 
 export function isOpenAiCompatibleEngine(engine: AiEngineId | string): engine is OpenAiCompatEngineId {
   return OPENAI_COMPAT_ENGINE_IDS.has(engine as OpenAiCompatEngineId);
+}
+
+export function isApiOnlyHarnessEngine(engine: AiEngineId | string): engine is OpenAiCompatEngineId {
+  return API_ONLY_HARNESS_ENGINE_IDS.has(engine as OpenAiCompatEngineId);
 }
 
 const OPENAI_COMPAT_PROVIDER_LABELS: Record<OpenAiCompatEngineId, string> = {
@@ -512,6 +544,11 @@ const OPENAI_COMPAT_PROVIDER_LABELS: Record<OpenAiCompatEngineId, string> = {
   kimi: "Kimi (Moonshot) API",
   qwen: "Qwen (Alibaba) API",
   glm: "GLM (Zhipu) API",
+  minimax: "MiniMax API",
+  muse: "Muse API",
+  step: "阶跃星辰 Step API",
+  hunyuan: "腾讯混元 HY API",
+  doubao: "豆包 Doubao API",
 };
 
 function resolveExistingDir(rawDir?: string | null): string | undefined {
@@ -714,7 +751,306 @@ export async function runCliEngine(
 }
 
 function isOpenAiReasoningModel(model: string): boolean {
-  return /^(?:o1|o3|o4|gpt-5|gpt-6|codex|deepseek-r|qwq)|reasoning|think/i.test(model.trim());
+  return /^(?:o1|o3|o4|gpt-5|gpt-6|codex|deepseek-r|qwq|hunyuan-t1)|reasoning|think/i.test(model.trim());
+}
+
+export function buildOpenCodeHarnessArgs(
+  model: string,
+  prompt: string,
+): string[] {
+  const cleanModel = model.trim();
+  const qualifiedModel = cleanModel
+    ? cleanModel.includes("/")
+      ? cleanModel
+      : `openai/${cleanModel}`
+    : "";
+  return [
+    "run",
+    ...(qualifiedModel ? ["--model", qualifiedModel] : []),
+    prompt,
+  ];
+}
+
+export function buildOpenCodeHarnessEnv(
+  engine: OpenAiCompatEngineId,
+  creds: { apiKey: string; baseUrl: string; model: string },
+  extraEnv?: Record<string, string>,
+): Record<string, string> {
+  const normalizedBaseUrl = creds.baseUrl.replace(/\/+$/, "");
+  const env: Record<string, string> = {
+    ...(extraEnv ?? {}),
+    NO_COLOR: "1",
+    OPENAI_API_KEY: creds.apiKey,
+    OPENAI_BASE_URL: normalizedBaseUrl,
+    OPENAI_API_BASE: normalizedBaseUrl,
+  };
+  switch (engine) {
+    case "deepseek":
+      env.DEEPSEEK_API_KEY = creds.apiKey;
+      break;
+    case "kimi":
+      env.MOONSHOT_API_KEY = creds.apiKey;
+      break;
+    case "qwen":
+      env.DASHSCOPE_API_KEY = creds.apiKey;
+      break;
+    case "glm":
+      env.ZHIPU_API_KEY = creds.apiKey;
+      break;
+    case "minimax":
+      env.MINIMAX_API_KEY = creds.apiKey;
+      break;
+    case "muse":
+      env.MUSE_API_KEY = creds.apiKey;
+      break;
+    case "step":
+      env.STEPFUN_API_KEY = creds.apiKey;
+      break;
+    case "hunyuan":
+      env.HUNYUAN_API_KEY = creds.apiKey;
+      break;
+    case "doubao":
+      env.ARK_API_KEY = creds.apiKey;
+      break;
+    case "grok":
+      env.XAI_API_KEY = creds.apiKey;
+      break;
+    default:
+      break;
+  }
+  return env;
+}
+
+export async function runOpenCodeHarness(
+  binPath: string,
+  engine: OpenAiCompatEngineId,
+  creds: { apiKey: string; baseUrl: string; model: string },
+  fullPrompt: string,
+  run: StreamRunHandle,
+  onDelta: (chunk: string) => void,
+  options?: {
+    cwd?: string;
+    env?: Record<string, string>;
+    onStatus?: (statusText: string) => void;
+    onActivity?: () => void;
+  },
+): Promise<string> {
+  const validCwd = resolveExistingDir(options?.cwd);
+  const args = buildOpenCodeHarnessArgs(creds.model, fullPrompt);
+  const harnessEnv = buildOpenCodeHarnessEnv(engine, creds, options?.env);
+
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(binPath, args, {
+      ...(validCwd ? { cwd: validCwd } : {}),
+      env: { ...process.env, ...harnessEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    run.child = child;
+    let accumulated = "";
+    let stderrText = "";
+
+    const onAbort = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+    };
+    run.controller.signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.on("data", (buf: Buffer) => {
+      options?.onActivity?.();
+      const text = buf.toString("utf8");
+      if (text) {
+        accumulated += text;
+        onDelta(text);
+      }
+    });
+    child.stderr.on("data", (buf: Buffer) => {
+      options?.onActivity?.();
+      const chunk = buf.toString("utf8");
+      stderrText += chunk;
+      const toolHint = chunk.match(/(?:tool|running|executing|reading|writing)[:：]\s*([^\n]{1,48})/i);
+      if (toolHint?.[1]) {
+        options?.onStatus?.(formatToolStatus(toolHint[1]));
+      }
+    });
+    child.on("error", (err) => {
+      run.controller.signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      run.controller.signal.removeEventListener("abort", onAbort);
+      if (run.controller.signal.aborted) return resolve(accumulated);
+      if (code !== 0 && !accumulated.trim()) {
+        return reject(new Error(`opencode (${engine}) exited with code ${code}: ${stderrText.slice(0, 240)}`));
+      }
+      resolve(accumulated.trim());
+    });
+  });
+}
+
+export interface OpenAiToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export type OpenAiToolExecutor = (
+  name: string,
+  args: Record<string, unknown>,
+) => Promise<string> | string;
+
+export interface RunOpenAiStreamOptions {
+  effortLevel?: CliEffortLevel | null;
+  engine?: OpenAiCompatEngineId;
+  maxTokens?: number | null;
+  tools?: OpenAiToolDefinition[];
+  toolExecutor?: OpenAiToolExecutor;
+  maxToolIterations?: number;
+  onStatus?: (statusText: string) => void;
+}
+
+interface ChatCompletionToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+type OpenAiChatMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: ChatCompletionToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+const MAX_TOOL_OUTPUT_CHARS = 24_000;
+
+async function executeSingleOpenAiTurn(
+  endpointUrl: string,
+  apiKey: string,
+  providerLabel: string,
+  requestBody: Record<string, unknown>,
+  signal: AbortSignal,
+  onDelta: (chunk: string) => void,
+  onActivity?: () => void,
+): Promise<{ text: string; toolCalls: ChatCompletionToolCall[]; status: number }> {
+  const res = await fetch(endpointUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify(requestBody),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const err = new Error(`${providerLabel} HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
+    onActivity?.();
+    const json = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{
+            id?: string;
+            type?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+    };
+    const msg = json.choices?.[0]?.message;
+    const text = typeof msg?.content === "string" ? msg.content : "";
+    if (text) onDelta(text);
+    const toolCalls: ChatCompletionToolCall[] = (msg?.tool_calls ?? [])
+      .filter((tc) => Boolean(tc?.function?.name))
+      .map((tc, idx) => ({
+        id: tc.id?.trim() || `call_${Date.now()}_${idx}`,
+        type: "function",
+        function: {
+          name: tc.function!.name!,
+          arguments: typeof tc.function?.arguments === "string" ? tc.function.arguments : "{}",
+        },
+      }));
+    return { text, toolCalls, status: res.status };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let turnText = "";
+  const toolCallMap = new Map<number, ChatCompletionToolCall>();
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") return;
+    try {
+      const json = JSON.parse(trimmed.slice(5).trim()) as {
+        choices?: Array<{
+          delta?: {
+            content?: string | null;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              type?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+      };
+      const delta = json.choices?.[0]?.delta;
+      if (typeof delta?.content === "string" && delta.content.length > 0) {
+        turnText += delta.content;
+        onDelta(delta.content);
+      }
+      if (Array.isArray(delta?.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc.index === "number" ? tc.index : 0;
+          const existing = toolCallMap.get(idx) ?? {
+            id: tc.id?.trim() || `call_${Date.now()}_${idx}`,
+            type: "function" as const,
+            function: { name: "", arguments: "" },
+          };
+          if (tc.id && tc.id.trim()) existing.id = tc.id.trim();
+          if (tc.function?.name) existing.function.name += tc.function.name;
+          if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+          toolCallMap.set(idx, existing);
+        }
+      }
+    } catch {
+      /* skip malformed SSE chunk */
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onActivity?.();
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  if (buf.trim()) {
+    processLine(buf);
+  }
+
+  const toolCalls = Array.from(toolCallMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => tc)
+    .filter((tc) => Boolean(tc.function.name.trim()));
+
+  return { text: turnText, toolCalls, status: res.status };
 }
 
 export async function runOpenAiStream(
@@ -724,9 +1060,9 @@ export async function runOpenAiStream(
   signal: AbortSignal,
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
-  options?: { effortLevel?: CliEffortLevel | null; engine?: OpenAiCompatEngineId },
+  options?: RunOpenAiStreamOptions,
 ): Promise<string> {
-  const messages: Array<{ role: "system" | "user"; content: string }> = [];
+  const messages: OpenAiChatMessage[] = [];
   if (systemContext.trim()) {
     messages.push({ role: "system", content: systemContext });
   }
@@ -738,46 +1074,126 @@ export async function runOpenAiStream(
       ? rawEffort
       : null;
 
-  const requestBody: Record<string, unknown> = {
-    model: creds.model,
-    stream: true,
-    messages,
-  };
-  if (validEffort && isOpenAiReasoningModel(creds.model)) {
-    requestBody.reasoning_effort = validEffort === "max" ? "high" : validEffort;
-  }
-
   const normalizedBaseUrl = creds.baseUrl.replace(/\/+$/, "");
+  const endpointUrl = `${normalizedBaseUrl}/chat/completions`;
   const providerLabel = options?.engine ? OPENAI_COMPAT_PROVIDER_LABELS[options.engine] : "OpenAI API";
-  const res = await fetch(`${normalizedBaseUrl}/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.apiKey}` },
-    body: JSON.stringify(requestBody),
-    signal,
-  });
-  if (!res.ok || !res.body) throw new Error(`${providerLabel} HTTP ${res.status}`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let accumulated = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onActivity?.();
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split("\n");
-    buf = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") continue;
+  const maxTokens =
+    typeof options?.maxTokens === "number" && Number.isFinite(options.maxTokens) && options.maxTokens > 0
+      ? Math.round(options.maxTokens)
+      : null;
+
+  const useTools = Boolean(options?.tools && options.tools.length > 0 && options.toolExecutor);
+  const maxIterations = useTools ? Math.max(1, Math.min(20, options?.maxToolIterations ?? 12)) : 1;
+
+  const buildRequestBody = (includeTools: boolean): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      model: creds.model,
+      stream: true,
+      messages,
+    };
+    if (validEffort && isOpenAiReasoningModel(creds.model)) {
+      body.reasoning_effort = validEffort === "max" ? "high" : validEffort;
+    }
+    if (maxTokens !== null) {
+      body.max_tokens = maxTokens;
+    }
+    if (includeTools && options?.tools?.length) {
+      body.tools = options.tools;
+      body.tool_choice = "auto";
+    }
+    return body;
+  };
+
+  let fullAccumulated = "";
+  let toolsEnabled = useTools;
+
+  for (let iter = 0; iter < maxIterations; iter += 1) {
+    if (signal.aborted) break;
+    let turnResult: { text: string; toolCalls: ChatCompletionToolCall[]; status: number };
+    try {
+      turnResult = await executeSingleOpenAiTurn(
+        endpointUrl,
+        creds.apiKey,
+        providerLabel,
+        buildRequestBody(toolsEnabled),
+        signal,
+        onDelta,
+        onActivity,
+      );
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (iter === 0 && toolsEnabled && (status === 400 || status === 422)) {
+        // Model or endpoint does not support OpenAI function calling — degrade gracefully to plain streaming
+        toolsEnabled = false;
+        turnResult = await executeSingleOpenAiTurn(
+          endpointUrl,
+          creds.apiKey,
+          providerLabel,
+          buildRequestBody(false),
+          signal,
+          onDelta,
+          onActivity,
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    if (turnResult.text) {
+      if (fullAccumulated && !fullAccumulated.endsWith("\n") && !turnResult.text.startsWith("\n")) {
+        fullAccumulated += "\n";
+      }
+      fullAccumulated += turnResult.text;
+    }
+
+    if (!toolsEnabled || !options?.toolExecutor || turnResult.toolCalls.length === 0) {
+      break;
+    }
+
+    messages.push({
+      role: "assistant",
+      content: turnResult.text || null,
+      tool_calls: turnResult.toolCalls,
+    });
+
+    for (const tc of turnResult.toolCalls) {
+      if (signal.aborted) break;
+      const toolName = tc.function.name.trim();
+      options.onStatus?.(formatToolStatus(toolName));
+      onActivity?.();
+      let parsedArgs: Record<string, unknown> = {};
+      if (tc.function.arguments && tc.function.arguments.trim()) {
+        try {
+          const parsed = JSON.parse(tc.function.arguments) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedArgs = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedArgs = { _raw: tc.function.arguments };
+        }
+      }
+      let resultText: string;
       try {
-        const json = JSON.parse(trimmed.slice(5).trim()) as { choices?: Array<{ delta?: { content?: string } }> };
-        const delta = json.choices?.[0]?.delta?.content;
-        if (delta) { accumulated += delta; onDelta(delta); }
-      } catch { /* skip malformed SSE chunk */ }
+        const rawRes = await options.toolExecutor(toolName, parsedArgs);
+        resultText = typeof rawRes === "string" ? rawRes : JSON.stringify(rawRes);
+      } catch (toolErr) {
+        resultText = JSON.stringify({
+          ok: false,
+          error: toolErr instanceof Error ? toolErr.message : String(toolErr),
+        });
+      }
+      if (resultText.length > MAX_TOOL_OUTPUT_CHARS) {
+        resultText = `${resultText.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n...[truncated ${resultText.length - MAX_TOOL_OUTPUT_CHARS} chars]`;
+      }
+      messages.push({
+        role: "tool",
+        tool_call_id: tc.id,
+        content: resultText,
+      });
     }
   }
-  return accumulated.trim();
+
+  return fullAccumulated.trim();
 }
 
 export async function runOpenAiCompatEngineStream(
@@ -788,7 +1204,7 @@ export async function runOpenAiCompatEngineStream(
   signal: AbortSignal,
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
-  options?: { effortLevel?: CliEffortLevel | null },
+  options?: Omit<RunOpenAiStreamOptions, "engine">,
 ): Promise<string> {
   return runOpenAiStream(creds, systemContext, userPrompt, signal, onDelta, onActivity, {
     ...options,

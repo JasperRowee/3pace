@@ -143,7 +143,11 @@ export interface MobileApiClient {
       currency?: string | null;
     },
   ) => Promise<boolean>;
-  fetchUsageHeatmap: (scope: "all" | "3pace", days?: number) => Promise<UsageHeatmapResponse | null>;
+  fetchUsageHeatmap: (
+    scope: "all" | "3pace",
+    days?: number,
+    provider?: string | null,
+  ) => Promise<UsageHeatmapResponse | null>;
   revertReviewDiff: (diffId: string, decision?: "reverted" | "accepted") => Promise<boolean>;
   updateGroupMembers: (
     groupId: string,
@@ -173,6 +177,7 @@ export interface MobileApiClient {
     avatarColor?: string;
     exclusiveProjectId?: string | null;
   }) => Promise<boolean>;
+  deleteBot: (botId: string) => Promise<boolean>;
   updateProject: (
     projectId: string,
     patch: {
@@ -628,8 +633,11 @@ export function createMobileApi(
       return res.ok;
     },
 
-    async fetchUsageHeatmap(scope, days = 140) {
+    async fetchUsageHeatmap(scope, days = 140, provider) {
       const qs = new URLSearchParams({ scope, days: String(days) });
+      if (provider && provider.trim()) {
+        qs.set("provider", provider.trim());
+      }
       const res = await requestJson<UsageHeatmapResponse>(`${base}/api/usage/heatmap?${qs.toString()}`);
       return res.ok && res.data ? res.data : null;
     },
@@ -681,6 +689,14 @@ export function createMobileApi(
       const res = await requestJson(`${base}/api/bots`, {
         method: "POST",
         body: JSON.stringify(payload),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async deleteBot(botId) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "DELETE",
       });
       await refresh();
       return res.ok;

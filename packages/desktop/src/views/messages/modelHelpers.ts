@@ -88,6 +88,11 @@ const ENGINE_SHORT_LABELS: Record<AiEngineId, string> = {
   kimi: "Kimi",
   qwen: "Qwen",
   glm: "GLM",
+  minimax: "MiniMax",
+  muse: "Muse",
+  step: "Step",
+  hunyuan: "混元",
+  doubao: "豆包",
 };
 
 /**

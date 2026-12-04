@@ -899,6 +899,20 @@ export function ContactsTab({
                               >
                                 <BotAvatar bot={bot} size={22} staticOnly />
                                 <span>{bot.name}</span>
+                                {bot.isRemoteFriendBot === true && (
+                                  <span
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: 400,
+                                      padding: "1px 5px",
+                                      borderRadius: 999,
+                                      background: selected ? "rgba(255,255,255,0.18)" : "var(--m-subtle)",
+                                      color: selected ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                    }}
+                                  >
+                                    来自 {bot.ownerName || "好友"}
+                                  </span>
+                                )}
                                 {exclusiveThis && (
                                   <span style={{ fontSize: 10, opacity: 0.75 }}>专属</span>
                                 )}

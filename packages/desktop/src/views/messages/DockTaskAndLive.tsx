@@ -1,43 +1,85 @@
-import type { ActionCardPayload, ArtifactItem, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell, SubagentRun, TaskLineItem } from "@3pace/shared";
-import { Badge, BotAvatar, Button, IconButton, cn } from "@3pace/ui";
+import type {
+  ActionCardPayload,
+  ArtifactItem,
+  Bot,
+  DefaultResponderMode,
+  DocItem,
+  MacPermissionItem,
+  NeedsYouItem,
+  ProjectNormDoc,
+  ReviewDiffItem,
+  RuntimeEnvironmentStatus,
+  SandboxSessionItem,
+  SheetCell,
+  SubagentRun,
+  TaskLineItem,
+} from "@3pace/shared";
+import { Badge, BotAvatar, Button, Checkbox, GroupAvatar, IconButton, PersonAvatar, SelectMenu, Switch, cn } from "@3pace/ui";
 import {
   AlertCircle,
   ArrowLeft,
   ArrowUpRight,
+  AtSign,
+  BookOpen,
+  Box,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
+  Compass,
   CornerDownLeft,
+  Cpu,
   ExternalLink,
   Eye,
+  EyeOff,
   FileCode2,
   FileSpreadsheet,
   FileText,
   Folder,
   Forward,
   Globe,
+  Laptop,
+  LayoutGrid,
   Loader2,
+  Lock,
   Maximize2,
+  Minimize2,
+  Monitor,
   Pencil,
   Pin,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
+  Settings,
+  Shield,
+  Smartphone,
   Square,
   Terminal,
   Trash2,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
+import { ThreadFace } from "../../components/ThreadFace.tsx";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
+import {
+  RemoteScreenControlModal,
+  type RemoteScreenControlTarget,
+} from "../RemoteScreenControlModal.tsx";
 import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
+import { formatModelLabel } from "./modelHelpers.ts";
 
 export interface DockTasksTabProps {
   threadId: string;
@@ -2761,3 +2803,2919 @@ export function DockApprovalsTab({
 }
 
 export const DockMyWordsTab = DockApprovalsTab;
+
+/* -------------------------------------------------------------------------- */
+/* Unified Right Tabbed Panel: 操作系统 · 文件 · 成员 · 设置                    */
+/* -------------------------------------------------------------------------- */
+
+export type RightPanelTab = "os" | "files" | "members" | "settings";
+export type OsSubTab =
+  | "background_mac"
+  | "simulator"
+  | "linux"
+  | "local_mac"
+  | "terminal"
+  | "miniapp";
+export type FilesSubTab = "knowledge" | "docs" | "files";
+
+export const ALL_RIGHT_PANEL_TABS: RightPanelTab[] = ["os", "files", "members", "settings"];
+
+export const RIGHT_PANEL_TAB_META: Record<
+  RightPanelTab,
+  {
+    label: string;
+    icon: typeof Monitor;
+    description: string;
+  }
+> = {
+  os: {
+    label: "操作系统",
+    icon: Cpu,
+    description: "后台电脑、模拟机、Linux、本机、终端与小程序",
+  },
+  files: {
+    label: "文件",
+    icon: FileText,
+    description: "项目记忆、设计规范、Doc 文档与文件产物",
+  },
+  members: {
+    label: "成员",
+    icon: Users,
+    description: "群成员、好友、只读好友 Bot 与快捷新建机器人",
+  },
+  settings: {
+    label: "设置",
+    icon: Settings,
+    description: "群名头像、响应机制、思维预设与会话管理",
+  },
+};
+
+const OS_SUB_TABS: ReadonlyArray<{
+  id: OsSubTab;
+  label: string;
+  icon: typeof Monitor;
+}> = [
+  { id: "background_mac", label: "后台电脑", icon: Monitor },
+  { id: "simulator", label: "模拟机", icon: Smartphone },
+  { id: "linux", label: "Linux", icon: Box },
+  { id: "local_mac", label: "本机", icon: Laptop },
+  { id: "terminal", label: "终端", icon: Terminal },
+  { id: "miniapp", label: "小程序", icon: LayoutGrid },
+];
+
+export function DockMiniAppsTab() {
+  const { snapshot, activeMiniAppId, openMiniApp } = useAppState();
+  const [selectedId, setSelectedId] = useState<string>(activeMiniAppId || "");
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  useEffect(() => {
+    if (activeMiniAppId) {
+      setSelectedId(activeMiniAppId);
+    }
+  }, [activeMiniAppId]);
+
+  const chosen =
+    snapshot.miniApps.find((m) => m.id === selectedId) ??
+    snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
+    snapshot.miniApps[0];
+
+  const openExternal = (target: string) => {
+    if (window.threePace?.openExternal) {
+      void window.threePace.openExternal(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  if (snapshot.miniApps.length === 0) {
+    return (
+      <div
+        className="flex min-h-[180px] flex-1 items-center justify-center rounded-[12px] px-4 text-center text-[12px]"
+        style={{
+          background: "var(--bg-subtle)",
+          color: "var(--ink-tertiary)",
+          border: "0.5px dashed var(--edge-hairline)",
+        }}
+      >
+        暂无已挂载的小程序
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {snapshot.miniApps.map((app) => {
+            const active = app.id === chosen?.id;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => setSelectedId(app.id)}
+                className={`tp-chip${active ? " tp-is-active" : ""}`}
+                style={{ height: 24, fontSize: 11.5, padding: "0 9px" }}
+              >
+                {app.name}
+              </button>
+            );
+          })}
+        </div>
+        {chosen ? (
+          <Button size="xs" variant="ghost" onClick={() => openMiniApp(chosen.id)}>
+            全屏 <ExternalLink size={11} />
+          </Button>
+        ) : null}
+      </div>
+
+      <div
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] p-2"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        {chosen?.kind === "url" && chosen.url ? (
+          isElectron ? (
+            (() => {
+              const partition =
+                (chosen as typeof chosen & { partition?: string }).partition ||
+                (chosen.permissions?.isolateSession
+                  ? `persist:3pace-app-${chosen.id}`
+                  : "persist:3pace-shared");
+              return (
+                <webview
+                  key={`${chosen.id}:${partition}`}
+                  src={chosen.url}
+                  partition={partition}
+                  allowpopups={true}
+                  className="min-h-[240px] w-full flex-1 rounded-[8px] bg-white"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                />
+              );
+            })()
+          ) : (
+            <div className="flex flex-col gap-2 p-2">
+              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                {chosen.name}
+              </div>
+              <div
+                className="font-mono-code truncate"
+                style={{ fontSize: 11, color: "var(--ink-tertiary)" }}
+              >
+                {chosen.url}
+              </div>
+              {chosen.description ? (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                  {chosen.description}
+                </div>
+              ) : null}
+              <div className="pt-1">
+                <Button size="xs" variant="secondary" onClick={() => openExternal(chosen.url!)}>
+                  <ExternalLink size={11} /> 外部打开
+                </Button>
+              </div>
+            </div>
+          )
+        ) : chosen?.kind === "html" ? (
+          <iframe
+            title={chosen.name}
+            sandbox="allow-scripts allow-forms"
+            srcDoc={chosen.htmlContent ?? ""}
+            className="min-h-[240px] w-full flex-1 rounded-[8px] bg-white"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          />
+        ) : (
+          <div className="p-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
+            暂无可展示的小程序画面
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface SandboxStatusPayload {
+  ok: boolean;
+  tier1: { mode: "worktree_ephemeral"; available: boolean; detail: string };
+  tier2: {
+    mode: "isolated_container";
+    available: boolean;
+    runtime: string | null;
+    detail: string;
+    installGuide?: string;
+    appleContainerNote?: string | null;
+  };
+  sessions: SandboxSessionItem[];
+}
+
+export function DockOsTab({
+  threadId,
+  memberBots,
+  activeSubTab,
+  onSubTabChange,
+  focusedBotId,
+  onSelectBotFocus,
+}: {
+  threadId: string;
+  memberBots: Bot[];
+  activeSubTab: OsSubTab;
+  onSubTabChange: (sub: OsSubTab) => void;
+  focusedBotId?: string | null;
+  onSelectBotFocus?: (botId: string | null) => void;
+}) {
+  const { snapshot, updateBot, refreshSnapshot, setMobilePreviewOpen } = useAppState();
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  const [sandboxStatus, setSandboxStatus] = useState<SandboxStatusPayload | null>(null);
+  const [sandboxLoading, setSandboxLoading] = useState(false);
+
+  const [sysPerms, setSysPerms] = useState<MacPermissionItem[]>([]);
+  const [sysEnvs, setSysEnvs] = useState<RuntimeEnvironmentStatus[]>([]);
+  const [sysLoading, setSysLoading] = useState(false);
+
+  const [simUrl, setSimUrl] = useState("http://127.0.0.1:19300");
+  const [simUrlInput, setSimUrlInput] = useState("http://127.0.0.1:19300");
+  const [launchingSim, setLaunchingSim] = useState(false);
+
+  const [remoteScreenTarget, setRemoteScreenTarget] = useState<RemoteScreenControlTarget | null>(null);
+
+  const loadSandboxStatus = useCallback(async () => {
+    setSandboxLoading(true);
+    try {
+      const res = await desktopApi.fetchSandboxStatus();
+      if (res) setSandboxStatus(res);
+    } finally {
+      setSandboxLoading(false);
+    }
+  }, []);
+
+  const loadSysPermissions = useCallback(async () => {
+    setSysLoading(true);
+    try {
+      const res = await desktopApi.fetchSystemPermissions();
+      setSysPerms(res.permissions);
+      setSysEnvs(res.environments);
+    } finally {
+      setSysLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeSubTab === "linux") {
+      void loadSandboxStatus();
+    } else if (activeSubTab === "local_mac" || activeSubTab === "background_mac") {
+      void loadSysPermissions();
+    } else if (activeSubTab === "simulator") {
+      void desktopApi.fetchMobileConnect().then((res) => {
+        if (res?.lanUrl) {
+          setSimUrl(res.lanUrl);
+          setSimUrlInput(res.lanUrl);
+        }
+      });
+    }
+  }, [activeSubTab, loadSandboxStatus, loadSysPermissions]);
+
+  const ownBots = useMemo(
+    () => (memberBots.length > 0 ? memberBots : snapshot.bots).filter((b) => !b.isRemoteFriendBot),
+    [memberBots, snapshot.bots],
+  );
+
+  const bgMacEnv = useMemo(
+    () => sysEnvs.find((e) => e.id === "background_mac"),
+    [sysEnvs],
+  );
+  const localMacEnv = useMemo(
+    () => sysEnvs.find((e) => e.id === "local_mac"),
+    [sysEnvs],
+  );
+
+  const runningProcCount = useMemo(
+    () => snapshot.processes.filter((p) => p.status === "running").length,
+    [snapshot.processes],
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      {/* 6-Tab Crisp OS Sub-Bar */}
+      <div
+        role="tablist"
+        aria-label="操作系统子视图"
+        className="grid shrink-0 grid-cols-3 gap-1 rounded-[11px] p-1"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {OS_SUB_TABS.map((sub) => {
+          const Icon = sub.icon;
+          const active = activeSubTab === sub.id;
+          const showDot = sub.id === "terminal" && runningProcCount > 0;
+          return (
+            <button
+              key={sub.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onSubTabChange(sub.id)}
+              className={cn(
+                "tp-press flex h-[28px] cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border-0 px-2 text-[11.5px] outline-none transition-all",
+                active
+                  ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                  : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              <Icon size={12} strokeWidth={1.75} className="shrink-0" />
+              <span className="truncate">{sub.label}</span>
+              {showDot ? (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                  style={{ background: "var(--status-online)" }}
+                />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Sub-tab 1: 后台电脑 */}
+      {activeSubTab === "background_mac" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
+          <div
+            className="flex flex-col gap-2 rounded-[12px] p-3"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Monitor size={13.5} className="text-[var(--ink-secondary)]" />
+                <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  后台电脑会话
+                </span>
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    color: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-tertiary)",
+                  }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{
+                      background: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-muted)",
+                    }}
+                  />
+                  {sysLoading ? "检测中" : bgMacEnv?.available ? "就绪" : "独立工作目录"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadSysPermissions()}
+                title="刷新状态"
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <RefreshCw size={12} className={sysLoading ? "animate-spin" : ""} />
+              </button>
+            </div>
+            <div className="text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]">
+              {bgMacEnv?.detail ||
+                "独立后台 macOS 目录与无焦点浏览器会话，Bot 在后台执行构建与网页自动化时不打断前台窗口。"}
+            </div>
+            {ownBots.length > 0 ? (
+              <div
+                className="flex flex-wrap items-center gap-1.5 pt-2"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                {ownBots.map((bot) => {
+                  const isBg = bot.runtimeTarget === "background_mac";
+                  const isFocused = focusedBotId === bot.id;
+                  return (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectBotFocus?.(bot.id);
+                        if (!isBg) {
+                          void updateBot(bot.id, { runtimeTarget: "background_mac" });
+                        }
+                      }}
+                      title={isBg ? "已在后台电脑运行" : "点击切换此 Bot 到后台电脑运行"}
+                      className={cn(
+                        "tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] transition-colors",
+                        isBg
+                          ? "bg-[var(--accent)] font-medium text-[var(--accent-ink)]"
+                          : "bg-[var(--bg-subtle)] font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                      )}
+                      style={{
+                        border: isFocused
+                          ? "0.5px solid var(--edge-strong)"
+                          : "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <BotAvatar bot={bot} size={15} staticOnly />
+                      <span className="max-w-[84px] truncate">{bot.name}</span>
+                      {isBg ? <Check size={10.5} /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="flex min-h-[260px] flex-1 flex-col overflow-hidden">
+            <DockWebTab />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Sub-tab 2: 模拟机 */}
+      {activeSubTab === "simulator" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
+          <div
+            className="flex flex-col gap-2 rounded-[12px] p-3"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Smartphone size={13.5} className="text-[var(--ink-secondary)]" />
+                <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  iOS 模拟机 & 移动预览
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={launchingSim}
+                  onClick={async () => {
+                    setLaunchingSim(true);
+                    try {
+                      await desktopApi.execProcess({
+                        command: "open -a Simulator",
+                        threadId,
+                        title: "启动 iOS Simulator",
+                      });
+                      await refreshSnapshot();
+                    } finally {
+                      setLaunchingSim(false);
+                    }
+                  }}
+                >
+                  <Play size={10.5} />
+                  <span>{launchingSim ? "启动中…" : "启动 Simulator"}</span>
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => setMobilePreviewOpen(true)}>
+                  <Maximize2 size={10.5} />
+                  <span>弹窗</span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={simUrlInput}
+                onChange={(e) => setSimUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") setSimUrl(normalizeUrl(simUrlInput));
+                }}
+                placeholder="输入移动端预览地址（例如 http://localhost:3000）…"
+                className="font-mono-code min-w-0 flex-1 rounded-[7px] px-2.5 py-1 text-[11px] outline-none"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-primary)",
+                }}
+              />
+              <Button size="xs" variant="secondary" onClick={() => setSimUrl(normalizeUrl(simUrlInput))}>
+                载入
+              </Button>
+            </div>
+          </div>
+
+          {/* Crisp Monochrome Mobile Device Frame */}
+          <div className="flex flex-1 items-start justify-center py-1">
+            <div
+              className="flex h-[460px] w-full max-w-[290px] flex-col overflow-hidden rounded-[26px] p-2"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              <div className="mx-auto mb-1.5 h-[4px] w-[44px] rounded-full bg-[var(--edge-strong)]" />
+              <div
+                className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[18px] bg-white"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {isElectron ? (
+                  <webview
+                    key={simUrl}
+                    src={simUrl}
+                    partition="persist:3pace-simulator"
+                    allowpopups={true}
+                    className="h-full w-full flex-1 bg-white"
+                  />
+                ) : (
+                  <iframe
+                    title="模拟机移动预览"
+                    src={simUrl}
+                    className="h-full w-full flex-1 border-0 bg-white"
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Sub-tab 3: Linux (2-tier Sandbox Status & Sessions) */}
+      {activeSubTab === "linux" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              双层 Linux 隔离沙盒
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadSandboxStatus()}
+              className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+            >
+              <RefreshCw size={11} className={sandboxLoading ? "animate-spin" : ""} />
+              <span>刷新</span>
+            </button>
+          </div>
+
+          {sandboxLoading && !sandboxStatus ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-[var(--ink-tertiary)]">
+              <Loader2 size={13} className="animate-spin" />
+              <span>正在检测沙盒运行环境…</span>
+            </div>
+          ) : (
+            <>
+              {/* Tier 1 & Tier 2 Status Cards */}
+              <div className="flex flex-col gap-2">
+                <div
+                  className="flex flex-col gap-1 rounded-[12px] p-3"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      Tier 1 · 临时 Worktree 沙盒
+                    </span>
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        color: sandboxStatus?.tier1.available
+                          ? "var(--status-online)"
+                          : "var(--ink-tertiary)",
+                      }}
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{
+                          background: sandboxStatus?.tier1.available
+                            ? "var(--status-online)"
+                            : "var(--ink-muted)",
+                        }}
+                      />
+                      {sandboxStatus?.tier1.available ? "可用" : "未就绪"}
+                    </span>
+                  </div>
+                  <div className="text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]">
+                    {sandboxStatus?.tier1.detail || "基于 Git Worktree 的毫秒级临时代码隔离目录。"}
+                  </div>
+                </div>
+
+                <div
+                  className="flex flex-col gap-1.5 rounded-[12px] p-3"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      Tier 2 · Linux 容器隔离
+                    </span>
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        color: sandboxStatus?.tier2.available
+                          ? "var(--status-online)"
+                          : "var(--ink-tertiary)",
+                      }}
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{
+                          background: sandboxStatus?.tier2.available
+                            ? "var(--status-online)"
+                            : "var(--ink-muted)",
+                        }}
+                      />
+                      {sandboxStatus?.tier2.available
+                        ? sandboxStatus.tier2.runtime || "已就绪"
+                        : "未安装"}
+                    </span>
+                  </div>
+                  <div className="text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]">
+                    {sandboxStatus?.tier2.detail ||
+                      "完整 Linux 容器隔离环境（支持 Docker / OrbStack / Apple Container）。"}
+                  </div>
+                  {sandboxStatus?.tier2.appleContainerNote ? (
+                    <div className="text-[11px] leading-[1.45] text-[var(--ink-muted)]">
+                      {sandboxStatus.tier2.appleContainerNote}
+                    </div>
+                  ) : null}
+                  {!sandboxStatus?.tier2.available && sandboxStatus?.tier2.installGuide ? (
+                    <div
+                      className="font-mono-code rounded-[8px] px-2.5 py-1.5 text-[11px] text-[var(--ink-secondary)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {sandboxStatus.tier2.installGuide}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Active Linux Sandbox Sessions */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  <span>活跃沙盒会话</span>
+                  <span className="tp-tabular text-[var(--ink-muted)]">
+                    {sandboxStatus?.sessions.length ?? 0}
+                  </span>
+                </div>
+
+                {!sandboxStatus || sandboxStatus.sessions.length === 0 ? (
+                  <div
+                    className="rounded-[12px] px-3 py-5 text-center text-[11.5px] text-[var(--ink-tertiary)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px dashed var(--edge-hairline)",
+                    }}
+                  >
+                    当前没有运行中的 Linux 沙盒会话
+                  </div>
+                ) : (
+                  <div
+                    className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      borderColor: "var(--edge-hairline)",
+                    }}
+                  >
+                    {sandboxStatus.sessions.map((sess) => (
+                      <div
+                        key={sess.id}
+                        className="flex flex-col gap-1 px-3 py-2.5"
+                        style={{ borderColor: "var(--edge-hairline)" }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-code truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                            {sess.runtime || sess.mode} · {sess.id.slice(0, 8)}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color:
+                                sess.status === "running"
+                                  ? "var(--status-online)"
+                                  : "var(--ink-tertiary)",
+                            }}
+                          >
+                            {sess.status === "running"
+                              ? "运行中"
+                              : sess.status === "stopped"
+                                ? "已停止"
+                                : "已清理"}
+                          </span>
+                        </div>
+                        <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                          {sess.workDir}
+                          {sess.port ? ` · :${sess.port}` : ""}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Quick Bot Switch to Linux Sandbox */}
+              {ownBots.length > 0 ? (
+                <div
+                  className="flex flex-col gap-1.5 rounded-[12px] p-3"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                    快捷切换本群 Bot 至 Linux 沙盒
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ownBots.map((bot) => {
+                      const active = bot.runtimeTarget === "linux_sandbox";
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          onClick={() =>
+                            void updateBot(bot.id, {
+                              runtimeTarget: active ? "local_mac" : "linux_sandbox",
+                            })
+                          }
+                          className={cn(
+                            "tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] transition-colors",
+                            active
+                              ? "bg-[var(--accent)] font-medium text-[var(--accent-ink)]"
+                              : "bg-[var(--bg-subtle)] font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                          )}
+                          style={{ border: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          <BotAvatar bot={bot} size={15} staticOnly />
+                          <span className="max-w-[84px] truncate">{bot.name}</span>
+                          {active ? <Check size={10.5} /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {/* Sub-tab 4: 本机 (Local Mac Live Screen & RemoteScreenControlModal Shortcut) */}
+      {activeSubTab === "local_mac" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+          <div
+            className="flex flex-col gap-3 rounded-[13px] p-3.5"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Laptop size={15} className="shrink-0 text-[var(--ink-primary)]" />
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                    本机 macOS 屏幕与操作
+                  </div>
+                  <div className="text-[11px] text-[var(--ink-tertiary)]">
+                    {localMacEnv?.detail || "实时查看本机画面或键鼠接管当前桌面会话"}
+                  </div>
+                </div>
+              </div>
+              <Badge tone="online">在线</Badge>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() =>
+                  setRemoteScreenTarget({ mode: "local", title: "本机 macOS 实时屏幕" })
+                }
+              >
+                <Monitor size={13} />
+                <span>打开本机实时屏幕控制</span>
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => onSubTabChange("terminal")}>
+                <Terminal size={12.5} />
+                <span>本机终端</span>
+              </Button>
+            </div>
+          </div>
+
+          {/* macOS Permissions Checklist */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              <span>本机系统权限</span>
+              <button
+                type="button"
+                onClick={() => void loadSysPermissions()}
+                className="tp-icon-btn tp-icon-btn-sm"
+                title="刷新权限状态"
+              >
+                <RefreshCw size={11.5} className={sysLoading ? "animate-spin" : ""} />
+              </button>
+            </div>
+
+            {sysPerms.length === 0 ? (
+              <div
+                className="rounded-[12px] px-3 py-4 text-center text-[11.5px] text-[var(--ink-tertiary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px dashed var(--edge-hairline)",
+                }}
+              >
+                {sysLoading ? "正在检测本机权限…" : "暂未获取到权限明细"}
+              </div>
+            ) : (
+              <div
+                className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  borderColor: "var(--edge-hairline)",
+                }}
+              >
+                {sysPerms.map((p) => {
+                  const granted = p.status === "granted";
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between gap-2 px-3 py-2"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                          {p.label}
+                        </div>
+                        <div className="truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                          {p.description}
+                        </div>
+                      </div>
+                      {granted ? (
+                        <span
+                          className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                          style={{
+                            background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                            color: "var(--status-online)",
+                          }}
+                        >
+                          已授权
+                        </span>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={async () => {
+                            const res = await desktopApi.requestSystemPermission(p.id);
+                            if (res.permissions) setSysPerms(res.permissions);
+                          }}
+                        >
+                          前往授权
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <RemoteScreenControlModal
+            target={remoteScreenTarget}
+            onClose={() => setRemoteScreenTarget(null)}
+          />
+        </div>
+      ) : null}
+
+      {/* Sub-tab 5: 终端 */}
+      {activeSubTab === "terminal" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <DockTerminalTab threadId={threadId} />
+        </div>
+      ) : null}
+
+      {/* Sub-tab 6: 小程序 */}
+      {activeSubTab === "miniapp" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <DockMiniAppsTab />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unified Tab 2: 文件 (项目记忆 & 设计规范 · Doc 文档 · 文件与产物)            */
+/* -------------------------------------------------------------------------- */
+
+interface KnowledgeNormRow {
+  id: string;
+  slot: string;
+  title: string;
+  content: string;
+  order: number;
+  updatedAt: number;
+  removable: boolean;
+}
+
+function summarizeNormLine(md: string): string {
+  return md
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[`*_>~[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function DockFilesHubTab({
+  threadId,
+  groupId,
+  projectId,
+  activeSubTab,
+  onSubTabChange,
+  focusedDocId,
+  focusedReviewId,
+  onSelectFocus,
+}: {
+  threadId: string;
+  groupId?: string;
+  projectId?: string | null;
+  activeSubTab: FilesSubTab;
+  onSubTabChange: (sub: FilesSubTab) => void;
+  focusedDocId?: string | null;
+  focusedReviewId?: string | null;
+  onSelectFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
+}) {
+  const {
+    snapshot,
+    updateProject,
+    updateGroup,
+    updateBot,
+    openDocInWorkspace,
+    refreshSnapshot,
+  } = useAppState();
+
+  const [expandedNormId, setExpandedNormId] = useState<string | null>(null);
+  const [normEditMode, setNormEditMode] = useState(false);
+  const [normDraft, setNormDraft] = useState("");
+  const [savingNorm, setSavingNorm] = useState(false);
+  const [addingNorm, setAddingNorm] = useState(false);
+  const [newNormSlotName, setNewNormSlotName] = useState("");
+
+  const [creatingKind, setCreatingKind] = useState<"doc" | "sheet" | null>(null);
+  const [newDocTitle, setNewDocTitle] = useState("");
+  const [creatingDoc, setCreatingDoc] = useState(false);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === threadId),
+    [snapshot.threads, threadId],
+  );
+  const group = useMemo(
+    () => (groupId ? snapshot.groups.find((g) => g.id === groupId) : undefined),
+    [groupId, snapshot.groups],
+  );
+  const project = useMemo(
+    () => (projectId ? snapshot.projects.find((p) => p.id === projectId) : undefined),
+    [projectId, snapshot.projects],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+
+  // Reset transient editing when switching threads
+  useEffect(() => {
+    setExpandedNormId(null);
+    setNormEditMode(false);
+    setNormDraft("");
+    setAddingNorm(false);
+    setNewNormSlotName("");
+    setCreatingKind(null);
+    setNewDocTitle("");
+  }, [threadId]);
+
+  const normRows = useMemo<KnowledgeNormRow[]>(() => {
+    if (project) {
+      if (project.normDocs && project.normDocs.length > 0) {
+        return [...project.normDocs]
+          .sort((a, b) => a.order - b.order)
+          .map((nd, idx) => ({
+            id: nd.id,
+            slot: nd.slot || nd.title,
+            title: nd.title || nd.slot,
+            content:
+              idx === 0 && !nd.content && project.sharedMarkdown
+                ? project.sharedMarkdown
+                : (nd.content ?? ""),
+            order: nd.order,
+            updatedAt: nd.updatedAt,
+            removable: idx >= 2,
+          }));
+      }
+      return [
+        {
+          id: "mem",
+          slot: "项目记忆",
+          title: "项目记忆",
+          content: project.sharedMarkdown ?? "",
+          order: 0,
+          updatedAt: project.updatedAt,
+          removable: false,
+        },
+        {
+          id: "design",
+          slot: "设计规范",
+          title: "设计规范",
+          content: "",
+          order: 1,
+          updatedAt: project.updatedAt,
+          removable: false,
+        },
+      ];
+    }
+
+    if (group) {
+      if (group.normDocs && group.normDocs.length > 0) {
+        return [...group.normDocs]
+          .sort((a, b) => a.order - b.order)
+          .map((nd, idx) => ({
+            id: nd.id,
+            slot: nd.slot || nd.title,
+            title: nd.title || nd.slot,
+            content: nd.content ?? "",
+            order: nd.order,
+            updatedAt: nd.updatedAt,
+            removable: idx >= 2,
+          }));
+      }
+      return [
+        {
+          id: "mem",
+          slot: "项目记忆",
+          title: "项目记忆",
+          content: "",
+          order: 0,
+          updatedAt: group.createdAt,
+          removable: false,
+        },
+        {
+          id: "design",
+          slot: "设计规范",
+          title: "设计规范",
+          content: "",
+          order: 1,
+          updatedAt: group.createdAt,
+          removable: false,
+        },
+      ];
+    }
+
+    if (dmBot && !dmBot.isRemoteFriendBot) {
+      return [
+        {
+          id: "bot_mem_general",
+          slot: "通用记忆",
+          title: "通用记忆",
+          content: dmBot.memoryGeneral ?? "",
+          order: 0,
+          updatedAt: dmBot.createdAt,
+          removable: false,
+        },
+        {
+          id: "bot_mem_private",
+          slot: "主人私密记忆",
+          title: "主人私密记忆",
+          content: dmBot.memoryOwnerPrivate ?? "",
+          order: 1,
+          updatedAt: dmBot.createdAt,
+          removable: false,
+        },
+      ];
+    }
+
+    return [];
+  }, [project, group, dmBot]);
+
+  const scopedDocs = useMemo(() => {
+    const map = new Map<string, DocItem>();
+    const artDocIds = new Set(
+      snapshot.artifacts
+        .filter((a) => a.threadId === threadId && a.docId)
+        .map((a) => a.docId as string),
+    );
+    for (const d of snapshot.docs) {
+      if (
+        (project && d.projectId === project.id) ||
+        (group && d.groupId === group.id) ||
+        (dmBot && d.createdByBotId === dmBot.id) ||
+        artDocIds.has(d.id)
+      ) {
+        map.set(d.id, d);
+      }
+    }
+    return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [snapshot.docs, snapshot.artifacts, threadId, project, group, dmBot]);
+
+  const threadArtifactsCount = useMemo(
+    () => snapshot.artifacts.filter((a) => a.threadId === threadId).length,
+    [snapshot.artifacts, threadId],
+  );
+
+  const persistNormRows = async (rows: KnowledgeNormRow[]) => {
+    const now = Date.now();
+    const payload: ProjectNormDoc[] = rows.map((r, idx) => ({
+      id: r.id,
+      slot: r.slot,
+      title: r.title,
+      content: r.content,
+      order: idx,
+      updatedAt: r.updatedAt || now,
+    }));
+    if (project) {
+      const memRow =
+        payload.find((r) => r.slot === "项目记忆" || r.id === "mem") ?? payload[0];
+      await updateProject(project.id, {
+        normDocs: payload,
+        sharedMarkdown: memRow ? memRow.content : project.sharedMarkdown,
+      });
+    } else if (group) {
+      await updateGroup(group.id, { normDocs: payload });
+    }
+  };
+
+  const handleSaveNormRow = async (row: KnowledgeNormRow) => {
+    setSavingNorm(true);
+    try {
+      if (dmBot && !project && !group) {
+        if (row.id === "bot_mem_private") {
+          await updateBot(dmBot.id, { memoryOwnerPrivate: normDraft });
+        } else {
+          await updateBot(dmBot.id, { memoryGeneral: normDraft });
+        }
+        setNormEditMode(false);
+        return;
+      }
+      const now = Date.now();
+      const nextRows = normRows.map((r) =>
+        r.id === row.id ? { ...r, content: normDraft, updatedAt: now } : r,
+      );
+      await persistNormRows(nextRows);
+      setNormEditMode(false);
+    } finally {
+      setSavingNorm(false);
+    }
+  };
+
+  const handleAddNormSlot = async () => {
+    const slotName = newNormSlotName.trim();
+    if (!slotName) {
+      setAddingNorm(false);
+      return;
+    }
+    const now = Date.now();
+    const newId = `norm_${now}`;
+    const nextRows: KnowledgeNormRow[] = [
+      ...normRows,
+      {
+        id: newId,
+        slot: slotName,
+        title: slotName,
+        content: "",
+        order: normRows.length,
+        updatedAt: now,
+        removable: true,
+      },
+    ];
+    setAddingNorm(false);
+    setNewNormSlotName("");
+    await persistNormRows(nextRows);
+    setExpandedNormId(newId);
+    setNormDraft("");
+    setNormEditMode(true);
+  };
+
+  const handleDeleteNormRow = async (row: KnowledgeNormRow) => {
+    if (!row.removable) return;
+    const nextRows = normRows.filter((r) => r.id !== row.id);
+    await persistNormRows(nextRows);
+    if (expandedNormId === row.id) {
+      setExpandedNormId(null);
+      setNormEditMode(false);
+    }
+  };
+
+  const handleCreateDoc = async () => {
+    if (!creatingKind || creatingDoc) return;
+    const fallbackTitle = creatingKind === "sheet" ? "未命名表格" : "未命名文档";
+    const title = newDocTitle.trim() || fallbackTitle;
+    setCreatingDoc(true);
+    try {
+      const created = await desktopApi.createDoc({
+        title,
+        kind: creatingKind,
+        projectId: project ? project.id : null,
+        groupId: group ? group.id : null,
+        visibility: project ? "shared" : "private",
+      });
+      await refreshSnapshot();
+      setCreatingKind(null);
+      setNewDocTitle("");
+      if (created?.id) {
+        openDocInWorkspace(created.id, { summonThreadId: threadId });
+      }
+    } finally {
+      setCreatingDoc(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      {/* 3-Segment Knowledge + Docs + Files Sub-Bar */}
+      <div
+        role="tablist"
+        aria-label="文件与知识分类"
+        className="grid shrink-0 grid-cols-3 gap-0.5 rounded-[10px] p-0.5"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {(
+          [
+            { id: "knowledge" as const, label: "记忆与规范", count: normRows.length },
+            { id: "docs" as const, label: "Doc 文档", count: scopedDocs.length },
+            { id: "files" as const, label: "文件与产物", count: threadArtifactsCount },
+          ]
+        ).map((tab) => {
+          const active = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onSubTabChange(tab.id)}
+              className={cn(
+                "tp-press flex h-[27px] cursor-pointer items-center justify-center gap-1 rounded-[8px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
+                active
+                  ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                  : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+              )}
+            >
+              <span className="truncate">{tab.label}</span>
+              {tab.count > 0 ? (
+                <span className="tp-tabular text-[10px] opacity-70">{tab.count}</span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Sub-tab 1: 项目记忆 & 设计规范 */}
+      {activeSubTab === "knowledge" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              {project ? `${project.name} · 记忆与规范` : "项目记忆 & 设计规范"}
+            </span>
+            {(project || group) && !addingNorm ? (
+              <button
+                type="button"
+                onClick={() => setAddingNorm(true)}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+              >
+                <Plus size={11} />
+                <span>新增规范</span>
+              </button>
+            ) : null}
+          </div>
+
+          {addingNorm ? (
+            <div
+              className="flex items-center gap-1.5 rounded-[10px] p-2"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={newNormSlotName}
+                onChange={(e) => setNewNormSlotName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleAddNormSlot();
+                  if (e.key === "Escape") setAddingNorm(false);
+                }}
+                placeholder="规范名称（如：接口规范 / 术语表）"
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
+              />
+              <Button size="xs" variant="ghost" onClick={() => setAddingNorm(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={!newNormSlotName.trim()}
+                onClick={() => void handleAddNormSlot()}
+              >
+                创建
+              </Button>
+            </div>
+          ) : null}
+
+          {normRows.length === 0 ? (
+            <div
+              className="rounded-[12px] px-4 py-6 text-center text-[12px] text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px dashed var(--edge-hairline)",
+              }}
+            >
+              当前会话暂无可编辑的记忆或设计规范
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {normRows.map((row) => {
+                const isExpanded = expandedNormId === row.id;
+                const preview = summarizeNormLine(row.content);
+                const isDesign = row.slot.includes("设计");
+                const isPrivate = row.id === "bot_mem_private";
+
+                return (
+                  <div
+                    key={row.id}
+                    className="flex flex-col overflow-hidden rounded-[12px]"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isExpanded) {
+                          setExpandedNormId(null);
+                          setNormEditMode(false);
+                        } else {
+                          setExpandedNormId(row.id);
+                          setNormDraft(row.content);
+                          setNormEditMode(false);
+                        }
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]/45"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {isPrivate ? (
+                          <Lock size={13} className="shrink-0 text-[var(--ink-tertiary)]" />
+                        ) : isDesign ? (
+                          <Compass size={13} className="shrink-0 text-[var(--ink-tertiary)]" />
+                        ) : (
+                          <BookOpen size={13} className="shrink-0 text-[var(--ink-tertiary)]" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {row.title}
+                          </div>
+                          {!isExpanded ? (
+                            <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                              {preview || "点击展开编辑 Markdown 内容…"}
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                      {isExpanded ? (
+                        <ChevronDown size={13} className="shrink-0 text-[var(--ink-muted)]" />
+                      ) : (
+                        <ChevronRight size={13} className="shrink-0 text-[var(--ink-muted)]" />
+                      )}
+                    </button>
+
+                    {isExpanded ? (
+                      <div
+                        className="flex flex-col gap-2 px-3 pt-2 pb-3"
+                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] text-[var(--ink-muted)]">
+                            {row.content.trim()
+                              ? `${row.content.trim().length} 字`
+                              : "尚无内容"}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {normEditMode ? (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => {
+                                    setNormDraft(row.content);
+                                    setNormEditMode(false);
+                                  }}
+                                >
+                                  取消
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="primary"
+                                  disabled={savingNorm}
+                                  onClick={() => void handleSaveNormRow(row)}
+                                >
+                                  <Save size={11} />
+                                  <span>{savingNorm ? "保存中…" : "保存"}</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <>
+                                {row.removable ? (
+                                  <button
+                                    type="button"
+                                    title="删除此规范"
+                                    onClick={() => void handleDeleteNormRow(row)}
+                                    className="tp-icon-btn tp-icon-btn-sm"
+                                  >
+                                    <Trash2 size={11.5} />
+                                  </button>
+                                ) : null}
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    setNormDraft(row.content);
+                                    setNormEditMode(true);
+                                  }}
+                                >
+                                  <Pencil size={11} />
+                                  <span>编辑</span>
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {normEditMode ? (
+                          <textarea
+                            autoFocus
+                            rows={8}
+                            value={normDraft}
+                            onChange={(e) => setNormDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                                e.preventDefault();
+                                void handleSaveNormRow(row);
+                              }
+                            }}
+                            placeholder={`编写「${row.title}」Markdown 内容（⌘S 保存）…`}
+                            className="font-mono-code w-full resize-y rounded-[9px] p-2.5 text-[12px] leading-[1.58] outline-none"
+                            style={{
+                              background: "var(--bg-canvas)",
+                              border: "0.5px solid var(--edge-strong)",
+                              color: "var(--ink-primary)",
+                            }}
+                          />
+                        ) : row.content.trim() ? (
+                          <div
+                            className="max-h-[260px] overflow-y-auto rounded-[9px] px-3 py-2 text-[12px] leading-[1.6]"
+                            style={{
+                              background: "var(--bg-canvas)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            <Markdown text={row.content} />
+                          </div>
+                        ) : (
+                          <div className="py-2 text-[11.5px] text-[var(--ink-muted)]">
+                            暂无内容，点击右上角「编辑」即可写入。
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Sub-tab 2: Doc 文档 */}
+      {activeSubTab === "docs" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
+          <div className="flex items-center justify-between gap-2 px-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              关联文档与表格 ({scopedDocs.length})
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingKind("doc");
+                  setNewDocTitle("");
+                }}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+              >
+                <Plus size={11} />
+                <span>文档</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingKind("sheet");
+                  setNewDocTitle("");
+                }}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+              >
+                <Plus size={11} />
+                <span>表格</span>
+              </button>
+            </div>
+          </div>
+
+          {creatingKind ? (
+            <div
+              className="flex items-center gap-1.5 rounded-[10px] p-2"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={newDocTitle}
+                onChange={(e) => setNewDocTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCreateDoc();
+                  if (e.key === "Escape") setCreatingKind(null);
+                }}
+                placeholder={creatingKind === "sheet" ? "输入表格标题…" : "输入文档标题…"}
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
+              />
+              <Button size="xs" variant="ghost" onClick={() => setCreatingKind(null)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={creatingDoc}
+                onClick={() => void handleCreateDoc()}
+              >
+                {creatingDoc ? "创建中…" : "创建"}
+              </Button>
+            </div>
+          ) : null}
+
+          {scopedDocs.length === 0 ? (
+            <div
+              className="rounded-[12px] px-4 py-7 text-center text-[12px] text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px dashed var(--edge-hairline)",
+              }}
+            >
+              暂无关联 Doc 文档 · 点击右上角新建或让 Bot 生成文档
+            </div>
+          ) : (
+            <div
+              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {scopedDocs.map((doc) => (
+                <div
+                  key={doc.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2.5 transition-colors hover:bg-[var(--bg-hover)]/45"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openDocInWorkspace(doc.id, { summonThreadId: threadId })}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left"
+                  >
+                    {doc.kind === "sheet" ? (
+                      <FileSpreadsheet size={14} className="shrink-0 text-[var(--ink-secondary)]" />
+                    ) : doc.kind === "code" ? (
+                      <FileCode2 size={14} className="shrink-0 text-[var(--ink-secondary)]" />
+                    ) : (
+                      <FileText size={14} className="shrink-0 text-[var(--ink-secondary)]" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                        {doc.title}
+                      </div>
+                      <div className="tp-tabular truncate text-[10.5px] text-[var(--ink-muted)]">
+                        {doc.kind === "sheet" ? "表格" : doc.kind === "code" ? "代码" : "文档"} ·{" "}
+                        {formatTaskRelativeTime(doc.updatedAt)}
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      title="侧栏速览"
+                      onClick={() => {
+                        onSelectFocus?.({ docId: doc.id, reviewId: null });
+                        onSubTabChange("files");
+                      }}
+                      className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <Eye size={11} />
+                      <span>预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="在文档工作区打开"
+                      onClick={() => openDocInWorkspace(doc.id, { summonThreadId: threadId })}
+                      className="tp-icon-btn tp-icon-btn-sm"
+                    >
+                      <ArrowUpRight size={12.5} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Sub-tab 3: 文件与产物 (existing DockFilesTab with Diff + Preview + Forward) */}
+      {activeSubTab === "files" ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <DockFilesTab
+            threadId={threadId}
+            groupId={groupId}
+            projectId={projectId}
+            focusedDocId={focusedDocId}
+            focusedReviewId={focusedReviewId}
+            onSelectFocus={onSelectFocus}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unified Tab 3: 成员 (Friends · Own Bots · Remote Friend Bots · Quick Add)   */
+/* -------------------------------------------------------------------------- */
+
+export function DockMembersTab({
+  threadId,
+  onMentionBot,
+}: {
+  threadId: string;
+  onMentionBot?: (botName: string) => void;
+}) {
+  const { snapshot, updateGroup } = useAppState();
+  const [showAddExisting, setShowAddExisting] = useState(false);
+  const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === threadId),
+    [snapshot.threads, threadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+  const dmFriend = useMemo(
+    () => (thread?.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
+    [thread, snapshot.friends],
+  );
+
+  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+
+  const botMap = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
+
+  const memberBots = useMemo(
+    () =>
+      group
+        ? group.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b))
+        : dmBot
+          ? [dmBot]
+          : [],
+    [group, dmBot, botMap],
+  );
+
+  const ownMemberBots = useMemo(
+    () => memberBots.filter((b) => !b.isRemoteFriendBot),
+    [memberBots],
+  );
+  const remoteMemberBots = useMemo(
+    () => memberBots.filter((b) => Boolean(b.isRemoteFriendBot)),
+    [memberBots],
+  );
+
+  const groupFriends = useMemo(
+    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, snapshot.friends],
+  );
+
+  const availableBotsToPull = useMemo(() => {
+    if (!group) return [];
+    const allowed = snapshot.bots.filter(
+      (b) =>
+        !b.isRemoteFriendBot &&
+        !group.memberBotIds.includes(b.id) &&
+        isBotAllowedInProject(b, resolvedProjectId),
+    );
+    const resident = allowed.filter((b) => !isExclusiveBot(b));
+    const exclusive = allowed.filter((b) => isExclusiveBot(b));
+    return [...resident, ...exclusive];
+  }, [group, snapshot.bots, resolvedProjectId]);
+
+  const availableFriendsToPull = useMemo(() => {
+    if (!group) return [];
+    return snapshot.friends.filter((f) => !group.memberFriendIds.includes(f.id));
+  }, [group, snapshot.friends]);
+
+  if (!group) {
+    if (dmBot) {
+      const isRemote = Boolean(dmBot.isRemoteFriendBot);
+      return (
+        <div
+          className="flex flex-col gap-3 rounded-[13px] p-3.5"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <BotAvatar bot={dmBot} size={38} />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-[14px] font-medium text-[var(--ink-primary)]">
+                    {dmBot.name}
+                  </span>
+                  {isRemote ? (
+                    <span
+                      className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      来自 {dmBot.ownerName || "好友"}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="truncate text-[11.5px] text-[var(--ink-tertiary)]">
+                  {dmBot.title} · {formatModelLabel(dmBot.model)}
+                </div>
+              </div>
+            </div>
+            <Badge tone={dmBot.busy ? "online" : "neutral"}>
+              {dmBot.busy ? "思考中" : "在线"}
+            </Badge>
+          </div>
+          <div className="text-[11.5px] text-[var(--ink-tertiary)]">
+            宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
+          </div>
+          {isRemote ? (
+            <div
+              className="rounded-[9px] px-2.5 py-2 text-[11.5px] text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              这是好友的机器人，仅可查看与协作，无法修改或删除。
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (dmFriend) {
+      return (
+        <div
+          className="flex items-center justify-between gap-3 rounded-[13px] p-3.5"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <PersonAvatar
+              name={dmFriend.name}
+              avatarUrl={dmFriend.avatarUrl}
+              size={38}
+              online={dmFriend.status === "online"}
+            />
+            <div className="min-w-0">
+              <div className="text-[14px] font-medium text-[var(--ink-primary)]">
+                {dmFriend.name}
+              </div>
+              <div className="font-mono-code truncate text-[11px] text-[var(--ink-tertiary)]">
+                {dmFriend.irohNodeId}
+              </div>
+            </div>
+          </div>
+          <Badge tone={dmFriend.status === "online" ? "online" : "neutral"}>
+            {dmFriend.status === "online" ? "在线" : "离线"}
+          </Badge>
+        </div>
+      );
+    }
+
+    return null;
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Primary Action Strip: + 添加已有成员 & + 快捷新建机器人 */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <Button
+          size="sm"
+          variant={showAddExisting ? "primary" : "secondary"}
+          onClick={() => setShowAddExisting((v) => !v)}
+        >
+          <UserPlus size={12.5} />
+          <span>{showAddExisting ? "收起添加" : "+ 添加已有成员"}</span>
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => setQuickCreateBotOpen(true)}>
+          <Plus size={12.5} />
+          <span>+ 快捷新建机器人</span>
+        </Button>
+      </div>
+
+      {/* Collapsible Picker for Existing Bots & Friends */}
+      {showAddExisting ? (
+        <div
+          className="flex flex-col gap-3 rounded-[12px] p-3"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px dashed var(--edge-strong)",
+          }}
+        >
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+              可拉入的本机机器人 ({availableBotsToPull.length})
+            </span>
+            {availableBotsToPull.length === 0 ? (
+              <span className="text-[11.5px] text-[var(--ink-muted)]">
+                所有可用机器人均已在本群，可点击「+ 快捷新建机器人」创建。
+              </span>
+            ) : (
+              availableBotsToPull.map((b) => {
+                const isOwnExclusive = Boolean(resolvedProjectId && isExclusiveBot(b));
+                return (
+                  <div key={b.id} className="flex items-center justify-between gap-2 py-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <BotAvatar bot={b} size={24} staticOnly />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {b.name}
+                          </span>
+                          {resolvedProjectId ? (
+                            <span
+                              className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+                              style={{
+                                background: isOwnExclusive
+                                  ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                                  : "var(--bg-subtle)",
+                                color: isOwnExclusive
+                                  ? "var(--status-online)"
+                                  : "var(--ink-tertiary)",
+                              }}
+                            >
+                              {isOwnExclusive ? "本项目专属" : "常驻"}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {formatModelLabel(b.model)}
+                        </div>
+                      </div>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() =>
+                        void updateGroup(group.id, {
+                          memberBotIds: [...group.memberBotIds, b.id],
+                        })
+                      }
+                    >
+                      <Plus size={11} /> 拉入
+                    </Button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {availableFriendsToPull.length > 0 ? (
+            <div
+              className="flex flex-col gap-1.5 pt-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+                可拉入的好友 ({availableFriendsToPull.length})
+              </span>
+              {availableFriendsToPull.map((fr) => (
+                <div key={fr.id} className="flex items-center justify-between gap-2 py-1">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <PersonAvatar
+                      name={fr.name}
+                      avatarUrl={fr.avatarUrl}
+                      size={24}
+                      online={fr.status === "online"}
+                    />
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {fr.name}
+                    </span>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      void updateGroup(group.id, {
+                        memberFriendIds: [...group.memberFriendIds, fr.id],
+                      })
+                    }
+                  >
+                    <Plus size={11} /> 邀请
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Own Local Bots */}
+      <div className="flex flex-col gap-1.5">
+        <span className="px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          我的机器人 ({ownMemberBots.length})
+        </span>
+        <div
+          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
+        >
+          {ownMemberBots.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[12px] text-[var(--ink-tertiary)]">
+              尚未拉入本机机器人
+            </div>
+          ) : (
+            ownMemberBots.map((bot) => (
+              <div
+                key={bot.id}
+                className="flex items-center justify-between gap-2 px-3 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar bot={bot} size={28} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                        {bot.name}
+                      </span>
+                      {bot.busy ? <Badge tone="online">思考中</Badge> : null}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                      {formatModelLabel(bot.model)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {onMentionBot ? (
+                    <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
+                      <AtSign size={11} /> TA
+                    </Button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={`移出 ${bot.name}`}
+                    title="移出群聊"
+                    onClick={() =>
+                      void updateGroup(group.id, {
+                        memberBotIds: group.memberBotIds.filter((id) => id !== bot.id),
+                      })
+                    }
+                    className="tp-icon-btn tp-icon-btn-sm"
+                  >
+                    <UserMinus size={13} />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Read-Only Remote Friend Bots */}
+      {remoteMemberBots.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              好友的机器人 ({remoteMemberBots.length})
+            </span>
+            <span className="text-[10.5px] text-[var(--ink-muted)]">只读协作</span>
+          </div>
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {remoteMemberBots.map((bot) => (
+              <div
+                key={bot.id}
+                className="flex items-center justify-between gap-2 px-3 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar bot={bot} size={28} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                        {bot.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        来自 {bot.ownerName || "好友"}
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                      {formatModelLabel(bot.model)} · 只读
+                    </div>
+                  </div>
+                </div>
+
+                {/* Read-only: ONLY allow @TA mention, NO edit or delete/remove button */}
+                {onMentionBot ? (
+                  <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
+                    <AtSign size={11} /> TA
+                  </Button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Group Friends */}
+      <div className="flex flex-col gap-1.5">
+        <span className="px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          协作好友 ({groupFriends.length})
+        </span>
+        {snapshot.friends.length === 0 ? (
+          <div className="px-1 text-[12px] text-[var(--ink-tertiary)]">通讯录暂无好友</div>
+        ) : (
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {snapshot.friends.map((fr) => {
+              const checked = group.memberFriendIds.includes(fr.id);
+              return (
+                <div
+                  key={fr.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Checkbox
+                      checked={checked}
+                      onChange={(next) => {
+                        const ids = next
+                          ? [...group.memberFriendIds, fr.id]
+                          : group.memberFriendIds.filter((id) => id !== fr.id);
+                        void updateGroup(group.id, { memberFriendIds: ids });
+                      }}
+                    />
+                    <PersonAvatar
+                      name={fr.name}
+                      avatarUrl={fr.avatarUrl}
+                      size={24}
+                      online={fr.status === "online"}
+                    />
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {fr.name}
+                    </span>
+                  </div>
+                  <Badge tone={fr.status === "online" ? "online" : "neutral"}>
+                    {fr.status === "online" ? "在线" : "离线"}
+                  </Badge>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Quick Create Bot Modal (auto-adds newly created bot into current group!) */}
+      <QuickCreateBotModal
+        open={quickCreateBotOpen}
+        onClose={() => setQuickCreateBotOpen(false)}
+        exclusiveProjectId={resolvedProjectId}
+        subtitle={`创建完成后将自动加入「${group.name}」。`}
+        onCreated={async (newBot) => {
+          if (!group.memberBotIds.includes(newBot.id)) {
+            await updateGroup(group.id, {
+              memberBotIds: [...group.memberBotIds, newBot.id],
+            });
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unified Tab 4: 设置 (Group Name/Avatar · Routing · Notifications · Danger) */
+/* -------------------------------------------------------------------------- */
+
+export function DockSettingsTab({
+  threadId,
+  onClose,
+}: {
+  threadId: string;
+  onClose: () => void;
+}) {
+  const {
+    snapshot,
+    updateGroup,
+    updateBot,
+    updateThreadFlags,
+    openThread,
+    refreshSnapshot,
+  } = useAppState();
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  const [compacting, setCompacting] = useState(false);
+  const [compactDone, setCompactDone] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setConfirmClear(false);
+    setConfirmDeleteGroup(false);
+  }, [threadId]);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === threadId),
+    [snapshot.threads, threadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+
+  if (!thread) return null;
+
+  const resolvedProjectId = group?.projectId ?? thread.projectId ?? null;
+  const memberBots = group
+    ? group.memberBotIds
+        .map((id) => snapshot.bots.find((b) => b.id === id))
+        .filter((b): b is Bot => Boolean(b))
+    : dmBot
+      ? [dmBot]
+      : [];
+
+  const canRename = Boolean(group || (dmBot && !dmBot.isRemoteFriendBot));
+  const displayTitle = group ? group.name : dmBot ? dmBot.name : thread.title;
+
+  const commitRename = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed || trimmed === displayTitle) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      if (group) {
+        await updateGroup(group.id, { name: trimmed });
+      } else if (dmBot && !dmBot.isRemoteFriendBot) {
+        await updateBot(dmBot.id, { name: trimmed });
+      }
+      setEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const responderValue = group
+    ? group.defaultResponder.kind === "bot"
+      ? `bot:${group.defaultResponder.botId}`
+      : group.defaultResponder.kind
+    : "auto";
+
+  const responderOptions = [
+    { value: "auto", label: "按模型匹配（智能分配响应）" },
+    { value: "mention_only", label: "仅 @ 响应（点名时发言）" },
+    ...(memberBots.length > 0
+      ? memberBots
+      : snapshot.bots.filter((b) => isBotAllowedInProject(b, resolvedProjectId))
+    ).map((b) => ({
+      value: `bot:${b.id}`,
+      label: `指定主理 Bot · ${b.name}`,
+      description: formatModelLabel(b.model),
+    })),
+  ];
+
+  const handleResponderChange = (val: string) => {
+    if (!group) return;
+    let next: DefaultResponderMode;
+    if (val.startsWith("bot:")) {
+      next = { kind: "bot", botId: val.slice(4) };
+    } else if (val === "mention_only") {
+      next = { kind: "mention_only" };
+    } else {
+      next = { kind: "auto" };
+    }
+    void updateGroup(group.id, { defaultResponder: next });
+  };
+
+  const thinkingPresets = snapshot.thinkingPresets ?? [];
+  const globalPresetName = snapshot.activeThinkingPresetId
+    ? thinkingPresets.find((p) => p.id === snapshot.activeThinkingPresetId)?.name ?? "默认"
+    : "无";
+
+  const currentPresetSelection = (() => {
+    if (!group) return snapshot.activeThinkingPresetId ?? "none";
+    if (group.thinkingPresetId === "none") return "none";
+    if (!group.thinkingPresetId) return "follow_global";
+    return group.thinkingPresetId;
+  })();
+
+  const handleSelectThinkingPreset = async (choice: string) => {
+    if (group) {
+      if (choice === "follow_global") {
+        await updateGroup(group.id, {
+          thinkingPresetId: snapshot.activeThinkingPresetId ?? null,
+        });
+      } else if (choice === "none") {
+        await updateGroup(group.id, { thinkingPresetId: "none" });
+      } else {
+        await updateGroup(group.id, { thinkingPresetId: choice });
+      }
+    } else {
+      const nextGlobal = choice === "none" || choice === "follow_global" ? null : choice;
+      await desktopApi.saveThinkingPresets({
+        presets: snapshot.thinkingPresets,
+        activeThinkingPresetId: nextGlobal,
+      });
+      await refreshSnapshot();
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3.5">
+      {/* Group / Room Identity & Name Editor */}
+      <div
+        className="flex items-center gap-3 rounded-[13px] p-3"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        {group ? (
+          <GroupAvatar members={memberBots} size={42} label={group.name} />
+        ) : (
+          <ThreadFace thread={thread} snapshot={snapshot} size={42} showOnline />
+        )}
+
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          {editingTitle ? (
+            <div
+              className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitRename();
+                  if (e.key === "Escape") setEditingTitle(false);
+                }}
+                disabled={savingTitle}
+                className="min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-[var(--ink-primary)] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="保存名称"
+                onClick={() => void commitRename()}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <Check size={12.5} />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[14px] font-medium text-[var(--ink-primary)]">
+                {displayTitle}
+              </span>
+              {canRename ? (
+                <button
+                  type="button"
+                  aria-label="修改名称"
+                  title="修改名称"
+                  onClick={() => {
+                    setTitleDraft(displayTitle);
+                    setEditingTitle(true);
+                  }}
+                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                >
+                  <Pencil size={11.5} />
+                </button>
+              ) : null}
+            </div>
+          )}
+          <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
+            {group
+              ? `${memberBots.length} 位机器人${group.memberFriendIds.length > 0 ? ` · ${group.memberFriendIds.length} 位好友` : ""}`
+              : dmBot
+                ? `${dmBot.title || "AI 成员"} · ${formatModelLabel(dmBot.model)}`
+                : "协作会话"}
+          </span>
+        </div>
+      </div>
+
+      {/* Group Default Responder & Routing */}
+      {group ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-[13px] p-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            默认响应与路由机制
+          </span>
+          {group.memberFriendIds.length > 0 ? (
+            <div
+              className="rounded-[9px] px-2.5 py-2 text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              多人共享群已关闭默认回复人 · 需要 AI 协助时请 @指定成员 或点击消息「唤醒成员」
+            </div>
+          ) : (
+            <SelectMenu
+              value={responderValue}
+              onChange={handleResponderChange}
+              options={responderOptions}
+              className="w-full"
+            />
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[12px] text-[var(--ink-secondary)]">群内路由模式</span>
+            <div
+              className="inline-flex rounded-[8px] p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(
+                [
+                  { id: "auto" as const, label: "智能匹配" },
+                  { id: "by_member" as const, label: "按成员" },
+                ]
+              ).map((opt) => {
+                const active = (group.recipientRouting ?? "auto") === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => void updateGroup(group.id, { recipientRouting: opt.id })}
+                    className={cn(
+                      "h-[22px] cursor-pointer rounded-[6px] border-0 px-2 text-[11px] outline-none transition-colors",
+                      active
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Thinking Module Preset */}
+      {thinkingPresets.length > 0 ? (
+        <div
+          className="flex flex-col gap-1.5 rounded-[13px] p-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            {group ? "本群思维预设" : "全局思维预设"}
+          </span>
+          <SelectMenu
+            value={currentPresetSelection}
+            onChange={(val) => void handleSelectThinkingPreset(val)}
+            options={[
+              ...(group
+                ? [{ value: "follow_global", label: `跟随全局（${globalPresetName}）` }]
+                : []),
+              { value: "none", label: "无（仅手动 /skill 时触发）" },
+              ...thinkingPresets.map((p) => ({
+                value: p.id,
+                label: p.name,
+                description: p.description,
+              })),
+            ]}
+            className="w-full"
+          />
+        </div>
+      ) : null}
+
+      {/* Notifications & Visibility */}
+      <div
+        className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          borderColor: "var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">置顶聊天</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">固定在左侧消息列表顶部</div>
+          </div>
+          <Switch
+            checked={thread.pinned}
+            onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
+          />
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 px-3 py-2.5"
+          style={{ borderColor: "var(--edge-hairline)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">不显示该聊天</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              暂时折叠隐藏，收到新消息或搜索时恢复
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={async () => {
+              await updateThreadFlags(thread.id, { hidden: true });
+              const fallback = snapshot.threads.find((t) => t.id !== thread.id && !t.hidden);
+              if (fallback) openThread(fallback.id);
+            }}
+          >
+            <EyeOff size={11} /> 隐藏
+          </Button>
+        </div>
+      </div>
+
+      {/* Context Maintenance */}
+      <div
+        className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          borderColor: "var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">压缩对话上下文</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              提炼历史摘要以释放上下文窗口
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={compacting}
+            onClick={async () => {
+              setCompacting(true);
+              try {
+                await desktopApi.clearOrCompactThread(thread.id, "compact");
+                await refreshSnapshot();
+                setCompactDone(true);
+                window.setTimeout(() => setCompactDone(false), 1600);
+              } finally {
+                setCompacting(false);
+              }
+            }}
+          >
+            <Minimize2 size={11} />
+            {compacting ? "压缩中…" : compactDone ? "已压缩" : "压缩"}
+          </Button>
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 px-3 py-2.5"
+          style={{ borderColor: "var(--edge-hairline)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">清空聊天记录</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              清除当前消息流（保留文档与成员）
+            </div>
+          </div>
+          {confirmClear ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="xs" variant="ghost" onClick={() => setConfirmClear(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={clearing}
+                onClick={async () => {
+                  setClearing(true);
+                  try {
+                    await desktopApi.clearOrCompactThread(thread.id, "clear");
+                    await refreshSnapshot();
+                    setConfirmClear(false);
+                  } finally {
+                    setClearing(false);
+                  }
+                }}
+              >
+                确认清空
+              </Button>
+            </div>
+          ) : (
+            <Button size="xs" variant="secondary" onClick={() => setConfirmClear(true)}>
+              <Trash2 size={11} /> 清空
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Danger Zone: Delete / Leave Group */}
+      {group ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-[13px] px-3 py-2.5"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, var(--edge-hairline))",
+          }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium" style={{ color: "var(--status-danger)" }}>
+              删除并解散群聊
+            </div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              永久移除该群聊会话（项目文档不受影响）
+            </div>
+          </div>
+          {confirmDeleteGroup ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteGroup(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={deletingGroup}
+                onClick={async () => {
+                  setDeletingGroup(true);
+                  try {
+                    await desktopApi.deleteGroup(group.id);
+                    await refreshSnapshot();
+                    onClose();
+                  } finally {
+                    setDeletingGroup(false);
+                  }
+                }}
+              >
+                确认删除
+              </Button>
+            </div>
+          ) : (
+            <Button size="xs" variant="danger" onClick={() => setConfirmDeleteGroup(true)}>
+              删除群聊
+            </Button>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* UnifiedRightSidebar: Single Tabbed Right Panel Replacing Legacy Drawer     */
+/* -------------------------------------------------------------------------- */
+
+export interface UnifiedRightSidebarProps {
+  openTabs: RightPanelTab[];
+  activeTab: RightPanelTab;
+  osSubTab: OsSubTab;
+  filesSubTab: FilesSubTab;
+  onSelectTab: (tab: RightPanelTab) => void;
+  onAddTab: (tab: RightPanelTab) => void;
+  onCloseTab: (tab: RightPanelTab) => void;
+  onOsSubTabChange: (sub: OsSubTab) => void;
+  onFilesSubTabChange: (sub: FilesSubTab) => void;
+  onClose: () => void;
+  focusedDocId?: string | null;
+  focusedReviewId?: string | null;
+  focusedBotId?: string | null;
+  onSelectBotFocus?: (botId: string | null) => void;
+  onSelectFileFocus?: (next: { docId?: string | null; reviewId?: string | null }) => void;
+  onMentionBot?: (botName: string) => void;
+}
+
+export function UnifiedRightSidebar({
+  openTabs,
+  activeTab,
+  osSubTab,
+  filesSubTab,
+  onSelectTab,
+  onAddTab,
+  onCloseTab,
+  onOsSubTabChange,
+  onFilesSubTabChange,
+  onClose,
+  focusedDocId,
+  focusedReviewId,
+  focusedBotId,
+  onSelectBotFocus,
+  onSelectFileFocus,
+  onMentionBot,
+}: UnifiedRightSidebarProps) {
+  const { snapshot, activeThreadId } = useAppState();
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
+    [snapshot.threads, activeThreadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+
+  const memberBots = useMemo(() => {
+    const map = new Map(snapshot.bots.map((b) => [b.id, b]));
+    if (group) {
+      return group.memberBotIds.map((id) => map.get(id)).filter((b): b is Bot => Boolean(b));
+    }
+    return dmBot ? [dmBot] : [];
+  }, [group, dmBot, snapshot.bots]);
+
+  const runningProcCount = useMemo(
+    () => snapshot.processes.filter((p) => p.status === "running").length,
+    [snapshot.processes],
+  );
+  const pendingDiffCount = useMemo(() => {
+    if (!thread) return 0;
+    const direct = snapshot.reviewDiffs.filter(
+      (d) => d.threadId === thread.id && d.status === "pending",
+    );
+    return direct.length > 0
+      ? direct.length
+      : snapshot.reviewDiffs.filter((d) => d.status === "pending").length;
+  }, [snapshot.reviewDiffs, thread]);
+
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (addMenuRef.current?.contains(e.target as Node | null)) return;
+      setAddMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setAddMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [addMenuOpen]);
+
+  if (!thread) return null;
+
+  const visibleTabs = openTabs.length > 0 ? openTabs : [activeTab];
+  const resolvedActiveTab = visibleTabs.includes(activeTab) ? activeTab : visibleTabs[0]!;
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+    >
+      {/* Multi-Tab Header Bar */}
+      <div
+        className="flex h-[42px] shrink-0 items-center justify-between gap-1 px-2"
+        style={{
+          background: "var(--bg-panel)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1">
+          {visibleTabs.map((tab) => {
+            const meta = RIGHT_PANEL_TAB_META[tab];
+            const Icon = meta.icon;
+            const isActive = tab === resolvedActiveTab;
+            const showDot =
+              (tab === "os" && runningProcCount > 0) ||
+              (tab === "files" && pendingDiffCount > 0);
+            const dotColor = tab === "os" ? "var(--status-online)" : "var(--status-warning)";
+
+            return (
+              <div
+                key={tab}
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={0}
+                onClick={() => onSelectTab(tab)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectTab(tab);
+                  }
+                }}
+                className={cn(
+                  "group relative flex h-[28px] shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[7px] pl-2.5 pr-1.5 text-[12px] outline-none transition-all",
+                  isActive
+                    ? "bg-[var(--bg-canvas)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                    : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+                style={
+                  isActive
+                    ? { border: "0.5px solid var(--edge-hairline)" }
+                    : { border: "0.5px solid transparent" }
+                }
+              >
+                <Icon size={12.5} strokeWidth={1.8} className="shrink-0" />
+                <span className="leading-none">{meta.label}</span>
+                {showDot ? (
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      tab === "os" && "animate-pulse",
+                    )}
+                    style={{ background: dotColor }}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  aria-label={`关闭 ${meta.label} 标签页`}
+                  title={`关闭 ${meta.label}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab);
+                  }}
+                  className={cn(
+                    "ml-0.5 inline-flex h-[16px] w-[16px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] outline-none transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus:outline-none",
+                    isActive ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-80",
+                  )}
+                >
+                  <X size={11} strokeWidth={1.9} />
+                </button>
+              </div>
+            );
+          })}
+
+          {/* + Dropdown to open/switch between the 4 tabs */}
+          <div ref={addMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              aria-label="打开标签页"
+              title="打开标签页"
+              onClick={() => setAddMenuOpen((v) => !v)}
+              className={cn(
+                "inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus:outline-none",
+                addMenuOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
+              )}
+            >
+              <Plus size={14} strokeWidth={1.8} />
+            </button>
+
+            {addMenuOpen ? (
+              <div
+                className="absolute top-[32px] left-0 z-50 flex w-[184px] flex-col gap-0.5 rounded-[11px] p-1"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-popover)",
+                }}
+              >
+                {ALL_RIGHT_PANEL_TABS.map((tab) => {
+                  const meta = RIGHT_PANEL_TAB_META[tab];
+                  const Icon = meta.icon;
+                  const alreadyOpen = visibleTabs.includes(tab);
+                  return (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => {
+                        onAddTab(tab);
+                        setAddMenuOpen(false);
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-hover)] focus:outline-none"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Icon
+                          size={13.5}
+                          strokeWidth={1.75}
+                          className="shrink-0 text-[var(--ink-secondary)]"
+                        />
+                        <span className="truncate">{meta.label}</span>
+                      </span>
+                      {alreadyOpen ? (
+                        <Check size={12} strokeWidth={2} className="shrink-0 text-[var(--ink-muted)]" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          aria-label="收起右侧栏"
+          title="收起右侧栏"
+          onClick={onClose}
+          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus:outline-none"
+        >
+          <X size={14.5} strokeWidth={1.8} />
+        </button>
+      </div>
+
+      {/* Active Tab Content */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 py-3">
+        {resolvedActiveTab === "os" ? (
+          <DockOsTab
+            threadId={thread.id}
+            memberBots={memberBots}
+            activeSubTab={osSubTab}
+            onSubTabChange={onOsSubTabChange}
+            focusedBotId={focusedBotId}
+            onSelectBotFocus={onSelectBotFocus}
+          />
+        ) : null}
+        {resolvedActiveTab === "files" ? (
+          <DockFilesHubTab
+            threadId={thread.id}
+            groupId={group?.id}
+            projectId={resolvedProjectId}
+            activeSubTab={filesSubTab}
+            onSubTabChange={onFilesSubTabChange}
+            focusedDocId={focusedDocId}
+            focusedReviewId={focusedReviewId}
+            onSelectFocus={onSelectFileFocus}
+          />
+        ) : null}
+        {resolvedActiveTab === "members" ? (
+          <DockMembersTab threadId={thread.id} onMentionBot={onMentionBot} />
+        ) : null}
+        {resolvedActiveTab === "settings" ? (
+          <DockSettingsTab threadId={thread.id} onClose={onClose} />
+        ) : null}
+      </div>
+    </div>
+  );
+}

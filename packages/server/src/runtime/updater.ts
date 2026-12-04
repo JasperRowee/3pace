@@ -59,6 +59,8 @@ export interface UpdaterStatus {
   lastCheckedAt: number | null;
   latestRelease: ReleaseManifest | null;
   updateAvailable: boolean;
+  readyToRestart: boolean;
+  readyVersion: string | null;
   downloadState: UpdaterDownloadState;
 }
 
@@ -106,6 +108,9 @@ interface GitHubReleaseAsset {
 
 const DEFAULT_BASE_DIR = path.join(os.homedir(), ".3pace");
 const ACTIVE_BUNDLE_FILENAME = "active-bundle.json";
+const BACKGROUND_INITIAL_DELAY_MS = 15_000;
+const BACKGROUND_POLL_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const LAUNCHD_SELF_UPDATE_LABEL = "io.3pace.selfupdate";
 
 let lastCheckedAt: number | null = null;
 let cachedLatestRelease: ReleaseManifest | null = null;
@@ -115,6 +120,11 @@ let downloadState: UpdaterDownloadState = {
   totalBytes: 0,
   percent: 0,
 };
+let backgroundUpdaterStarted = false;
+let backgroundUpdaterBaseDir: string | undefined;
+let backgroundInitialTimer: ReturnType<typeof setTimeout> | null = null;
+let backgroundIntervalTimer: ReturnType<typeof setInterval> | null = null;
+let backgroundCheckInFlight = false;
 
 function readPackageVersion(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -481,6 +491,13 @@ export function getUpdaterStatus(baseDir = DEFAULT_BASE_DIR): UpdaterStatus {
     resetDownloadState();
   }
 
+  const hasReadyFile =
+    downloadState.phase === "ready" &&
+    Boolean(downloadState.version) &&
+    Boolean(downloadState.filePath && fs.existsSync(downloadState.filePath));
+  const readyToRestart = hasReadyFile;
+  const readyVersion = readyToRestart ? (downloadState.version ?? null) : null;
+
   return {
     ok: true,
     currentVersion,
@@ -492,8 +509,88 @@ export function getUpdaterStatus(baseDir = DEFAULT_BASE_DIR): UpdaterStatus {
     lastCheckedAt,
     latestRelease: cachedLatestRelease,
     updateAvailable,
+    readyToRestart,
+    readyVersion,
     downloadState: getDownloadState(),
   };
+}
+
+async function runBackgroundAutoUpdateCycle(): Promise<void> {
+  if (process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST)) {
+    return;
+  }
+  if (backgroundCheckInFlight) return;
+  backgroundCheckInFlight = true;
+  try {
+    const baseDir = backgroundUpdaterBaseDir ?? DEFAULT_BASE_DIR;
+    const cfg = loadUpdaterConfig(baseDir);
+    if (cfg.autoCheck === false) return;
+
+    const check = await checkForUpdates(baseDir);
+    if (!check.ok || !check.updateAvailable || !check.latestRelease?.downloadUrl) {
+      return;
+    }
+
+    const targetVersion = check.latestRelease.version;
+    if (downloadState.phase === "downloading" || downloadState.phase === "verifying") {
+      return;
+    }
+    if (
+      downloadState.phase === "ready" &&
+      downloadState.version &&
+      compareSemver(downloadState.version, targetVersion) === 0 &&
+      downloadState.filePath &&
+      fs.existsSync(downloadState.filePath)
+    ) {
+      return;
+    }
+
+    await startInstallerDownload({ autoOpen: false, baseDir });
+  } catch {
+    // Non-fatal: background auto-update silently retries on the next cycle
+  } finally {
+    backgroundCheckInFlight = false;
+  }
+}
+
+export function startBackgroundAutoUpdater(baseDir?: string): void {
+  if (process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST)) {
+    return;
+  }
+  if (baseDir) {
+    backgroundUpdaterBaseDir = baseDir;
+  }
+  if (backgroundUpdaterStarted) {
+    return;
+  }
+  backgroundUpdaterStarted = true;
+
+  backgroundInitialTimer = setTimeout(() => {
+    backgroundInitialTimer = null;
+    void runBackgroundAutoUpdateCycle();
+  }, BACKGROUND_INITIAL_DELAY_MS);
+  if (typeof backgroundInitialTimer.unref === "function") {
+    backgroundInitialTimer.unref();
+  }
+
+  backgroundIntervalTimer = setInterval(() => {
+    void runBackgroundAutoUpdateCycle();
+  }, BACKGROUND_POLL_INTERVAL_MS);
+  if (typeof backgroundIntervalTimer.unref === "function") {
+    backgroundIntervalTimer.unref();
+  }
+}
+
+export function stopBackgroundAutoUpdater(): void {
+  if (backgroundInitialTimer) {
+    clearTimeout(backgroundInitialTimer);
+    backgroundInitialTimer = null;
+  }
+  if (backgroundIntervalTimer) {
+    clearInterval(backgroundIntervalTimer);
+    backgroundIntervalTimer = null;
+  }
+  backgroundUpdaterStarted = false;
 }
 
 export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<UpdateCheckResult> {
@@ -597,12 +694,50 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 function detectTargetAppPath(): string {
   const match = /^(.+\.app)\/Contents\//.exec(process.execPath);
   if (match?.[1]) {
     return match[1];
   }
   return "/Applications/3pace.app";
+}
+
+function buildSelfUpdateLaunchAgentPlist(label: string, scriptPath: string, logPath: string): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${xmlEscape(label)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    "    <string>/bin/sh</string>",
+    `    <string>${xmlEscape(scriptPath)}</string>`,
+    "  </array>",
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>KeepAlive</key>",
+    "  <false/>",
+    "  <key>ProcessType</key>",
+    "  <string>Interactive</string>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${xmlEscape(logPath)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${xmlEscape(logPath)}</string>`,
+    "</dict>",
+    "</plist>",
+    "",
+  ].join("\n");
 }
 
 export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
@@ -627,27 +762,36 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
   }
 
   const targetAppPath = detectTargetAppPath();
-  const scriptPath = path.join(os.tmpdir(), `3pace-self-update-${Date.now()}.sh`);
+  const homeDir = os.homedir();
+  const stateDir = path.join(homeDir, ".3pace");
+  const scriptPath = path.join(stateDir, "self-update.sh");
+  const logPath = path.join(stateDir, "updater.log");
+  const launchAgentsDir = path.join(homeDir, "Library", "LaunchAgents");
+  const plistPath = path.join(launchAgentsDir, `${LAUNCHD_SELF_UPDATE_LABEL}.plist`);
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "";
+
   const scriptContent = [
     "#!/bin/sh",
     "set -u",
     'PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"',
     "export PATH",
     "",
-    'LOG_DIR="$HOME/.3pace"',
-    'LOG="$LOG_DIR/updater.log"',
+    `LOG_DIR=${shellSingleQuote(stateDir)}`,
+    `LOG=${shellSingleQuote(logPath)}`,
     'mkdir -p "$LOG_DIR" 2>/dev/null || true',
     'exec >>"$LOG" 2>&1',
     "",
     `DMG=${shellSingleQuote(filePath)}`,
     `TARGET_APP=${shellSingleQuote(targetAppPath)}`,
-    `SCRIPT=${shellSingleQuote(scriptPath)}`,
+    `PLIST=${shellSingleQuote(plistPath)}`,
+    `LAUNCHD_LABEL=${shellSingleQuote(LAUNCHD_SELF_UPDATE_LABEL)}`,
+    'UID_NUM=$(id -u 2>/dev/null || echo "")',
     'MNT=""',
     'STAGE_DIR=""',
     "REOPEN_APP=0",
     "REOPENED=0",
     "",
-    'log() { echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] $*"; }',
+    'log() { echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [pid=$$ ppid=$(ps -o ppid= -p $$ 2>/dev/null | tr -d " ")] $*"; }',
     "",
     "cleanup() {",
     '  if [ -n "$MNT" ]; then',
@@ -657,10 +801,13 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     '  if [ -n "$STAGE_DIR" ]; then',
     '    rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true',
     "  fi",
-    '  rm -f "$SCRIPT" >/dev/null 2>&1 || true',
     '  if [ "$REOPEN_APP" = "1" ] && [ "$REOPENED" = "0" ]; then',
     '    log "EXIT trap: reopening $TARGET_APP"',
-    '    open -a "$TARGET_APP" >/dev/null 2>&1 || true',
+    '    open -n -a "$TARGET_APP" >/dev/null 2>&1 || open -a "$TARGET_APP" >/dev/null 2>&1 || true',
+    "  fi",
+    '  rm -f "$PLIST" >/dev/null 2>&1 || true',
+    '  if [ -n "$UID_NUM" ]; then',
+    '    launchctl bootout "gui/$UID_NUM/$LAUNCHD_LABEL" >/dev/null 2>&1 || true',
     "  fi",
     "}",
     "trap cleanup EXIT",
@@ -676,7 +823,7 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     "  exit 1",
     "fi",
     "",
-    'if ! hdiutil attach -nobrowse -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
+    'if ! hdiutil attach -nobrowse -readonly -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
     '  log "WARN: initial hdiutil attach failed; detaching existing mounts and retrying"',
     '  DMG_BASE=$(basename "$DMG")',
     '  hdiutil info 2>/dev/null | awk -v base="$DMG_BASE" \'/image-path/ { match_img = (index($0, base) > 0) } match_img && /^\\/dev\\// { print $1; match_img = 0 }\' | while read -r dev; do',
@@ -686,7 +833,7 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     '    [ -d "$vol" ] && hdiutil detach "$vol" -force >/dev/null 2>&1 || true',
     "  done",
     "  sleep 0.5",
-    '  if ! hdiutil attach -nobrowse -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
+    '  if ! hdiutil attach -nobrowse -readonly -noverify -quiet -mountpoint "$MNT" "$DMG"; then',
     '    log "ERROR: hdiutil attach failed on retry; aborting without quitting running app"',
     "    exit 1",
     "  fi",
@@ -708,27 +855,62 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     'MNT=""',
     'log "Staged 3pace.app successfully in $STAGE_DIR"',
     "",
-    "# Phase 2: Staging succeeded — arm REOPEN_APP trap, quit running app, replace bundle, relaunch",
+    "# Phase 2: Staging succeeded — arm REOPEN_APP trap, quit running app politely (up to 6s), then pkill if needed",
     "REOPEN_APP=1",
-    "sleep 0.4",
-    "",
-    'osascript -e \'tell application "3pace" to quit\' >/dev/null 2>&1 || true',
-    "sleep 0.8",
-    'pkill -TERM -f "3pace.app" 2>/dev/null || true',
-    "lsof -ti :19300 2>/dev/null | xargs kill -TERM 2>/dev/null || true",
-    "sleep 1.0",
-    "",
-    'pkill -KILL -f "3pace.app" 2>/dev/null || true',
-    "lsof -ti :19300 2>/dev/null | xargs kill -KILL 2>/dev/null || true",
     "sleep 0.3",
+    "",
+    'log "Requesting 3pace to quit via AppleScript"',
+    'osascript -e \'tell application "3pace" to quit\' >/dev/null 2>&1 || true',
+    "",
+    "WAIT_COUNT=0",
+    "while [ $WAIT_COUNT -lt 12 ]; do",
+    '  if ! pgrep -f "3pace.app" >/dev/null 2>&1 && ! lsof -ti :19300 >/dev/null 2>&1; then',
+    '    log "3pace exited cleanly after $((WAIT_COUNT * 500))ms"',
+    "    break",
+    "  fi",
+    "  sleep 0.5",
+    "  WAIT_COUNT=$((WAIT_COUNT + 1))",
+    "done",
+    "",
+    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -ti :19300 >/dev/null 2>&1; then',
+    '  log "3pace still running after graceful wait; sending SIGTERM"',
+    '  pkill -TERM -f "3pace.app" 2>/dev/null || true',
+    "  lsof -ti :19300 2>/dev/null | xargs kill -TERM 2>/dev/null || true",
+    "  sleep 1.0",
+    "fi",
+    "",
+    'if pgrep -f "3pace.app" >/dev/null 2>&1 || lsof -ti :19300 >/dev/null 2>&1; then',
+    '  log "3pace still running after SIGTERM; sending SIGKILL"',
+    '  pkill -KILL -f "3pace.app" 2>/dev/null || true',
+    "  lsof -ti :19300 2>/dev/null | xargs kill -KILL 2>/dev/null || true",
+    "  sleep 0.4",
+    "fi",
     "",
     'TARGET_PARENT=$(dirname "$TARGET_APP")',
     'if [ -w "$TARGET_PARENT" ]; then',
-    '  log "Replacing $TARGET_APP directly"',
-    '  if ! (rm -rf "$TARGET_APP" && ditto "$STAGE_DIR/3pace.app" "$TARGET_APP"); then',
-    '    log "ERROR: direct replacement failed"',
+    '  log "Atomically replacing $TARGET_APP"',
+    '  TARGET_NEW="${TARGET_APP}.new"',
+    '  TARGET_OLD="${TARGET_APP}.old"',
+    '  rm -rf "$TARGET_NEW" "$TARGET_OLD" 2>/dev/null || true',
+    '  if ! ditto "$STAGE_DIR/3pace.app" "$TARGET_NEW"; then',
+    '    log "ERROR: failed to stage replacement bundle at $TARGET_NEW"',
+    '    rm -rf "$TARGET_NEW" 2>/dev/null || true',
     "    exit 1",
     "  fi",
+    '  if [ -e "$TARGET_APP" ]; then',
+    '    if ! mv "$TARGET_APP" "$TARGET_OLD"; then',
+    '      log "ERROR: failed to move existing app to $TARGET_OLD"',
+    '      rm -rf "$TARGET_NEW" 2>/dev/null || true',
+    "      exit 1",
+    "    fi",
+    "  fi",
+    '  if ! mv "$TARGET_NEW" "$TARGET_APP"; then',
+    '    log "ERROR: failed to move $TARGET_NEW into place; rolling back"',
+    '    if [ -e "$TARGET_OLD" ]; then mv "$TARGET_OLD" "$TARGET_APP" 2>/dev/null || true; fi',
+    '    rm -rf "$TARGET_NEW" 2>/dev/null || true',
+    "    exit 1",
+    "  fi",
+    '  rm -rf "$TARGET_OLD" 2>/dev/null || true',
     "else",
     '  log "Target directory $TARGET_PARENT is not writable; requesting administrator privileges"',
     '  if ! osascript -e "do shell script \\"rm -rf \\" & quoted form of \\"$TARGET_APP\\" & \\" && ditto \\" & quoted form of \\"$STAGE_DIR/3pace.app\\" & \\" \\" & quoted form of \\"$TARGET_APP\\" with administrator privileges"; then',
@@ -743,12 +925,74 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     "",
     'log "Update installed successfully; launching $TARGET_APP"',
     "REOPENED=1",
-    'open -a "$TARGET_APP"',
+    'open -n -a "$TARGET_APP" || open -a "$TARGET_APP" || true',
+    "",
+    "LAUNCH_VERIFIED=0",
+    "VERIFY_COUNT=0",
+    "while [ $VERIFY_COUNT -lt 10 ]; do",
+    "  sleep 0.5",
+    '  if pgrep -f "$TARGET_APP" >/dev/null 2>&1 || pgrep -x "3pace" >/dev/null 2>&1; then',
+    "    LAUNCH_VERIFIED=1",
+    '    log "Verified $TARGET_APP launched successfully"',
+    "    break",
+    "  fi",
+    "  VERIFY_COUNT=$((VERIFY_COUNT + 1))",
+    "done",
+    'if [ "$LAUNCH_VERIFIED" = "0" ]; then',
+    '  log "WARN: $TARGET_APP not detected after initial launch; retrying open"',
+    '  open -n -a "$TARGET_APP" || open -a "$TARGET_APP" || true',
+    "fi",
+    'log "Self-update finished"',
     "",
   ].join("\n");
 
   try {
+    fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(scriptPath, scriptContent, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(scriptPath, 0o755);
+
+    // Launch outside Electron's process tree via macOS launchd (gui/<uid> LaunchAgent)
+    if (uid) {
+      try {
+        fs.mkdirSync(launchAgentsDir, { recursive: true });
+        const plistContent = buildSelfUpdateLaunchAgentPlist(LAUNCHD_SELF_UPDATE_LABEL, scriptPath, logPath);
+        fs.writeFileSync(plistPath, plistContent, { encoding: "utf8", mode: 0o644 });
+
+        const domain = `gui/${uid}`;
+        spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHD_SELF_UPDATE_LABEL}`], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
+
+        const bootstrapRes = spawnSync("launchctl", ["bootstrap", domain, plistPath], {
+          encoding: "utf8",
+          timeout: 10_000,
+        });
+        if (bootstrapRes.status === 0) {
+          return {
+            ok: true,
+            message: "正在替换安装并自动重启 3pace…",
+          };
+        }
+      } catch {
+        // fall through to launchctl submit / detached spawn fallback
+      }
+    }
+
+    // Fallback 1: launchctl submit (detached under launchd)
+    const submitLabel = `${LAUNCHD_SELF_UPDATE_LABEL}.${Date.now()}`;
+    const submitRes = spawnSync("launchctl", ["submit", "-l", submitLabel, "--", "/bin/sh", scriptPath], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    if (submitRes.status === 0) {
+      return {
+        ok: true,
+        message: "正在替换安装并自动重启 3pace…",
+      };
+    }
+
+    // Fallback 2: detached shell spawn
     const child = spawn("/bin/sh", [scriptPath], {
       detached: true,
       stdio: "ignore",
@@ -760,7 +1004,7 @@ export function installAndRestartFromDownloadedDmg(): InstallAndRestartResult {
     };
   } catch (err) {
     try {
-      if (fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath);
+      if (fs.existsSync(plistPath)) fs.unlinkSync(plistPath);
     } catch {
       // ignore
     }

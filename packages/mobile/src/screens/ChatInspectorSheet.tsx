@@ -213,6 +213,11 @@ export function ChatInspectorSheet({
       ? group.defaultResponder.botId
       : (group?.defaultResponder.kind ?? "auto");
 
+  const targetDmBot =
+    thread.kind === "bot_dm"
+      ? snapshot.bots.find((b) => b.id === thread.targetId || b.dmThreadId === thread.id)
+      : undefined;
+
   const activeFriends = snapshot.friends.filter((f) => !f.removedByPeer);
 
   return (
@@ -298,104 +303,159 @@ export function ChatInspectorSheet({
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {snapshot.bots
                         .filter((b) => botIds.includes(b.id))
-                        .map((b) => (
-                          <div
-                            key={b.id}
-                            style={{
-                              padding: "9px 11px",
-                              borderRadius: 13,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 10,
-                            }}
-                          >
-                            <BotAvatar bot={b} size={28} showBusyDot />
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--m-ink)" }}>{b.name}</div>
-                              <div
-                                style={{
-                                  fontSize: 11.5,
-                                  color: "var(--m-ink-3)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {b.model || b.engine} · {b.ownerDeviceName}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void removeBot(b.id)}
-                              className="tp-tap"
+                        .map((b) => {
+                          const isRemote = b.isRemoteFriendBot === true;
+                          return (
+                            <div
+                              key={b.id}
                               style={{
-                                height: 28,
-                                minHeight: 28,
-                                padding: "0 10px",
-                                borderRadius: 999,
+                                padding: "9px 11px",
+                                borderRadius: 13,
                                 border: "1px solid var(--m-border)",
                                 background: "var(--m-surface)",
-                                color: "var(--m-ink-2)",
-                                fontSize: 11.5,
-                                fontWeight: 550,
-                                gap: 4,
-                                flexShrink: 0,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
                               }}
                             >
-                              <UserMinus size={11.5} />
-                              <span>移除</span>
-                            </button>
-                          </div>
-                        ))}
+                              <BotAvatar bot={b} size={28} showBusyDot />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      fontSize: 13.5,
+                                      fontWeight: 500,
+                                      color: "var(--m-ink)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {b.name}
+                                  </span>
+                                  {isRemote && (
+                                    <span
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: 500,
+                                        padding: "1px 6px",
+                                        borderRadius: 999,
+                                        border: "0.5px solid var(--m-border)",
+                                        background: "var(--m-subtle)",
+                                        color: "var(--m-ink-2)",
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      来自 {b.ownerName || "好友"}
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--m-ink-3)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {b.model || b.engine} · {b.ownerDeviceName}
+                                </div>
+                              </div>
+                              {!isRemote && (
+                                <button
+                                  type="button"
+                                  onClick={() => void removeBot(b.id)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    padding: "0 10px",
+                                    borderRadius: 999,
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink-2)",
+                                    fontSize: 11.5,
+                                    fontWeight: 500,
+                                    gap: 4,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <UserMinus size={11.5} />
+                                  <span>移除</span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
 
                       {snapshot.bots
                         .filter((b) => !botIds.includes(b.id) && (!project || project.botIds.includes(b.id)))
-                        .map((b) => (
-                          <div
-                            key={b.id}
-                            style={{
-                              padding: "9px 11px",
-                              borderRadius: 13,
-                              border: "1px dashed var(--m-border)",
-                              background: "var(--m-surface)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                              <BotAvatar bot={b} size={24} />
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>{b.name}</div>
-                                <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>{b.model || b.engine}</div>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void pullBot(b.id)}
-                              className="tp-tap"
+                        .map((b) => {
+                          const isRemote = b.isRemoteFriendBot === true;
+                          return (
+                            <div
+                              key={b.id}
                               style={{
-                                height: 28,
-                                minHeight: 28,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "none",
-                                background: "var(--m-capsule-bg)",
-                                color: "var(--m-capsule-ink)",
-                                fontSize: 11.5,
-                                fontWeight: 600,
-                                gap: 4,
-                                flexShrink: 0,
+                                padding: "9px 11px",
+                                borderRadius: 13,
+                                border: "1px dashed var(--m-border)",
+                                background: "var(--m-surface)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
                               }}
                             >
-                              <UserPlus size={11.5} />
-                              <span>拉进群</span>
-                            </button>
-                          </div>
-                        ))}
+                              <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                                <BotAvatar bot={b} size={24} />
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                    <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>{b.name}</span>
+                                    {isRemote && (
+                                      <span
+                                        style={{
+                                          fontSize: 10,
+                                          fontWeight: 500,
+                                          padding: "1px 6px",
+                                          borderRadius: 999,
+                                          border: "0.5px solid var(--m-border)",
+                                          background: "var(--m-subtle)",
+                                          color: "var(--m-ink-2)",
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        来自 {b.ownerName || "好友"}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>{b.model || b.engine}</div>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void pullBot(b.id)}
+                                className="tp-tap"
+                                style={{
+                                  height: 28,
+                                  minHeight: 28,
+                                  padding: "0 10px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "var(--m-capsule-bg)",
+                                  color: "var(--m-capsule-ink)",
+                                  fontSize: 11.5,
+                                  fontWeight: 500,
+                                  gap: 4,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <UserPlus size={11.5} />
+                                <span>拉进群</span>
+                              </button>
+                            </div>
+                          );
+                        })}
                     </div>
                   </div>
 
@@ -531,6 +591,52 @@ export function ChatInspectorSheet({
                     </div>
                   </div>
                 </>
+              ) : targetDmBot ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div
+                    style={{
+                      padding: "11px 12px",
+                      borderRadius: 13,
+                      border: "1px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <BotAvatar bot={targetDmBot} size={32} showBusyDot />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 14, fontWeight: 500, color: "var(--m-ink)" }}>
+                          {targetDmBot.name}
+                        </span>
+                        {targetDmBot.isRemoteFriendBot === true && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
+                            }}
+                          >
+                            来自 {targetDmBot.ownerName || "好友"}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                        {targetDmBot.model || targetDmBot.engine} · {targetDmBot.ownerDeviceName}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
+                    {targetDmBot.isRemoteFriendBot === true
+                      ? `该机器人来自好友 ${targetDmBot.ownerName || ""}，仅支持查看与对话，无法编辑或删除。`
+                      : `当前为与 ${targetDmBot.name} 的直连私聊会话。如需多人或多 AI 协同，可新建群聊并拉入成员。`}
+                  </div>
+                </div>
               ) : (
                 <div style={{ fontSize: 13.5, color: "var(--m-ink-2)", lineHeight: 1.6 }}>
                   当前为直连私聊会话（{thread.title}）。如需多人或多 AI 协同，可新建群聊并拉入成员。

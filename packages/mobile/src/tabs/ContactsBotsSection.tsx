@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import type { Bot, BotCallPolicy, Project } from "@3pace/shared";
 import { BotAvatar, Switch } from "@3pace/ui";
-import { ChevronRight, MessageSquare, Shield, X } from "lucide-react";
+import { ChevronRight, Lock, MessageSquare, Shield, Trash2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 
 export interface ContactsBotsSectionProps {
@@ -39,15 +39,23 @@ export function ContactsBotsSection({
   onOpenThread,
 }: ContactsBotsSectionProps) {
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
+  const [deletingBot, setDeletingBot] = useState(false);
+  const [deletedBotIds, setDeletedBotIds] = useState<Record<string, boolean>>({});
 
   const projectNameById = useMemo(() => {
     return new Map((projects ?? []).map((p) => [p.id, p.name]));
   }, [projects]);
 
+  const visibleBots = useMemo(
+    () => bots.filter((b) => !deletedBotIds[b.id]),
+    [bots, deletedBotIds],
+  );
+
   const { globalBots, exclusiveBots } = useMemo(() => {
     const globalList: Bot[] = [];
     const exclusiveList: Bot[] = [];
-    for (const bot of bots) {
+    for (const bot of visibleBots) {
       if (!bot.exclusiveProjectId) {
         globalList.push(bot);
       } else {
@@ -55,11 +63,11 @@ export function ContactsBotsSection({
       }
     }
     return { globalBots: globalList, exclusiveBots: exclusiveList };
-  }, [bots]);
+  }, [visibleBots]);
 
   const selectedBot = useMemo(
-    () => (selectedBotId ? bots.find((b) => b.id === selectedBotId) ?? null : null),
-    [bots, selectedBotId],
+    () => (selectedBotId ? visibleBots.find((b) => b.id === selectedBotId) ?? null : null),
+    [visibleBots, selectedBotId],
   );
 
   const toggleField = async (
@@ -67,19 +75,39 @@ export function ContactsBotsSection({
     key: keyof Omit<BotCallPolicy, "allowedCallers">,
     nextVal: boolean,
   ) => {
+    if (bot.isRemoteFriendBot === true) return;
     const current = botPolicyOverrides[bot.id] ?? bot.callPolicy;
     const updated: BotCallPolicy = { ...current, [key]: nextVal };
     onUpdateBotPolicyLocal(bot.id, updated);
     await api.updateBotPolicy(bot.id, updated);
   };
 
+  const handleDeleteBot = async (bot: Bot) => {
+    if (bot.isRemoteFriendBot === true || deletingBot) return;
+    setDeletingBot(true);
+    try {
+      const ok = await api.deleteBot(bot.id);
+      if (ok) {
+        setDeletedBotIds((prev) => ({ ...prev, [bot.id]: true }));
+        setConfirmDeleteBotId(null);
+        setSelectedBotId(null);
+      }
+    } finally {
+      setDeletingBot(false);
+    }
+  };
+
   const renderBotRow = (bot: Bot) => {
     const pillText = bot.model || bot.engine;
+    const isRemote = bot.isRemoteFriendBot === true;
     return (
       <button
         key={bot.id}
         type="button"
-        onClick={() => setSelectedBotId(bot.id)}
+        onClick={() => {
+          setConfirmDeleteBotId(null);
+          setSelectedBotId(bot.id);
+        }}
         className="tp-hairline-b"
         style={{
           width: "100%",
@@ -105,13 +133,13 @@ export function ContactsBotsSection({
             minWidth: 0,
             display: "flex",
             alignItems: "center",
-            gap: 7,
+            gap: 6,
           }}
         >
           <span
             style={{
               fontSize: 14.5,
-              fontWeight: 600,
+              fontWeight: 500,
               letterSpacing: "-0.01em",
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -120,23 +148,44 @@ export function ContactsBotsSection({
           >
             {bot.name}
           </span>
-          <span
-            style={{
-              fontSize: 10.5,
-              fontWeight: 550,
-              padding: "1.5px 6px",
-              borderRadius: 6,
-              background: "var(--m-subtle)",
-              color: "var(--m-ink-3)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              maxWidth: 116,
-              flexShrink: 1,
-            }}
-          >
-            {pillText}
-          </span>
+          {isRemote ? (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 500,
+                padding: "1.5px 6px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-2)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                maxWidth: 120,
+                flexShrink: 1,
+              }}
+            >
+              来自 {bot.ownerName || "好友"}
+            </span>
+          ) : (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 400,
+                padding: "1.5px 6px",
+                borderRadius: 6,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-3)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                maxWidth: 116,
+                flexShrink: 1,
+              }}
+            >
+              {pillText}
+            </span>
+          )}
         </div>
 
         <span
@@ -249,8 +298,8 @@ export function ContactsBotsSection({
                 padding: "14px 16px 12px",
               }}
             >
-              <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
-                Bot 详情与权限
+              <span style={{ fontSize: 16, fontWeight: 500, letterSpacing: "-0.015em" }}>
+                {selectedBot.isRemoteFriendBot === true ? "Bot 详情（只读）" : "Bot 详情与权限"}
               </span>
               <button
                 type="button"
@@ -275,9 +324,26 @@ export function ContactsBotsSection({
                 <BotAvatar bot={selectedBot} size={52} showBusyDot />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 17, fontWeight: 700, letterSpacing: "-0.02em" }}>
+                    <span style={{ fontSize: 17, fontWeight: 500, letterSpacing: "-0.02em" }}>
                       {selectedBot.name}
                     </span>
+                    {selectedBot.isRemoteFriendBot === true && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          fontSize: 11,
+                          fontWeight: 500,
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
+                        }}
+                      >
+                        来自 {selectedBot.ownerName || "好友"}
+                      </span>
+                    )}
                     <span
                       style={{
                         display: "inline-flex",
@@ -385,77 +451,168 @@ export function ContactsBotsSection({
                 ))}
               </div>
 
-              {/* Call Policy & Privacy Isolation Switches */}
-              <div style={{ marginTop: 18 }}>
+              {/* Call Policy & Privacy Isolation Switches (read-only for remote friend bots) */}
+              {selectedBot.isRemoteFriendBot === true ? (
                 <div
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 12,
-                    fontWeight: 650,
-                    color: "var(--m-ink-3)",
-                    marginBottom: 8,
-                  }}
-                >
-                  <Shield size={13} />
-                  <span>调用权限与隐私隔离（在 {selectedBot.ownerDeviceName} 生效）</span>
-                </div>
-
-                <div
-                  style={{
+                    marginTop: 16,
+                    padding: "12px 13px",
                     borderRadius: 14,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    overflow: "hidden",
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-card-soft)",
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
+                    color: "var(--m-ink-2)",
                   }}
                 >
-                  {POLICY_TOGGLES.map((item, idx) => {
-                    const isPrivacy = item.key === "exposeOwnerPrivateMemoryInGroups";
-                    return (
-                      <div
-                        key={item.key}
-                        className={idx > 0 ? "tp-hairline-t" : undefined}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 12,
-                          padding: "11px 13px",
-                        }}
-                      >
-                        <div style={{ flex: 1, minWidth: 0 }}>
+                  <Lock size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    该机器人来自好友 {selectedBot.ownerName || ""}，仅支持查看信息与对话，无法编辑配置或删除。
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div style={{ marginTop: 18 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "var(--m-ink-3)",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <Shield size={13} />
+                      <span>调用权限与隐私隔离（在 {selectedBot.ownerDeviceName} 生效）</span>
+                    </div>
+
+                    <div
+                      style={{
+                        borderRadius: 14,
+                        border: "1px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      {POLICY_TOGGLES.map((item, idx) => {
+                        const isPrivacy = item.key === "exposeOwnerPrivateMemoryInGroups";
+                        return (
                           <div
+                            key={item.key}
+                            className={idx > 0 ? "tp-hairline-t" : undefined}
                             style={{
-                              fontSize: 13,
-                              fontWeight: isPrivacy ? 600 : 450,
-                              color: "var(--m-ink)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 12,
+                              padding: "11px 13px",
                             }}
                           >
-                            {item.label}
-                          </div>
-                          {item.hint && (
-                            <div
-                              style={{
-                                fontSize: 11,
-                                color: "var(--m-ink-3)",
-                                marginTop: 2,
-                                lineHeight: 1.45,
-                              }}
-                            >
-                              {item.hint}
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: isPrivacy ? 500 : 400,
+                                  color: "var(--m-ink)",
+                                }}
+                              >
+                                {item.label}
+                              </div>
+                              {item.hint && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--m-ink-3)",
+                                    marginTop: 2,
+                                    lineHeight: 1.45,
+                                  }}
+                                >
+                                  {item.hint}
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                        <Switch
-                          checked={Boolean(selectedPolicy[item.key])}
-                          onChange={(next) => void toggleField(selectedBot, item.key, next)}
-                        />
+                            <Switch
+                              checked={Boolean(selectedPolicy[item.key])}
+                              onChange={(next) => void toggleField(selectedBot, item.key, next)}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Delete local bot (inline 2-step confirmation) */}
+                  <div style={{ marginTop: 16 }}>
+                    {confirmDeleteBotId === selectedBot.id ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <button
+                          type="button"
+                          disabled={deletingBot}
+                          onClick={() => setConfirmDeleteBotId(null)}
+                          className="tp-tap"
+                          style={{
+                            flex: 1,
+                            height: 38,
+                            borderRadius: 11,
+                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-surface)",
+                            color: "var(--m-ink-2)",
+                            fontSize: 13,
+                            fontWeight: 500,
+                          }}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingBot}
+                          onClick={() => void handleDeleteBot(selectedBot)}
+                          className="tp-tap"
+                          style={{
+                            flex: 1,
+                            height: 38,
+                            borderRadius: 11,
+                            border: "none",
+                            background: "#DC2626",
+                            color: "#FFFFFF",
+                            fontSize: 13,
+                            fontWeight: 500,
+                            gap: 5,
+                          }}
+                        >
+                          <Trash2 size={13} />
+                          <span>{deletingBot ? "删除中…" : "确认删除"}</span>
+                        </button>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteBotId(selectedBot.id)}
+                        className="tp-tap"
+                        style={{
+                          width: "100%",
+                          height: 38,
+                          borderRadius: 11,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          color: "#DC2626",
+                          fontSize: 13,
+                          fontWeight: 500,
+                          gap: 5,
+                        }}
+                      >
+                        <Trash2 size={13.5} />
+                        <span>删除机器人</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

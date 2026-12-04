@@ -1,5 +1,5 @@
 import React from "react";
-import { BookUser, CalendarClock, LayoutGrid, MessageSquare, User } from "lucide-react";
+import { CalendarCheck2, LayoutGrid, MessageCircle, User, Users } from "lucide-react";
 
 export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
 
@@ -42,10 +42,10 @@ export function MobileTabBar({
   onSelectTab,
 }: MobileTabBarProps) {
   const items = [
-    { id: "chats", label: "消息", Icon: MessageSquare, badge: totalUnread },
-    { id: "plans", label: "计划", Icon: CalendarClock, badge: 0 },
+    { id: "chats", label: "消息", Icon: MessageCircle, badge: totalUnread },
+    { id: "plans", label: "计划", Icon: CalendarCheck2, badge: 0 },
     { id: "hub", label: "工作台", Icon: LayoutGrid, badge: needsYouCount },
-    { id: "contacts", label: "通讯录", Icon: BookUser, badge: 0 },
+    { id: "contacts", label: "通讯录", Icon: Users, badge: 0 },
     { id: "me", label: "我的", Icon: User, badge: 0 },
   ] as const;
 

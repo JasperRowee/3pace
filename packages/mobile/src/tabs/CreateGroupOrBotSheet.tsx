@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AiEngineId, AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
+import type { AiEngineId, AppBootstrapSnapshot, Bot, EngineAccountStatus } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { BrandLogoIcon, engineToBrand } from "../lib/brandModels.tsx";
 
 export type CreateSheetMode = "group" | "bot" | "friend";
 
@@ -69,6 +70,13 @@ export function CreateGroupOrBotSheet({
   const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
   const [submittingGroup, setSubmittingGroup] = useState(false);
 
+  // Inline quick-create bot inside Group mode
+  const [inlineBotOpen, setInlineBotOpen] = useState(false);
+  const [inlineBotName, setInlineBotName] = useState("");
+  const [inlineBotRole, setInlineBotRole] = useState("");
+  const [inlineCreatingBot, setInlineCreatingBot] = useState(false);
+  const [locallyCreatedBots, setLocallyCreatedBots] = useState<Bot[]>([]);
+
   // --- Mode: Bot ---
   const [botName, setBotName] = useState("");
   const [botRole, setBotRole] = useState("");
@@ -92,9 +100,10 @@ export function CreateGroupOrBotSheet({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const lookupSeqRef = useRef(0);
 
-  // Fetch locally connected engines when in bot mode
+  // Fetch locally connected engines when in bot mode or group inline bot creator
   useEffect(() => {
-    if (mode !== "bot") return;
+    if (mode !== "bot" && !(mode === "group" && inlineBotOpen)) return;
+    if (engines.length > 0) return;
     let active = true;
     setEnginesLoading(true);
     setErrorMsg(null);
@@ -112,7 +121,7 @@ export function CreateGroupOrBotSheet({
     return () => {
       active = false;
     };
-  }, [mode, api]);
+  }, [mode, inlineBotOpen, engines.length, api]);
 
   const connectedEngines = useMemo(() => {
     return engines.filter((e) => Boolean(e.available || e.cliInstalled || e.apiKeyConfigured));
@@ -242,6 +251,16 @@ export function CreateGroupOrBotSheet({
     return () => window.clearTimeout(timer);
   }, [mode, peerNodeInput, base, api]);
 
+  const availableBots = useMemo(() => {
+    const merged = [...snapshot.bots];
+    for (const lb of locallyCreatedBots) {
+      if (!merged.some((b) => b.id === lb.id)) {
+        merged.push(lb);
+      }
+    }
+    return merged;
+  }, [snapshot.bots, locallyCreatedBots]);
+
   const activeFriends = useMemo(
     () => snapshot.friends.filter((f) => !f.removedByPeer),
     [snapshot.friends],
@@ -286,6 +305,43 @@ export function CreateGroupOrBotSheet({
     }
   };
 
+  const handleInlineCreateBot = async () => {
+    const trimmedName = inlineBotName.trim();
+    if (!trimmedName || !activeEngine || !selectedModelId || inlineCreatingBot) return;
+    setInlineCreatingBot(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${base}/api/bots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({
+          name: trimmedName,
+          title: inlineBotRole.trim() || "通用智能助手",
+          engine: activeEngine.engine,
+          model: selectedModelId,
+        }),
+      });
+      if (!res.ok) {
+        setErrorMsg("快捷创建机器人失败，请重试");
+        return;
+      }
+      const data = (await res.json()) as { ok?: boolean; bot?: Bot };
+      if (data.bot?.id) {
+        const created = data.bot;
+        setLocallyCreatedBots((prev) => (prev.some((b) => b.id === created.id) ? prev : [...prev, created]));
+        setSelectedBotIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      }
+      setInlineBotName("");
+      setInlineBotRole("");
+      setInlineBotOpen(false);
+      await triggerRefresh();
+    } catch {
+      setErrorMsg("网络连接失败，请检查桌面服务");
+    } finally {
+      setInlineCreatingBot(false);
+    }
+  };
+
   const handleCreateBot = async () => {
     const trimmedName = botName.trim();
     if (!trimmedName || !activeEngine || !selectedModelId || submittingBot) return;
@@ -294,7 +350,7 @@ export function CreateGroupOrBotSheet({
     try {
       const res = await fetch(`${base}/api/bots`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({
           name: trimmedName,
           title: botRole.trim() || "通用智能助手",
@@ -481,16 +537,188 @@ export function CreateGroupOrBotSheet({
                 />
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
-                  选择 AI 成员（已选 {selectedBotIds.length}）
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                    选择 AI 成员（已选 {selectedBotIds.length}）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineBotOpen((v) => !v);
+                      setErrorMsg(null);
+                    }}
+                    className="tp-tap"
+                    style={{
+                      height: 26,
+                      minHeight: 26,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: inlineBotOpen ? "var(--m-subtle)" : "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                    }}
+                  >
+                    <span>{inlineBotOpen ? "收起新建" : "+ 新建机器人"}</span>
+                  </button>
                 </div>
-                {snapshot.bots.length === 0 ? (
-                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无可用机器人</div>
+
+                {/* Inline Quick-Creator for spinning up a bot while creating a group */}
+                {inlineBotOpen && (
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 14,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-card-soft)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 9,
+                    }}
+                  >
+                    <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                      快捷新建机器人（创建后自动加入本群）
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7 }}>
+                      <input
+                        value={inlineBotName}
+                        onChange={(e) => setInlineBotName(e.target.value)}
+                        placeholder="机器人名称，如 Nova"
+                        style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
+                      />
+                      <input
+                        value={inlineBotRole}
+                        onChange={(e) => setInlineBotRole(e.target.value)}
+                        placeholder="角色职责（选填）"
+                        style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
+                      />
+                    </div>
+
+                    {enginesLoading ? (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
+                        <Loader2 size={13} className="animate-spin" />
+                        <span>正在读取已连接引擎…</span>
+                      </div>
+                    ) : connectedEngines.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                        暂未检测到本地已连接的 AI 引擎，请先在桌面端登录或配置 API。
+                      </div>
+                    ) : (
+                      <>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                          {connectedEngines.map((eng) => {
+                            const isSelected = activeEngine?.engine === eng.engine;
+                            const brand = engineToBrand(eng.engine);
+                            return (
+                              <button
+                                key={eng.engine}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedEngineId(eng.engine);
+                                  setSelectedModelId(eng.defaultModel || eng.models?.[0]?.id || "");
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  height: 28,
+                                  minHeight: 28,
+                                  padding: "0 9px",
+                                  borderRadius: 999,
+                                  border: isSelected ? "1px solid var(--m-ink)" : "0.5px solid var(--m-border)",
+                                  background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                  color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                  fontSize: 11.5,
+                                  fontWeight: isSelected ? 500 : 400,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                }}
+                              >
+                                {brand && <BrandLogoIcon brand={brand} size={12} />}
+                                <span>{eng.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {activeEngineModels.length > 0 && (
+                          <select
+                            aria-label="选择模型"
+                            value={selectedModelId}
+                            onChange={(e) => setSelectedModelId(e.target.value)}
+                            style={{
+                              ...inputStyle,
+                              height: 36,
+                              fontSize: 12.5,
+                              padding: "0 10px",
+                              fontFamily: "var(--font-mono)",
+                            }}
+                          >
+                            {activeEngineModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label} ({m.id})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </>
+                    )}
+
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 2 }}>
+                      <button
+                        type="button"
+                        onClick={() => setInlineBotOpen(false)}
+                        className="tp-tap"
+                        style={{
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 10px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          color: "var(--m-ink-2)",
+                          fontSize: 12,
+                          fontWeight: 400,
+                        }}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!inlineBotName.trim() || !activeEngine || !selectedModelId || inlineCreatingBot}
+                        onClick={() => void handleInlineCreateBot()}
+                        className="tp-tap"
+                        style={{
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 12px",
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 12,
+                          fontWeight: 500,
+                          opacity:
+                            inlineBotName.trim() && activeEngine && selectedModelId && !inlineCreatingBot ? 1 : 0.4,
+                        }}
+                      >
+                        {inlineCreatingBot ? "创建中…" : "创建并选中"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {availableBots.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无可用机器人，可点击右上角新建</div>
                 ) : (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
-                    {snapshot.bots.map((bot) => {
+                    {availableBots.map((bot) => {
                       const active = selectedBotIds.includes(bot.id);
+                      const isRemote = bot.isRemoteFriendBot === true;
                       return (
                         <button
                           key={bot.id}
@@ -506,12 +734,26 @@ export function CreateGroupOrBotSheet({
                             background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
                             color: active ? "var(--m-capsule-ink)" : "var(--m-ink)",
                             fontSize: 12.5,
-                            fontWeight: active ? 650 : 500,
+                            fontWeight: active ? 500 : 400,
                             gap: 6,
                           }}
                         >
                           <BotAvatar bot={bot} size={22} />
                           <span>{bot.name}</span>
+                          {isRemote && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 400,
+                                padding: "1px 5px",
+                                borderRadius: 999,
+                                background: active ? "rgba(255,255,255,0.18)" : "var(--m-subtle)",
+                                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                              }}
+                            >
+                              来自 {bot.ownerName || "好友"}
+                            </span>
+                          )}
                           {active && <Check size={12} strokeWidth={2.4} />}
                         </button>
                       );

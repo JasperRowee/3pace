@@ -6,7 +6,7 @@ import type {
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
-import { Box, Check, ChevronDown, ChevronRight, KeyRound, Laptop, MonitorPlay, Plus, RefreshCw } from "lucide-react";
+import { Box, Check, ChevronDown, ChevronRight, KeyRound, Laptop, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
@@ -30,7 +30,7 @@ interface PlatformAccountItem {
 }
 
 interface PlatformSection {
-  id: "chatgpt" | "claude" | "gemini" | "openai";
+  id: "chatgpt" | "claude" | "gemini" | "grok";
   name: string;
   logoSlug: string;
   addEngineId: AiEngineId;
@@ -39,8 +39,21 @@ interface PlatformSection {
   accounts: PlatformAccountItem[];
 }
 
+type OfficialApiEngineId =
+  | "openai"
+  | "grok"
+  | "deepseek"
+  | "kimi"
+  | "qwen"
+  | "glm"
+  | "minimax"
+  | "muse"
+  | "step"
+  | "hunyuan"
+  | "doubao";
+
 interface OfficialApiPlatformSpec {
-  engine: "grok" | "deepseek" | "kimi" | "qwen" | "glm";
+  engine: OfficialApiEngineId;
   name: string;
   logoSlug: string;
   defaultBaseUrl: string;
@@ -50,12 +63,12 @@ interface OfficialApiPlatformSpec {
 
 const OFFICIAL_API_PLATFORMS: ReadonlyArray<OfficialApiPlatformSpec> = [
   {
-    engine: "grok",
-    name: "Grok (xAI)",
-    logoSlug: "grok",
-    defaultBaseUrl: "https://api.x.ai/v1",
-    defaultModel: "grok-4-7",
-    keyPlaceholder: "xai-...",
+    engine: "openai",
+    name: "OpenAI API",
+    logoSlug: "openai",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-5.4",
+    keyPlaceholder: "sk-...",
   },
   {
     engine: "deepseek",
@@ -88,6 +101,46 @@ const OFFICIAL_API_PLATFORMS: ReadonlyArray<OfficialApiPlatformSpec> = [
     defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4",
     defaultModel: "glm-5-3",
     keyPlaceholder: "输入智谱 API Key",
+  },
+  {
+    engine: "minimax",
+    name: "MiniMax",
+    logoSlug: "minimax",
+    defaultBaseUrl: "https://api.minimax.chat/v1",
+    defaultModel: "minimax-m3.1-pro",
+    keyPlaceholder: "输入 MiniMax API Key",
+  },
+  {
+    engine: "muse",
+    name: "Muse",
+    logoSlug: "muse",
+    defaultBaseUrl: "https://api.muse.ai/v1",
+    defaultModel: "muse-wonder",
+    keyPlaceholder: "输入 Muse API Key",
+  },
+  {
+    engine: "step",
+    name: "阶跃星辰 Step",
+    logoSlug: "step",
+    defaultBaseUrl: "https://api.stepfun.com/v1",
+    defaultModel: "step-5",
+    keyPlaceholder: "输入 StepFun API Key",
+  },
+  {
+    engine: "hunyuan",
+    name: "腾讯混元 HY",
+    logoSlug: "hunyuan",
+    defaultBaseUrl: "https://api.hunyuan.cloud.tencent.com/v1",
+    defaultModel: "hunyuan-t1",
+    keyPlaceholder: "输入混元 API Key",
+  },
+  {
+    engine: "doubao",
+    name: "豆包 Doubao",
+    logoSlug: "doubao",
+    defaultBaseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    defaultModel: "doubao-seed-2.0-pro",
+    keyPlaceholder: "输入火山方舟 API Key",
   },
 ];
 
@@ -262,6 +315,8 @@ export function AiSettingsTab({
   onPatchSettings: (patch: Record<string, unknown>) => Promise<void>;
 }) {
   const [showCustomApi, setShowCustomApi] = useState(false);
+  const [showMoreApiPlatforms, setShowMoreApiPlatforms] = useState(false);
+  const [openCodeInstalled, setOpenCodeInstalled] = useState(false);
   const [fallbackModel, setFallbackModel] = useState(settings.ai.fallbackModel);
   const [savedFallback, setSavedFallback] = useState(false);
 
@@ -292,8 +347,35 @@ export function AiSettingsTab({
   useEffect(() => {
     let active = true;
     void desktopApi.fetchSystemPermissions().then((res) => {
-      if (active && res.environments.length > 0) {
+      if (!active) return;
+      if (res.environments.length > 0) {
         setEnvironments(res.environments);
+      }
+      const raw = res as unknown as {
+        openCodeInstalled?: boolean;
+        openCode?: { installed?: boolean };
+        environments?: Array<{ id?: string; available?: boolean }>;
+      };
+      const detected = Boolean(
+        raw.openCodeInstalled ||
+          raw.openCode?.installed ||
+          raw.environments?.some((env) => env.id?.toLowerCase().includes("opencode") && env.available),
+      );
+      if (detected) setOpenCodeInstalled(true);
+    });
+    void desktopApi.fetchEnginesStatus().then((res) => {
+      if (!active || !res) return;
+      const raw = res as unknown as {
+        openCodeInstalled?: boolean;
+        openCode?: { installed?: boolean };
+        engines?: Array<{ openCodeInstalled?: boolean }>;
+      };
+      if (
+        raw.openCodeInstalled ||
+        raw.openCode?.installed ||
+        raw.engines?.some((e) => e.openCodeInstalled)
+      ) {
+        setOpenCodeInstalled(true);
       }
     });
     return () => {
@@ -448,29 +530,26 @@ export function AiSettingsTab({
       accounts: geminiAccountItems,
     });
 
-    // 4. OpenAI API — only show in main list if explicitly configured with API key or custom accounts
-    const openaiEng = byEngine.get("openai");
-    const hasConfiguredOpenAi = Boolean(
-      openaiEng &&
-        (openaiEng.apiKeyConfigured ||
-          (openaiEng.accounts?.some((a) => !a.isDefault || a.apiKeyConfigured) ?? false)),
-    );
-    if (openaiEng && hasConfiguredOpenAi) {
-      sections.push({
-        id: "openai",
-        name: "OpenAI API",
-        logoSlug: "openai",
-        addEngineId: "openai",
-        ready: openaiEng.available,
-        statusText: openaiEng.available ? "API 已连" : "已配置",
-        accounts: buildSingleEngineAccounts(openaiEng),
-      });
-    }
+    // 4. Grok (xAI — CLI or API key)
+    const grokEng = byEngine.get("grok") ?? {
+      ...makeFallbackEngine("grok", "Grok (xAI)"),
+      baseUrl: "https://api.x.ai/v1",
+      defaultModel: "grok-4-7",
+    };
+    sections.push({
+      id: "grok",
+      name: "Grok (xAI)",
+      logoSlug: "grok",
+      addEngineId: "grok",
+      ready: grokEng.available,
+      statusText: grokEng.available ? (grokEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
+      accounts: buildSingleEngineAccounts(grokEng),
+    });
 
     return sections;
   }, [engines]);
 
-  // Build the 5 official OpenAI-compatible API platforms (Grok, DeepSeek, Kimi, Qwen, GLM)
+  // Build all OpenAI-compatible API platforms (OpenAI API, DeepSeek, Kimi, Qwen, GLM, MiniMax, Muse, Step, 混元, 豆包)
   const officialApiItems = useMemo(() => {
     const byEngine = new Map<AiEngineId, EngineAccountStatus>();
     for (const eng of engines) {
@@ -501,6 +580,16 @@ export function AiSettingsTab({
       };
     });
   }, [engines]);
+
+  const boundApiItems = useMemo(
+    () => officialApiItems.filter((item) => item.connected),
+    [officialApiItems],
+  );
+
+  const unboundApiItems = useMemo(
+    () => officialApiItems.filter((item) => !item.connected),
+    [officialApiItems],
+  );
 
   const activeDetailSelection = useMemo(() => {
     if (!detailTarget) return { engine: null, account: null };
@@ -645,14 +734,14 @@ export function AiSettingsTab({
         </Button>
       </div>
 
-      {/* Section 1: Subscription & Local Engines (CLI + API) */}
+      {/* Section 1: Bound & Local CLI Engines (ChatGPT, Claude, Gemini, Grok + any bound API platform) */}
       <div className="flex flex-col gap-4">
         <div className="flex items-baseline justify-between px-0.5">
           <h3 className="m-0 font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>
-            订阅与本地引擎（CLI + API）
+            已绑定 / 本地 CLI 引擎
           </h3>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-            支持多账号隔离与实时额度监控
+            支持多账号隔离、额度保护与实时监控
           </span>
         </div>
 
@@ -893,218 +982,508 @@ export function AiSettingsTab({
           );
         })}
 
-        {/* Section 2: Official OpenAI-Compatible API Platforms (5 platforms) */}
-        <section className="flex flex-col gap-2 pt-1">
-          <div className="flex items-baseline justify-between px-0.5">
-            <h3 className="m-0 font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)", letterSpacing: "0.01em" }}>
-              官方 API 平台（OpenAI 兼容）
-            </h3>
-            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              填入官方 API Key 即刻接入，点击行可查看账单与热力图
-            </span>
-          </div>
+        {/* Bound API Engines promoted directly into Section 1 */}
+        {boundApiItems.length > 0 ? (
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center justify-between px-0.5">
+              <span className="font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                已绑定 API 平台（{boundApiItems.length}）
+              </span>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                点击查看额度保护与热力图
+              </span>
+            </div>
+            <div
+              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {boundApiItems.map((item) => {
+                const isEditing = editingApiEngine === item.spec.engine;
+                const billingBadge = formatBillingBadge(item.account);
+                const rowFeedback = apiFeedback?.engine === item.spec.engine ? apiFeedback : null;
 
-          <div
-            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-            style={{
-              background: "var(--bg-panel)",
-              border: "0.5px solid var(--edge-hairline)",
-              borderColor: "var(--edge-hairline)",
-            }}
-          >
-            {officialApiItems.map((item) => {
-              const isEditing = editingApiEngine === item.spec.engine;
-              const billingBadge = formatBillingBadge(item.account);
-              const rowFeedback = apiFeedback?.engine === item.spec.engine ? apiFeedback : null;
-
-              return (
-                <div
-                  key={item.spec.engine}
-                  className="flex flex-col"
-                  style={{ borderColor: "var(--edge-hairline)" }}
-                >
-                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDetailTarget({
-                          engineId: item.engine.engine,
-                          accountId: item.account.id,
-                        })
-                      }
-                      className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer outline-none focus:outline-none"
-                    >
-                      <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={28} iconSize={16} />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className="truncate font-medium"
-                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            {item.spec.name}
-                          </span>
-                          <span
-                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                              background: item.connected
-                                ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                                : "var(--bg-subtle)",
-                              color: item.connected ? "var(--status-online)" : "var(--ink-muted)",
-                            }}
-                          >
-                            <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{ background: item.connected ? "var(--status-online)" : "var(--edge-strong)" }}
-                            />
-                            {item.connected ? "已连接" : "未配置"}
-                          </span>
-                          {billingBadge ? (
-                            <span
-                              className="tp-tabular rounded-full px-2 py-0.5"
-                              style={{
-                                fontSize: 10.5,
-                                background: "var(--bg-subtle)",
-                                color: "var(--ink-tertiary)",
-                              }}
-                            >
-                              {billingBadge}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div
-                          className="font-mono-code mt-0.5 truncate"
-                          style={{ fontSize: 11, color: "var(--ink-muted)" }}
-                          title={item.effectiveBaseUrl}
-                        >
-                          {item.effectiveBaseUrl}
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant={isEditing ? "secondary" : item.connected ? "ghost" : "secondary"}
-                        onClick={() => handleOpenApiEditor(item)}
-                      >
-                        <KeyRound size={11.5} />
-                        {isEditing ? "收起" : item.connected ? "更新 Key" : "配置 Key"}
-                      </Button>
+                return (
+                  <div
+                    key={item.spec.engine}
+                    className="flex flex-col"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]">
                       <button
                         type="button"
-                        aria-label={`查看 ${item.spec.name} 账号详情`}
                         onClick={() =>
                           setDetailTarget({
                             engineId: item.engine.engine,
                             accountId: item.account.id,
                           })
                         }
-                        className="tp-icon-btn tp-icon-btn-sm shrink-0"
-                        style={{ color: "var(--ink-muted)" }}
+                        className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer outline-none focus:outline-none"
                       >
-                        <ChevronRight size={14} />
+                        <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={26} iconSize={15} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="truncate font-medium"
+                              style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                            >
+                              {item.spec.name}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                                background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
+                                color: "var(--status-online)",
+                              }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: "var(--status-online)" }}
+                              />
+                              已连接
+                            </span>
+                            {billingBadge ? (
+                              <span
+                                className="tp-tabular rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                {billingBadge}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            className="font-mono-code mt-0.5 truncate"
+                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            title={item.effectiveBaseUrl}
+                          >
+                            {item.effectiveModel} · {item.effectiveBaseUrl}
+                          </div>
+                        </div>
                       </button>
-                    </div>
-                  </div>
 
-                  {isEditing ? (
-                    <div
-                      className="flex flex-col gap-2.5 px-3.5 py-3"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        borderTop: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        <label className="flex flex-col gap-1 sm:col-span-1">
-                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-                            API Key
-                          </span>
-                          <input
-                            autoFocus
-                            type="password"
-                            value={apiDraftKey}
-                            onChange={(e) => setApiDraftKey(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
-                            placeholder={item.connected ? "留空保持现有 Key" : item.spec.keyPlaceholder}
-                            className="tp-input font-mono-code"
-                            style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
-                          />
-                        </label>
-                        <label className="flex flex-col gap-1 sm:col-span-1">
-                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-                            Base URL
-                          </span>
-                          <input
-                            type="text"
-                            value={apiDraftBaseUrl}
-                            onChange={(e) => setApiDraftBaseUrl(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
-                            placeholder={item.spec.defaultBaseUrl}
-                            className="tp-input font-mono-code"
-                            style={{ height: 30, fontSize: 11.5, background: "var(--bg-elevated)" }}
-                          />
-                        </label>
-                        <label className="flex flex-col gap-1 sm:col-span-1">
-                          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-                            默认模型
-                          </span>
-                          <input
-                            type="text"
-                            value={apiDraftModel}
-                            onChange={(e) => setApiDraftModel(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
-                            placeholder={item.spec.defaultModel}
-                            className="tp-input font-mono-code"
-                            style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
-                          />
-                        </label>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant={isEditing ? "secondary" : "ghost"}
+                          onClick={() => handleOpenApiEditor(item)}
+                        >
+                          <KeyRound size={11.5} />
+                          {isEditing ? "收起" : "更新 Key"}
+                        </Button>
+                        <button
+                          type="button"
+                          aria-label={`查看 ${item.spec.name} 账号详情`}
+                          onClick={() =>
+                            setDetailTarget({
+                              engineId: item.engine.engine,
+                              accountId: item.account.id,
+                            })
+                          }
+                          className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          <ChevronRight size={14} />
+                        </button>
                       </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                          密钥仅加密保存在本机，支持任意兼容代理 Base URL
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={savingApiEngine}
-                            onClick={() => setEditingApiEngine(null)}
-                          >
-                            取消
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            disabled={savingApiEngine}
-                            onClick={() => void handleSaveOfficialApi(item)}
-                          >
-                            {savingApiEngine ? "保存中…" : "保存配置"}
-                          </Button>
+                    </div>
+
+                    {isEditing ? (
+                      <div
+                        className="flex flex-col gap-2.5 px-3.5 py-3"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          borderTop: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              API Key
+                            </span>
+                            <input
+                              autoFocus
+                              type="password"
+                              value={apiDraftKey}
+                              onChange={(e) => setApiDraftKey(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder="留空保持现有 Key"
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              Base URL
+                            </span>
+                            <input
+                              type="text"
+                              value={apiDraftBaseUrl}
+                              onChange={(e) => setApiDraftBaseUrl(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder={item.spec.defaultBaseUrl}
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 11.5, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              默认模型
+                            </span>
+                            <input
+                              type="text"
+                              value={apiDraftModel}
+                              onChange={(e) => setApiDraftModel(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder={item.spec.defaultModel}
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            密钥仅加密保存在本机，支持任意兼容代理 Base URL
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={savingApiEngine}
+                              onClick={() => setEditingApiEngine(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={savingApiEngine}
+                              onClick={() => void handleSaveOfficialApi(item)}
+                            >
+                              {savingApiEngine ? "保存中…" : "保存配置"}
+                            </Button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ) : null}
+                    ) : null}
 
-                  {rowFeedback ? (
-                    <div
-                      className="px-3.5 py-1.5"
-                      style={{
-                        fontSize: 11.5,
-                        background: "var(--bg-subtle)",
-                        borderTop: "0.5px solid var(--edge-hairline)",
-                        color: rowFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
-                      }}
-                    >
-                      {rowFeedback.text}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                    {rowFeedback ? (
+                      <div
+                        className="px-3.5 py-1.5"
+                        style={{
+                          fontSize: 11.5,
+                          background: "var(--bg-subtle)",
+                          borderTop: "0.5px solid var(--edge-hairline)",
+                          color: rowFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        {rowFeedback.text}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
+        {/* Section 2: More API Platforms (Collapsible, quiet below + OpenCode Harness Status Badge) */}
+        <section className="flex flex-col gap-2.5 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <button
+              type="button"
+              onClick={() => setShowMoreApiPlatforms((v) => !v)}
+              className="flex items-center gap-1.5 border-0 bg-transparent p-0 cursor-pointer outline-none focus:outline-none"
+            >
+              {showMoreApiPlatforms ? (
+                <ChevronDown size={13.5} style={{ color: "var(--ink-tertiary)" }} />
+              ) : (
+                <ChevronRight size={13.5} style={{ color: "var(--ink-tertiary)" }} />
+              )}
+              <h3
+                className="m-0 font-medium"
+                style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)", letterSpacing: "0.01em" }}
+              >
+                更多 API 平台
+              </h3>
+              <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                {unboundApiItems.length} 个未绑定
+              </span>
+            </button>
+
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+              style={{
+                fontSize: 10.5,
+                fontWeight: 500,
+                background: openCodeInstalled
+                  ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                  : "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: openCodeInstalled ? "var(--status-online)" : "var(--ink-tertiary)",
+              }}
+              title={
+                openCodeInstalled
+                  ? "检测到本机 OpenCode CLI，API 平台工程任务将自动启用 OpenCode Harness"
+                  : "可选安装 opencode CLI 增强 API 工程能力，当前内置工具循环可用"
+              }
+            >
+              <Terminal size={10.5} />
+              <span>
+                {openCodeInstalled
+                  ? "OpenCode 已就绪"
+                  : "可安装 OpenCode 增强 API 工程能力，当前内置工具循环可用"}
+              </span>
+            </span>
           </div>
+
+          {!showMoreApiPlatforms && unboundApiItems.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setShowMoreApiPlatforms(true)}
+              className="flex w-full items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {unboundApiItems.slice(0, 8).map((item) => (
+                  <span
+                    key={item.spec.engine}
+                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      fontSize: 11,
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} iconSize={12} bare />
+                    <span>{item.spec.name.split(" ")[0]}</span>
+                  </span>
+                ))}
+                {unboundApiItems.length > 8 ? (
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    +{unboundApiItems.length - 8}
+                  </span>
+                ) : null}
+              </div>
+              <span className="shrink-0 text-[11.5px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                展开配置
+              </span>
+            </button>
+          ) : null}
+
+          {showMoreApiPlatforms && unboundApiItems.length > 0 ? (
+            <div
+              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {unboundApiItems.map((item) => {
+                const isEditing = editingApiEngine === item.spec.engine;
+                const billingBadge = formatBillingBadge(item.account);
+                const rowFeedback = apiFeedback?.engine === item.spec.engine ? apiFeedback : null;
+
+                return (
+                  <div
+                    key={item.spec.engine}
+                    className="flex flex-col"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDetailTarget({
+                            engineId: item.engine.engine,
+                            accountId: item.account.id,
+                          })
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer outline-none focus:outline-none"
+                      >
+                        <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={28} iconSize={16} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="truncate font-medium"
+                              style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                            >
+                              {item.spec.name}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-muted)",
+                              }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: "var(--edge-strong)" }}
+                              />
+                              未配置
+                            </span>
+                            {billingBadge ? (
+                              <span
+                                className="tp-tabular rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                {billingBadge}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            className="font-mono-code mt-0.5 truncate"
+                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            title={item.effectiveBaseUrl}
+                          >
+                            {item.effectiveBaseUrl}
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => handleOpenApiEditor(item)}
+                        >
+                          <KeyRound size={11.5} />
+                          {isEditing ? "收起" : "配置 Key"}
+                        </Button>
+                        <button
+                          type="button"
+                          aria-label={`查看 ${item.spec.name} 账号详情`}
+                          onClick={() =>
+                            setDetailTarget({
+                              engineId: item.engine.engine,
+                              accountId: item.account.id,
+                            })
+                          }
+                          className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          <ChevronRight size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditing ? (
+                      <div
+                        className="flex flex-col gap-2.5 px-3.5 py-3"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          borderTop: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              API Key
+                            </span>
+                            <input
+                              autoFocus
+                              type="password"
+                              value={apiDraftKey}
+                              onChange={(e) => setApiDraftKey(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder={item.spec.keyPlaceholder}
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              Base URL
+                            </span>
+                            <input
+                              type="text"
+                              value={apiDraftBaseUrl}
+                              onChange={(e) => setApiDraftBaseUrl(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder={item.spec.defaultBaseUrl}
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 11.5, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 sm:col-span-1">
+                            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                              默认模型
+                            </span>
+                            <input
+                              type="text"
+                              value={apiDraftModel}
+                              onChange={(e) => setApiDraftModel(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && void handleSaveOfficialApi(item)}
+                              placeholder={item.spec.defaultModel}
+                              className="tp-input font-mono-code"
+                              style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                            />
+                          </label>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            密钥仅加密保存在本机，支持任意兼容代理 Base URL
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={savingApiEngine}
+                              onClick={() => setEditingApiEngine(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              disabled={savingApiEngine}
+                              onClick={() => void handleSaveOfficialApi(item)}
+                            >
+                              {savingApiEngine ? "保存中…" : "保存配置"}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {rowFeedback ? (
+                      <div
+                        className="px-3.5 py-1.5"
+                        style={{
+                          fontSize: 11.5,
+                          background: "var(--bg-subtle)",
+                          borderTop: "0.5px solid var(--edge-hairline)",
+                          color: rowFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        {rowFeedback.text}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
         </section>
 
         {/* Quiet Collapsed Custom API / OpenAI API Disclosure */}
@@ -1143,6 +1522,11 @@ export function AiSettingsTab({
                       { value: "kimi", label: "Kimi (Moonshot)" },
                       { value: "qwen", label: "Qwen (通义千问)" },
                       { value: "glm", label: "GLM (智谱)" },
+                      { value: "minimax", label: "MiniMax" },
+                      { value: "muse", label: "Muse" },
+                      { value: "step", label: "阶跃星辰 Step" },
+                      { value: "hunyuan", label: "腾讯混元 HY" },
+                      { value: "doubao", label: "豆包 Doubao" },
                     ]}
                   />
                 </label>

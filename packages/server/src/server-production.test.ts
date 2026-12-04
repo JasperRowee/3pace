@@ -46,6 +46,11 @@ describe("@3pace/server production subsystems", () => {
       "kimi",
       "qwen",
       "glm",
+      "minimax",
+      "muse",
+      "step",
+      "hunyuan",
+      "doubao",
     ]);
 
     const saveRes = await api<{ ok: boolean; engines: EngineAccountStatus[] }>("/api/engines/config", {

@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  AccountQuotaGuard,
   AiEngineId,
+  ArenaMediaKind,
   DocItem,
   LiveTaskCardPayload,
   LiveTaskWorkerSlot,
@@ -11,6 +13,7 @@ import type {
 import {
   type AddEngineAccountInput,
   type SaveEngineConfigInput,
+  type UpdateEngineAccountInput,
   addEngineAccount,
   deleteEngineAccount,
   getEngineStatuses,
@@ -26,7 +29,18 @@ import {
   resetModelTierRouting,
   saveModelTierRouting,
 } from "./ai/aa-sync.ts";
-import { deleteModelLabRun, listModelLabRuns } from "./ai/model-lab-arena.ts";
+import {
+  type CreateArenaV2SessionInput,
+  approveArenaV2Contestant,
+  createAndStartArenaV2Session,
+  deleteArenaV2Session,
+  deleteModelLabRun,
+  getArenaV2Session,
+  listArenaV2Sessions,
+  listModelLabRuns,
+  revealArenaV2Session,
+  submitArenaV2HumanScores,
+} from "./ai/model-lab-arena.ts";
 import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
 import { dispatchBotToThread } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
@@ -53,6 +67,22 @@ export interface ExtRouteResult {
   handled: boolean;
   status?: number;
   payload?: unknown;
+}
+
+interface DynamicMediaGenModule {
+  listAvailableMediaCapabilities?: (dataDir: string) => unknown;
+  generateImage?: (...args: unknown[]) => Promise<unknown>;
+  generateVideo?: (...args: unknown[]) => Promise<unknown>;
+}
+
+async function loadMediaGenModuleSafe(): Promise<DynamicMediaGenModule | null> {
+  try {
+    const specifier = "./ai/media-gen.ts";
+    const mod = (await import(specifier)) as DynamicMediaGenModule;
+    return mod ?? null;
+  } catch {
+    return null;
+  }
 }
 
 const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
@@ -587,6 +617,54 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
+  if (cleanPath === "/api/arena/sessions") {
+    const sessions = listArenaV2Sessions(store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, sessions } };
+  }
+
+  const arenaSessionMatch = cleanPath?.match(/^\/api\/arena\/sessions\/([^/]+)$/);
+  if (arenaSessionMatch?.[1]) {
+    const id = decodeURIComponent(arenaSessionMatch[1]);
+    const session = getArenaV2Session(store.dataDir, id);
+    if (!session) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Arena session not found: ${id}` } };
+    }
+    return { handled: true, status: 200, payload: { ok: true, session } };
+  }
+
+  if (cleanPath === "/api/media/capabilities") {
+    const mediaMod = await loadMediaGenModuleSafe();
+    if (!mediaMod?.listAvailableMediaCapabilities) {
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, available: false, capabilities: { image: [], video: [] }, image: [], video: [] },
+      };
+    }
+    try {
+      const rawCaps = await Promise.resolve(mediaMod.listAvailableMediaCapabilities(store.dataDir));
+      if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
+        const rec = rawCaps as Record<string, unknown>;
+        if ("ok" in rec) {
+          return { handled: true, status: 200, payload: rec };
+        }
+        return {
+          handled: true,
+          status: 200,
+          payload: {
+            ok: true,
+            ...rec,
+            ...("capabilities" in rec ? {} : { capabilities: rec }),
+          },
+        };
+      }
+      return { handled: true, status: 200, payload: { ok: true, capabilities: rawCaps } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status: 500, payload: { ok: false, error: msg } };
+    }
+  }
+
   const artifactContentMatch = cleanPath?.match(/^\/api\/artifacts\/([^/]+)\/content$/);
   if (artifactContentMatch?.[1]) {
     const targetId = decodeURIComponent(artifactContentMatch[1]);
@@ -621,6 +699,16 @@ export async function handleExtendedMutationRoute(
       monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
       currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
       billingCycle: body.billingCycle === null ? null : typeof body.billingCycle === "string" ? (body.billingCycle as "monthly" | "yearly" | "payg") : undefined,
+      ...("quotaGuard" in body
+        ? {
+            quotaGuard:
+              body.quotaGuard === null
+                ? null
+                : body.quotaGuard && typeof body.quotaGuard === "object"
+                  ? (body.quotaGuard as AccountQuotaGuard)
+                  : undefined,
+          }
+        : {}),
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
   }
@@ -645,31 +733,38 @@ export async function handleExtendedMutationRoute(
         "monthlyCostUsd" in body ||
         "currency" in body ||
         "billingCycle" in body ||
+        "quotaGuard" in body ||
         "apiKey" in body ||
         "baseUrl" in body ||
         "defaultModel" in body ||
         "engine" in body;
       if (hasBillingOrExtra) {
-        const res = updateEngineAccount(
-          store.dataDir,
-          renameAccParams.accountId,
-          {
-            label: typeof body.label === "string" ? body.label : undefined,
-            apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
-            baseUrl: body.baseUrl === null ? null : typeof body.baseUrl === "string" ? body.baseUrl : undefined,
-            defaultModel: body.defaultModel === null ? null : typeof body.defaultModel === "string" ? body.defaultModel : undefined,
-            renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
-            monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
-            currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
-            billingCycle:
-              body.billingCycle === null
-                ? null
-                : body.billingCycle === "monthly" || body.billingCycle === "yearly" || body.billingCycle === "payg"
-                  ? body.billingCycle
-                  : undefined,
-          },
-          store,
-        );
+        const accountPatch: UpdateEngineAccountInput & { quotaGuard?: AccountQuotaGuard | null } = {
+          label: typeof body.label === "string" ? body.label : undefined,
+          apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+          baseUrl: body.baseUrl === null ? null : typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+          defaultModel: body.defaultModel === null ? null : typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+          renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
+          monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
+          currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
+          billingCycle:
+            body.billingCycle === null
+              ? null
+              : body.billingCycle === "monthly" || body.billingCycle === "yearly" || body.billingCycle === "payg"
+                ? body.billingCycle
+                : undefined,
+          ...("quotaGuard" in body
+            ? {
+                quotaGuard:
+                  body.quotaGuard === null
+                    ? null
+                    : body.quotaGuard && typeof body.quotaGuard === "object"
+                      ? (body.quotaGuard as AccountQuotaGuard)
+                      : undefined,
+              }
+            : {}),
+        };
+        const res = updateEngineAccount(store.dataDir, renameAccParams.accountId, accountPatch, store);
         return { handled: true, status: 200, payload: res };
       }
       const label = typeof body.label === "string" ? body.label : "";
@@ -906,6 +1001,140 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/model-lab/tier-routing/reset") {
     const config = resetModelTierRouting(store);
     return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (method === "POST" && pathname === "/api/arena/sessions") {
+    try {
+      const session = createAndStartArenaV2Session(store, {
+        prompt: typeof body.prompt === "string" ? body.prompt : "",
+        mediaKind:
+          body.mediaKind === "code" || body.mediaKind === "image" || body.mediaKind === "video" || body.mediaKind === "text"
+            ? (body.mediaKind as ArenaMediaKind)
+            : undefined,
+        contestants: Array.isArray(body.contestants) ? (body.contestants as CreateArenaV2SessionInput["contestants"]) : [],
+        judges: Array.isArray(body.judges) ? (body.judges as CreateArenaV2SessionInput["judges"]) : [],
+      });
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status: 400, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const arenaApproveParams =
+    method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/contestants/:contestantId/approve") : null;
+  if (arenaApproveParams?.id && arenaApproveParams?.contestantId) {
+    try {
+      const session = approveArenaV2Contestant(store, arenaApproveParams.id, arenaApproveParams.contestantId);
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found") ? 404 : 400;
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const arenaHumanScoresParams =
+    method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/human-scores") : null;
+  if (arenaHumanScoresParams?.id) {
+    try {
+      const rawScores = Array.isArray(body.scores)
+        ? body.scores
+            .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+            .map((s) => ({
+              contestantId: String(s.contestantId ?? "").trim(),
+              score: Number(s.score),
+              ...(typeof s.comment === "string" ? { comment: s.comment } : {}),
+            }))
+        : [];
+      const judgeId = typeof body.judgeId === "string" && body.judgeId.trim() ? body.judgeId.trim() : undefined;
+      const revealNow = body.revealNow === true || body.reveal === true;
+      const session = submitArenaV2HumanScores(store, arenaHumanScoresParams.id, rawScores, {
+        judgeId,
+        revealNow,
+      });
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found") ? 404 : 400;
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const arenaRevealParams = method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/reveal") : null;
+  if (arenaRevealParams?.id) {
+    try {
+      const session = revealArenaV2Session(store, arenaRevealParams.id);
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found") ? 404 : 400;
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const delArenaSessionParams = method === "DELETE" ? matchPath(pathname, "/api/arena/sessions/:id") : null;
+  if (delArenaSessionParams?.id) {
+    const deleted = deleteArenaV2Session(store.dataDir, delArenaSessionParams.id);
+    if (!deleted) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Arena session not found: ${delArenaSessionParams.id}` },
+      };
+    }
+    return { handled: true, status: 200, payload: { ok: true, id: delArenaSessionParams.id } };
+  }
+
+  if (method === "POST" && pathname === "/api/media/generate") {
+    const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "image";
+    if (rawKind !== "image" && rawKind !== "video") {
+      return { handled: true, status: 400, payload: { ok: false, error: `Unsupported media kind: ${rawKind}` } };
+    }
+    const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    if (!prompt) {
+      return { handled: true, status: 400, payload: { ok: false, error: "prompt 不能为空" } };
+    }
+    const mediaMod = await loadMediaGenModuleSafe();
+    const genFn = rawKind === "video" ? mediaMod?.generateVideo : mediaMod?.generateImage;
+    if (!genFn) {
+      return {
+        handled: true,
+        status: 501,
+        payload: { ok: false, error: "Media generation module (media-gen.ts) is not available" },
+      };
+    }
+    try {
+      const provider =
+        typeof body.provider === "string" && body.provider.trim()
+          ? body.provider.trim()
+          : typeof body.engine === "string" && body.engine.trim()
+            ? body.engine.trim()
+            : undefined;
+      const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+      const size = typeof body.size === "string" && body.size.trim() ? body.size.trim() : undefined;
+      const durationSec = typeof body.durationSec === "number" && Number.isFinite(body.durationSec) ? body.durationSec : undefined;
+      const payloadInput = {
+        ...body,
+        kind: rawKind,
+        prompt,
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+        ...(size ? { size } : {}),
+        ...(durationSec !== undefined ? { durationSec } : {}),
+        dataDir: store.dataDir,
+      };
+      const res = genFn.length >= 2 ? await genFn(store.dataDir, payloadInput) : await genFn(payloadInput);
+      if (res && typeof res === "object") {
+        const rec = res as Record<string, unknown>;
+        const ok = rec.ok !== false;
+        return { handled: true, status: ok ? 200 : 400, payload: "ok" in rec ? rec : { ok: true, ...rec } };
+      }
+      return { handled: true, status: 200, payload: { ok: true, result: res } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status: 500, payload: { ok: false, error: msg } };
+    }
   }
 
   if (method === "POST" && pathname === "/api/internal/collab/post-to-room") {

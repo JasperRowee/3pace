@@ -10,6 +10,11 @@ export type UnifiedBrandId =
   | "kimi"
   | "qwen"
   | "glm"
+  | "minimax"
+  | "muse"
+  | "step"
+  | "hunyuan"
+  | "doubao"
   | "feishu";
 
 export interface UnifiedBrandGroup {
@@ -19,17 +24,55 @@ export interface UnifiedBrandGroup {
 }
 
 export function engineToBrand(engineId: string): UnifiedBrandId | null {
-  const id = engineId.toLowerCase();
+  const id = (engineId ?? "").trim().toLowerCase();
+  if (!id) return null;
   if (id.includes("claude") || id.includes("anthropic")) return "claude";
   if (id.includes("grok") || id === "xai" || id.startsWith("xai-") || id.startsWith("xai_")) return "grok";
-  if (id.includes("codex") || id.includes("openai") || id.includes("chatgpt")) return "chatgpt";
-  if (id.includes("gemini") || id.includes("antigravity") || id.includes("google")) return "gemini";
   if (id.includes("deepseek")) return "deepseek";
   if (id.includes("kimi") || id.includes("moonshot")) return "kimi";
   if (id.includes("qwen") || id.includes("tongyi") || id.includes("alibaba")) return "qwen";
   if (id.includes("glm") || id.includes("zhipu") || id.includes("chatglm")) return "glm";
+  if (id.includes("minimax") || id.includes("hailuo")) return "minimax";
+  if (id.includes("muse")) return "muse";
+  if (
+    id === "step" ||
+    id.includes("stepfun") ||
+    id.startsWith("step-") ||
+    id.startsWith("step_") ||
+    /\bstep[-_\s]?\d/.test(id)
+  ) {
+    return "step";
+  }
+  if (id.includes("hunyuan") || id.includes("tencent") || id.includes("hy4")) return "hunyuan";
+  if (
+    id.includes("doubao") ||
+    id.includes("bytedance") ||
+    id.includes("volc") ||
+    id === "ark" ||
+    /\bseed[-_\s]?\d/.test(id)
+  ) {
+    return "doubao";
+  }
+  if (id.includes("gemini") || id.includes("antigravity") || id.includes("google")) return "gemini";
+  if (id.includes("codex") || id.includes("openai") || id.includes("chatgpt") || /\bgpt[-_\s]?\d/.test(id)) {
+    return "chatgpt";
+  }
   if (id.includes("feishu") || id.includes("lark")) return "feishu";
   return null;
+}
+
+/** Resolve brand prioritizing explicit vendor & model name before engine so OpenAI-compatible platforms never fall back to OpenAI. */
+export function resolveModelBrand(
+  model?: string | null,
+  engine?: string | null,
+  vendor?: string | null,
+): UnifiedBrandId | null {
+  const mv = `${vendor ?? ""} ${model ?? ""}`.trim();
+  if (mv) {
+    const fromMv = engineToBrand(mv);
+    if (fromMv) return fromMv;
+  }
+  return engine ? engineToBrand(engine) : null;
 }
 
 export function brandDisplayName(brand: UnifiedBrandId): string {
@@ -50,10 +93,20 @@ export function brandDisplayName(brand: UnifiedBrandId): string {
       return "Qwen";
     case "glm":
       return "GLM";
+    case "minimax":
+      return "MiniMax";
+    case "muse":
+      return "Muse";
+    case "step":
+      return "StepFun";
+    case "hunyuan":
+      return "混元";
+    case "doubao":
+      return "豆包";
     case "feishu":
       return "飞书";
     default:
-      return "Gemini";
+      return "AI";
   }
 }
 
@@ -95,7 +148,21 @@ export function buildUnifiedBrandGroups(engines: EngineAccountStatus[]): Unified
     }
   }
 
-  const order: UnifiedBrandId[] = ["claude", "chatgpt", "gemini", "grok", "deepseek", "kimi", "qwen", "glm"];
+  const order: UnifiedBrandId[] = [
+    "claude",
+    "chatgpt",
+    "gemini",
+    "grok",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "glm",
+    "minimax",
+    "muse",
+    "step",
+    "hunyuan",
+    "doubao",
+  ];
   return order
     .map((brand) => {
       const b = map.get(brand);
@@ -131,6 +198,15 @@ const KIMI_K_PATH =
 
 const QWEN_PATH =
   "M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z";
+
+const MINIMAX_PATH =
+  "M11.43 3.92a.86.86 0 1 0-1.718 0v14.236a1.999 1.999 0 0 1-3.997 0V9.022a.86.86 0 1 0-1.718 0v3.87a1.999 1.999 0 0 1-3.997 0V11.49a.57.57 0 0 1 1.139 0v1.404a.86.86 0 0 0 1.719 0V9.022a1.999 1.999 0 0 1 3.997 0v9.134a.86.86 0 0 0 1.719 0V3.92a1.998 1.998 0 1 1 3.996 0v11.788a.57.57 0 1 1-1.139 0zm10.572 3.105a2 2 0 0 0-1.999 1.997v7.63a.86.86 0 0 1-1.718 0V3.923a1.999 1.999 0 0 0-3.997 0v16.16a.86.86 0 0 1-1.719 0V18.08a.57.57 0 1 0-1.138 0v2a1.998 1.998 0 0 0 3.996 0V3.92a.86.86 0 0 1 1.719 0v12.73a1.999 1.999 0 0 0 3.996 0V9.023a.86.86 0 1 1 1.72 0v6.686a.57.57 0 0 0 1.138 0V9.022a2 2 0 0 0-1.998-1.997";
+
+const HUNYUAN_PATH =
+  "M12 0a1 1 0 0 1 0 24 1 1 0 0 1 0-24m1.65 1.12c.533.097 1.023.233 1.41.404 6.086 2.686 7.398 9.217 1.603 14.341a3.782 3.782 0 0 1-6.126-1.75 3.66 3.66 0 0 1-.095-1.622c-1.934.6-3.295 2.305-3.524 4.45-.204 1.912.324 4.044 2.056 5.634A11 11 0 1 0 13.65 1.12M2.748 6.21A11 11 0 0 0 8.9 22.55c-5.377-4.022-6.06-8.4-2.43-13.87a2.234 2.234 0 1 0-3.722-2.47m10.157-5.172c4.408 1.33 3.61 5.41 2.447 6.924-.86 1.117-2.922 1.46-3.708 2.238a4.18 4.18 0 0 0-1.212 2.292A5.3 5.3 0 0 1 12 12.258a5.672 5.672 0 0 0 1.404-11.169 11 11 0 0 0-.5-.052";
+
+const DOUBAO_PATH =
+  "M19.8772 1.4685L24 2.5326v18.9426l-4.1228 1.0563V1.4685zm-13.3481 9.428l4.115 1.0641v8.9786l-4.115 1.0642v-11.107zM0 2.572l4.115 1.0642v16.7354L0 21.428V2.572zm17.4553 5.6205v11.107l-4.1228-1.0642V9.2568l4.1228-1.0642z";
 
 export function BrandLogoIcon({ brand, size = 15 }: { brand: UnifiedBrandId; size?: number }) {
   const gradId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -182,6 +258,64 @@ export function BrandLogoIcon({ brand, size = 15 }: { brand: UnifiedBrandId; siz
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="#615CED" aria-hidden="true" style={{ flexShrink: 0 }}>
         <path d={QWEN_PATH} />
+      </svg>
+    );
+  }
+  if (brand === "minimax") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="#E73562" aria-hidden="true" style={{ flexShrink: 0 }}>
+        <path d={MINIMAX_PATH} />
+      </svg>
+    );
+  }
+  if (brand === "hunyuan") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="#0052D9" aria-hidden="true" style={{ flexShrink: 0 }}>
+        <path d={HUNYUAN_PATH} />
+      </svg>
+    );
+  }
+  if (brand === "doubao") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="#3C8CFF" aria-hidden="true" style={{ flexShrink: 0 }}>
+        <path d={DOUBAO_PATH} />
+      </svg>
+    );
+  }
+  if (brand === "step") {
+    const stepGrad = `step_g_${gradId}`;
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+        <defs>
+          <linearGradient id={stepGrad} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#0052FF" />
+            <stop offset="1" stopColor="#26C6FF" />
+          </linearGradient>
+        </defs>
+        <rect x="2.5" y="15.5" width="7" height="5.5" rx="1.6" fill={`url(#${stepGrad})`} />
+        <rect x="8.5" y="9.5" width="7" height="5.5" rx="1.6" fill={`url(#${stepGrad})`} />
+        <rect x="14.5" y="3.5" width="7" height="5.5" rx="1.6" fill={`url(#${stepGrad})`} />
+      </svg>
+    );
+  }
+  if (brand === "muse") {
+    const museGrad = `muse_g_${gradId}`;
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
+        <defs>
+          <linearGradient id={museGrad} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#6366F1" />
+            <stop offset="1" stopColor="#9333EA" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M4 19.5V5.6c0-.9 1.05-1.38 1.72-.78L12 10.45l6.28-5.63c.67-.6 1.72-.12 1.72.78v13.9"
+          stroke={`url(#${museGrad})`}
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="12" cy="18.2" r="1.8" fill={`url(#${museGrad})`} />
       </svg>
     );
   }

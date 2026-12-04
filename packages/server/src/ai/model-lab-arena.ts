@@ -1,7 +1,17 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   type AiEngineId,
+  type ArenaContestantRunState,
+  type ArenaContestantSpec,
+  type ArenaContestantWorkflowConfig,
+  type ArenaJudgeScore,
+  type ArenaJudgeSpec,
+  type ArenaMediaKind,
+  type ArenaV2Session,
   type Bot,
   type CoreWorkflowRhythm,
   type ScoreboardDomainId,
@@ -9,9 +19,12 @@ import {
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { createSandboxSession } from "../runtime/linux-sandbox.ts";
 import { formatModelDisplayName, resolveAccountExecutionContext } from "./engines.ts";
 import { runSinglePrompt } from "./runner.ts";
 import type { StreamRunHandle } from "./stream-exec.ts";
+
+const execFileAsync = promisify(execFile);
 
 export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
 export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
@@ -847,4 +860,1669 @@ export async function runModelLabArena(
     results,
     ...(judgeResults ? { judgeResults } : {}),
   };
+}
+
+// ============================================================================
+// Arena v2 — 10-Point Split-Screen Blind Judging Arena
+// ============================================================================
+
+export const ARENA_V2_SESSIONS_FILENAME = "arena-v2-sessions.json";
+const MAX_PERSISTED_ARENA_V2_SESSIONS = 100;
+const ARENA_V2_EXEC_TIMEOUT_MS = 120_000;
+const ARENA_V2_PLAN_TIMEOUT_MS = 45_000;
+const ARENA_V2_JUDGE_TIMEOUT_MS = 45_000;
+const ARENA_V2_STREAM_PERSIST_MS = 350;
+const MAX_ARENA_V2_STEPS = 60;
+const MAX_CODE_DIFF_BYTES = 32 * 1024;
+const MAX_PREVIEW_HTML_BYTES = 256 * 1024;
+
+const ARENA_V2_CODENAMES = [
+  "星尘",
+  "棱镜",
+  "微风",
+  "赤道",
+  "回声",
+  "琥珀",
+  "远航",
+  "青岚",
+  "白昼",
+  "深空",
+  "折光",
+  "浮标",
+  "雾岛",
+  "晨汐",
+  "云帆",
+  "星轨",
+  "砾石",
+  "静潮",
+  "光栅",
+  "雪松",
+  "曜石",
+  "风铃",
+  "原野",
+  "月影",
+] as const;
+
+const ARENA_V2_AVATAR_SHAPES = ["circle", "squircle", "shield", "hex", "capsule"] as const;
+
+const ARENA_V2_AVATAR_COLORS = [
+  "#18181B",
+  "#3F3F46",
+  "#2563EB",
+  "#0EA5E9",
+  "#10B981",
+  "#F59E0B",
+  "#EF4444",
+  "#8B5CF6",
+  "#EC4899",
+  "#14B8A6",
+  "#6366F1",
+  "#F97316",
+] as const;
+
+export interface ArenaPersona {
+  codename: string;
+  avatarShape: string;
+  avatarColor: string;
+}
+
+export function generateArenaPersona(usedCodenames?: Set<string>): ArenaPersona {
+  const pool = ARENA_V2_CODENAMES.filter((name) => !usedCodenames?.has(name));
+  let codename: string;
+  if (pool.length > 0) {
+    codename = pool[Math.floor(Math.random() * pool.length)]!;
+  } else {
+    const base = ARENA_V2_CODENAMES[Math.floor(Math.random() * ARENA_V2_CODENAMES.length)]!;
+    let suffix = 2;
+    while (usedCodenames?.has(`${base}·${suffix}`)) suffix += 1;
+    codename = `${base}·${suffix}`;
+  }
+  usedCodenames?.add(codename);
+  const avatarShape = ARENA_V2_AVATAR_SHAPES[Math.floor(Math.random() * ARENA_V2_AVATAR_SHAPES.length)]!;
+  const avatarColor = ARENA_V2_AVATAR_COLORS[Math.floor(Math.random() * ARENA_V2_AVATAR_COLORS.length)]!;
+  return { codename, avatarShape, avatarColor };
+}
+
+export interface CreateArenaV2ContestantInput {
+  id?: string;
+  codename?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  engine: AiEngineId;
+  model: string;
+  effortLevel?: Bot["effortLevel"];
+  useSystemPrompt?: boolean;
+  workflow?: ArenaContestantWorkflowConfig | null;
+  accountProfileId?: string | null;
+}
+
+export interface CreateArenaV2JudgeInput {
+  id?: string;
+  codename?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  kind: "human" | "ai";
+  engine?: AiEngineId;
+  model?: string;
+  effortLevel?: Bot["effortLevel"];
+  accountProfileId?: string | null;
+}
+
+export interface CreateArenaV2SessionInput {
+  prompt: string;
+  mediaKind?: ArenaMediaKind;
+  contestants: CreateArenaV2ContestantInput[];
+  judges?: CreateArenaV2JudgeInput[];
+}
+
+interface DynamicMediaGenModule {
+  listAvailableMediaCapabilities?: (dataDir: string) => unknown;
+  generateImage?: (...args: unknown[]) => Promise<unknown>;
+  generateVideo?: (...args: unknown[]) => Promise<unknown>;
+}
+
+const liveArenaV2Sessions = new Map<string, ArenaV2Session>();
+const arenaV2AccountOverrides = new Map<string, string | null>();
+const arenaV2JudgingStarted = new Set<string>();
+const arenaV2ActiveHandles = new Map<string, Set<StreamRunHandle>>();
+const arenaV2LastStreamPersist = new Map<string, number>();
+
+function arenaV2CacheKey(dataDir: string, sessionId: string): string {
+  return `${path.resolve(dataDir)}::${sessionId}`;
+}
+
+function getArenaV2SessionsFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), ARENA_V2_SESSIONS_FILENAME);
+}
+
+function readPersistedArenaV2Sessions(dataDir: string): ArenaV2Session[] {
+  try {
+    const filePath = getArenaV2SessionsFilePath(dataDir);
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ArenaV2Session =>
+          Boolean(item && typeof item === "object" && typeof (item as ArenaV2Session).id === "string"),
+      )
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  } catch {
+    return [];
+  }
+}
+
+function writePersistedArenaV2Sessions(dataDir: string, sessions: ArenaV2Session[]): void {
+  const dirKey = path.resolve(dataDir);
+  const filePath = getArenaV2SessionsFilePath(dirKey);
+  const tmpPath = path.join(
+    dirKey,
+    `.${ARENA_V2_SESSIONS_FILENAME}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`,
+  );
+  const bounded = sessions
+    .slice()
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+    .slice(0, MAX_PERSISTED_ARENA_V2_SESSIONS);
+  try {
+    fs.mkdirSync(dirKey, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(bounded, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+function persistArenaV2Session(
+  dataDir: string,
+  session: ArenaV2Session,
+  store?: ThreePaceStore,
+  reason = "arena_v2_updated",
+): void {
+  const key = arenaV2CacheKey(dataDir, session.id);
+  session.updatedAt = Date.now();
+  liveArenaV2Sessions.set(key, session);
+
+  const existing = readPersistedArenaV2Sessions(dataDir).filter((s) => s.id !== session.id);
+  existing.unshift(structuredClone(session));
+  writePersistedArenaV2Sessions(dataDir, existing);
+
+  if (store) {
+    store.broadcast({ type: "snapshot_updated", reason, at: session.updatedAt });
+  }
+}
+
+function maybePersistStreamProgress(dataDir: string, session: ArenaV2Session, store: ThreePaceStore): void {
+  const key = arenaV2CacheKey(dataDir, session.id);
+  const now = Date.now();
+  const last = arenaV2LastStreamPersist.get(key) ?? 0;
+  if (now - last < ARENA_V2_STREAM_PERSIST_MS) return;
+  arenaV2LastStreamPersist.set(key, now);
+  persistArenaV2Session(dataDir, session, store, "arena_v2_progress");
+}
+
+function getMutableArenaV2Session(dataDir: string, id: string): ArenaV2Session | null {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+  const key = arenaV2CacheKey(dataDir, cleanId);
+  const cached = liveArenaV2Sessions.get(key);
+  if (cached) return cached;
+  const persisted = readPersistedArenaV2Sessions(dataDir).find((s) => s.id === cleanId);
+  if (!persisted) return null;
+  liveArenaV2Sessions.set(key, persisted);
+  return persisted;
+}
+
+export function listArenaV2Sessions(dataDir: string): ArenaV2Session[] {
+  const persisted = readPersistedArenaV2Sessions(dataDir);
+  const byId = new Map<string, ArenaV2Session>();
+  for (const s of persisted) {
+    byId.set(s.id, s);
+  }
+  const prefix = `${path.resolve(dataDir)}::`;
+  for (const [key, live] of liveArenaV2Sessions.entries()) {
+    if (key.startsWith(prefix)) {
+      byId.set(live.id, structuredClone(live));
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+}
+
+export function getArenaV2Session(dataDir: string, id: string): ArenaV2Session | null {
+  const session = getMutableArenaV2Session(dataDir, id);
+  return session ? structuredClone(session) : null;
+}
+
+export function deleteArenaV2Session(dataDir: string, id: string): boolean {
+  const cleanId = id.trim();
+  if (!cleanId) return false;
+  const key = arenaV2CacheKey(dataDir, cleanId);
+
+  const handles = arenaV2ActiveHandles.get(key);
+  if (handles) {
+    for (const h of handles) {
+      try {
+        h.controller.abort();
+        h.child?.kill("SIGTERM");
+      } catch {
+        // ignore abort failures
+      }
+    }
+    arenaV2ActiveHandles.delete(key);
+  }
+
+  const hadLive = liveArenaV2Sessions.delete(key);
+  arenaV2JudgingStarted.delete(key);
+  arenaV2LastStreamPersist.delete(key);
+
+  const existing = readPersistedArenaV2Sessions(dataDir);
+  const next = existing.filter((s) => s.id !== cleanId);
+  if (next.length === existing.length && !hadLive) return false;
+  writePersistedArenaV2Sessions(dataDir, next);
+  return true;
+}
+
+function registerArenaV2Handle(dataDir: string, sessionId: string, handle: StreamRunHandle): () => void {
+  const key = arenaV2CacheKey(dataDir, sessionId);
+  let set = arenaV2ActiveHandles.get(key);
+  if (!set) {
+    set = new Set();
+    arenaV2ActiveHandles.set(key, set);
+  }
+  set.add(handle);
+  return () => {
+    set?.delete(handle);
+    if (set && set.size === 0) arenaV2ActiveHandles.delete(key);
+  };
+}
+
+function isArenaV2SessionAlive(dataDir: string, sessionId: string): boolean {
+  return liveArenaV2Sessions.has(arenaV2CacheKey(dataDir, sessionId));
+}
+
+function appendRunStep(
+  run: ArenaContestantRunState,
+  label: string,
+  status: "running" | "done" | "failed",
+  detail?: string,
+): string {
+  const cleanLabel = label.trim().slice(0, 120);
+  const last = run.stepsLog[run.stepsLog.length - 1];
+  if (last && last.label === cleanLabel && last.status === status && (!detail || last.detail === detail)) {
+    return last.id;
+  }
+  const id = makeId("step");
+  run.stepsLog.push({
+    id,
+    label: cleanLabel,
+    status,
+    ...(detail ? { detail: detail.slice(0, 240) } : {}),
+    at: Date.now(),
+  });
+  if (run.stepsLog.length > MAX_ARENA_V2_STEPS) {
+    run.stepsLog = run.stepsLog.slice(-MAX_ARENA_V2_STEPS);
+  }
+  return id;
+}
+
+function updateRunStepStatus(
+  run: ArenaContestantRunState,
+  stepId: string,
+  status: "running" | "done" | "failed",
+  detail?: string,
+): void {
+  const found = run.stepsLog.find((s) => s.id === stepId);
+  if (!found) return;
+  found.status = status;
+  if (detail !== undefined) found.detail = detail.slice(0, 240);
+  found.at = Date.now();
+}
+
+function extractCleanSubmissionTitle(outputText: string, prompt: string, mediaKind: ArenaMediaKind): string {
+  const raw = (outputText ?? "").trim();
+  if (raw) {
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    // Prefer first markdown heading
+    const heading = lines.find((l) => /^#{1,4}\s+\S/.test(l));
+    if (heading) {
+      const cleaned = heading.replace(/^#{1,4}\s+/, "").replace(/[*_`~]/g, "").trim();
+      if (cleaned) return cleaned.slice(0, 48);
+    }
+    // Otherwise pick first non-code-fence prose line
+    const prose = lines.find((l) => !l.startsWith("```") && !l.startsWith("---"));
+    if (prose) {
+      const cleaned = prose
+        .replace(/^[-*•\d.)\s]+/, "")
+        .replace(/^\[[^\]]+\]\s*/, "")
+        .replace(/[*_`~]/g, "")
+        .trim();
+      if (cleaned) return cleaned.slice(0, 48);
+    }
+  }
+  const promptPreview = prompt.replace(/\s+/g, " ").trim().slice(0, 32);
+  if (promptPreview) return promptPreview;
+  return mediaKind === "image" ? "图像生成作品" : mediaKind === "video" ? "视频生成作品" : "匿名作品";
+}
+
+function buildArenaV2WorkflowContext(
+  store: ThreePaceStore,
+  contestant: ArenaContestantSpec,
+  mediaKind: ArenaMediaKind,
+  approvalNote?: string | null,
+): { systemContext: string; skillNames: string[] } {
+  const snap = store.getSnapshot();
+  const wf = contestant.workflow ?? {};
+  const ctxParts: string[] = [
+    `You are participating in a high-rigor 3pace Workflow task execution (${mediaKind} mode). Deliver thorough, accurate, directly usable results.`,
+  ];
+
+  const skillIds = Array.isArray(wf.skillIds)
+    ? Array.from(new Set(wf.skillIds.map((s) => String(s ?? "").trim()).filter(Boolean)))
+    : [];
+  const matchedSkills = skillIds
+    .map((sid) => (snap.skills ?? []).find((s) => s.id === sid))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+  const skillNames = matchedSkills.map((s) => s.name);
+
+  if (matchedSkills.length > 0) {
+    const compiledBlocks: string[] = [];
+    for (const sk of matchedSkills) {
+      const compiled = compileSkillForModel(sk, contestant.model, contestant.engine);
+      if (compiled.trim()) {
+        compiledBlocks.push(`### ${sk.name}\n${compiled}`);
+      }
+    }
+    if (compiledBlocks.length > 0) {
+      ctxParts.push(`[Equipped 3pace Skills]\n${compiledBlocks.join("\n\n")}`);
+    }
+  }
+
+  const wfLines: string[] = ["[3pace Workflow Configuration]"];
+  if (wf.workMode) wfLines.push(`- Work Mode: ${wf.workMode}`);
+  if (wf.dispatchModelTier) wfLines.push(`- Dispatch Tier: ${wf.dispatchModelTier}`);
+  if (wf.dispatchEffort) wfLines.push(`- Dispatch Effort: ${wf.dispatchEffort}`);
+  if (wf.specEnabled) {
+    wfLines.push(
+      "- Spec-First Enabled: Begin with a concise specification covering interface contracts, invariants, and acceptance criteria before implementation.",
+    );
+  }
+  if (wf.executionStyle === "tdd") {
+    wfLines.push(
+      "- Execution Style (TDD): Define verifiable test cases and boundary conditions first, then produce the implementation satisfying all tests.",
+    );
+  } else if (wf.executionStyle === "verify_as_you_go") {
+    wfLines.push(
+      "- Execution Style (Verify-as-you-go): Pair each concrete step or edit with explicit verification checks.",
+    );
+  } else if (wf.executionStyle === "direct") {
+    wfLines.push("- Execution Style (Direct): Execute crisply and concisely with minimal ceremony.");
+  }
+  if (wf.verificationMode === "full") {
+    wfLines.push(
+      `- Verification Mode (Full${wf.verifierModel && wf.verifierModel !== "auto" ? ` · Verifier: ${wf.verifierModel}` : ""}): Include a complete independent self-audit covering edge cases, potential regressions, and verification results.`,
+    );
+  } else if (wf.verificationMode === "basic") {
+    wfLines.push("- Verification Mode (Basic): Include a concise verification checklist for key requirements.");
+  }
+  if (wfLines.length > 1) {
+    ctxParts.push(wfLines.join("\n"));
+  }
+
+  if (mediaKind === "code") {
+    ctxParts.push(
+      "[Code Arena Workspace]\nYou are running inside an isolated sandbox workspace. Write clean, working code. If producing web UI/HTML output, save index.html in the workspace or include a complete ```html fenced block so it can be previewed live.",
+    );
+  }
+
+  if (approvalNote && approvalNote.trim()) {
+    ctxParts.push(
+      `[Human-Approved Execution Plan]\n${approvalNote.trim()}\nFollow this approved plan faithfully to produce the final deliverable.`,
+    );
+  }
+
+  return { systemContext: ctxParts.join("\n\n"), skillNames };
+}
+
+function buildArenaV2TempBot(
+  store: ThreePaceStore,
+  contestant: ArenaContestantSpec,
+  sessionId: string,
+  systemPrompt: string,
+  allowTools: boolean,
+): Bot {
+  const snap = store.getSnapshot();
+  const accountProfileId = arenaV2AccountOverrides.get(`${sessionId}::${contestant.id}`) ?? null;
+  return {
+    id: `arena2_${contestant.id}`,
+    name: contestant.codename,
+    title: "Arena v2 Contestant",
+    ownerId: snap.me.id,
+    ownerName: snap.me.name || "User",
+    ownerDeviceName: snap.me.deviceName || "Mac",
+    engine: contestant.engine,
+    model: contestant.model,
+    accountProfileId,
+    ...(contestant.effortLevel ? { effortLevel: contestant.effortLevel } : {}),
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt,
+    callPolicy: {
+      allowedCallers: ["*"],
+      allowChatAndRead: true,
+      allowDocAndSheetWrite: allowTools,
+      allowShellExecution: allowTools,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      allowOsControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    skillIds: contestant.workflow?.skillIds ?? [],
+    busy: false,
+    currentActivity: null,
+    dmThreadId: `thr_arena2_${sessionId}_${contestant.id}`,
+    createdAt: Date.now(),
+  };
+}
+
+function walkFilesLimited(rootDir: string, maxDepth = 3, maxFiles = 40): string[] {
+  const out: string[] = [];
+  const visit = (dir: string, depth: number) => {
+    if (depth > maxDepth || out.length >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (out.length >= maxFiles) break;
+      if (ent.name === ".git" || ent.name === "node_modules" || ent.name === ".DS_Store") continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        visit(full, depth + 1);
+      } else if (ent.isFile()) {
+        out.push(full);
+      }
+    }
+  };
+  visit(rootDir, 0);
+  return out;
+}
+
+function extractHtmlFromOutput(outputText: string): string | null {
+  const fenced = outputText.match(/```(?:html|htm)\s*\n([\s\S]*?)```/i);
+  if (fenced?.[1]?.trim()) {
+    return fenced[1].trim().slice(0, MAX_PREVIEW_HTML_BYTES);
+  }
+  const doctypeMatch = outputText.match(/(<!doctype\s+html[\s\S]*?<\/html>)/i);
+  if (doctypeMatch?.[1]?.trim()) {
+    return doctypeMatch[1].trim().slice(0, MAX_PREVIEW_HTML_BYTES);
+  }
+  const htmlTagMatch = outputText.match(/(<html[\s\S]*?<\/html>)/i);
+  if (htmlTagMatch?.[1]?.trim()) {
+    return htmlTagMatch[1].trim().slice(0, MAX_PREVIEW_HTML_BYTES);
+  }
+  return null;
+}
+
+async function prepareArenaCodeSandbox(store: ThreePaceStore): Promise<{ workDir: string; isGitWorktree: boolean }> {
+  const snap = store.getSnapshot();
+  const mountedRepo = (snap.mountedFolders ?? [])
+    .map((f) => f.rootPath)
+    .find((p) => Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory()));
+
+  try {
+    const sbx = await createSandboxSession({
+      mode: "worktree_ephemeral",
+      ...(mountedRepo ? { repoDir: mountedRepo } : {}),
+      dataDir: store.dataDir,
+    });
+    const isGit = fs.existsSync(path.join(sbx.workDir, ".git"));
+    return { workDir: sbx.workDir, isGitWorktree: isGit };
+  } catch {
+    const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-arena-code-"));
+    return { workDir: fallbackDir, isGitWorktree: false };
+  }
+}
+
+async function captureArenaCodeArtifacts(
+  workDir: string | null,
+  outputText: string,
+): Promise<{ codeDiff: string | null; previewHtml: string | null }> {
+  let codeDiff: string | null = null;
+  let previewHtml: string | null = null;
+
+  if (workDir && fs.existsSync(workDir)) {
+    const files = walkFilesLimited(workDir, 3, 40);
+
+    // 1. Look for generated HTML files (prefer index.html)
+    const htmlFiles = files.filter((f) => /\.(html|htm)$/i.test(f));
+    htmlFiles.sort((a, b) => {
+      const aIndex = path.basename(a).toLowerCase() === "index.html" ? 0 : 1;
+      const bIndex = path.basename(b).toLowerCase() === "index.html" ? 0 : 1;
+      return aIndex - bIndex;
+    });
+    if (htmlFiles[0]) {
+      try {
+        const htmlRaw = fs.readFileSync(htmlFiles[0], "utf8");
+        if (htmlRaw.trim()) {
+          previewHtml = htmlRaw.slice(0, MAX_PREVIEW_HTML_BYTES);
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    // 2. Capture git diff if workDir is inside a git worktree
+    const diffChunks: string[] = [];
+    let gotGitDiff = false;
+    try {
+      const { stdout: trackedDiff } = await execFileAsync("git", ["-C", workDir, "diff", "HEAD"], {
+        timeout: 10_000,
+        maxBuffer: 2 * 1024 * 1024,
+        encoding: "utf8",
+      });
+      if (trackedDiff.trim()) {
+        diffChunks.push(trackedDiff.trim());
+        gotGitDiff = true;
+      }
+      const { stdout: statusOut } = await execFileAsync(
+        "git",
+        ["-C", workDir, "status", "--porcelain"],
+        { timeout: 10_000, encoding: "utf8" },
+      );
+      const untracked = statusOut
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("?? "))
+        .map((line) => line.slice(3).trim())
+        .filter(Boolean);
+      for (const rel of untracked.slice(0, 12)) {
+        const abs = path.join(workDir, rel);
+        try {
+          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+          const content = fs.readFileSync(abs, "utf8").slice(0, 4096);
+          const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
+          diffChunks.push(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+          gotGitDiff = true;
+        } catch {
+          // skip unreadable/binary
+        }
+      }
+    } catch {
+      // not a git repo — fall back to created files scan
+    }
+
+    if (!gotGitDiff && files.length > 0) {
+      for (const abs of files.slice(0, 12)) {
+        const rel = path.relative(workDir, abs);
+        try {
+          const stat = fs.statSync(abs);
+          if (stat.size > 64 * 1024) continue;
+          const content = fs.readFileSync(abs, "utf8").slice(0, 4096);
+          const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
+          diffChunks.push(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (diffChunks.length > 0) {
+      codeDiff = diffChunks.join("\n\n").slice(0, MAX_CODE_DIFF_BYTES);
+    }
+  }
+
+  // Fallback extraction from model output text
+  if (!previewHtml) {
+    previewHtml = extractHtmlFromOutput(outputText);
+  }
+  if (!codeDiff) {
+    const fencedDiff = outputText.match(/```diff\s*\n([\s\S]*?)```/i);
+    if (fencedDiff?.[1]?.trim()) {
+      codeDiff = fencedDiff[1].trim().slice(0, MAX_CODE_DIFF_BYTES);
+    }
+  }
+
+  return { codeDiff, previewHtml };
+}
+
+async function loadMediaGenModuleSafe(): Promise<DynamicMediaGenModule | null> {
+  try {
+    const specifier = "./media-gen.ts";
+    const mod = (await import(specifier)) as DynamicMediaGenModule;
+    return mod ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function invokeMediaGenFunction(
+  fn: (...args: unknown[]) => Promise<unknown>,
+  dataDir: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res = fn.length >= 2 ? await fn(dataDir, { ...payload, dataDir }) : await fn({ ...payload, dataDir });
+  if (res && typeof res === "object") {
+    return res as Record<string, unknown>;
+  }
+  return { ok: false, error: "Invalid response from media-gen module" };
+}
+
+function isLocalMockOpenAiForContestant(store: ThreePaceStore, engine: AiEngineId, accountProfileId?: string | null): boolean {
+  if (engine !== "openai") return false;
+  const accCtx = resolveAccountExecutionContext(store.dataDir, engine, accountProfileId);
+  return Boolean(
+    accCtx.apiCreds?.baseUrl && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(accCtx.apiCreds.baseUrl),
+  );
+}
+
+async function executeMediaContestant(
+  store: ThreePaceStore,
+  session: ArenaV2Session,
+  contestant: ArenaContestantSpec,
+): Promise<void> {
+  const run = session.runs[contestant.id];
+  if (!run) return;
+  const startedAt = run.startedAt ?? Date.now();
+  const isImage = session.mediaKind === "image";
+  const stepId = appendRunStep(run, isImage ? "调用图像生成模型" : "调用视频生成模型", "running");
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_progress");
+
+  const accountProfileId = arenaV2AccountOverrides.get(`${session.id}::${contestant.id}`) ?? null;
+  const mediaMod = await loadMediaGenModuleSafe();
+  const genFn = isImage ? mediaMod?.generateImage : mediaMod?.generateVideo;
+
+  const finishWithTestMockMedia = async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="320"><rect width="100%" height="100%" fill="${contestant.avatarColor}"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="20">${contestant.codename} (${session.mediaKind})</text></svg>`;
+    const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+    run.mediaUrl = dataUrl;
+    run.mediaKind = session.mediaKind;
+    run.outputText = `# ${session.prompt.slice(0, 28) || "生成作品"}\n\n已完成 ${isImage ? "图像" : "视频"} 渲染（测试模式）。`;
+    run.title = extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    run.tokens = estimateTokenCount(session.prompt);
+    run.estimatedUsd = isImage ? 0.04 : 0.12;
+    run.status = "done";
+    updateRunStepStatus(run, stepId, "done", "生成完成");
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_contestant_done");
+    await maybeTransitionArenaV2ToJudging(store, session);
+  };
+
+  try {
+    if (process.env.THREE_PACE_TEST_MODE === "1") {
+      const caps = mediaMod?.listAvailableMediaCapabilities
+        ? (mediaMod.listAvailableMediaCapabilities(store.dataDir) as { hasImageGen?: boolean; hasVideoGen?: boolean } | null)
+        : null;
+      const hasLiveCapability = isImage ? Boolean(caps?.hasImageGen) : Boolean(caps?.hasVideoGen);
+      if (!genFn || !hasLiveCapability) {
+        await finishWithTestMockMedia();
+        return;
+      }
+    }
+
+    if (!genFn) {
+      throw new Error("媒体生成模块 (media-gen.ts) 尚未就绪或不可用");
+    }
+
+    const res = await invokeMediaGenFunction(genFn, store.dataDir, {
+      prompt: session.prompt,
+      kind: session.mediaKind,
+      provider: contestant.engine,
+      engine: contestant.engine,
+      model: contestant.model,
+      accountProfileId,
+    });
+
+    if (res.ok === false) {
+      throw new Error(typeof res.error === "string" && res.error ? res.error : "媒体生成失败");
+    }
+
+    const rawLocalPath =
+      (typeof res.localPath === "string" && res.localPath) ||
+      (typeof res.filePath === "string" && res.filePath) ||
+      null;
+    const mediaUrl =
+      (typeof res.url === "string" && res.url) ||
+      (typeof res.mediaUrl === "string" && res.mediaUrl) ||
+      (typeof res.rawUrl === "string" && res.rawUrl) ||
+      (rawLocalPath ? `/api/files/raw?path=${encodeURIComponent(rawLocalPath)}` : null);
+
+    if (!mediaUrl) {
+      throw new Error("媒体生成未返回可用 URL 或文件路径");
+    }
+
+    const revisedPrompt =
+      typeof res.revisedPrompt === "string" && res.revisedPrompt.trim()
+        ? res.revisedPrompt.trim()
+        : typeof res.summary === "string" && res.summary.trim()
+          ? res.summary.trim()
+          : "";
+
+    run.mediaUrl = mediaUrl;
+    run.mediaKind = session.mediaKind;
+    run.outputText = revisedPrompt || `已生成 ${isImage ? "图像" : "视频"} 作品：${session.prompt.slice(0, 80)}`;
+    run.title = extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    run.tokens = estimateTokenCount(session.prompt) + estimateTokenCount(run.outputText);
+    run.estimatedUsd =
+      typeof res.estimatedUsd === "number" && Number.isFinite(res.estimatedUsd)
+        ? res.estimatedUsd
+        : isImage
+          ? 0.04
+          : 0.15;
+    run.status = "done";
+    updateRunStepStatus(run, stepId, "done", "渲染完成");
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    run.status = "failed";
+    run.error = errMsg;
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    run.title = run.title || extractCleanSubmissionTitle("", session.prompt, session.mediaKind);
+    updateRunStepStatus(run, stepId, "failed", errMsg);
+  }
+
+  if (isArenaV2SessionAlive(store.dataDir, session.id)) {
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_contestant_done");
+    await maybeTransitionArenaV2ToJudging(store, session);
+  }
+}
+
+async function runContestantPlanForApproval(
+  store: ThreePaceStore,
+  session: ArenaV2Session,
+  contestant: ArenaContestantSpec,
+): Promise<void> {
+  const run = session.runs[contestant.id];
+  if (!run) return;
+  const startedAt = run.startedAt ?? Date.now();
+  const planStepId = appendRunStep(run, "生成执行计划（等待审批）", "running");
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_progress");
+
+  const accountProfileId = arenaV2AccountOverrides.get(`${session.id}::${contestant.id}`) ?? null;
+  const isLocalMock = isLocalMockOpenAiForContestant(store, contestant.engine, accountProfileId);
+  const { systemContext } = buildArenaV2WorkflowContext(store, contestant, session.mediaKind);
+  const planPrompt = [
+    "在正式执行前，请先输出一份简明清晰的执行计划（包含：1. 目标理解与边界；2. 核心步骤；3. 验证要点），控制在 200 字以内：",
+    "",
+    session.prompt,
+  ].join("\n");
+
+  const inputTokens = estimateTokenCount(`${systemContext}\n\n${planPrompt}`);
+  const runHandle: StreamRunHandle = { controller: new AbortController() };
+  const unregister = registerArenaV2Handle(store.dataDir, session.id, runHandle);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    let planText = "";
+    if (process.env.THREE_PACE_TEST_MODE === "1" && !isLocalMock) {
+      planText = [
+        `执行计划（${contestant.workflow?.workMode ?? "auto"} / ${contestant.workflow?.executionStyle ?? "auto"}）：`,
+        `1. 拆解需求边界：${session.prompt.slice(0, 60)}`,
+        "2. 按既定工作流规范生成结构化成果",
+        "3. 自检边界条件并输出最终交付",
+      ].join("\n");
+    } else {
+      const tempBot = buildArenaV2TempBot(store, contestant, session.id, systemContext, false);
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          runHandle.controller.abort();
+          try {
+            runHandle.child?.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          reject(new Error("规划阶段超时"));
+        }, ARENA_V2_PLAN_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      timeoutPromise.catch(() => {});
+
+      const workPromise = runSinglePrompt(store, {
+        bot: tempBot,
+        systemContext,
+        userPrompt: planPrompt,
+        disableCollabMcp: true,
+        rawPromptMode: false,
+        run: runHandle,
+      });
+      workPromise.catch(() => {});
+
+      planText = (await Promise.race([workPromise, timeoutPromise])).trim();
+    }
+
+    const outTokens = estimateTokenCount(planText);
+    run.approvalNote = planText || "已生成执行计划，等待人工确认后开始正式执行。";
+    run.durationMs = Math.max(1, Date.now() - startedAt);
+    run.tokens = inputTokens + outTokens;
+    run.estimatedUsd = estimateCostUsd(contestant.model, inputTokens, outTokens);
+    updateRunStepStatus(run, planStepId, "done", "计划已生成");
+    appendRunStep(run, "等待人工审批", "running", "点击批准后继续执行");
+    run.status = "awaiting_approval";
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    run.status = "failed";
+    run.error = errMsg;
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    updateRunStepStatus(run, planStepId, "failed", errMsg);
+  } finally {
+    if (timer) clearTimeout(timer);
+    unregister();
+  }
+
+  if (isArenaV2SessionAlive(store.dataDir, session.id)) {
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_awaiting_approval");
+    if (run.status === "failed") {
+      await maybeTransitionArenaV2ToJudging(store, session);
+    }
+  }
+}
+
+async function executeArenaV2Contestant(
+  store: ThreePaceStore,
+  session: ArenaV2Session,
+  contestant: ArenaContestantSpec,
+  opts?: { skipApprovalCheck?: boolean },
+): Promise<void> {
+  const run = session.runs[contestant.id];
+  if (!run) return;
+
+  // Image / Video media generation path
+  if (session.mediaKind === "image" || session.mediaKind === "video") {
+    await executeMediaContestant(store, session, contestant);
+    return;
+  }
+
+  // Approval gate in 3pace Workflow mode
+  if (contestant.useSystemPrompt && contestant.workflow?.approvalRequired === true && !opts?.skipApprovalCheck) {
+    await runContestantPlanForApproval(store, session, contestant);
+    return;
+  }
+
+  const startedAt = run.startedAt ?? Date.now();
+  const isNativeMode = !contestant.useSystemPrompt;
+  const accountProfileId = arenaV2AccountOverrides.get(`${session.id}::${contestant.id}`) ?? null;
+  const isLocalMock = isLocalMockOpenAiForContestant(store, contestant.engine, accountProfileId);
+
+  let workDir: string | null = run.worktreeDir ?? null;
+  if (session.mediaKind === "code" && !workDir) {
+    const sbxStepId = appendRunStep(run, "创建独立代码沙箱", "running");
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_progress");
+    const prepared = await prepareArenaCodeSandbox(store);
+    workDir = prepared.workDir;
+    run.worktreeDir = workDir;
+    updateRunStepStatus(run, sbxStepId, "done", prepared.isGitWorktree ? "Git Worktree 就绪" : "独立工作目录就绪");
+  }
+
+  let systemContext = "";
+  let skillNames: string[] = [];
+  if (isNativeMode) {
+    appendRunStep(run, "原生模式直连模型", "running");
+  } else {
+    const built = buildArenaV2WorkflowContext(store, contestant, session.mediaKind, run.approvalNote);
+    systemContext = built.systemContext;
+    skillNames = built.skillNames;
+    const wfBadge = [
+      contestant.workflow?.workMode ? `模式:${contestant.workflow.workMode}` : null,
+      contestant.workflow?.executionStyle ? `风格:${contestant.workflow.executionStyle}` : null,
+      skillNames.length > 0 ? `技能:${skillNames.join(",")}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    appendRunStep(run, "3pace 工作流编排执行", "running", wfBadge || undefined);
+  }
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_progress");
+
+  const execStepId = run.stepsLog[run.stepsLog.length - 1]?.id ?? "";
+  const inputTokens = estimateTokenCount(systemContext ? `${systemContext}\n\n${session.prompt}` : session.prompt);
+  const runHandle: StreamRunHandle = { controller: new AbortController() };
+  const unregister = registerArenaV2Handle(store.dataDir, session.id, runHandle);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    let outputText = "";
+    if (process.env.THREE_PACE_TEST_MODE === "1" && !isLocalMock) {
+      const modeTag = isNativeMode ? "原生直出" : "3pace 工作流";
+      const header = `# ${session.prompt.slice(0, 24) || "对比方案"}（${modeTag}）`;
+      const wfSummary = !isNativeMode
+        ? `\n\n工作流配置：workMode=${contestant.workflow?.workMode ?? "auto"}, executionStyle=${contestant.workflow?.executionStyle ?? "auto"}, verification=${contestant.workflow?.verificationMode ?? "auto"}${skillNames.length > 0 ? `, skills=${skillNames.join(",")}` : ""}`
+        : "";
+      const planAck = run.approvalNote ? `\n\n已按审批计划完成执行。` : "";
+
+      if (session.mediaKind === "code") {
+        const sampleHtml = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"><title>${contestant.codename}</title></head><body><h1>${contestant.codename}</h1><p>${session.prompt.slice(0, 80)}</p></body></html>`;
+        if (workDir && fs.existsSync(workDir)) {
+          fs.writeFileSync(path.join(workDir, "index.html"), sampleHtml, "utf8");
+        }
+        outputText = `${header}${wfSummary}${planAck}\n\n已生成可预览代码实现：\n\`\`\`html\n${sampleHtml}\n\`\`\``;
+      } else {
+        outputText = `${header}${wfSummary}${planAck}\n\n针对任务「${session.prompt.slice(0, 100)}」给出完整方案与关键落地细节。`;
+      }
+      run.outputText = outputText;
+    } else {
+      const tempBot = buildArenaV2TempBot(
+        store,
+        contestant,
+        session.id,
+        systemContext,
+        session.mediaKind === "code",
+      );
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          runHandle.controller.abort();
+          try {
+            runHandle.child?.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          reject(new Error(`执行超时（${Math.round(ARENA_V2_EXEC_TIMEOUT_MS / 1000)}s）`));
+        }, ARENA_V2_EXEC_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      timeoutPromise.catch(() => {});
+
+      run.outputText = "";
+      const workPromise = runSinglePrompt(store, {
+        bot: tempBot,
+        systemContext,
+        userPrompt: session.prompt,
+        ...(workDir ? { cwd: workDir } : {}),
+        disableCollabMcp: true,
+        rawPromptMode: isNativeMode,
+        run: runHandle,
+        onDelta: (chunk) => {
+          if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+          run.outputText += chunk;
+          const outTokens = estimateTokenCount(run.outputText);
+          run.durationMs = Math.max(1, Date.now() - startedAt);
+          run.tokens = inputTokens + outTokens;
+          run.estimatedUsd = estimateCostUsd(contestant.model, inputTokens, outTokens);
+          maybePersistStreamProgress(store.dataDir, session, store);
+        },
+        onStatus: (statusText) => {
+          if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+          const cleaned = statusText.trim();
+          if (!cleaned) return;
+          appendRunStep(run, cleaned, "done");
+          run.durationMs = Math.max(1, Date.now() - startedAt);
+          maybePersistStreamProgress(store.dataDir, session, store);
+        },
+      });
+      workPromise.catch(() => {});
+
+      outputText = (await Promise.race([workPromise, timeoutPromise])).trim();
+      if (outputText) {
+        run.outputText = outputText;
+      }
+    }
+
+    if (session.mediaKind === "code") {
+      const artifacts = await captureArenaCodeArtifacts(workDir, run.outputText);
+      run.codeDiff = artifacts.codeDiff;
+      run.previewHtml = artifacts.previewHtml;
+    }
+
+    const outTokens = estimateTokenCount(run.outputText);
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    run.tokens = inputTokens + outTokens;
+    run.estimatedUsd = estimateCostUsd(contestant.model, inputTokens, outTokens);
+    run.title = extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+    run.status = "done";
+    run.error = null;
+    if (execStepId) updateRunStepStatus(run, execStepId, "done", "生成完成");
+  } catch (err) {
+    const errMsg = timedOut
+      ? `${Math.round(ARENA_V2_EXEC_TIMEOUT_MS / 1000)}s 评测超时已自动终止`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    run.completedAt = Date.now();
+    run.durationMs = Math.max(1, run.completedAt - startedAt);
+    run.tokens = inputTokens + estimateTokenCount(run.outputText);
+    run.estimatedUsd = estimateCostUsd(contestant.model, inputTokens, estimateTokenCount(run.outputText));
+    run.title = run.title || extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+    run.status = "failed";
+    run.error = errMsg;
+    if (execStepId) updateRunStepStatus(run, execStepId, "failed", errMsg);
+  } finally {
+    if (timer) clearTimeout(timer);
+    unregister();
+  }
+
+  if (isArenaV2SessionAlive(store.dataDir, session.id)) {
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_contestant_done");
+    await maybeTransitionArenaV2ToJudging(store, session);
+  }
+}
+
+function normalizeArenaV2Score10(rawScore: number): number {
+  const scaled = rawScore > 10 && rawScore <= 100 ? rawScore / 10 : rawScore;
+  const clamped = Math.max(0, Math.min(10, scaled));
+  return Number(clamped.toFixed(1));
+}
+
+function normalizeWorkLabelKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:作品|候选|submission|entry|work)\s*/i, "")
+    .replace(/^[:：#\-\s]+/, "")
+    .trim()
+    .toUpperCase();
+}
+
+export function parseArenaV2JudgeScores(
+  rawText: string,
+  slotToContestantId: ReadonlyMap<string, string>,
+): Array<{ contestantId: string; label: string; score: number; comment: string }> {
+  const cleaned = rawText.trim();
+  if (!cleaned) return [];
+
+  const mapParsedArray = (arr: unknown[]) => {
+    const out: Array<{ contestantId: string; label: string; score: number; comment: string }> = [];
+    const seen = new Set<string>();
+    for (const entry of arr) {
+      if (!entry || typeof entry !== "object") continue;
+      const obj = entry as Record<string, unknown>;
+      const rawLabel = String(obj.label ?? obj.slot ?? obj.work ?? obj.candidate ?? obj.id ?? "");
+      const slotKey = normalizeWorkLabelKey(rawLabel);
+      const contestantId = slotToContestantId.get(slotKey);
+      const numScore = Number(obj.score);
+      if (!contestantId || seen.has(contestantId) || !Number.isFinite(numScore)) continue;
+      seen.add(contestantId);
+      const comment = typeof obj.comment === "string" && obj.comment.trim() ? obj.comment.trim() : "";
+      out.push({
+        contestantId,
+        label: `作品 ${slotKey}`,
+        score: normalizeArenaV2Score10(numScore),
+        comment,
+      });
+    }
+    return out;
+  };
+
+  const fencedMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const jsonCandidates = [
+    fencedMatch?.[1]?.trim(),
+    cleaned,
+    cleaned.match(/\{[\s\S]*\}/)?.[0],
+    cleaned.match(/\[[\s\S]*\]/)?.[0],
+  ].filter((s): s is string => Boolean(s));
+
+  for (const snippet of jsonCandidates) {
+    try {
+      const parsed = JSON.parse(snippet) as unknown;
+      if (Array.isArray(parsed)) {
+        const mapped = mapParsedArray(parsed);
+        if (mapped.length > 0) return mapped;
+      } else if (parsed && typeof parsed === "object") {
+        const rec = parsed as Record<string, unknown>;
+        if (Array.isArray(rec.scores)) {
+          const mapped = mapParsedArray(rec.scores);
+          if (mapped.length > 0) return mapped;
+        }
+      }
+    } catch {
+      // try next snippet
+    }
+  }
+
+  // Regex fallback for 10-point scores like "作品 A: 8.5" or `"label": "作品 A", "score": 8.5`
+  const fallback: Array<{ contestantId: string; label: string; score: number; comment: string }> = [];
+  const seenIds = new Set<string>();
+  for (const [slotKey, contestantId] of slotToContestantId.entries()) {
+    const re = new RegExp(
+      `(?:["']?(?:label|slot)["']?\\s*:\\s*["'](?:作品\\s*)?${slotKey}["'][^}\\n]*?["']?score["']?\\s*:\\s*(\\d+(?:\\.\\d+)?)|(?:^|\\b)(?:作品\\s*|候选\\s*)?${slotKey}\\s*[:：-]\\s*(\\d+(?:\\.\\d+)?)(?:\\s*分)?)`,
+      "im",
+    );
+    const m = cleaned.match(re);
+    const rawNum = m?.[1] ?? m?.[2];
+    if (rawNum !== undefined && !seenIds.has(contestantId)) {
+      const num = Number(rawNum);
+      if (Number.isFinite(num)) {
+        seenIds.add(contestantId);
+        fallback.push({
+          contestantId,
+          label: `作品 ${slotKey}`,
+          score: normalizeArenaV2Score10(num),
+          comment: "",
+        });
+      }
+    }
+  }
+
+  return fallback;
+}
+
+function buildArenaV2BlindJudgePrompt(
+  session: ArenaV2Session,
+  anonymizedWorks: Array<{ slot: string; label: string; content: string }>,
+): string {
+  const blocks = anonymizedWorks
+    .map(
+      (w) =>
+        `=== ${w.label} ===\n${(w.content || "（空输出）").slice(0, 5000)}\n=== ${w.label} 结束 ===`,
+    )
+    .join("\n\n");
+
+  return [
+    "你正在担任 10 分制盲测评审裁判。下方是针对同一任务的匿名作品（仅以「作品 A / 作品 B / ...」标识，已完全隐藏模型、工作流与身份信息）。",
+    "请从准确性、完成度、结构清晰度与实用性公正打分（0.0–10.0 分，精确到 0.1 或 0.5 分），并给出简短中文评语（不超过 40 字）。",
+    "请严格只输出如下 JSON 格式，不要附加任何额外解释文字：",
+    '{"scores":[{"label":"作品 A","score":8.5,"comment":"结构清晰，落地性强"}]}',
+    "",
+    `[任务类型] ${session.mediaKind}`,
+    `[原始任务]\n${session.prompt}`,
+    "",
+    `[匿名作品列表]\n${blocks}`,
+  ].join("\n");
+}
+
+function upsertArenaV2Score(session: ArenaV2Session, score: ArenaJudgeScore): void {
+  const idx = session.scores.findIndex(
+    (s) => s.judgeId === score.judgeId && s.contestantId === score.contestantId,
+  );
+  if (idx >= 0) {
+    session.scores[idx] = score;
+  } else {
+    session.scores.push(score);
+  }
+}
+
+function hasPendingHumanJudge(session: ArenaV2Session): boolean {
+  return session.judges.some((j) => j.kind === "human" && session.judgeStatuses[j.id] !== "done");
+}
+
+function areAllAiJudgesSettled(session: ArenaV2Session): boolean {
+  return session.judges
+    .filter((j) => j.kind === "ai")
+    .every((j) => {
+      const st = session.judgeStatuses[j.id];
+      return st === "done" || st === "failed";
+    });
+}
+
+async function runSingleAiJudgeV2(
+  store: ThreePaceStore,
+  session: ArenaV2Session,
+  judge: ArenaJudgeSpec,
+  judgeIdx: number,
+  blindPrompt: string,
+  slotToContestantId: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+  session.judgeStatuses[judge.id] = "judging";
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_judging");
+
+  const engine = judge.engine ?? "openai";
+  const model = String(judge.model ?? "").trim() || "gpt-4o";
+  const accountProfileId = arenaV2AccountOverrides.get(`${session.id}::${judge.id}`) ?? null;
+  const isLocalMock = isLocalMockOpenAiForContestant(store, engine, accountProfileId);
+
+  if (process.env.THREE_PACE_TEST_MODE === "1" && !isLocalMock) {
+    const baseScores = [8.8, 8.3, 7.9, 7.5, 7.2, 6.9, 6.6, 6.4, 6.1, 5.8, 5.5, 5.2];
+    const now = Date.now();
+    session.contestants.forEach((c, idx) => {
+      const base = baseScores[idx] ?? 7.0;
+      const delta = (judgeIdx % 3) * 0.2;
+      const run = session.runs[c.id];
+      const score = run?.status === "failed" ? 2.0 : normalizeArenaV2Score10(base - delta);
+      upsertArenaV2Score(session, {
+        judgeId: judge.id,
+        contestantId: c.id,
+        score,
+        comment:
+          run?.status === "failed"
+            ? "执行失败，未产出有效结果"
+            : idx === 0
+              ? "结构清晰，切中核心要点"
+              : "整体完整，细节可进一步精炼",
+        scoredAt: now,
+      });
+    });
+    session.judgeStatuses[judge.id] = "done";
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_judge_done");
+    return;
+  }
+
+  const snap = store.getSnapshot();
+  const judgeBot: Bot = {
+    id: `arena2_judge_${judge.id}`,
+    name: judge.codename,
+    title: "Arena v2 Blind Judge",
+    ownerId: snap.me.id,
+    ownerName: snap.me.name || "User",
+    ownerDeviceName: snap.me.deviceName || "Mac",
+    engine,
+    model,
+    accountProfileId,
+    ...(judge.effortLevel ? { effortLevel: judge.effortLevel } : {}),
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt:
+      "你是严谨客观的 10 分制盲测裁判。只根据作品本身的质量评分，严格返回 JSON，不猜测或透露模型身份。",
+    callPolicy: {
+      allowedCallers: ["*"],
+      allowChatAndRead: true,
+      allowDocAndSheetWrite: false,
+      allowShellExecution: false,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      allowOsControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    skillIds: [],
+    busy: false,
+    currentActivity: null,
+    dmThreadId: `thr_arena2_judge_${session.id}_${judge.id}`,
+    createdAt: Date.now(),
+  };
+
+  const runHandle: StreamRunHandle = { controller: new AbortController() };
+  const unregister = registerArenaV2Handle(store.dataDir, session.id, runHandle);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        runHandle.controller.abort();
+        try {
+          runHandle.child?.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        reject(new Error("AI 裁判评分超时"));
+      }, ARENA_V2_JUDGE_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    timeoutPromise.catch(() => {});
+
+    const workPromise = runSinglePrompt(store, {
+      bot: judgeBot,
+      systemContext: judgeBot.systemPrompt,
+      userPrompt: blindPrompt,
+      disableCollabMcp: true,
+      run: runHandle,
+    });
+    workPromise.catch(() => {});
+
+    const rawReply = (await Promise.race([workPromise, timeoutPromise])).trim();
+    const parsed = parseArenaV2JudgeScores(rawReply, slotToContestantId);
+    if (parsed.length === 0) {
+      session.judgeStatuses[judge.id] = "failed";
+    } else {
+      const now = Date.now();
+      for (const item of parsed) {
+        upsertArenaV2Score(session, {
+          judgeId: judge.id,
+          contestantId: item.contestantId,
+          score: item.score,
+          comment: item.comment,
+          scoredAt: now,
+        });
+      }
+      session.judgeStatuses[judge.id] = "done";
+    }
+  } catch {
+    session.judgeStatuses[judge.id] = "failed";
+  } finally {
+    if (timer) clearTimeout(timer);
+    unregister();
+  }
+
+  if (isArenaV2SessionAlive(store.dataDir, session.id)) {
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_judge_done");
+  }
+}
+
+async function maybeTransitionArenaV2ToJudging(store: ThreePaceStore, session: ArenaV2Session): Promise<void> {
+  if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+  if (session.phase !== "running") return;
+
+  const allSettled = session.contestants.every((c) => {
+    const st = session.runs[c.id]?.status;
+    return st === "done" || st === "failed";
+  });
+  if (!allSettled) return;
+
+  const key = arenaV2CacheKey(store.dataDir, session.id);
+  if (arenaV2JudgingStarted.has(key)) return;
+  arenaV2JudgingStarted.add(key);
+
+  // Ensure every submission has a clean title
+  for (const c of session.contestants) {
+    const run = session.runs[c.id];
+    if (run && !run.title.trim()) {
+      run.title = extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+    }
+  }
+
+  session.phase = "judging";
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_phase_judging");
+
+  const aiJudges = session.judges.filter((j) => j.kind === "ai");
+  const humanJudges = session.judges.filter((j) => j.kind === "human");
+  for (const hj of humanJudges) {
+    if (session.judgeStatuses[hj.id] === "pending") {
+      session.judgeStatuses[hj.id] = "judging";
+    }
+  }
+
+  if (aiJudges.length === 0) {
+    if (!hasPendingHumanJudge(session) && session.phase === "judging") {
+      session.phase = "revealed";
+      persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
+    } else {
+      persistArenaV2Session(store.dataDir, session, store, "arena_v2_judging");
+    }
+    return;
+  }
+
+  // Build strictly anonymized submissions (作品 A, 作品 B, ...)
+  const slotToContestantId = new Map<string, string>();
+  const anonymizedWorks: Array<{ slot: string; label: string; content: string }> = [];
+  session.contestants.forEach((c, idx) => {
+    const slot = slotLabelForIndex(idx);
+    const label = `作品 ${slot}`;
+    slotToContestantId.set(slot, c.id);
+    const run = session.runs[c.id];
+    const parts: string[] = [];
+    if (run?.title) parts.push(`标题：${run.title}`);
+    if (run?.outputText) {
+      parts.push(run.outputText.replace(/^\[[^\]]+\]\s*/, "").trim());
+    }
+    if (run?.codeDiff) {
+      parts.push(`[代码变更]\n${run.codeDiff.slice(0, 2000)}`);
+    }
+    if (run?.mediaUrl) {
+      parts.push(`[媒体产物] ${session.mediaKind} 已生成 (${run.mediaUrl.slice(0, 120)})`);
+    }
+    if (run?.status === "failed" && run.error) {
+      parts.push(`[执行状态] 失败：${run.error}`);
+    }
+    anonymizedWorks.push({
+      slot,
+      label,
+      content: parts.join("\n\n") || "（空输出）",
+    });
+  });
+
+  const blindPrompt = buildArenaV2BlindJudgePrompt(session, anonymizedWorks);
+
+  await Promise.allSettled(
+    aiJudges.map((judge, idx) =>
+      runSingleAiJudgeV2(store, session, judge, idx, blindPrompt, slotToContestantId),
+    ),
+  );
+
+  if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+  if (session.phase === "judging" && !hasPendingHumanJudge(session)) {
+    session.phase = "revealed";
+    persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
+  }
+}
+
+export function createAndStartArenaV2Session(
+  store: ThreePaceStore,
+  input: CreateArenaV2SessionInput,
+): ArenaV2Session {
+  const prompt = String(input.prompt ?? "").trim();
+  if (!prompt) {
+    throw new Error("对比提示词 (prompt) 不能为空");
+  }
+  if (!Array.isArray(input.contestants) || input.contestants.length === 0) {
+    throw new Error("请至少提供一个参赛者 (contestants)");
+  }
+  if (input.contestants.length > MAX_ARENA_CANDIDATES) {
+    throw new Error(`单次 Arena 最多支持 ${MAX_ARENA_CANDIDATES} 个参赛者`);
+  }
+
+  const rawMediaKind = input.mediaKind ?? "text";
+  const mediaKind: ArenaMediaKind =
+    rawMediaKind === "code" || rawMediaKind === "image" || rawMediaKind === "video" ? rawMediaKind : "text";
+
+  const now = Date.now();
+  const sessionId = makeId("arena2");
+  const usedCodenames = new Set<string>();
+
+  const contestants: ArenaContestantSpec[] = input.contestants.map((c) => {
+    const id = typeof c.id === "string" && c.id.trim() ? c.id.trim() : makeId("cont");
+    const persona = generateArenaPersona(usedCodenames);
+    const codename = typeof c.codename === "string" && c.codename.trim() ? c.codename.trim() : persona.codename;
+    usedCodenames.add(codename);
+    const avatarColor =
+      typeof c.avatarColor === "string" && c.avatarColor.trim() ? c.avatarColor.trim() : persona.avatarColor;
+    const avatarShape =
+      typeof c.avatarShape === "string" && c.avatarShape.trim() ? c.avatarShape.trim() : persona.avatarShape;
+    const engine = c.engine;
+    const model = String(c.model ?? "").trim();
+    if (!engine || !model) {
+      throw new Error("每个参赛者都必须指定 engine 和 model");
+    }
+    if (c.accountProfileId !== undefined) {
+      arenaV2AccountOverrides.set(`${sessionId}::${id}`, c.accountProfileId ?? null);
+    }
+    return {
+      id,
+      codename,
+      avatarColor,
+      avatarShape,
+      engine,
+      model,
+      effortLevel: c.effortLevel ?? undefined,
+      useSystemPrompt: Boolean(c.useSystemPrompt),
+      workflow: c.workflow ?? null,
+    };
+  });
+
+  const rawJudges = Array.isArray(input.judges) ? input.judges.slice(0, 8) : [];
+  const judges: ArenaJudgeSpec[] = rawJudges.map((j) => {
+    const id = typeof j.id === "string" && j.id.trim() ? j.id.trim() : makeId("jdg");
+    const persona = generateArenaPersona(usedCodenames);
+    const kind: "human" | "ai" = j.kind === "human" ? "human" : "ai";
+    const codename =
+      typeof j.codename === "string" && j.codename.trim()
+        ? j.codename.trim()
+        : kind === "human"
+          ? "人工裁判"
+          : persona.codename;
+    usedCodenames.add(codename);
+    const avatarColor =
+      typeof j.avatarColor === "string" && j.avatarColor.trim() ? j.avatarColor.trim() : persona.avatarColor;
+    const avatarShape =
+      typeof j.avatarShape === "string" && j.avatarShape.trim() ? j.avatarShape.trim() : persona.avatarShape;
+    if (j.accountProfileId !== undefined) {
+      arenaV2AccountOverrides.set(`${sessionId}::${id}`, j.accountProfileId ?? null);
+    }
+    return {
+      id,
+      codename,
+      avatarColor,
+      avatarShape,
+      kind,
+      ...(j.engine ? { engine: j.engine } : {}),
+      ...(j.model ? { model: String(j.model).trim() } : {}),
+      ...(j.effortLevel ? { effortLevel: j.effortLevel } : {}),
+    };
+  });
+
+  const runs: Record<string, ArenaContestantRunState> = {};
+  for (const c of contestants) {
+    runs[c.id] = {
+      contestantId: c.id,
+      status: "running",
+      startedAt: now,
+      completedAt: null,
+      durationMs: 0,
+      tokens: 0,
+      estimatedUsd: 0,
+      title: "",
+      outputText: "",
+      stepsLog: [],
+      approvalNote: null,
+      mediaUrl: null,
+      mediaKind,
+      codeDiff: null,
+      previewHtml: null,
+      worktreeDir: null,
+      error: null,
+    };
+  }
+
+  const judgeStatuses: Record<string, "pending" | "judging" | "done" | "failed"> = {};
+  for (const j of judges) {
+    judgeStatuses[j.id] = "pending";
+  }
+
+  const session: ArenaV2Session = {
+    id: sessionId,
+    prompt,
+    mediaKind,
+    phase: "running",
+    createdAt: now,
+    updatedAt: now,
+    contestants,
+    judges,
+    runs,
+    judgeStatuses,
+    scores: [],
+  };
+
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_created");
+  const initialSnapshot = structuredClone(session);
+
+  // Launch all contestants concurrently in the background (non-blocking)
+  queueMicrotask(() => {
+    if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+    void Promise.allSettled(
+      session.contestants.map((contestant) => executeArenaV2Contestant(store, session, contestant)),
+    );
+  });
+
+  return initialSnapshot;
+}
+
+export function approveArenaV2Contestant(
+  store: ThreePaceStore,
+  sessionId: string,
+  contestantId: string,
+): ArenaV2Session {
+  const session = getMutableArenaV2Session(store.dataDir, sessionId);
+  if (!session) {
+    throw new Error(`Arena session not found: ${sessionId}`);
+  }
+  const contestant = session.contestants.find((c) => c.id === contestantId);
+  const run = session.runs[contestantId];
+  if (!contestant || !run) {
+    throw new Error(`Contestant not found: ${contestantId}`);
+  }
+  if (run.status !== "awaiting_approval") {
+    throw new Error(`Contestant ${contestantId} is not awaiting approval (status=${run.status})`);
+  }
+
+  for (const step of run.stepsLog) {
+    if (step.status === "running") {
+      step.status = "done";
+      step.detail = "已批准";
+      step.at = Date.now();
+    }
+  }
+  appendRunStep(run, "审批通过 · 开始执行", "done");
+  run.status = "running";
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_contestant_approved");
+  const snapshot = structuredClone(session);
+
+  queueMicrotask(() => {
+    if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+    void executeArenaV2Contestant(store, session, contestant, { skipApprovalCheck: true });
+  });
+
+  return snapshot;
+}
+
+export function submitArenaV2HumanScores(
+  store: ThreePaceStore,
+  sessionId: string,
+  scores: Array<{ contestantId: string; score: number; comment?: string }>,
+  options?: { judgeId?: string; revealNow?: boolean },
+): ArenaV2Session {
+  const session = getMutableArenaV2Session(store.dataDir, sessionId);
+  if (!session) {
+    throw new Error(`Arena session not found: ${sessionId}`);
+  }
+  if (!Array.isArray(scores) || scores.length === 0) {
+    throw new Error("请提供至少一条人工评分 (scores)");
+  }
+
+  let humanJudge =
+    (options?.judgeId ? session.judges.find((j) => j.id === options.judgeId) : undefined) ??
+    session.judges.find((j) => j.kind === "human");
+
+  if (!humanJudge) {
+    const persona = generateArenaPersona(new Set(session.judges.map((j) => j.codename)));
+    humanJudge = {
+      id: options?.judgeId?.trim() || makeId("jdg_human"),
+      codename: "人工裁判",
+      avatarColor: persona.avatarColor,
+      avatarShape: persona.avatarShape,
+      kind: "human",
+    };
+    session.judges.push(humanJudge);
+  }
+
+  const validContestantIds = new Set(session.contestants.map((c) => c.id));
+  const now = Date.now();
+  let applied = 0;
+
+  for (const item of scores) {
+    const cid = String(item.contestantId ?? "").trim();
+    const numScore = Number(item.score);
+    if (!validContestantIds.has(cid) || !Number.isFinite(numScore)) continue;
+    upsertArenaV2Score(session, {
+      judgeId: humanJudge.id,
+      contestantId: cid,
+      score: normalizeArenaV2Score10(numScore),
+      comment: typeof item.comment === "string" ? item.comment.trim() : "",
+      scoredAt: now,
+    });
+    applied += 1;
+  }
+
+  if (applied === 0) {
+    throw new Error("没有匹配到有效的参赛者评分");
+  }
+
+  session.judgeStatuses[humanJudge.id] = "done";
+
+  if (options?.revealNow === true || (areAllAiJudgesSettled(session) && !hasPendingHumanJudge(session))) {
+    session.phase = "revealed";
+  }
+
+  persistArenaV2Session(
+    store.dataDir,
+    session,
+    store,
+    session.phase === "revealed" ? "arena_v2_revealed" : "arena_v2_human_scored",
+  );
+  return structuredClone(session);
+}
+
+export function revealArenaV2Session(store: ThreePaceStore, sessionId: string): ArenaV2Session {
+  const session = getMutableArenaV2Session(store.dataDir, sessionId);
+  if (!session) {
+    throw new Error(`Arena session not found: ${sessionId}`);
+  }
+  session.phase = "revealed";
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
+  return structuredClone(session);
 }

@@ -598,6 +598,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("bot_patched", (snap) => {
         const bot = snap.bots.find((b) => b.id === botId);
         if (!bot) throw new Error(`Bot not found: ${botId}`);
+        if (bot.isRemoteFriendBot === true) {
+          const err = new Error("这是好友的机器人，仅可查看与协作，无法修改或删除") as Error & { status?: number };
+          err.status = 403;
+          throw err;
+        }
         const nextPolicy = body.callPolicy ? { ...bot.callPolicy, ...body.callPolicy } : bot.callPolicy;
         const nextSlashCommands =
           body.slashCommands !== undefined ? sanitizeSlashCommands(body.slashCommands) : bot.slashCommands;
@@ -631,6 +636,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("bot_deleted", (snap) => {
         const bot = snap.bots.find((b) => b.id === botId);
         if (!bot) throw new Error(`Bot not found: ${botId}`);
+        if (bot.isRemoteFriendBot === true) {
+          const err = new Error("这是好友的机器人，仅可查看与协作，无法修改或删除") as Error & { status?: number };
+          err.status = 403;
+          throw err;
+        }
         snap.bots = snap.bots.filter((b) => b.id !== botId);
         const removedThreadIds = new Set<string>();
         snap.threads = snap.threads.filter((t) => {

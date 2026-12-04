@@ -15,6 +15,7 @@ import {
   dialog,
   ipcMain,
   screen,
+  ShareMenu,
   shell,
   systemPreferences,
 } from "electron";
@@ -1155,6 +1156,74 @@ function registerIpcHandlers() {
     }
     try {
       await execFileAsync("/usr/bin/open", ["-a", normalizedApp, resolvedPath], { timeout: 5000 });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle("threePace:showNativeShareMenu", async (event, payload = {}) => {
+    if (process.platform !== "darwin") {
+      return { ok: false, error: "Native ShareMenu is only supported on macOS" };
+    }
+    if (typeof ShareMenu !== "function") {
+      return { ok: false, error: "ShareMenu API is unavailable in this Electron runtime" };
+    }
+    try {
+      const sharingItem = {};
+      const filePaths = [];
+      if (typeof payload?.filePath === "string" && payload.filePath.trim()) {
+        const resolved = path.resolve(payload.filePath.trim());
+        if (!fs.existsSync(resolved)) {
+          return { ok: false, error: "File not found" };
+        }
+        filePaths.push(resolved);
+      }
+      if (Array.isArray(payload?.filePaths)) {
+        for (const p of payload.filePaths) {
+          if (typeof p === "string" && p.trim()) {
+            const resolved = path.resolve(p.trim());
+            if (fs.existsSync(resolved) && !filePaths.includes(resolved)) {
+              filePaths.push(resolved);
+            }
+          }
+        }
+      }
+      if (filePaths.length > 0) {
+        sharingItem.filePaths = filePaths;
+      }
+      if (Array.isArray(payload?.texts)) {
+        const texts = payload.texts.filter((t) => typeof t === "string" && t.length > 0);
+        if (texts.length > 0) sharingItem.texts = texts;
+      }
+      if (Array.isArray(payload?.urls)) {
+        const urls = payload.urls.filter((u) => typeof u === "string" && u.trim().length > 0);
+        if (urls.length > 0) sharingItem.urls = urls;
+      }
+
+      if (!sharingItem.filePaths && !sharingItem.texts && !sharingItem.urls) {
+        return { ok: false, error: "Nothing to share" };
+      }
+
+      const shareMenu = new ShareMenu(sharingItem);
+      const win =
+        BrowserWindow.fromWebContents(event.sender) ??
+        BrowserWindow.getFocusedWindow() ??
+        BrowserWindow.getAllWindows()[0];
+      const popupOpts = {};
+      if (win && !win.isDestroyed()) {
+        popupOpts.window = win;
+      }
+      if (
+        typeof payload?.x === "number" &&
+        Number.isFinite(payload.x) &&
+        typeof payload?.y === "number" &&
+        Number.isFinite(payload.y)
+      ) {
+        popupOpts.x = Math.round(payload.x);
+        popupOpts.y = Math.round(payload.y);
+      }
+      shareMenu.popup(popupOpts);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };

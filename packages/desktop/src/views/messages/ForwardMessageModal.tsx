@@ -1,7 +1,7 @@
 import type { ChatAttachment, ThreadSummary } from "@3pace/shared";
 import { cn } from "@3pace/ui";
-import { Check, Copy, ExternalLink, FileText, FolderOpen, Forward, Loader2, Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, ExternalLink, FileText, FolderOpen, Forward, Loader2, Search, Share, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
@@ -11,6 +11,14 @@ import { BrandLogo } from "../studio/BrandLogo.tsx";
 type ExternalBridge = NonNullable<Window["threePace"]> & {
   openWithApp?: (absPath: string, appName: string) => Promise<boolean>;
   openExternalPath?: (absPath: string) => Promise<boolean>;
+  showNativeShareMenu?: (payload: {
+    filePath?: string;
+    filePaths?: string[];
+    texts?: string[];
+    urls?: string[];
+    x?: number;
+    y?: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
 };
 
 export interface ForwardMessageTarget {
@@ -138,8 +146,50 @@ export function ForwardMessageModal({
 
   if (!target || typeof document === "undefined") return null;
 
+  const summaryLabel = (() => {
+    if (target.title?.trim()) return target.title.trim();
+    if (target.attachments && target.attachments.length > 0) {
+      return target.attachments.length === 1
+        ? target.attachments[0]!.name
+        : `${target.attachments[0]!.name} 等 ${target.attachments.length} 个附件`;
+    }
+    if (target.text?.trim()) return target.text.trim().replace(/\s+/g, " ");
+    if (target.artifactId) return "AI 产物文件";
+    return "转发消息";
+  })();
+
   const getExternalBridge = (): ExternalBridge | undefined =>
     typeof window !== "undefined" ? (window.threePace as ExternalBridge | undefined) : undefined;
+
+  const canNativeShare = Boolean(
+    getExternalBridge()?.showNativeShareMenu &&
+      (resolvedLocalPath || target.text?.trim() || summaryLabel),
+  );
+
+  const handleNativeShare = async (e: MouseEvent<HTMLButtonElement>) => {
+    const shareFn = getExternalBridge()?.showNativeShareMenu;
+    if (!shareFn) {
+      setToast({ kind: "error", text: "当前运行环境不支持 macOS 系统分享" });
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.bottom + 4);
+    const shareText = target.text?.trim() || (!resolvedLocalPath ? summaryLabel : "");
+    try {
+      const res = await shareFn({
+        ...(resolvedLocalPath ? { filePath: resolvedLocalPath } : {}),
+        ...(shareText ? { texts: [shareText] } : {}),
+        x,
+        y,
+      });
+      if (res && !res.ok && res.error) {
+        setToast({ kind: "error", text: res.error });
+      }
+    } catch {
+      setToast({ kind: "error", text: "打开系统分享失败" });
+    }
+  };
 
   const handleCopyFileToClipboard = async (customFallbackPrefix?: string) => {
     if (!resolvedLocalPath) {
@@ -223,18 +273,6 @@ export function ForwardMessageModal({
       setToast({ kind: "error", text: "无法在访达中显示" });
     }
   };
-
-  const summaryLabel = (() => {
-    if (target.title?.trim()) return target.title.trim();
-    if (target.attachments && target.attachments.length > 0) {
-      return target.attachments.length === 1
-        ? target.attachments[0]!.name
-        : `${target.attachments[0]!.name} 等 ${target.attachments.length} 个附件`;
-    }
-    if (target.text?.trim()) return target.text.trim().replace(/\s+/g, " ");
-    if (target.artifactId) return "AI 产物文件";
-    return "转发消息";
-  })();
 
   const handleConfirmForward = async (explicitThread?: ThreadSummary) => {
     const dest = explicitThread ?? selectedThread;
@@ -431,8 +469,8 @@ export function ForwardMessageModal({
           )}
         </div>
 
-        {/* External App Forwarding Section (when forwarding a local file/attachment) */}
-        {hasFilePayload && resolvedLocalPath ? (
+        {/* External App Forwarding Section (macOS Native ShareMenu + External Apps) */}
+        {(hasFilePayload && resolvedLocalPath) || canNativeShare ? (
           <div
             className="flex flex-col gap-2 px-4 py-2.5"
             style={{
@@ -445,87 +483,108 @@ export function ForwardMessageModal({
                 转发到外部应用
               </span>
               <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
-                支持一键复制文件 ⌘V 粘贴发送
+                {canNativeShare ? "支持 macOS 隔空投送、信息与快捷分享" : "支持一键复制文件 ⌘V 粘贴发送"}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleCopyFileToClipboard()}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-strong)",
-                }}
-              >
-                <Copy size={11.5} />
-                <span>复制文件到剪贴板</span>
-              </button>
+              {canNativeShare ? (
+                <button
+                  type="button"
+                  onClick={(e) => void handleNativeShare(e)}
+                  title="打开 macOS 系统分享菜单（隔空投送 / 信息 / 备忘录等）"
+                  className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+                  style={{
+                    background: "var(--ink-primary)",
+                    color: "var(--bg-canvas)",
+                    border: "0.5px solid var(--ink-primary)",
+                  }}
+                >
+                  <Share size={11.5} />
+                  <span>系统分享</span>
+                </button>
+              ) : null}
 
-              <button
-                type="button"
-                onClick={() => void handleOpenWithExternalApp("Telegram", "Telegram")}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <BrandLogo slug="telegram" iconSize={12} bare />
-                <span>Telegram</span>
-              </button>
+              {hasFilePayload && resolvedLocalPath ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyFileToClipboard()}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-strong)",
+                    }}
+                  >
+                    <Copy size={11.5} />
+                    <span>复制文件到剪贴板</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => void handleOpenWithExternalApp("WhatsApp", "WhatsApp")}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <BrandLogo slug="whatsapp" iconSize={12} bare />
-                <span>WhatsApp</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenWithExternalApp("Telegram", "Telegram")}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <BrandLogo slug="telegram" iconSize={12} bare />
+                    <span>Telegram</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => void handleOpenWithExternalApp("WeChat", "微信")}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <BrandLogo slug="wechat" iconSize={12} bare />
-                <span>微信</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenWithExternalApp("WhatsApp", "WhatsApp")}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <BrandLogo slug="whatsapp" iconSize={12} bare />
+                    <span>WhatsApp</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => void handleOpenDefaultExternalApp()}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <ExternalLink size={11.5} />
-                <span>默认应用打开</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenWithExternalApp("WeChat", "微信")}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <BrandLogo slug="wechat" iconSize={12} bare />
+                    <span>微信</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => void handleRevealInFinder()}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <FolderOpen size={11.5} />
-                <span>在访达中显示</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenDefaultExternalApp()}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <ExternalLink size={11.5} />
+                    <span>默认应用打开</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleRevealInFinder()}
+                    className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <FolderOpen size={11.5} />
+                    <span>在访达中显示</span>
+                  </button>
+                </>
+              ) : null}
             </div>
           </div>
         ) : null}

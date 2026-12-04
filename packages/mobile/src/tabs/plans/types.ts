@@ -37,6 +37,7 @@ export interface QuotaResetCardRow {
   resetLabel: string | null;
   isLow: boolean;
   renewalDay: number | null;
+  renewalDaySource?: "auto" | "custom" | null;
   monthlyCostUsd: number | null;
   currency: string | null;
   billingCycle: "monthly" | "yearly" | "payg" | null;
@@ -314,7 +315,18 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "antigravity-acp",
 ];
 
-const PAYG_API_ENGINES = new Set<string>(["openai", "deepseek", "kimi", "qwen", "glm"]);
+const PAYG_API_ENGINES = new Set<string>([
+  "openai",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
+]);
 
 export function isSubscriptionEngine(engine: string, billingCycle?: string | null): boolean {
   if (billingCycle === "payg") return false;
@@ -378,6 +390,24 @@ function getEngineTag(engine: AiEngineId): string {
       return "Grok";
     case "openai":
       return "OpenAI";
+    case "deepseek":
+      return "DeepSeek";
+    case "kimi":
+      return "Kimi";
+    case "qwen":
+      return "Qwen";
+    case "glm":
+      return "GLM";
+    case "minimax":
+      return "MiniMax";
+    case "muse":
+      return "Muse";
+    case "step":
+      return "StepFun";
+    case "hunyuan":
+      return "混元";
+    case "doubao":
+      return "豆包";
     default:
       return String(engine);
   }
@@ -459,6 +489,15 @@ export function formatResetDisplay(
 type QuotaReadingWithAliases = EngineQuotaReading & {
   resetAt?: string | number | null;
   sevenDayResetAt?: string | number | null;
+  windows?: Array<{
+    label?: string;
+    name?: string;
+    window?: string;
+    leftPct?: number | null;
+    usedPct?: number | null;
+    resetAt?: string | number | null;
+    resetsAt?: string | number | null;
+  }>;
 };
 
 export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaResetCardRow[] {
@@ -540,10 +579,31 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
       const rawName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
       const accountName = normalizeQuotaAccountName(eng.engine, rawName, acc.isDefault);
 
-      const fiveHourLeft = q?.fiveHourAvailable ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct) : null;
-      const sevenDayLeft = q?.sevenDayAvailable ? clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct) : null;
-      const fiveHourResetsAt = q?.fiveHourResetsAt ?? q?.resetAt ?? null;
-      const sevenDayResetsAt = q?.sevenDayResetsAt ?? q?.sevenDayResetAt ?? null;
+      let fiveHourLeft = q?.fiveHourAvailable ? clampPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct) : null;
+      let sevenDayLeft = q?.sevenDayAvailable ? clampPct(q.sevenDayLeftPct ?? 100 - q.weeklyUsedPct) : null;
+      let fiveHourResetsAt: string | number | null = q?.fiveHourResetsAt ?? q?.resetAt ?? null;
+      let sevenDayResetsAt: string | number | null = q?.sevenDayResetsAt ?? q?.sevenDayResetAt ?? null;
+
+      if (Array.isArray(q?.windows)) {
+        for (const win of q.windows) {
+          const key = `${win.label ?? ""} ${win.name ?? ""} ${win.window ?? ""}`.toLowerCase();
+          const resetVal = win.resetAt ?? win.resetsAt ?? null;
+          const pct =
+            typeof win.leftPct === "number"
+              ? clampPct(win.leftPct)
+              : typeof win.usedPct === "number"
+                ? clampPct(100 - win.usedPct)
+                : null;
+          if (key.includes("5h") || key.includes("5小时")) {
+            if (fiveHourLeft === null && pct !== null) fiveHourLeft = pct;
+            if (!fiveHourResetsAt && resetVal) fiveHourResetsAt = resetVal;
+          } else if (key.includes("7d") || key.includes("7天") || key.includes("week")) {
+            if (sevenDayLeft === null && pct !== null) sevenDayLeft = pct;
+            if (!sevenDayResetsAt && resetVal) sevenDayResetsAt = resetVal;
+          }
+        }
+      }
+
       const modelQuotas = q?.modelQuotas ?? [];
 
       const isLow =
@@ -570,9 +630,10 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         resetLabel: q?.resetLabel ?? null,
         isLow,
         renewalDay:
-          typeof acc.renewalDay === "number" && acc.renewalDay >= 1 && acc.renewalDay <= 31
+          typeof acc.renewalDay === "number" && Number.isFinite(acc.renewalDay) && acc.renewalDay >= 1 && acc.renewalDay <= 31
             ? Math.round(acc.renewalDay)
             : null,
+        renewalDaySource: acc.renewalDaySource ?? null,
         monthlyCostUsd:
           typeof acc.monthlyCostUsd === "number" && Number.isFinite(acc.monthlyCostUsd) && acc.monthlyCostUsd >= 0
             ? acc.monthlyCostUsd
@@ -688,8 +749,22 @@ export function buildCalendarBillingMarkers(
     { y: targetMonth === 11 ? targetYear + 1 : targetYear, m: (targetMonth + 1) % 12 },
   ];
 
+  const firstMonth = monthsToProject[0]!;
+  const lastMonth = monthsToProject[monthsToProject.length - 1]!;
+  const windowStart = new Date(firstMonth.y, firstMonth.m, 1);
+  const windowEnd = new Date(lastMonth.y, lastMonth.m + 1, 0, 23, 59, 59, 999);
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (dedupeKey: string, marker: CalendarQuotaMarker) => {
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    pushMarker(marker);
+  };
+
   for (const row of quotaCards) {
     if (!isSubscriptionEngine(row.engine, row.billingCycle)) continue;
+
+    // 1. Monthly renewal markers (respecting both auto-extracted and custom renewalDay)
     if (row.renewalDay && row.renewalDay >= 1 && row.renewalDay <= 31) {
       const amount = getEffectiveMonthlyUsd(row);
       const amountText = amount > 0 ? ` · ${formatUsd(amount)}` : "";
@@ -698,8 +773,10 @@ export function buildCalendarBillingMarkers(
         const d = new Date(ym.y, ym.m, Math.min(row.renewalDay, lastDay));
         const dKey = toDateKey(d);
         const isPast = dKey < todayKey;
-        const shortStatus = `${isPast ? "已续费" : "即将续费"}${amountText}`;
-        pushMarker({
+        const isToday = dKey === todayKey;
+        const statusPrefix = isPast ? "已续费" : isToday ? "今日续费" : "即将续费";
+        const shortStatus = `${statusPrefix}${amountText}`;
+        pushUnique(`renewal:${row.id}:${dKey}`, {
           dateKey: dKey,
           kind: "renewal",
           isPast,
@@ -712,18 +789,79 @@ export function buildCalendarBillingMarkers(
         });
       }
     }
+
+    // 2. Project 7-day weekly quota resets every ±7 days across ALL visible calendar dates
+    const sevenTs = parseResetTimestamp(row.sevenDayResetsAt);
+    if (sevenTs) {
+      const anchorDate = new Date(sevenTs);
+      const anchorDay = startOfDay(anchorDate);
+      const anchorKey = toDateKey(anchorDay);
+      const timeLabel = formatTimeHHMM(sevenTs);
+
+      const diffDays = Math.floor((windowStart.getTime() - anchorDay.getTime()) / 86_400_000);
+      let step = Math.floor(diffDays / 7);
+      while (addDays(anchorDay, step * 7) < windowStart) {
+        step += 1;
+      }
+
+      for (; ; step += 1) {
+        const projected = addDays(anchorDay, step * 7);
+        if (projected > windowEnd) break;
+        const dKey = toDateKey(projected);
+        const isPast = dKey < todayKey;
+        const isAnchor = dKey === anchorKey;
+        const statusBase = isPast
+          ? "7天额度已重置"
+          : isAnchor && row.sevenDayLeft !== null
+            ? `余 ${row.sevenDayLeft}% · 7天重置`
+            : "7天额度重置";
+        pushUnique(`reset:${row.id}:${dKey}`, {
+          dateKey: dKey,
+          kind: "reset",
+          isPast,
+          shortStatus: timeLabel ? `${statusBase} ${timeLabel}` : statusBase,
+          label: `${row.accountName} · 7天额度重置`,
+          accountName: row.accountName,
+          engineTag: row.engineTag,
+          accountId: row.accountId,
+        });
+      }
+    } else if (row.modelQuotas.length > 0) {
+      // Unified per-model quota milestone (e.g. Gemini)
+      const geminiQuotas =
+        row.engineTag === "Gemini"
+          ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
+          : row.modelQuotas;
+      const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
+      let earliestTs: number | null = null;
+      for (const mq of pool) {
+        const mqTs = parseResetTimestamp(mq.resetsAt);
+        if (!mqTs) continue;
+        if (earliestTs === null || mqTs < earliestTs) {
+          earliestTs = mqTs;
+        }
+      }
+      if (earliestTs !== null) {
+        const dKey = toDateKey(new Date(earliestTs));
+        const timeLabel = formatTimeHHMM(earliestTs);
+        pushUnique(`reset:${row.id}:${dKey}`, {
+          dateKey: dKey,
+          kind: "reset",
+          isPast: dKey < todayKey,
+          shortStatus: timeLabel ? `额度恢复 ${timeLabel}` : "额度恢复",
+          label: `${row.accountName} · 额度恢复`,
+          accountName: row.accountName,
+          engineTag: row.engineTag,
+          accountId: row.accountId,
+        });
+      }
+    }
   }
 
-  const milestones = extractQuotaMilestones(quotaCards, nowMs);
-  for (const m of milestones) {
-    pushMarker({
-      dateKey: m.dateKey,
-      kind: "reset",
-      isPast: m.dateKey < todayKey,
-      shortStatus: m.timeLabel ? `${m.windowLabel} ${m.timeLabel}` : m.windowLabel,
-      label: `${m.accountName} · ${m.windowLabel}`,
-      accountName: m.accountName,
-      engineTag: m.engineTag,
+  for (const list of map.values()) {
+    list.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === "renewal" ? -1 : 1;
+      return a.accountName.localeCompare(b.accountName);
     });
   }
 

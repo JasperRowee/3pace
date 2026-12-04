@@ -1,10 +1,11 @@
 import type { Bot, Friend, Project } from "@3pace/shared";
 import { BotAvatar, Button, PersonAvatar, SelectMenu, cn } from "@3pace/ui";
-import { AlertCircle, Check, ChevronDown, ChevronRight, FolderPlus, X } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, ChevronRight, FolderPlus, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isBotAllowedInProject, isExclusiveBot } from "../../views/contacts/botAffiliation.ts";
+import { QuickCreateBotModal } from "../QuickCreateBotModal.tsx";
 import type { CreateFormProps } from "./CreateBotForm.tsx";
 
 const API_ORIGIN =
@@ -52,6 +53,7 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
   const [newProjName, setNewProjName] = useState("");
   const [newProjDesc, setNewProjDesc] = useState("");
   const [creatingProj, setCreatingProj] = useState(false);
+  const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
 
   // External members collapsible & confirmation state
   const [externalExpanded, setExternalExpanded] = useState(false);
@@ -360,10 +362,19 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
       {/* Group Bots */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
             群内机器人{selectedProject ? `（可用 ${inProjectBots.length}）` : ""}
           </span>
+          <button
+            type="button"
+            onClick={() => setQuickCreateBotOpen(true)}
+            className="tp-btn tp-btn-ghost tp-btn-xs"
+            style={{ color: "var(--ink-primary)" }}
+          >
+            <Plus size={12} />
+            <span>+ 快捷新建机器人</span>
+          </button>
         </div>
         {inProjectBots.length === 0 ? (
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
@@ -559,6 +570,16 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
           ) : null}
         </div>
       ) : null}
+
+      <QuickCreateBotModal
+        open={quickCreateBotOpen}
+        onClose={() => setQuickCreateBotOpen(false)}
+        exclusiveProjectId={selectedProject ? selectedProject.id : null}
+        subtitle="创建完成后将自动勾选加入当前新建群聊。"
+        onCreated={(newBot) => {
+          setPickedBots((prev) => (prev.includes(newBot.id) ? prev : [...prev, newBot.id]));
+        }}
+      />
     </form>
   );
 }

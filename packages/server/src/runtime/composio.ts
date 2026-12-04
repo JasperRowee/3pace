@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { McpServerItem } from "@3pace/shared";
+import type { ComposioAccountSlot, McpServerItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
+import { makeId } from "../permissions.ts";
 import { loadVaultKeys } from "./settings-store.ts";
 
 export type ComposioCategory =
@@ -22,10 +23,8 @@ export interface CuratedComposioApp {
   description: string;
 }
 
-export interface ComposioAccountSummary {
-  id: string;
+export interface ComposioAccountSummary extends ComposioAccountSlot {
   alias?: string;
-  status: string;
 }
 
 export interface ComposioAppStatus extends CuratedComposioApp {
@@ -50,7 +49,10 @@ export interface ComposioPersistedConfig {
   userId: string;
   sessionId?: string;
   mcpUrl?: string;
+  accountSlots?: ComposioAccountSlot[];
 }
+
+export type ComposioConfig = ComposioPersistedConfig;
 
 export const COMPOSIO_MCP_SERVER_ID = "mcp_composio_router";
 export const COMPOSIO_MCP_SERVER_NAME = "Composio Connected Apps";
@@ -215,38 +217,78 @@ function defaultUserId(store: ThreePaceStore): string {
   return `3pace_${crypto.randomBytes(6).toString("hex")}`;
 }
 
+function sanitizeAccountSlots(raw: unknown): ComposioAccountSlot[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ComposioAccountSlot[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<ComposioAccountSlot>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    const appSlug = typeof obj.appSlug === "string" ? canonicalizeToolkitSlug(obj.appSlug) : "";
+    const userId = typeof obj.userId === "string" ? obj.userId.trim() : "";
+    if (!id || !appSlug || !userId || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : "默认账号";
+    const status: ComposioAccountSlot["status"] =
+      obj.status === "connected" || obj.status === "pending" || obj.status === "disconnected"
+        ? obj.status
+        : "pending";
+    const connectedAccountId =
+      typeof obj.connectedAccountId === "string" && obj.connectedAccountId.trim()
+        ? obj.connectedAccountId.trim()
+        : null;
+    const connectedAt =
+      typeof obj.connectedAt === "number" && Number.isFinite(obj.connectedAt) ? obj.connectedAt : null;
+    out.push({
+      id,
+      appSlug,
+      label,
+      userId,
+      connectedAccountId,
+      status,
+      connectedAt,
+    });
+  }
+  return out;
+}
+
 export function loadComposioConfig(store: ThreePaceStore): ComposioPersistedConfig {
   const fallbackUserId = defaultUserId(store);
   try {
     const filePath = composioConfigPath(store.dataDir);
     if (!fs.existsSync(filePath)) {
-      return { userId: fallbackUserId };
+      return { userId: fallbackUserId, accountSlots: [] };
     }
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<ComposioPersistedConfig>;
     const savedUserId = typeof parsed.userId === "string" && parsed.userId.trim() ? parsed.userId.trim() : "";
     const savedSessionId =
       typeof parsed.sessionId === "string" && parsed.sessionId.trim() ? parsed.sessionId.trim() : undefined;
+    const accountSlots = sanitizeAccountSlots(parsed.accountSlots);
 
     return {
       apiKey: typeof parsed.apiKey === "string" && parsed.apiKey.trim() ? parsed.apiKey.trim() : undefined,
       userId: savedUserId || fallbackUserId,
       sessionId: savedSessionId,
       mcpUrl: typeof parsed.mcpUrl === "string" && parsed.mcpUrl.trim() ? parsed.mcpUrl.trim() : undefined,
+      accountSlots,
     };
   } catch {
-    return { userId: fallbackUserId };
+    return { userId: fallbackUserId, accountSlots: [] };
   }
 }
 
 export function writeComposioConfig(dataDir: string, cfg: ComposioPersistedConfig): void {
   fs.mkdirSync(dataDir, { recursive: true });
   const filePath = composioConfigPath(dataDir);
+  const sanitizedSlots = sanitizeAccountSlots(cfg.accountSlots);
   const payload: ComposioPersistedConfig = {
     ...(cfg.apiKey?.trim() ? { apiKey: cfg.apiKey.trim() } : {}),
     userId: cfg.userId,
     ...(cfg.sessionId?.trim() ? { sessionId: cfg.sessionId.trim() } : {}),
     ...(cfg.mcpUrl?.trim() ? { mcpUrl: cfg.mcpUrl.trim() } : {}),
+    ...(sanitizedSlots.length > 0 ? { accountSlots: sanitizedSlots } : {}),
   };
   fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
@@ -630,24 +672,156 @@ function pickDominantActiveUserId(items: Array<Record<string, unknown>>): string
   return bestUid;
 }
 
+function parseAccountTimestamp(acc: Record<string, unknown>): number | null {
+  const raw = acc.created_at ?? acc.createdAt ?? acc.updated_at ?? acc.updatedAt;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+function normalizeRemoteSlotStatus(rawStatus: string): ComposioAccountSlot["status"] {
+  if (isActiveStatus(rawStatus)) return "connected";
+  if (isPendingStatus(rawStatus)) return "pending";
+  return "disconnected";
+}
+
+function reconcileAccountSlotsWithRemote(
+  slots: ComposioAccountSlot[],
+  accountItems: Array<Record<string, unknown>>,
+): { slots: ComposioAccountSlot[]; changed: boolean } {
+  if (slots.length === 0) return { slots: [], changed: false };
+  let changed = false;
+  const now = Date.now();
+  const nextSlots = slots.map((slot) => {
+    const slotSlug = canonicalizeToolkitSlug(slot.appSlug);
+    const matchingAccounts = accountItems.filter((rawAcc) => {
+      const accId = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
+      const accSlug = extractAccountSlug(rawAcc);
+      const accUserId = extractAccountUserId(rawAcc) || String(rawAcc.__queriedUserId ?? "").trim();
+      if (slot.connectedAccountId && accId && accId === slot.connectedAccountId) {
+        return true;
+      }
+      return accSlug === slotSlug && Boolean(accUserId) && accUserId === slot.userId;
+    });
+
+    const match =
+      matchingAccounts.find((a) => isActiveStatus(String(a.status ?? "UNKNOWN"))) ??
+      matchingAccounts.find((a) => isPendingStatus(String(a.status ?? "UNKNOWN"))) ??
+      matchingAccounts[0];
+
+    if (match) {
+      const matchId = String(match.id ?? match.nanoid ?? "").trim() || slot.connectedAccountId || null;
+      const remoteStatus = normalizeRemoteSlotStatus(String(match.status ?? "UNKNOWN"));
+      const nextConnectedAt =
+        remoteStatus === "connected"
+          ? (slot.connectedAt ?? parseAccountTimestamp(match) ?? now)
+          : slot.connectedAt ?? null;
+      if (
+        slot.status !== remoteStatus ||
+        slot.connectedAccountId !== matchId ||
+        slot.connectedAt !== nextConnectedAt
+      ) {
+        changed = true;
+      }
+      return {
+        ...slot,
+        appSlug: slotSlug,
+        connectedAccountId: matchId,
+        status: remoteStatus,
+        connectedAt: nextConnectedAt,
+      };
+    }
+
+    if (slot.status === "connected") {
+      changed = true;
+      return { ...slot, status: "disconnected" as const };
+    }
+    return slot;
+  });
+
+  return { slots: nextSlots, changed };
+}
+
 function assembleComposioApps(
   toolkitItems: Array<Record<string, unknown>>,
   accountItems: Array<Record<string, unknown>>,
   dynamicCatalogItems: Array<Record<string, unknown>>,
+  accountSlots: ComposioAccountSlot[] = [],
+  fallbackUserId = "",
 ): ComposioAppStatus[] {
   const accountsBySlug = new Map<string, ComposioAccountSummary[]>();
+  const remoteAccountMetaById = new Map<string, { alias?: string; userId?: string; connectedAt?: number | null }>();
+
+  for (const rawAcc of accountItems) {
+    const id = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
+    if (!id) continue;
+    const aliasRaw = rawAcc.alias ?? rawAcc.label ?? rawAcc.word_id;
+    const alias = typeof aliasRaw === "string" && aliasRaw.trim() ? aliasRaw.trim() : undefined;
+    const userId = extractAccountUserId(rawAcc) || String(rawAcc.__queriedUserId ?? "").trim() || fallbackUserId;
+    remoteAccountMetaById.set(id, { alias, userId, connectedAt: parseAccountTimestamp(rawAcc) });
+  }
+
+  const coveredAccountIds = new Set<string>();
+  const coveredSlotUserSlugKeys = new Set<string>();
+
+  // 1. Seed visible accounts from persisted accountSlots (connected + pending)
+  for (const slot of accountSlots) {
+    const slug = canonicalizeToolkitSlug(slot.appSlug);
+    if (!slug || slot.status === "disconnected") continue;
+    const remoteMeta = slot.connectedAccountId ? remoteAccountMetaById.get(slot.connectedAccountId) : undefined;
+    const list = accountsBySlug.get(slug) ?? [];
+    if (!list.some((existing) => existing.id === slot.id)) {
+      list.push({
+        id: slot.id,
+        appSlug: slug,
+        label: slot.label,
+        ...(remoteMeta?.alias ? { alias: remoteMeta.alias } : { alias: slot.label }),
+        userId: slot.userId,
+        connectedAccountId: slot.connectedAccountId ?? null,
+        status: slot.status,
+        connectedAt: slot.connectedAt ?? remoteMeta?.connectedAt ?? null,
+      });
+      accountsBySlug.set(slug, list);
+    }
+    if (slot.connectedAccountId) coveredAccountIds.add(slot.connectedAccountId);
+    coveredAccountIds.add(slot.id);
+    coveredSlotUserSlugKeys.add(`${slug}::${slot.userId}`);
+  }
+
+  // 2. Append any remote connected_accounts not already backed by a persisted slot
   for (const rawAcc of accountItems) {
     const slug = extractAccountSlug(rawAcc);
     const id = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
     if (!slug || !id) continue;
-    const status = String(rawAcc.status ?? "UNKNOWN").toUpperCase();
+    const rawStatus = String(rawAcc.status ?? "UNKNOWN").toUpperCase();
+    const slotStatus = normalizeRemoteSlotStatus(rawStatus);
+    if (slotStatus === "disconnected") continue;
+    const accUserId = extractAccountUserId(rawAcc) || String(rawAcc.__queriedUserId ?? "").trim() || fallbackUserId;
+    if (coveredAccountIds.has(id)) continue;
+    if (accUserId && coveredSlotUserSlugKeys.has(`${slug}::${accUserId}`)) {
+      // Already represented by a persisted slot for this (slug, userId)
+      continue;
+    }
     const aliasRaw = rawAcc.alias ?? rawAcc.label ?? rawAcc.word_id;
     const alias = typeof aliasRaw === "string" && aliasRaw.trim() ? aliasRaw.trim() : undefined;
     const list = accountsBySlug.get(slug) ?? [];
-    if (!list.some((existing) => existing.id === id)) {
-      list.push({ id, ...(alias ? { alias } : {}), status });
+    if (!list.some((existing) => existing.id === id || existing.connectedAccountId === id)) {
+      list.push({
+        id,
+        appSlug: slug,
+        label: alias || (list.length === 0 ? "默认账号" : `账号 ${list.length + 1}`),
+        ...(alias ? { alias } : {}),
+        userId: accUserId,
+        connectedAccountId: id,
+        status: slotStatus,
+        connectedAt: slotStatus === "connected" ? (parseAccountTimestamp(rawAcc) ?? null) : null,
+      });
+      accountsBySlug.set(slug, list);
     }
-    accountsBySlug.set(slug, list);
+    coveredAccountIds.add(id);
   }
 
   const toolkitStateBySlug = new Map<string, { active: boolean; pending: boolean; status: string }>();
@@ -666,12 +840,22 @@ function assembleComposioApps(
 
     if (connAcc) {
       const accId = String(connAcc.id ?? "").trim();
-      const accStatus = String(connAcc.status ?? "ACTIVE").toUpperCase();
-      if (accId) {
+      const accStatusRaw = String(connAcc.status ?? "ACTIVE").toUpperCase();
+      const accSlotStatus = normalizeRemoteSlotStatus(accStatusRaw);
+      if (accId && accSlotStatus !== "disconnected" && !coveredAccountIds.has(accId)) {
         const list = accountsBySlug.get(slug) ?? [];
-        if (!list.some((existing) => existing.id === accId)) {
-          list.push({ id: accId, status: accStatus });
+        if (!list.some((existing) => existing.id === accId || existing.connectedAccountId === accId)) {
+          list.push({
+            id: accId,
+            appSlug: slug,
+            label: list.length === 0 ? "默认账号" : `账号 ${list.length + 1}`,
+            userId: fallbackUserId,
+            connectedAccountId: accId,
+            status: accSlotStatus,
+            connectedAt: accSlotStatus === "connected" ? (parseAccountTimestamp(connAcc) ?? null) : null,
+          });
           accountsBySlug.set(slug, list);
+          coveredAccountIds.add(accId);
         }
       }
     }
@@ -704,13 +888,13 @@ function assembleComposioApps(
   return mergedSeeds.map((app) => {
     const accounts = accountsBySlug.get(app.slug) ?? [];
     const tkState = toolkitStateBySlug.get(app.slug);
-    const hasActive = accounts.some((a) => isActiveStatus(a.status)) || Boolean(tkState?.active);
-    const hasPending = !hasActive && (accounts.some((a) => isPendingStatus(a.status)) || Boolean(tkState?.pending));
+    const hasActive = accounts.some((a) => a.status === "connected") || Boolean(tkState?.active);
+    const hasPending = !hasActive && (accounts.some((a) => a.status === "pending") || Boolean(tkState?.pending));
     const status = hasActive
       ? "ACTIVE"
       : hasPending
         ? "INITIATED"
-        : accounts[0]?.status || tkState?.status || "DISCONNECTED";
+        : tkState?.status || "DISCONNECTED";
 
     return {
       ...app,
@@ -785,16 +969,24 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       }
       const fallbackAccounts = unwrapItems(v3AccountsRes.data);
       const adoptedUserId = pickDominantActiveUserId(fallbackAccounts);
-      if (adoptedUserId && adoptedUserId !== cfg.userId) {
+      const reconciledFallback = reconcileAccountSlotsWithRemote(cfg.accountSlots ?? [], fallbackAccounts);
+      if ((adoptedUserId && adoptedUserId !== cfg.userId) || reconciledFallback.changed) {
         writeComposioConfig(store.dataDir, {
           ...cfg,
           apiKey,
-          userId: adoptedUserId,
-          sessionId: undefined,
+          userId: adoptedUserId || cfg.userId,
+          sessionId: adoptedUserId && adoptedUserId !== cfg.userId ? undefined : cfg.sessionId,
+          accountSlots: reconciledFallback.slots,
         });
       }
       const dynamicCatalogItems = v3ToolkitsRes ? unwrapItems(v3ToolkitsRes.data) : [];
-      const apps = assembleComposioApps([], fallbackAccounts, dynamicCatalogItems);
+      const apps = assembleComposioApps(
+        [],
+        fallbackAccounts,
+        dynamicCatalogItems,
+        reconciledFallback.slots,
+        adoptedUserId || cfg.userId,
+      );
       return {
         ok: true,
         configured: true,
@@ -804,19 +996,50 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       };
     }
 
-    const [toolkitItemsRes, accountsRes, catalogToolkitsRes] = await Promise.all([
+    const latestCfg = loadComposioConfig(store);
+    const persistedSlots = latestCfg.accountSlots ?? [];
+    const allUserIds = Array.from(
+      new Set([session.userId, ...persistedSlots.map((s) => s.userId).filter(Boolean)]),
+    );
+
+    const [toolkitItemsRes, perUserAccountsRes, catalogToolkitsRes] = await Promise.all([
       fetchSessionToolkitsPaginated(base, session.sessionId, session.apiKey, 5).catch(() => null),
-      composioFetchJson<unknown>(
-        `${base}/connected_accounts?user_ids=${encodeURIComponent(session.userId)}&limit=100`,
-        session.apiKey,
+      Promise.all(
+        allUserIds.map((uid) =>
+          composioFetchJson<unknown>(
+            `${base}/connected_accounts?user_ids=${encodeURIComponent(uid)}&limit=100`,
+            session.apiKey,
+          )
+            .then((res) => ({ uid, ok: true as const, items: unwrapItems(res.data) }))
+            .catch((err) => ({ uid, ok: false as const, err, items: [] as Array<Record<string, unknown>> })),
+        ),
       ),
       composioFetchJson<unknown>(`${v3Base}/toolkits?limit=50`, session.apiKey).catch(() => null),
     ]);
 
+    const primaryFetch = perUserAccountsRes[0];
+    if (primaryFetch && !primaryFetch.ok && allUserIds.length === 1) {
+      throw primaryFetch.err;
+    }
+
     const toolkitItems = toolkitItemsRes ?? [];
-    let accountItems = unwrapItems(accountsRes.data);
+    const mergedAccountItems: Array<Record<string, unknown>> = [];
+    const seenAccountIds = new Set<string>();
+    for (const batch of perUserAccountsRes) {
+      for (const rawItem of batch.items) {
+        const itemId = String(rawItem.id ?? rawItem.nanoid ?? "").trim();
+        if (itemId && seenAccountIds.has(itemId)) continue;
+        if (itemId) seenAccountIds.add(itemId);
+        mergedAccountItems.push(
+          extractAccountUserId(rawItem) ? rawItem : { ...rawItem, __queriedUserId: batch.uid },
+        );
+      }
+    }
+
+    let accountItems = mergedAccountItems;
     const dynamicCatalogItems = catalogToolkitsRes ? unwrapItems(catalogToolkitsRes.data) : [];
     let effectiveMcpUrl: string | null = session.mcpUrl;
+    let effectiveUserId = session.userId;
 
     if (accountItems.length === 0) {
       const projectWideRes =
@@ -832,12 +1055,14 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
           accountItems = activeOrPending;
           const adoptedUserId = pickDominantActiveUserId(activeOrPending);
           if (adoptedUserId && adoptedUserId !== session.userId) {
+            effectiveUserId = adoptedUserId;
             writeComposioConfig(store.dataDir, {
-              ...cfg,
+              ...latestCfg,
               apiKey: session.apiKey,
               userId: adoptedUserId,
               sessionId: undefined,
               mcpUrl: undefined,
+              accountSlots: persistedSlots,
             });
             try {
               const refreshedSession = await ensureComposioSession(store, { forceEnableMcp: true });
@@ -850,7 +1075,22 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       }
     }
 
-    const apps = assembleComposioApps(toolkitItems, accountItems, dynamicCatalogItems);
+    const reconciled = reconcileAccountSlotsWithRemote(persistedSlots, accountItems);
+    if (reconciled.changed) {
+      const currentAfter = loadComposioConfig(store);
+      writeComposioConfig(store.dataDir, {
+        ...currentAfter,
+        accountSlots: reconciled.slots,
+      });
+    }
+
+    const apps = assembleComposioApps(
+      toolkitItems,
+      accountItems,
+      dynamicCatalogItems,
+      reconciled.slots,
+      effectiveUserId,
+    );
 
     return {
       ok: true,
@@ -898,6 +1138,7 @@ export async function saveComposioConfig(
     userId: current.userId,
     sessionId: keyChanged ? undefined : current.sessionId,
     mcpUrl: keyChanged ? undefined : current.mcpUrl,
+    accountSlots: keyChanged ? [] : current.accountSlots,
   });
 
   try {
@@ -909,25 +1150,108 @@ export async function saveComposioConfig(
   return getComposioStatus(store);
 }
 
-export async function authorizeComposioApp(
+export async function connectComposioApp(
   store: ThreePaceStore,
-  slug: string,
-  alias?: string,
-): Promise<{ ok: true; slug: string; redirectUrl: string; connectedAccountId?: string }> {
-  const canonicalSlug = canonicalizeToolkitSlug(slug);
+  input: {
+    appSlug: string;
+    label?: string;
+    createNewAccount?: boolean;
+  },
+): Promise<{
+  ok: true;
+  slug: string;
+  appSlug: string;
+  redirectUrl: string;
+  connectedAccountId?: string;
+  slot: ComposioAccountSlot;
+}> {
+  const canonicalSlug = canonicalizeToolkitSlug(input.appSlug);
   if (!canonicalSlug || !/^[a-z0-9_-]+$/.test(canonicalSlug)) {
     throw new Error("无效的应用标识 (slug)");
   }
 
   const session = await ensureComposioSession(store);
+  const cfg = loadComposioConfig(store);
+  const existingSlots = cfg.accountSlots ?? [];
   const base = composioApiBase();
+
+  const existingSlotsForApp = existingSlots.filter(
+    (s) => canonicalizeToolkitSlug(s.appSlug) === canonicalSlug && s.status !== "disconnected",
+  );
+
+  // Detect whether this app already has a connected account on the base userId
+  const coveredRemoteIds = new Set<string>(
+    existingSlotsForApp.map((s) => s.connectedAccountId).filter((x): x is string => Boolean(x)),
+  );
+  const coveredBaseSlot = existingSlotsForApp.some((s) => s.userId === session.userId);
+  let extraRemoteCountForSlug = 0;
+  if (input.createNewAccount !== false) {
+    const remoteRes = await composioFetchJson<unknown>(
+      `${base}/connected_accounts?user_ids=${encodeURIComponent(session.userId)}&limit=100`,
+      session.apiKey,
+    ).catch(() => null);
+    if (remoteRes) {
+      const items = unwrapItems(remoteRes.data);
+      const uniqueIds = new Set<string>();
+      for (const acc of items) {
+        if (extractAccountSlug(acc) !== canonicalSlug) continue;
+        const st = String(acc.status ?? "UNKNOWN").toUpperCase();
+        if (!isActiveStatus(st) && !isPendingStatus(st)) continue;
+        const id = String(acc.id ?? acc.nanoid ?? "").trim();
+        if (!id || coveredRemoteIds.has(id)) continue;
+        const accUid = extractAccountUserId(acc);
+        if (coveredBaseSlot && (!accUid || accUid === session.userId)) continue;
+        uniqueIds.add(id);
+      }
+      extraRemoteCountForSlug = uniqueIds.size;
+    }
+  }
+
+  const existingAccountCount = existingSlotsForApp.length + extraRemoteCountForSlug;
+  const shouldUseScopedSlot =
+    input.createNewAccount === true || (input.createNewAccount !== false && existingAccountCount > 0);
+
+  const slotId = makeId("cacc");
+  const trimmedLabel = typeof input.label === "string" && input.label.trim() ? input.label.trim() : "";
+
+  let targetSessionId = session.sessionId;
+  let targetUserId = session.userId;
+  let effectiveLabel = trimmedLabel || (shouldUseScopedSlot ? `账号 ${existingAccountCount + 1}` : "默认账号");
+
+  if (shouldUseScopedSlot) {
+    targetUserId = `${session.userId}__${slotId}`;
+    const slotSessionRes = await composioFetchJson<Record<string, unknown>>(`${base}/tool_router/session`, session.apiKey, {
+      method: "POST",
+      body: JSON.stringify({
+        user_id: targetUserId,
+        manage_connections: {
+          enable: true,
+          enable_wait_for_connections: true,
+          enable_connection_removal: true,
+        },
+        multi_account: {
+          enable: true,
+          max_accounts_per_toolkit: 5,
+          require_explicit_selection: true,
+        },
+      }),
+    });
+    const extracted = extractSessionFields(slotSessionRes.data);
+    if (!extracted.sessionId) {
+      throw new Error("Composio 未返回有效的多账号 session_id");
+    }
+    targetSessionId = extracted.sessionId;
+  }
+
   const body: Record<string, unknown> = { toolkit: canonicalSlug };
-  if (alias?.trim()) {
-    body.alias = alias.trim();
+  if (trimmedLabel) {
+    body.alias = trimmedLabel;
+  } else if (shouldUseScopedSlot) {
+    body.alias = effectiveLabel;
   }
 
   const linked = await composioFetchJson<Record<string, unknown>>(
-    `${base}/tool_router/session/${encodeURIComponent(session.sessionId)}/link`,
+    `${base}/tool_router/session/${encodeURIComponent(targetSessionId)}/link`,
     session.apiKey,
     {
       method: "POST",
@@ -946,11 +1270,193 @@ export async function authorizeComposioApp(
       ? connectedAccountIdRaw.trim()
       : undefined;
 
+  const newSlot: ComposioAccountSlot = {
+    id: slotId,
+    appSlug: canonicalSlug,
+    label: effectiveLabel,
+    userId: targetUserId,
+    connectedAccountId: connectedAccountId ?? null,
+    status: "pending",
+    connectedAt: null,
+  };
+
+  const nextSlots = [...existingSlots, newSlot];
+  writeComposioConfig(store.dataDir, {
+    ...cfg,
+    accountSlots: nextSlots,
+  });
+
   return {
     ok: true,
     slug: canonicalSlug,
+    appSlug: canonicalSlug,
     redirectUrl,
     ...(connectedAccountId ? { connectedAccountId } : {}),
+    slot: newSlot,
+  };
+}
+
+export async function authorizeComposioApp(
+  store: ThreePaceStore,
+  slug: string,
+  alias?: string,
+  options?: { createNewAccount?: boolean },
+): Promise<{
+  ok: true;
+  slug: string;
+  appSlug: string;
+  redirectUrl: string;
+  connectedAccountId?: string;
+  slot: ComposioAccountSlot;
+}> {
+  return connectComposioApp(store, {
+    appSlug: slug,
+    label: alias,
+    createNewAccount: options?.createNewAccount,
+  });
+}
+
+export async function updateComposioAccountSlotLabel(
+  store: ThreePaceStore,
+  slotId: string,
+  label: string,
+  fallbackAppSlug?: string,
+): Promise<{ ok: true; slot: ComposioAccountSlot }> {
+  const cleanId = slotId.trim();
+  const cleanLabel = label.trim();
+  if (!cleanId) {
+    throw new Error("缺少账号槽位 ID");
+  }
+  if (!cleanLabel) {
+    throw new Error("账号标签不能为空");
+  }
+
+  const cfg = loadComposioConfig(store);
+  const slots = [...(cfg.accountSlots ?? [])];
+  const idx = slots.findIndex((s) => s.id === cleanId || s.connectedAccountId === cleanId);
+  if (idx >= 0) {
+    const updated: ComposioAccountSlot = { ...slots[idx]!, label: cleanLabel };
+    slots[idx] = updated;
+    writeComposioConfig(store.dataDir, { ...cfg, accountSlots: slots });
+    return { ok: true, slot: updated };
+  }
+
+  // Allow labeling an existing remote connected account that wasn't materialized as a slot yet
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+  if (apiKey) {
+    const base = composioApiBase();
+    const v3Base = composioToolkitsApiBase();
+    const remoteRes =
+      (await composioFetchJson<unknown>(
+        `${base}/connected_accounts?user_ids=${encodeURIComponent(cfg.userId)}&limit=100`,
+        apiKey,
+      ).catch(() => null)) ??
+      (await composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null));
+    const items = remoteRes ? unwrapItems(remoteRes.data) : [];
+    const matched = items.find((acc) => String(acc.id ?? acc.nanoid ?? "").trim() === cleanId);
+    if (matched) {
+      const slug = extractAccountSlug(matched) || (fallbackAppSlug ? canonicalizeToolkitSlug(fallbackAppSlug) : "");
+      if (slug) {
+        const remoteStatus = normalizeRemoteSlotStatus(String(matched.status ?? "ACTIVE"));
+        const materialized: ComposioAccountSlot = {
+          id: cleanId,
+          appSlug: slug,
+          label: cleanLabel,
+          userId: extractAccountUserId(matched) || cfg.userId,
+          connectedAccountId: cleanId,
+          status: remoteStatus,
+          connectedAt: remoteStatus === "connected" ? (parseAccountTimestamp(matched) ?? Date.now()) : null,
+        };
+        slots.push(materialized);
+        writeComposioConfig(store.dataDir, { ...cfg, accountSlots: slots });
+        return { ok: true, slot: materialized };
+      }
+    }
+  }
+
+  const err = new Error(`Account slot not found: ${cleanId}`) as Error & { status?: number };
+  err.status = 404;
+  throw err;
+}
+
+export async function deleteComposioAccountSlot(
+  store: ThreePaceStore,
+  slotId: string,
+): Promise<{ ok: true; slotId: string; appSlug?: string; disconnectedIds: string[] }> {
+  const cleanId = slotId.trim();
+  if (!cleanId) {
+    throw new Error("缺少账号槽位 ID");
+  }
+
+  const cfg = loadComposioConfig(store);
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+  const slots = [...(cfg.accountSlots ?? [])];
+  const idx = slots.findIndex((s) => s.id === cleanId || s.connectedAccountId === cleanId);
+  const slot = idx >= 0 ? slots[idx] : undefined;
+
+  const targetRemoteIds = new Set<string>();
+  if (slot?.connectedAccountId) {
+    targetRemoteIds.add(slot.connectedAccountId);
+  } else if (!slot) {
+    targetRemoteIds.add(cleanId);
+  }
+
+  const base = composioApiBase();
+  if (apiKey && slot) {
+    const remoteRes = await composioFetchJson<unknown>(
+      `${base}/connected_accounts?user_ids=${encodeURIComponent(slot.userId)}&limit=100`,
+      apiKey,
+    ).catch(() => null);
+    if (remoteRes) {
+      for (const acc of unwrapItems(remoteRes.data)) {
+        const accId = String(acc.id ?? acc.nanoid ?? "").trim();
+        const accSlug = extractAccountSlug(acc);
+        if (accId && accSlug === canonicalizeToolkitSlug(slot.appSlug)) {
+          const accUid = extractAccountUserId(acc);
+          if (!accUid || accUid === slot.userId) {
+            targetRemoteIds.add(accId);
+          }
+        }
+      }
+    }
+  }
+
+  const disconnectedIds: string[] = [];
+  if (apiKey) {
+    for (const remoteId of targetRemoteIds) {
+      try {
+        await composioFetchJson<unknown>(
+          `${base}/connected_accounts/${encodeURIComponent(remoteId)}?revoke_on_delete=true`,
+          apiKey,
+          { method: "DELETE" },
+        );
+        disconnectedIds.push(remoteId);
+      } catch (err) {
+        if (err instanceof ComposioHttpError && err.status === 404) {
+          // Already removed or OAuth was never completed
+        } else if (!slot) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!slot && disconnectedIds.length === 0) {
+    const err = new Error(`Account slot not found: ${cleanId}`) as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+
+  if (idx >= 0) {
+    slots.splice(idx, 1);
+    writeComposioConfig(store.dataDir, { ...cfg, accountSlots: slots });
+  }
+
+  return {
+    ok: true,
+    slotId: cleanId,
+    ...(slot?.appSlug ? { appSlug: slot.appSlug } : {}),
+    disconnectedIds,
   };
 }
 
@@ -968,33 +1474,79 @@ export async function disconnectComposioApp(
 
   const base = composioApiBase();
   const v3Base = composioToolkitsApiBase();
-  let targetIds: string[] = [];
+  const persistedSlots = cfg.accountSlots ?? [];
+  const targetIdSet = new Set<string>();
 
   if (accountId?.trim()) {
-    targetIds = [accountId.trim()];
+    const cleanAcc = accountId.trim();
+    const matchedSlot = persistedSlots.find((s) => s.id === cleanAcc || s.connectedAccountId === cleanAcc);
+    if (matchedSlot?.connectedAccountId) {
+      targetIdSet.add(matchedSlot.connectedAccountId);
+    } else {
+      targetIdSet.add(cleanAcc);
+    }
   } else {
-    const accountsRes =
-      (await composioFetchJson<unknown>(
-        `${base}/connected_accounts?user_ids=${encodeURIComponent(cfg.userId)}&limit=100`,
-        apiKey,
-      ).catch(() => null)) ??
-      (await composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null));
-    const items = accountsRes ? unwrapItems(accountsRes.data) : [];
-    for (const acc of items) {
-      const accSlug = extractAccountSlug(acc);
-      const id = String(acc.id ?? acc.nanoid ?? "").trim();
-      if (id && accSlug === canonicalSlug) {
-        targetIds.push(id);
+    const allUserIds = Array.from(
+      new Set([
+        cfg.userId,
+        ...persistedSlots
+          .filter((s) => canonicalizeToolkitSlug(s.appSlug) === canonicalSlug)
+          .map((s) => s.userId),
+      ]),
+    );
+    const batches = await Promise.all(
+      allUserIds.map((uid) =>
+        composioFetchJson<unknown>(
+          `${base}/connected_accounts?user_ids=${encodeURIComponent(uid)}&limit=100`,
+          apiKey,
+        ).catch(() => null),
+      ),
+    );
+    let anyFetched = false;
+    for (const res of batches) {
+      if (!res) continue;
+      anyFetched = true;
+      for (const acc of unwrapItems(res.data)) {
+        const accSlug = extractAccountSlug(acc);
+        const id = String(acc.id ?? acc.nanoid ?? "").trim();
+        if (id && accSlug === canonicalSlug) {
+          targetIdSet.add(id);
+        }
+      }
+    }
+    if (!anyFetched) {
+      const v3Res = await composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null);
+      for (const acc of v3Res ? unwrapItems(v3Res.data) : []) {
+        const accSlug = extractAccountSlug(acc);
+        const id = String(acc.id ?? acc.nanoid ?? "").trim();
+        if (id && accSlug === canonicalSlug) {
+          targetIdSet.add(id);
+        }
       }
     }
   }
 
+  const targetIds = Array.from(targetIdSet);
   for (const id of targetIds) {
     await composioFetchJson<unknown>(
       `${base}/connected_accounts/${encodeURIComponent(id)}?revoke_on_delete=true`,
       apiKey,
       { method: "DELETE" },
     );
+  }
+
+  // Prune removed slots from composio.json
+  if (persistedSlots.length > 0) {
+    const nextSlots = persistedSlots.filter((s) => {
+      if (accountId?.trim()) {
+        const cleanAcc = accountId.trim();
+        return s.id !== cleanAcc && s.connectedAccountId !== cleanAcc;
+      }
+      return canonicalizeToolkitSlug(s.appSlug) !== canonicalSlug;
+    });
+    if (nextSlots.length !== persistedSlots.length) {
+      writeComposioConfig(store.dataDir, { ...cfg, accountSlots: nextSlots });
+    }
   }
 
   return {

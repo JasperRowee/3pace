@@ -36,6 +36,7 @@ export interface MobileFilePreviewSheetProps {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|ogv)$/i;
 const PDF_EXT_RE = /\.pdf$/i;
 const TEXT_EXT_RE =
   /\.(md|markdown|txt|json|csv|tsv|xml|html?|css|scss|js|jsx|mjs|cjs|ts|tsx|py|rs|go|java|c|cpp|h|hpp|sh|zsh|bash|yaml|yml|toml|sql|log|ini|env)$/i;
@@ -51,9 +52,10 @@ function classifyPreview(
   name: string,
   mimeType: string,
   kindHint?: string,
-): "image" | "pdf" | "text" | "binary" {
+): "image" | "video" | "pdf" | "text" | "binary" {
   const m = (mimeType || "").toLowerCase();
   if (kindHint === "image" || m.startsWith("image/") || IMAGE_EXT_RE.test(name)) return "image";
+  if (m.startsWith("video/") || VIDEO_EXT_RE.test(name)) return "video";
   if (m === "application/pdf" || PDF_EXT_RE.test(name)) return "pdf";
   if (
     m.startsWith("text/") ||
@@ -136,6 +138,17 @@ export function MobileFilePreviewSheet({
       try {
         // 0. Local file path (from intercepted Markdown links)
         if (target.localFilePath && !lookupId) {
+          const localKind = classifyPreview(fileName, initialMime, target.attachment?.kind);
+          if (localKind === "image" || localKind === "video" || localKind === "pdf") {
+            setMeta({
+              ok: true,
+              title: fileName,
+              filePath: target.localFilePath,
+              rawUrl: `/api/files/raw?path=${encodeURIComponent(target.localFilePath)}`,
+            });
+            setLoading(false);
+            return;
+          }
           const content = await api.fetchLocalFileContent(target.localFilePath);
           if (cancelled) return;
           if (typeof content === "string") {
@@ -377,7 +390,12 @@ export function MobileFilePreviewSheet({
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            background: previewKind === "image" ? "var(--m-card-soft)" : "var(--m-canvas)",
+            background:
+              previewKind === "video"
+                ? "#0B0C0E"
+                : previewKind === "image"
+                  ? "var(--m-card-soft)"
+                  : "var(--m-canvas)",
           }}
         >
           {loading ? (
@@ -432,6 +450,33 @@ export function MobileFilePreviewSheet({
                   borderRadius: 12,
                   border: "0.5px solid var(--m-border)",
                   objectFit: "contain",
+                  display: "block",
+                }}
+              />
+            </div>
+          ) : previewKind === "video" && rawUrl ? (
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 12,
+                background: "#0B0C0E",
+              }}
+            >
+              <video
+                src={rawUrl}
+                controls
+                playsInline
+                preload="metadata"
+                style={{
+                  width: "100%",
+                  maxWidth: "100%",
+                  maxHeight: "76vh",
+                  borderRadius: 12,
+                  background: "#000000",
+                  outline: "none",
                   display: "block",
                 }}
               />

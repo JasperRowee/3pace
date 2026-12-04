@@ -38,6 +38,11 @@ export const SUPPORTED_VENDORS = new Set<string>([
   "Moonshot",
   "Alibaba",
   "Zhipu",
+  "MiniMax",
+  "Muse",
+  "StepFun",
+  "Tencent",
+  "ByteDance",
 ]);
 
 const VENDOR_ALIASES: Record<string, string> = {
@@ -69,6 +74,28 @@ const VENDOR_ALIASES: Record<string, string> = {
   zai: "Zhipu",
   bigmodel: "Zhipu",
   glm: "Zhipu",
+  minimax: "MiniMax",
+  "minimax ai": "MiniMax",
+  hailuo: "MiniMax",
+  muse: "Muse",
+  "muse ai": "Muse",
+  "muse.ai": "Muse",
+  stepfun: "StepFun",
+  "step fun": "StepFun",
+  step: "StepFun",
+  阶跃星辰: "StepFun",
+  tencent: "Tencent",
+  "tencent cloud": "Tencent",
+  hunyuan: "Tencent",
+  腾讯: "Tencent",
+  腾讯混元: "Tencent",
+  bytedance: "ByteDance",
+  "byte dance": "ByteDance",
+  doubao: "ByteDance",
+  volcengine: "ByteDance",
+  volces: "ByteDance",
+  字节跳动: "ByteDance",
+  豆包: "ByteDance",
 };
 
 export function normalizeVendorName(vendor?: string | null): string | null {
@@ -86,6 +113,11 @@ export function normalizeVendorName(vendor?: string | null): string | null {
   if (key.includes("anthropic")) return "Anthropic";
   if (key.includes("openai")) return "OpenAI";
   if (key.includes("google") || key.includes("deepmind")) return "Google";
+  if (key.includes("minimax") || key.includes("hailuo")) return "MiniMax";
+  if (key.includes("muse")) return "Muse";
+  if (key.includes("stepfun") || key.includes("step fun") || key.includes("阶跃")) return "StepFun";
+  if (key.includes("tencent") || key.includes("hunyuan") || key.includes("混元")) return "Tencent";
+  if (key.includes("bytedance") || key.includes("doubao") || key.includes("volc") || key.includes("豆包")) return "ByteDance";
   return trimmed;
 }
 
@@ -399,6 +431,76 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     contextWindow: "256k",
   },
   {
+    model: "doubao-seed-2.0-pro",
+    aaSlug: "doubao-seed-2-0-pro",
+    displayName: "Doubao Seed 2.0 Pro (Max)",
+    effortTier: "Max",
+    vendor: "ByteDance",
+    engine: "doubao",
+    aaIntelligence: 53,
+    pricePer1MUsd: 2.0,
+    aaCostToRunUsd: 1.08,
+    aaTimeMin: 13.8,
+    aaTtftSec: 49.2,
+    contextWindow: "256k",
+  },
+  {
+    model: "minimax-m3.1-pro",
+    aaSlug: "minimax-m3-1-pro",
+    displayName: "MiniMax M3.1 Pro (Max)",
+    effortTier: "Max",
+    vendor: "MiniMax",
+    engine: "minimax",
+    aaIntelligence: 52,
+    pricePer1MUsd: 1.8,
+    aaCostToRunUsd: 0.98,
+    aaTimeMin: 14.1,
+    aaTtftSec: 51.6,
+    contextWindow: "1M",
+  },
+  {
+    model: "step-5",
+    aaSlug: "step-5",
+    displayName: "Step-5 (Max)",
+    effortTier: "Max",
+    vendor: "StepFun",
+    engine: "step",
+    aaIntelligence: 51,
+    pricePer1MUsd: 2.1,
+    aaCostToRunUsd: 1.12,
+    aaTimeMin: 15.2,
+    aaTtftSec: 55.4,
+    contextWindow: "256k",
+  },
+  {
+    model: "hunyuan-t1",
+    aaSlug: "hunyuan-t1",
+    displayName: "Hunyuan T1 (Max)",
+    effortTier: "Max",
+    vendor: "Tencent",
+    engine: "hunyuan",
+    aaIntelligence: 51,
+    pricePer1MUsd: 1.9,
+    aaCostToRunUsd: 1.04,
+    aaTimeMin: 14.6,
+    aaTtftSec: 52.8,
+    contextWindow: "256k",
+  },
+  {
+    model: "muse-wonder",
+    aaSlug: "muse-wonder",
+    displayName: "Muse Wonder (Max)",
+    effortTier: "Max",
+    vendor: "Muse",
+    engine: "muse",
+    aaIntelligence: 50,
+    pricePer1MUsd: 2.2,
+    aaCostToRunUsd: 1.15,
+    aaTimeMin: 13.5,
+    aaTtftSec: 47.9,
+    contextWindow: "256k",
+  },
+  {
     model: "gpt-6.1-terra",
     aaSlug: "gpt-6-1-terra",
     displayName: "GPT-6.1 Terra (Max)",
@@ -508,6 +610,76 @@ export const REAL_AA_V5_SEED: readonly ParsedAaLeaderboardRow[] = [
     aaCostToRunUsd: 0.19,
     aaTimeMin: 7.2,
     aaTtftSec: 18.6,
+    contextWindow: "256k",
+  },
+  {
+    model: "doubao-seed-2.0-lite",
+    aaSlug: "doubao-seed-2-0-lite",
+    displayName: "Doubao Seed 2.0 Lite (High)",
+    effortTier: "High",
+    vendor: "ByteDance",
+    engine: "doubao",
+    aaIntelligence: 43,
+    pricePer1MUsd: 0.35,
+    aaCostToRunUsd: 0.21,
+    aaTimeMin: 7.5,
+    aaTtftSec: 19.2,
+    contextWindow: "256k",
+  },
+  {
+    model: "minimax-m3.1-flash",
+    aaSlug: "minimax-m3-1-flash",
+    displayName: "MiniMax M3.1 Flash (High)",
+    effortTier: "High",
+    vendor: "MiniMax",
+    engine: "minimax",
+    aaIntelligence: 42,
+    pricePer1MUsd: 0.3,
+    aaCostToRunUsd: 0.18,
+    aaTimeMin: 7.1,
+    aaTtftSec: 17.8,
+    contextWindow: "1M",
+  },
+  {
+    model: "step-5-mini",
+    aaSlug: "step-5-mini",
+    displayName: "Step-5 Mini (High)",
+    effortTier: "High",
+    vendor: "StepFun",
+    engine: "step",
+    aaIntelligence: 41,
+    pricePer1MUsd: 0.35,
+    aaCostToRunUsd: 0.22,
+    aaTimeMin: 7.4,
+    aaTtftSec: 20.1,
+    contextWindow: "256k",
+  },
+  {
+    model: "hunyuan-turbo-s",
+    aaSlug: "hunyuan-turbo-s",
+    displayName: "Hunyuan Turbo S (High)",
+    effortTier: "High",
+    vendor: "Tencent",
+    engine: "hunyuan",
+    aaIntelligence: 40,
+    pricePer1MUsd: 0.3,
+    aaCostToRunUsd: 0.2,
+    aaTimeMin: 7.0,
+    aaTtftSec: 18.4,
+    contextWindow: "256k",
+  },
+  {
+    model: "muse-spark",
+    aaSlug: "muse-spark",
+    displayName: "Muse Spark (High)",
+    effortTier: "High",
+    vendor: "Muse",
+    engine: "muse",
+    aaIntelligence: 39,
+    pricePer1MUsd: 0.4,
+    aaCostToRunUsd: 0.23,
+    aaTimeMin: 6.9,
+    aaTtftSec: 17.5,
     contextWindow: "256k",
   },
   {
@@ -713,11 +885,20 @@ export function inferVendorAndEngine(
   if (/(glm|zhipu|chatglm|\bz\.ai\b|bigmodel)/.test(blob) || normalizedCreator === "Zhipu") {
     return { vendor: "Zhipu", engine: "glm" };
   }
-  if (/(step[-\s]?\d|stepfun)/.test(blob)) {
-    return { vendor: "StepFun", engine: "openai" };
+  if (/(minimax|hailuo)/.test(blob) || normalizedCreator === "MiniMax") {
+    return { vendor: "MiniMax", engine: "minimax" };
   }
-  if (/(minimax)/.test(blob)) {
-    return { vendor: "MiniMax", engine: "openai" };
+  if (/(muse[-\s]?(?:wonder|spark|\d)|\bmuse\b)/.test(blob) || normalizedCreator === "Muse") {
+    return { vendor: "Muse", engine: "muse" };
+  }
+  if (/(step[-\s]?\d|stepfun|阶跃)/.test(blob) || normalizedCreator === "StepFun") {
+    return { vendor: "StepFun", engine: "step" };
+  }
+  if (/(hunyuan|hy4|tencent|混元)/.test(blob) || normalizedCreator === "Tencent") {
+    return { vendor: "Tencent", engine: "hunyuan" };
+  }
+  if (/(doubao|bytedance|volces|volcengine|seed[-\s]?2|豆包)/.test(blob) || normalizedCreator === "ByteDance") {
+    return { vendor: "ByteDance", engine: "doubao" };
   }
   if (/(llama|meta)/.test(blob)) {
     return { vendor: "Meta", engine: "openai" };
@@ -1808,6 +1989,11 @@ const VALID_AI_ENGINES = new Set<AiEngineId>([
   "kimi",
   "qwen",
   "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
 ]);
 
 function getTierRoutingFilePath(dataDir: string): string {
@@ -1885,7 +2071,8 @@ function getDomainVendorBonus(
   if (domainKey === "docs") {
     if (vendor === "Anthropic") return 4;
     if (vendor === "Moonshot") return 3;
-    if (vendor === "Google" || vendor === "Alibaba" || vendor === "Zhipu") return 2;
+    if (vendor === "Google" || vendor === "Alibaba" || vendor === "Zhipu" || vendor === "MiniMax" || vendor === "ByteDance" || vendor === "Tencent") return 2;
+    if (vendor === "StepFun" || vendor === "Muse") return 1;
     return 0;
   }
   return 0;

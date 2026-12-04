@@ -8,17 +8,18 @@ import type {
 import { PersonAvatar, cn } from "@3pace/ui";
 import {
   ArrowUpCircle,
+  CalendarCheck2,
   Check,
-  Clock,
   Copy,
   FileText,
   FlaskConical,
   LayoutGrid,
   Mail,
-  MessageSquare,
+  MessageCircle,
   Moon,
   Puzzle,
   RefreshCw,
+  RotateCw,
   Settings,
   Smartphone,
   Sun,
@@ -46,13 +47,13 @@ const RAIL_ITEMS: Array<{
   id: NavSection;
   label: string;
   shortcut?: string;
-  Icon: typeof MessageSquare;
+  Icon: typeof MessageCircle;
 }> = [
-  { id: "messages", label: "消息", Icon: MessageSquare },
+  { id: "messages", label: "消息", Icon: MessageCircle },
   { id: "inbox", label: "收件箱", Icon: Mail },
   { id: "docs", label: "文档与代码", Icon: FileText },
   { id: "apps", label: "小程序", Icon: LayoutGrid },
-  { id: "routines", label: "计划", Icon: Clock },
+  { id: "routines", label: "计划", Icon: CalendarCheck2 },
   { id: "contacts", label: "通讯录", Icon: Users },
   { id: "modellab", label: "模型实验室", Icon: FlaskConical },
   { id: "studio", label: "连接应用与技能", Icon: Puzzle },
@@ -69,8 +70,18 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "kimi",
   "qwen",
   "glm",
+  "minimax",
+  "muse",
+  "step",
+  "hunyuan",
+  "doubao",
   "openai",
 ];
+
+type UpdaterStatusWithReady = NonNullable<Awaited<ReturnType<typeof desktopApi.fetchUpdaterStatus>>> & {
+  readyToRestart?: boolean;
+  readyVersion?: string | null;
+};
 
 interface QuotaBarSlot {
   pct: number;
@@ -269,6 +280,9 @@ export function LeftNavRail() {
   const [loadingQuota, setLoadingQuota] = useState(false);
   const [copiedNode, setCopiedNode] = useState(false);
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
+  const [readyUpdateVersion, setReadyUpdateVersion] = useState<string | null>(null);
+  const [readyToRestart, setReadyToRestart] = useState(false);
+  const [restartingUpdate, setRestartingUpdate] = useState(false);
   const [p2pStatus, setP2pStatus] = useState<{ online?: boolean; nodeId?: string; shareCard?: string } | null>(null);
 
   const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -323,23 +337,72 @@ export function LeftNavRail() {
 
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setTimeout(() => {
+    const pollUpdaterStatus = async () => {
+      try {
+        const status = (await desktopApi.fetchUpdaterStatus()) as UpdaterStatusWithReady | null;
+        if (cancelled || !status) return;
+        const isReady = Boolean(status.readyToRestart || status.downloadState?.phase === "ready");
+        const nextReadyVer =
+          status.readyVersion ||
+          status.downloadState?.version ||
+          status.latestRelease?.version ||
+          null;
+        setReadyToRestart(isReady);
+        if (isReady && nextReadyVer) {
+          setReadyUpdateVersion(nextReadyVer);
+        } else if (!isReady) {
+          setReadyUpdateVersion(null);
+        }
+        if (status.updateAvailable && status.latestRelease?.version) {
+          setAvailableUpdateVersion(status.latestRelease.version);
+        }
+      } catch {
+        // silent background status check
+      }
+    };
+
+    const bootTimer = window.setTimeout(() => {
+      void pollUpdaterStatus();
       void desktopApi
         .checkUpdater()
         .then((res) => {
           if (!cancelled && res.ok && res.updateAvailable && res.latestRelease?.version) {
             setAvailableUpdateVersion(res.latestRelease.version);
           }
+          if (!cancelled) {
+            void pollUpdaterStatus();
+          }
         })
         .catch(() => {
           // silent background check
         });
     }, 3000);
+
+    const pollInterval = window.setInterval(() => {
+      void pollUpdaterStatus();
+    }, 15 * 60 * 1000);
+
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(bootTimer);
+      window.clearInterval(pollInterval);
     };
   }, []);
+
+  const handleInstallAndRestart = useCallback(async () => {
+    if (restartingUpdate) return;
+    setRestartingUpdate(true);
+    setHoveredTip(null);
+    try {
+      const res = await desktopApi.installAndRestartUpdater();
+      if (!res.ok) {
+        setRestartingUpdate(false);
+        window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "general" } }));
+      }
+    } catch {
+      setRestartingUpdate(false);
+    }
+  }, [restartingUpdate]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -546,8 +609,50 @@ export function LeftNavRail() {
         })}
       </div>
 
-      {/* Bottom utilities: personal avatar */}
-      <div className="app-no-drag mt-auto flex flex-col items-center gap-2.5">
+      {/* Bottom utilities: silent update restart pill + personal avatar */}
+      <div className="app-no-drag mt-auto flex flex-col items-center gap-2">
+        {readyToRestart ? (
+          <button
+            type="button"
+            disabled={restartingUpdate}
+            aria-label={
+              readyUpdateVersion
+                ? `新版本 v${readyUpdateVersion} 已就绪，点击重启即更新`
+                : "新版本已就绪，点击重启即更新"
+            }
+            onMouseEnter={(e) =>
+              showRailTip(
+                e.currentTarget,
+                readyUpdateVersion
+                  ? `新版本 v${readyUpdateVersion} 已就绪 · 点击重启即更新`
+                  : "新版本已就绪 · 点击重启即更新",
+              )
+            }
+            onMouseLeave={() => setHoveredTip(null)}
+            onFocus={(e) =>
+              showRailTip(
+                e.currentTarget,
+                readyUpdateVersion
+                  ? `新版本 v${readyUpdateVersion} 已就绪 · 点击重启即更新`
+                  : "新版本已就绪 · 点击重启即更新",
+              )
+            }
+            onBlur={() => setHoveredTip(null)}
+            onClick={() => void handleInstallAndRestart()}
+            className="tp-press relative flex h-[32px] w-[48px] flex-col items-center justify-center rounded-full border-0 cursor-pointer outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 transition-all duration-150 disabled:opacity-60"
+            style={{
+              background: "var(--ink-primary)",
+              color: "var(--bg-canvas)",
+              boxShadow: "var(--shadow-xs)",
+            }}
+          >
+            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium leading-none">
+              <RotateCw size={10.5} strokeWidth={2.2} className={restartingUpdate ? "animate-spin" : ""} />
+              <span>{restartingUpdate ? "重启" : "更新"}</span>
+            </span>
+          </button>
+        ) : null}
+
         <button
           ref={avatarBtnRef}
           type="button"
@@ -783,7 +888,31 @@ export function LeftNavRail() {
 
               {/* Menu Actions */}
               <div className="flex flex-col p-1.5" style={{ background: "var(--bg-elevated)" }}>
-                {availableUpdateVersion ? (
+                {readyToRestart ? (
+                  <button
+                    type="button"
+                    disabled={restartingUpdate}
+                    onClick={() => closeAndRun(() => void handleInstallAndRestart())}
+                    className="tp-row mb-0.5 flex items-center justify-between gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left cursor-pointer outline-none focus:outline-none disabled:opacity-60"
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      background: "var(--ink-primary)",
+                      color: "var(--bg-canvas)",
+                    }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <RotateCw size={13.5} strokeWidth={2} className={restartingUpdate ? "animate-spin" : ""} />
+                      <span className="tp-tabular">
+                        {readyUpdateVersion ? `重启更新至 v${readyUpdateVersion}` : "重启以应用更新"}
+                      </span>
+                    </span>
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: "var(--status-online)" }}
+                    />
+                  </button>
+                ) : availableUpdateVersion ? (
                   <button
                     type="button"
                     onClick={() =>
@@ -794,7 +923,7 @@ export function LeftNavRail() {
                     className="tp-row mb-0.5 flex items-center justify-between gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left cursor-pointer outline-none focus:outline-none"
                     style={{
                       fontSize: 12.5,
-                      fontWeight: 560,
+                      fontWeight: 500,
                       background: "var(--bg-subtle)",
                       color: "var(--ink-primary)",
                     }}

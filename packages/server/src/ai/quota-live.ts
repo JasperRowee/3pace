@@ -22,6 +22,8 @@ export interface LiveProviderQuotaSnapshot {
   sevenDayResetsAt: string | null;
   planLabel: string | null;
   modelQuotas?: Array<{ name: string; leftPct: number; resetsAt?: string | null }>;
+  subscriptionActiveUntil?: string | null;
+  inferredRenewalDay?: number | null;
   liveCheckedAt: string;
 }
 
@@ -73,14 +75,17 @@ function persistLiveQuotaCache(dataDir: string): void {
   }
 }
 
-export function canonicalQuotaFamily(engine: AiEngineId): "codex" | "claude" | "gemini" | "openai" {
+export type QuotaFamily = "codex" | "claude" | "gemini" | "grok" | "openai";
+
+export function canonicalQuotaFamily(engine: AiEngineId): QuotaFamily {
   if (engine === "codex") return "codex";
   if (engine === "claude") return "claude";
   if (engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini") return "gemini";
+  if (engine === "grok") return "grok";
   return "openai";
 }
 
-function makeCacheKey(family: "codex" | "claude" | "gemini" | "openai", profileDir: string): string {
+function makeCacheKey(family: QuotaFamily, profileDir: string): string {
   return `${family}::${path.resolve(profileDir)}`;
 }
 
@@ -287,6 +292,91 @@ function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
   }
 }
 
+export interface CodexJwtSubscriptionMeta {
+  subscriptionActiveUntil: string | null;
+  inferredRenewalDay: number | null;
+  planLabel: string | null;
+}
+
+export function inferRenewalDayFromIso(isoOrDate?: string | null): number | null {
+  if (!isoOrDate || typeof isoOrDate !== "string") return null;
+  const ts = Date.parse(isoOrDate.trim());
+  if (Number.isNaN(ts) || ts <= 0) return null;
+  const day = new Date(ts).getUTCDate();
+  return day >= 1 && day <= 31 ? day : null;
+}
+
+export function parseCodexJwtClaims(jwtToken: string): CodexJwtSubscriptionMeta {
+  const empty: CodexJwtSubscriptionMeta = {
+    subscriptionActiveUntil: null,
+    inferredRenewalDay: null,
+    planLabel: null,
+  };
+  if (typeof jwtToken !== "string") return empty;
+  const parts = jwtToken.trim().split(".");
+  if (parts.length !== 3 || !parts[1]) return empty;
+  try {
+    const payloadRaw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+    const authClaim =
+      payload["https://api.openai.com/auth"] && typeof payload["https://api.openai.com/auth"] === "object"
+        ? (payload["https://api.openai.com/auth"] as Record<string, unknown>)
+        : payload;
+    const rawUntil =
+      authClaim.chatgpt_subscription_active_until ??
+      payload.chatgpt_subscription_active_until ??
+      null;
+    const subscriptionActiveUntil = normalizeResetTimestamp(rawUntil);
+    const inferredRenewalDay = inferRenewalDayFromIso(subscriptionActiveUntil);
+    const planLabel = formatCodexPlanLabel(authClaim.chatgpt_plan_type ?? payload.chatgpt_plan_type);
+    return {
+      subscriptionActiveUntil,
+      inferredRenewalDay,
+      planLabel,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function extractCodexJwtSubscriptionMeta(profileDir: string): CodexJwtSubscriptionMeta {
+  const candidates = [
+    path.join(profileDir, ".codex", "auth.json"),
+    path.join(profileDir, "auth.json"),
+  ];
+  let subscriptionActiveUntil: string | null = null;
+  let inferredRenewalDay: number | null = null;
+  let planLabel: string | null = null;
+
+  for (const fp of candidates) {
+    const data = readJsonFileSafe(fp);
+    if (!data) continue;
+    const tokens =
+      data.tokens && typeof data.tokens === "object" ? (data.tokens as Record<string, unknown>) : null;
+    const jwtCandidates = [
+      tokens?.id_token,
+      tokens?.access_token,
+      data.id_token,
+      data.access_token,
+    ].filter((t): t is string => typeof t === "string" && t.trim().length > 10);
+
+    for (const jwt of jwtCandidates) {
+      const parsed = parseCodexJwtClaims(jwt);
+      if (!subscriptionActiveUntil && parsed.subscriptionActiveUntil) {
+        subscriptionActiveUntil = parsed.subscriptionActiveUntil;
+        inferredRenewalDay = parsed.inferredRenewalDay;
+      }
+      if (!planLabel && parsed.planLabel) {
+        planLabel = parsed.planLabel;
+      }
+      if (subscriptionActiveUntil && planLabel) {
+        return { subscriptionActiveUntil, inferredRenewalDay, planLabel };
+      }
+    }
+  }
+  return { subscriptionActiveUntil, inferredRenewalDay, planLabel };
+}
+
 function resolveCodexAccessToken(profileDir: string): string | null {
   const candidates = [
     path.join(profileDir, ".codex", "auth.json"),
@@ -355,26 +445,55 @@ async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean):
   return null;
 }
 
-async function fetchCodexLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+export async function fetchCodexLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+  const jwtMeta = extractCodexJwtSubscriptionMeta(profileDir);
   const token = resolveCodexAccessToken(profileDir);
-  if (!token) return null;
-  const endpoint = process.env.THREE_PACE_CODEX_USAGE_URL?.trim() || "https://chatgpt.com/backend-api/wham/usage";
-  try {
-    const res = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-        "User-Agent": "3pace/0.2",
-      },
-      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as unknown;
-    return parseCodexWhamUsage(json);
-  } catch {
-    return null;
+  const attachJwtMeta = (snap: LiveProviderQuotaSnapshot): LiveProviderQuotaSnapshot => ({
+    ...snap,
+    planLabel: snap.planLabel ?? jwtMeta.planLabel,
+    ...(jwtMeta.subscriptionActiveUntil ? { subscriptionActiveUntil: jwtMeta.subscriptionActiveUntil } : {}),
+    ...(jwtMeta.inferredRenewalDay !== null ? { inferredRenewalDay: jwtMeta.inferredRenewalDay } : {}),
+  });
+
+  if (token) {
+    const endpoint = process.env.THREE_PACE_CODEX_USAGE_URL?.trim() || "https://chatgpt.com/backend-api/wham/usage";
+    try {
+      const res = await fetch(endpoint, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "User-Agent": "3pace/0.2",
+        },
+        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as unknown;
+        const parsed = parseCodexWhamUsage(json);
+        if (parsed) return attachJwtMeta(parsed);
+      }
+    } catch {
+      // fall through to local JWT metadata snapshot if available
+    }
   }
+
+  if (jwtMeta.subscriptionActiveUntil || jwtMeta.planLabel) {
+    return {
+      fiveHourAvailable: false,
+      fiveHourUsedPct: 0,
+      fiveHourLeftPct: null,
+      fiveHourResetsAt: null,
+      sevenDayAvailable: false,
+      weeklyUsedPct: 0,
+      sevenDayLeftPct: null,
+      sevenDayResetsAt: null,
+      planLabel: jwtMeta.planLabel,
+      subscriptionActiveUntil: jwtMeta.subscriptionActiveUntil,
+      inferredRenewalDay: jwtMeta.inferredRenewalDay,
+      liveCheckedAt: new Date().toISOString(),
+    };
+  }
+  return null;
 }
 
 const claudeRenewCooldown = new Map<string, number>();
@@ -654,6 +773,209 @@ async function fetchAntigravityGeminiLiveQuota(profileDir: string): Promise<Live
   };
 }
 
+function readTextFileSafe(filePath: string): string | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function formatGrokPlanLabel(rawTier?: string | null, hasOidcPersonal?: boolean): string {
+  const clean = (rawTier ?? "").trim().toLowerCase();
+  if (clean.includes("heavy")) return "SuperGrok Heavy";
+  if (clean.includes("supergrok") || clean.includes("super_grok") || clean.includes("super-grok")) return "SuperGrok";
+  if (clean.includes("enterprise")) return "Grok Enterprise";
+  if (clean.includes("team") || clean.includes("business")) return "Grok Team";
+  if (clean.includes("pro")) return "Grok Pro";
+  if (hasOidcPersonal) return "SuperGrok";
+  return "Grok Build CLI";
+}
+
+export function parseGrokLocalAuthAndConfig(
+  authData: Record<string, unknown> | null,
+  configToml: string | null,
+  settingsCacheData?: Record<string, unknown> | null,
+): LiveProviderQuotaSnapshot | null {
+  let authenticated = false;
+  let detectedTier: string | null = null;
+  let hasOidcPersonal = false;
+  let subscriptionActiveUntil: string | null = null;
+  let fiveHourAvailable = false;
+  let fiveHourUsedPct = 0;
+  let fiveHourLeftPct: number | null = null;
+  let fiveHourResetsAt: string | null = null;
+  let sevenDayAvailable = false;
+  let weeklyUsedPct = 0;
+  let sevenDayLeftPct: number | null = null;
+  let sevenDayResetsAt: string | null = null;
+
+  const inspectRecord = (rec: Record<string, unknown>) => {
+    const hasSecret =
+      (typeof rec.key === "string" && rec.key.trim().length > 0) ||
+      (typeof rec.access_token === "string" && rec.access_token.trim().length > 0) ||
+      (typeof rec.refresh_token === "string" && rec.refresh_token.trim().length > 0) ||
+      (typeof rec.api_key === "string" && rec.api_key.trim().length > 0) ||
+      (typeof rec.user_id === "string" && rec.user_id.trim().length > 0) ||
+      (typeof rec.email === "string" && rec.email.trim().length > 0);
+    if (hasSecret) authenticated = true;
+
+    const tierCandidate =
+      rec.subscription_tier ?? rec.plan_type ?? rec.plan ?? rec.tier ?? rec.subscription ?? null;
+    if (!detectedTier && typeof tierCandidate === "string" && tierCandidate.trim()) {
+      detectedTier = tierCandidate.trim();
+    }
+    if (
+      typeof rec.coding_data_team === "string" &&
+      rec.coding_data_team.trim().toLowerCase() === "personal" &&
+      typeof rec.oidc_issuer === "string" &&
+      rec.oidc_issuer.includes("x.ai")
+    ) {
+      hasOidcPersonal = true;
+    }
+
+    const untilCandidate =
+      rec.subscription_active_until ?? rec.active_until ?? rec.renewal_at ?? rec.current_period_end ?? null;
+    if (!subscriptionActiveUntil && untilCandidate) {
+      subscriptionActiveUntil = normalizeResetTimestamp(untilCandidate);
+    }
+
+    const readQuotaWindow = (win: unknown, slot: "5h" | "7d") => {
+      if (!win || typeof win !== "object") return;
+      const w = win as Record<string, unknown>;
+      const rawUsed =
+        typeof w.used_percent === "number"
+          ? w.used_percent
+          : typeof w.utilization === "number"
+            ? w.utilization <= 1 && w.utilization > 0 && !Number.isInteger(w.utilization)
+              ? w.utilization * 100
+              : w.utilization
+            : typeof w.remaining_percent === "number"
+              ? 100 - w.remaining_percent
+              : null;
+      if (rawUsed === null || !Number.isFinite(rawUsed)) return;
+      const used = clampPct(rawUsed);
+      const left = clampPct(100 - used);
+      const reset = normalizeResetTimestamp(w.reset_at ?? w.resets_at, w.reset_after_seconds);
+      if (slot === "5h") {
+        fiveHourAvailable = true;
+        fiveHourUsedPct = used;
+        fiveHourLeftPct = left;
+        fiveHourResetsAt = reset;
+      } else {
+        sevenDayAvailable = true;
+        weeklyUsedPct = used;
+        sevenDayLeftPct = left;
+        sevenDayResetsAt = reset;
+      }
+    };
+    readQuotaWindow(rec.five_hour ?? rec.primary_window, "5h");
+    readQuotaWindow(rec.seven_day ?? rec.secondary_window, "7d");
+  };
+
+  if (authData) {
+    inspectRecord(authData);
+    for (const val of Object.values(authData)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        inspectRecord(val as Record<string, unknown>);
+      }
+    }
+  }
+
+  if (settingsCacheData) {
+    let parsedPayload: Record<string, unknown> | null = null;
+    if (typeof settingsCacheData.payload === "string" && settingsCacheData.payload.trim().startsWith("{")) {
+      try {
+        parsedPayload = JSON.parse(settingsCacheData.payload) as Record<string, unknown>;
+      } catch {
+        parsedPayload = null;
+      }
+    }
+    const target = parsedPayload ?? settingsCacheData;
+    const settingsObj =
+      target.settings && typeof target.settings === "object"
+        ? (target.settings as Record<string, unknown>)
+        : target;
+    const tierCandidate =
+      settingsObj.subscription_tier ?? settingsObj.plan ?? settingsObj.tier ?? target.subscription_tier ?? null;
+    if (!detectedTier && typeof tierCandidate === "string" && tierCandidate.trim()) {
+      detectedTier = tierCandidate.trim();
+    }
+    const quotaObj =
+      settingsObj.quota && typeof settingsObj.quota === "object"
+        ? (settingsObj.quota as Record<string, unknown>)
+        : null;
+    if (quotaObj) {
+      inspectRecord(quotaObj);
+    }
+  }
+
+  let hasConfig = false;
+  if (configToml && configToml.trim().length > 0) {
+    hasConfig = true;
+    const tierMatch = configToml.match(/^\s*(?:plan|tier|subscription_tier|subscription)\s*=\s*["']([^"'\n]+)["']/im);
+    if (!detectedTier && tierMatch?.[1]?.trim()) {
+      detectedTier = tierMatch[1].trim();
+    }
+  }
+
+  if (!authenticated && !hasConfig && !fiveHourAvailable && !sevenDayAvailable) {
+    return null;
+  }
+
+  const inferredRenewalDay = inferRenewalDayFromIso(subscriptionActiveUntil);
+  return {
+    fiveHourAvailable,
+    fiveHourUsedPct,
+    fiveHourLeftPct,
+    fiveHourResetsAt,
+    sevenDayAvailable,
+    weeklyUsedPct,
+    sevenDayLeftPct,
+    sevenDayResetsAt,
+    planLabel: authenticated
+      ? formatGrokPlanLabel(detectedTier, hasOidcPersonal)
+      : "Grok Build CLI",
+    ...(subscriptionActiveUntil ? { subscriptionActiveUntil } : {}),
+    ...(inferredRenewalDay !== null ? { inferredRenewalDay } : {}),
+    liveCheckedAt: new Date().toISOString(),
+  };
+}
+
+export async function fetchGrokLiveQuota(profileDir: string): Promise<LiveProviderQuotaSnapshot | null> {
+  const authCandidates = [
+    path.join(profileDir, ".grok", "auth.json"),
+    path.join(profileDir, "auth.json"),
+  ];
+  const cfgCandidates = [
+    path.join(profileDir, ".grok", "config.toml"),
+    path.join(profileDir, "config.toml"),
+  ];
+  const settingsCandidates = [
+    path.join(profileDir, ".grok", "settings_cache.json"),
+    path.join(profileDir, "settings_cache.json"),
+  ];
+
+  let authData: Record<string, unknown> | null = null;
+  for (const fp of authCandidates) {
+    authData = readJsonFileSafe(fp);
+    if (authData) break;
+  }
+  let configToml: string | null = null;
+  for (const fp of cfgCandidates) {
+    configToml = readTextFileSafe(fp);
+    if (configToml !== null) break;
+  }
+  let settingsCacheData: Record<string, unknown> | null = null;
+  for (const fp of settingsCandidates) {
+    settingsCacheData = readJsonFileSafe(fp);
+    if (settingsCacheData) break;
+  }
+
+  return parseGrokLocalAuthAndConfig(authData, configToml, settingsCacheData);
+}
+
 export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
   if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") {
     return;
@@ -663,13 +985,14 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
   const now = Date.now();
   const homeDir = os.homedir();
   const targets: Array<{
-    family: "codex" | "claude" | "gemini";
+    family: Exclude<QuotaFamily, "openai">;
     profileDir: string;
     isDefault: boolean;
   }> = [
     { family: "codex", profileDir: homeDir, isDefault: true },
     { family: "claude", profileDir: homeDir, isDefault: true },
     { family: "gemini", profileDir: homeDir, isDefault: true },
+    { family: "grok", profileDir: homeDir, isDefault: true },
   ];
 
   // Also check custom isolated profiles from engine-accounts.json
@@ -705,9 +1028,20 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
         snapshot = await fetchClaudeLiveQuota(t.profileDir, t.isDefault);
       } else if (t.family === "gemini") {
         snapshot = await fetchAntigravityGeminiLiveQuota(t.profileDir);
+      } else if (t.family === "grok") {
+        snapshot = await fetchGrokLiveQuota(t.profileDir);
       }
       const prevSnap = liveQuotaCache.get(key)?.snapshot ?? null;
-      const mergedSnap = snapshot ?? prevSnap;
+      const mergedSnap =
+        snapshot && prevSnap && !snapshot.fiveHourAvailable && !snapshot.sevenDayAvailable && (prevSnap.fiveHourAvailable || prevSnap.sevenDayAvailable)
+          ? {
+              ...prevSnap,
+              planLabel: snapshot.planLabel ?? prevSnap.planLabel,
+              subscriptionActiveUntil: snapshot.subscriptionActiveUntil ?? prevSnap.subscriptionActiveUntil ?? null,
+              inferredRenewalDay: snapshot.inferredRenewalDay ?? prevSnap.inferredRenewalDay ?? null,
+              liveCheckedAt: snapshot.liveCheckedAt,
+            }
+          : (snapshot ?? prevSnap);
       liveQuotaCache.set(key, {
         expiresAt: Date.now() + QUOTA_CACHE_TTL_MS,
         snapshot: mergedSnap,

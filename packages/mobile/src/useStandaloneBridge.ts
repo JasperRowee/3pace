@@ -338,6 +338,9 @@ export function useStandaloneBridge({
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
   const [failoverApiBase, setFailoverApiBase] = useState<string | null>(null);
   const probingRef = useRef(false);
+  const bootstrapInFlightRef = useRef(false);
+  const bootstrapPendingRef = useRef(false);
+  const bootstrapThrottleTimerRef = useRef<number | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
     demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
   );
@@ -561,6 +564,28 @@ export function useStandaloneBridge({
       }, delay);
     };
 
+    const scheduleThrottledBootstrap = () => {
+      if (disposed) return;
+      if (bootstrapInFlightRef.current) {
+        bootstrapPendingRef.current = true;
+        return;
+      }
+      if (bootstrapThrottleTimerRef.current !== null) return;
+      bootstrapThrottleTimerRef.current = window.setTimeout(() => {
+        bootstrapThrottleTimerRef.current = null;
+        if (disposed) return;
+        bootstrapInFlightRef.current = true;
+        bootstrapPendingRef.current = false;
+        void fetchAutoBootstrap().finally(() => {
+          bootstrapInFlightRef.current = false;
+          if (!disposed && bootstrapPendingRef.current) {
+            bootstrapPendingRef.current = false;
+            scheduleThrottledBootstrap();
+          }
+        });
+      }, 320);
+    };
+
     const connectSSE = () => {
       if (disposed) return;
       clearRetryTimer();
@@ -576,7 +601,7 @@ export function useStandaloneBridge({
         retryAttempt = 0;
         setIsOffline(false);
         setConnectionState("connected");
-        void fetchAutoBootstrap();
+        scheduleThrottledBootstrap();
       };
       nextEs.onerror = () => {
         if (disposed) return;

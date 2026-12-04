@@ -4447,15 +4447,34 @@ export class P2pSyncCoordinator {
       this.deduplicatedCount += 1;
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, msg.createdAt || Date.now());
       this.markPeerOnline(fromNodeId);
-      // If a previously received message still lacks attachment binaries on disk, enqueue fetch now
+      // Merge state updates for existing messages (e.g., cancelled/resolved task_card or action_card)
+      // and enqueue any missing attachment binaries.
+      let mergedThreadId: string | undefined;
       for (const [tid, list] of Object.entries(currentSnap.messagesByThread)) {
         const existingMsg = list.find((m) => m.id === msg.id);
-        if (existingMsg && existingMsg.attachments?.length) {
+        if (!existingMsg) continue;
+        mergedThreadId = tid;
+        if (existingMsg.attachments?.length) {
           this.enqueueMissingAttachmentsForMessage(fromNodeId, tid, existingMsg);
-          break;
         }
+        const incomingCardChanged =
+          (msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingMsg.liveTaskCard)) ||
+          (msg.actionCard && JSON.stringify(msg.actionCard) !== JSON.stringify(existingMsg.actionCard)) ||
+          (Boolean(msg.text?.trim()) && !existingMsg.text?.trim());
+        if (incomingCardChanged) {
+          this.store.mutate("p2p_sync_message_update", (snap, helpers) => {
+            const targetList = snap.messagesByThread[tid];
+            const target = targetList?.find((m) => m.id === msg.id);
+            if (!target) return;
+            if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
+            if (msg.actionCard) target.actionCard = msg.actionCard;
+            if (msg.text?.trim() && !target.text?.trim()) target.text = msg.text;
+            helpers.emitMessage(target);
+          });
+        }
+        break;
       }
-      return { ok: true, deduplicated: true, threadId: msg.threadId, message: msg };
+      return { ok: true, deduplicated: true, threadId: mergedThreadId ?? msg.threadId, message: msg };
     }
 
     const parsedFrom = parsePeerCard(fromNodeId);

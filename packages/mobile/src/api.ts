@@ -377,7 +377,7 @@ export async function probeApiHealth(baseUrl: string, timeoutMs = 3000): Promise
 
 export async function probeAndFailoverApiBase(
   currentBase: string,
-  timeoutMs = 3000,
+  timeoutMs = 2200,
 ): Promise<{ ok: boolean; baseUrl: string; switched: boolean }> {
   const normCurrent = normalizeBaseUrl(currentBase);
   const candidates = getCandidateApiBases(normCurrent);
@@ -386,17 +386,24 @@ export async function probeAndFailoverApiBase(
     return { ok: relativeOk, baseUrl: normCurrent, switched: false };
   }
 
-  for (const candidate of candidates) {
-    const ok = await probeApiHealth(candidate, timeoutMs);
-    if (ok) {
-      const switched = Boolean(normCurrent && candidate !== normCurrent) || (!normCurrent && Boolean(candidate));
-      if (switched) {
-        recordAlternateApiUrls({ activeUrl: candidate });
-      }
-      return { ok: true, baseUrl: candidate, switched };
+  // Race all candidate URLs in parallel (LAN / Tailnet / tunnel) so failover completes
+  // in the latency of the fastest healthy route instead of waiting sequentially.
+  try {
+    const winner = await Promise.any(
+      candidates.map(async (candidate) => {
+        const ok = await probeApiHealth(candidate, timeoutMs);
+        if (!ok) throw new Error("unreachable");
+        return candidate;
+      }),
+    );
+    const switched = Boolean(normCurrent && winner !== normCurrent) || (!normCurrent && Boolean(winner));
+    if (switched) {
+      recordAlternateApiUrls({ activeUrl: winner });
     }
+    return { ok: true, baseUrl: winner, switched };
+  } catch {
+    return { ok: false, baseUrl: normCurrent || candidates[0]!, switched: false };
   }
-  return { ok: false, baseUrl: normCurrent || candidates[0]!, switched: false };
 }
 
 export function getNativeConfig(): ThreePaceNativeConfig | null {

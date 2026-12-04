@@ -148,6 +148,13 @@ export function ChatDetailScreen({
     [engines],
   );
 
+  // Auto-mark active thread read whenever new messages arrive while viewing this chat
+  useEffect(() => {
+    if (!thread.id || (thread.unreadCount ?? 0) <= 0) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    void api.updateThreadFlags(thread.id, { markRead: true });
+  }, [api, thread.id, thread.unreadCount]);
+
   const localActorIds = useMemo(
     () => new Set([snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v))),
     [snapshot.me.id, snapshot.me.irohNodeId],

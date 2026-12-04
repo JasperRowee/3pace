@@ -85,17 +85,20 @@ function InlineMemberChip({
       ? botInk(member.bot ?? { id: member.id, name: member.name })
       : "var(--ink-primary)";
   const baseClassName =
-    "inline-flex items-center gap-[4px] align-baseline p-0 m-0 mx-[2px] border-0 bg-transparent font-medium leading-[inherit] whitespace-nowrap";
+    "inline-block align-baseline p-0 m-0 mx-[2px] border-0 bg-transparent font-medium leading-[inherit] whitespace-nowrap";
 
   const inner = (
     <>
-      <span className="inline-flex shrink-0 items-center justify-center self-center translate-y-[0.5px]">
+      <span
+        className="inline-flex shrink-0 items-center justify-center leading-none"
+        style={{ verticalAlign: "-0.24em", marginInlineEnd: "0.24em" }}
+      >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={16}
+            size={18}
             staticOnly
-            bleed={false}
+            bleed
             title={null}
           />
         ) : (

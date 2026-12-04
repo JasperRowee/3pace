@@ -423,10 +423,8 @@ function InlineMemberChip({
   return (
     <span
       style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 4,
-        verticalAlign: "-0.16em",
+        display: "inline-block",
+        verticalAlign: "baseline",
         padding: 0,
         margin: "0 2px",
         color: nameColor,
@@ -442,14 +440,17 @@ function InlineMemberChip({
           display: "inline-flex",
           alignItems: "center",
           justifyContent: "center",
-          flexShrink: 0,
+          verticalAlign: "-0.22em",
+          marginRight: 4,
+          lineHeight: 0,
         }}
       >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={16}
+            size={18}
             staticOnly
+            bleed
           />
         ) : (
           <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={16} />
@@ -1176,8 +1177,17 @@ export function ChatMessageItem({
   const effectivePinned = isPinned || Boolean(msg.pinned);
 
   // Confirm-Before-Render: don't prematurely render an empty planning card or avatar before backend confirms steps/workers/text
+  const taskPhase = String(msg.liveTaskCard?.phase ?? "");
+  const isTerminalTaskCard =
+    taskPhase === "cancelled" ||
+    taskPhase === "stopped" ||
+    taskPhase === "completed" ||
+    taskPhase === "done" ||
+    taskPhase === "failed";
   const isUnconfirmedTaskCard =
-    msg.kind === "task_card" && !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
+    msg.kind === "task_card" &&
+    !isTerminalTaskCard &&
+    !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
   const isUnconfirmedEmptyStream =
     !isRemoteHuman &&
     isStreaming &&

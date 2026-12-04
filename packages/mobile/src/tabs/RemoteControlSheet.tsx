@@ -521,12 +521,24 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
   useEffect(() => {
     if (selectedTarget !== "self") return;
     if (!status?.enabled) return;
-    void fetchScreen();
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      void fetchScreen();
-    }, 2000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const loop = async () => {
+      const started = Date.now();
+      await fetchScreen();
+      if (cancelled || !autoRefresh) return;
+      const elapsed = Date.now() - started;
+      // Adaptive cadence: ~420ms gap on fast LAN (~2-3 FPS), backs off gracefully on slow WAN
+      const nextDelay = Math.max(360, Math.min(1400, elapsed < 250 ? 380 : elapsed));
+      timer = window.setTimeout(() => {
+        void loop();
+      }, nextDelay);
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [selectedTarget, status?.enabled, autoRefresh, fetchScreen]);
 
   const handleToggleEnabled = async (next: boolean) => {
@@ -654,7 +666,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
           showToast(data.caffeinateActive ? "已开启防休眠" : "已关闭防休眠");
         }
         if (refreshAfter) {
-          window.setTimeout(() => void fetchScreen(), 260);
+          window.setTimeout(() => void fetchScreen(), 110);
         }
       } catch {
         showToast("网络异常，操作未送达", false);

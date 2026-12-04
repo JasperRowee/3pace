@@ -125,3 +125,11 @@ body,
     caret-color: CanvasText;
   }
 }
+
+/* Trim leading/trailing markdown paragraph margins inside compact chat bubbles */
+.tp-msg-bubble-body p:first-child {
+  margin-top: 0 !important;
+}
+.tp-msg-bubble-body p:last-child {
+  margin-bottom: 0 !important;
+}

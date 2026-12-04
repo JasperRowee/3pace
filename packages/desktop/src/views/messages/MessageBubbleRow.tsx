@@ -537,7 +537,16 @@ function SkillShareCard({
   );
 }
 
-function QuotePill({ quoted, align }: { quoted: Message; align: "start" | "end" }) {
+function QuotePill({
+  quoted,
+  align,
+  inlineMembers,
+}: {
+  quoted: Message;
+  align: "start" | "end";
+  inlineMembers?: InlineMemberEntity[];
+}) {
+  const cleanPreview = quoted.text.replace(/\s+/g, " ").trim();
   return (
     <div
       className="flex max-w-[260px] items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-1 text-[11.5px] leading-snug sm:max-w-[300px]"
@@ -551,7 +560,11 @@ function QuotePill({ quoted, align }: { quoted: Message; align: "start" | "end" 
       <span className="max-w-[96px] shrink-0 truncate" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
         {quoted.role === "user" ? "你" : (quoted.senderName ?? "消息")}
       </span>
-      <span className="min-w-0 truncate">{quoted.text.replace(/\s+/g, " ")}</span>
+      <span className="min-w-0 truncate">
+        {inlineMembers && inlineMembers.length > 0 && cleanPreview
+          ? renderTextWithInlineMembers(cleanPreview, `quote-${quoted.id}`, inlineMembers)
+          : cleanPreview}
+      </span>
     </div>
   );
 }
@@ -1823,14 +1836,14 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             {msg.pinned ? <Pin size={12} style={{ color: "var(--ink-muted)" }} /> : null}
             <div
               className={cn(
-                "max-w-[80%] rounded-[18px] px-4 py-2.5 whitespace-pre-wrap break-words transition-shadow",
+                "max-w-[80%] rounded-[16px] px-3.5 py-2 whitespace-pre-wrap break-words transition-shadow",
                 searchRingClass,
               )}
               style={{
                 background: "var(--bubble-user)",
                 color: "var(--bubble-user-ink)",
                 fontSize: 14.5,
-                lineHeight: 1.6,
+                lineHeight: 1.55,
               }}
             >
               {effectiveInlineMembers.length > 0
@@ -1920,7 +1933,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       </div>
       {quoted ? (
         <div style={{ paddingLeft: GUTTER }} className="flex min-w-0 max-w-full">
-          <QuotePill quoted={quoted} align="start" />
+          <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
         </div>
       ) : null}
 
@@ -1978,8 +1991,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
           {hasBody ? (
             <div
-              className={cn("tp-card max-w-full px-4 py-2.5 break-words transition-shadow", searchRingClass)}
-              style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
+              className={cn("tp-card tp-msg-bubble-body max-w-full rounded-[16px] px-3.5 py-2 break-words transition-shadow", searchRingClass)}
+              style={{ fontSize: 14.5, lineHeight: 1.55, color: "var(--ink-primary)" }}
             >
               {hasTextBody ? (
                 <StreamingMarkdown

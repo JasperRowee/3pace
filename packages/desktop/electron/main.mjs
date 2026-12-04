@@ -417,24 +417,46 @@ function parseHotkeyInMain(rawKeys) {
 }
 
 async function postCGKeyEvent(keyCode, flags = 0) {
+  const helperBin = resolveNativeInputHelper();
+  if (helperBin) {
+    await execFileAsync(helperBin, ["key", String(keyCode), String(flags)], { timeout: 5000 });
+    return;
+  }
   const jxa = [
     'ObjC.import("CoreGraphics");',
+    'ObjC.import("unistd");',
     "function run(argv) {",
     "  const code = parseInt(argv[0], 10);",
     "  const fl = parseInt(argv[1], 10);",
-    "  const down = $.CGEventCreateKeyboardEvent($(), code, true);",
-    "  const up = $.CGEventCreateKeyboardEvent($(), code, false);",
+    "  const down = $.CGEventCreateKeyboardEvent(null, code, true);",
+    "  const up = $.CGEventCreateKeyboardEvent(null, code, false);",
     "  if (fl > 0) {",
     "    $.CGEventSetFlags(down, fl);",
     "    $.CGEventSetFlags(up, fl);",
     "  }",
-    "  $.CGEventPost($.kCGHIDEventTap, down);",
-    "  $.CGEventPost($.kCGHIDEventTap, up);",
+    "  $.CGEventPost(0, down);",
+    "  $.usleep(20000);",
+    "  $.CGEventPost(0, up);",
     "}",
   ].join("\n");
   await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa, String(keyCode), String(flags)], {
     timeout: 5000,
   });
+}
+
+function resolveNativeInputHelper() {
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, "bin", "3pace-input-helper") : null,
+    path.join(REPO_ROOT, "dist-release", "dmg-root", "3pace.app", "Contents", "Resources", "bin", "3pace-input-helper"),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) return cand;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
 }
 
 async function executeRemoteActionInElectron(body) {
@@ -522,41 +544,53 @@ async function executeRemoteActionInElectron(body) {
       );
       const absX = Math.round(targetDisplay.bounds.x + x * targetDisplay.bounds.width);
       const absY = Math.round(targetDisplay.bounds.y + y * targetDisplay.bounds.height);
-      const jxa = [
-        'ObjC.import("CoreGraphics");',
-        "function run(argv) {",
-        "  const px = parseFloat(argv[0]);",
-        "  const py = parseFloat(argv[1]);",
-        "  const btn = argv[2];",
-        "  const pt = $.CGPointMake(px, py);",
-        "  const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
-        "  $.CGEventPost($.kCGHIDEventTap, moveEv);",
-        '  if (btn === "right") {',
-        "    const down = $.CGEventCreateMouseEvent($(), 3, pt, 1);",
-        "    const up = $.CGEventCreateMouseEvent($(), 4, pt, 1);",
-        "    $.CGEventPost($.kCGHIDEventTap, down);",
-        "    $.CGEventPost($.kCGHIDEventTap, up);",
-        "  } else {",
-        "    const down1 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
-        "    const up1 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
-        "    $.CGEventPost($.kCGHIDEventTap, down1);",
-        "    $.CGEventPost($.kCGHIDEventTap, up1);",
-        '    if (btn === "double") {',
-        "      const down2 = $.CGEventCreateMouseEvent($(), 1, pt, 0);",
-        "      const up2 = $.CGEventCreateMouseEvent($(), 2, pt, 0);",
-        "      $.CGEventSetIntegerValueField(down2, 1, 2);",
-        "      $.CGEventSetIntegerValueField(up2, 1, 2);",
-        "      $.CGEventPost($.kCGHIDEventTap, down2);",
-        "      $.CGEventPost($.kCGHIDEventTap, up2);",
-        "    }",
-        "  }",
-        "}",
-      ].join("\n");
-      await execFileAsync(
-        "/usr/bin/osascript",
-        ["-l", "JavaScript", "-e", jxa, String(absX), String(absY), button],
-        { timeout: 5000 },
-      );
+      const helperBin = resolveNativeInputHelper();
+      if (helperBin) {
+        await execFileAsync(helperBin, ["click", String(absX), String(absY), button], { timeout: 5000 });
+      } else {
+        const jxa = [
+          'ObjC.import("CoreGraphics");',
+          'ObjC.import("unistd");',
+          "function run(argv) {",
+          "  const px = parseFloat(argv[0]);",
+          "  const py = parseFloat(argv[1]);",
+          "  const btn = argv[2];",
+          "  const pt = $.CGPointMake(px, py);",
+          "  $.CGWarpMouseCursorPosition(pt);",
+          "  const moveEv = $.CGEventCreateMouseEvent(null, 5, pt, 0);",
+          "  $.CGEventPost(0, moveEv);",
+          "  $.usleep(22000);",
+          '  if (btn === "right") {',
+          "    const down = $.CGEventCreateMouseEvent(null, 3, pt, 1);",
+          "    const up = $.CGEventCreateMouseEvent(null, 4, pt, 1);",
+          "    $.CGEventPost(0, down);",
+          "    $.usleep(30000);",
+          "    $.CGEventPost(0, up);",
+          "  } else {",
+          "    const down1 = $.CGEventCreateMouseEvent(null, 1, pt, 0);",
+          "    const up1 = $.CGEventCreateMouseEvent(null, 2, pt, 0);",
+          "    $.CGEventPost(0, down1);",
+          "    $.usleep(30000);",
+          "    $.CGEventPost(0, up1);",
+          '    if (btn === "double") {',
+          "      $.usleep(45000);",
+          "      const down2 = $.CGEventCreateMouseEvent(null, 1, pt, 0);",
+          "      const up2 = $.CGEventCreateMouseEvent(null, 2, pt, 0);",
+          "      $.CGEventSetIntegerValueField(down2, 1, 2);",
+          "      $.CGEventSetIntegerValueField(up2, 1, 2);",
+          "      $.CGEventPost(0, down2);",
+          "      $.usleep(25000);",
+          "      $.CGEventPost(0, up2);",
+          "    }",
+          "  }",
+          "}",
+        ].join("\n");
+        await execFileAsync(
+          "/usr/bin/osascript",
+          ["-l", "JavaScript", "-e", jxa, String(absX), String(absY), button],
+          { timeout: 5000 },
+        );
+      }
       const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
       return { ok: true, action: rawAction, detail: `已点击 ${coordLabel}` };
     }
@@ -575,20 +609,25 @@ async function executeRemoteActionInElectron(body) {
       }
       const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
       const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
-      const jxa = [
-        'ObjC.import("CoreGraphics");',
-        "function run(argv) {",
-        "  const dY = parseInt(argv[0], 10);",
-        "  const dX = parseInt(argv[1], 10);",
-        "  const ev = $.CGEventCreateScrollWheelEvent($(), 0, 2, dY, dX);",
-        "  $.CGEventPost($.kCGHIDEventTap, ev);",
-        "}",
-      ].join("\n");
-      await execFileAsync(
-        "/usr/bin/osascript",
-        ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
-        { timeout: 5000 },
-      );
+      const helperBin = resolveNativeInputHelper();
+      if (helperBin) {
+        await execFileAsync(helperBin, ["scroll", String(clampedDx), String(clampedDy)], { timeout: 5000 });
+      } else {
+        const jxa = [
+          'ObjC.import("CoreGraphics");',
+          "function run(argv) {",
+          "  const dY = parseInt(argv[0], 10);",
+          "  const dX = parseInt(argv[1], 10);",
+          "  const ev = $.CGEventCreateScrollWheelEvent(null, 0, 2, dY, dX);",
+          "  $.CGEventPost(0, ev);",
+          "}",
+        ].join("\n");
+        await execFileAsync(
+          "/usr/bin/osascript",
+          ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
+          { timeout: 5000 },
+        );
+      }
       return { ok: true, action: rawAction, detail: `已滚动 dy=${clampedDy}, dx=${clampedDx}` };
     }
 

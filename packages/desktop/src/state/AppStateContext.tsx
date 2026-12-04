@@ -1,5 +1,5 @@
 import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem } from "@3pace/shared";
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { EMPTY_SNAPSHOT, type AppStateValue, type NavSection, type SelectedLocalFile, type ThemeMode } from "./appTypes.ts";
 
@@ -248,6 +248,32 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }));
     void desktopApi.patchThread(threadId, { unreadCount: 0, hidden: false, markRead: true });
   }, []);
+
+  // Automatically clear unread count when new messages arrive in the currently visible active thread
+  const lastAutoReadRef = useRef<{ threadId: string; at: number } | null>(null);
+  useEffect(() => {
+    if (activeSection !== "messages" || !activeThreadId) return;
+    const clearIfVisible = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const current = snapshot.threads.find((t) => t.id === activeThreadId);
+      if (!current || (current.unreadCount ?? 0) <= 0) return;
+      const now = Date.now();
+      const prev = lastAutoReadRef.current;
+      if (prev && prev.threadId === activeThreadId && now - prev.at < 400) return;
+      lastAutoReadRef.current = { threadId: activeThreadId, at: now };
+      setSnapshot((s) => ({
+        ...s,
+        threads: s.threads.map((t) => (t.id === activeThreadId ? { ...t, unreadCount: 0 } : t)),
+      }));
+      void desktopApi.patchThread(activeThreadId, { unreadCount: 0, markRead: true });
+    };
+    clearIfVisible();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", clearIfVisible);
+      return () => document.removeEventListener("visibilitychange", clearIfVisible);
+    }
+    return undefined;
+  }, [activeSection, activeThreadId, snapshot.threads]);
 
   const openDocInWorkspace = useCallback((docId: string, opts?: { summonThreadId?: string }) => {
     setActiveSection("docs");

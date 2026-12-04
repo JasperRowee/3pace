@@ -219,6 +219,24 @@ function isUnconfirmedPendingMessage(msg: Message, matchedDiffsCount: number): b
   if (msg.kind === "task_card" && msg.liveTaskCard) {
     const card = msg.liveTaskCard;
     const stage = (card as unknown as { stage?: string }).stage;
+    const cardPhase = String(card.phase ?? "");
+    const cardStatus = String((card as unknown as { status?: string }).status ?? "");
+    // Never treat terminal / rejected / cancelled / finished task cards as "still planning"
+    if (
+      cardPhase === "cancelled" ||
+      cardPhase === "stopped" ||
+      cardPhase === "completed" ||
+      cardPhase === "done" ||
+      cardPhase === "failed" ||
+      cardStatus === "cancelled" ||
+      cardStatus === "denied" ||
+      cardStatus === "stopped" ||
+      cardStatus === "completed" ||
+      cardStatus === "done" ||
+      cardStatus === "failed"
+    ) {
+      return false;
+    }
     const hasWorkers = (card.workers?.length ?? 0) > 0;
     const hasClaimItems =
       (card.claimPool?.tasks?.length ?? 0) > 0 || (card.claimPool?.workers?.length ?? 0) > 0;
@@ -1500,6 +1518,32 @@ export function ChatStream({
     return { visibleMessages: visible, suppressedPendingMessages: suppressed };
   }, [messages, reviewDiffsByMessageId]);
 
+  const hasActiveSuppressedPlanning = useMemo(() => {
+    if (suppressedPendingMessages.length === 0) return false;
+    const lastMsg = messages[messages.length - 1];
+    if (!lastMsg) return false;
+    // Only show "正在规划与确认方案…" if the thread is actively busy OR the latest message itself
+    // is a recent (< 3m) non-terminal pending message whose taskLine hasn't been cancelled/finished.
+    return suppressedPendingMessages.some((m) => {
+      const linkedTaskLine = m.liveTaskCard?.taskLineId
+        ? snapshot.taskLines.find((tl) => tl.id === m.liveTaskCard?.taskLineId)
+        : undefined;
+      const tlStatus = String(linkedTaskLine?.status ?? "");
+      if (
+        linkedTaskLine &&
+        (tlStatus === "cancelled" ||
+          tlStatus === "stopped" ||
+          tlStatus === "completed" ||
+          tlStatus === "done" ||
+          tlStatus === "failed")
+      ) {
+        return false;
+      }
+      if (isThreadBusy) return true;
+      return m.id === lastMsg.id && Date.now() - (m.createdAt ?? 0) < 180_000;
+    });
+  }, [suppressedPendingMessages, messages, snapshot.taskLines, isThreadBusy]);
+
   const blindTaskLineIdByMsgId = useMemo(() => {
     const map = new Map<string, string | null>();
     if (!currentThreadId) return map;
@@ -2356,7 +2400,7 @@ export function ChatStream({
           ))}
 
           {/* Quiet Inline Confirm-Before-Render Planning Indicator (no premature left-side bot avatar/card jump) */}
-          {suppressedPendingMessages.length > 0 ||
+          {hasActiveSuppressedPlanning ||
           (isThreadBusy &&
             visibleMessages.length > 0 &&
             visibleMessages[visibleMessages.length - 1]?.role === "user") ? (

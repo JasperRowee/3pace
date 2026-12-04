@@ -349,6 +349,26 @@ if (fs.existsSync(tailnetBinSrc)) {
   console.warn(`[build-dmg] Warning: embedded sidecar not found at ${tailnetBinSrc}; skipping bundle`);
 }
 
+// 5c. Compile & bundle native macOS CoreGraphics input helper (fast, reliable remote click/scroll/key)
+const inputHelperSrc = path.join(REPO_ROOT, "scripts/3pace-input-helper.swift");
+if (fs.existsSync(inputHelperSrc)) {
+  const inputHelperDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-input-helper");
+  fs.mkdirSync(path.dirname(inputHelperDest), { recursive: true });
+  const swiftTarget = TARGET_ARCH === "x64" ? "x86_64-apple-macos13.0" : "arm64-apple-macos13.0";
+  execFileSync(
+    "xcrun",
+    ["swiftc", "-O", "-target", swiftTarget, inputHelperSrc, "-o", inputHelperDest],
+    { stdio: "inherit" },
+  );
+  fs.chmodSync(inputHelperDest, 0o755);
+  execFileSync(
+    "codesign",
+    ["--force", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, inputHelperDest],
+    { stdio: "inherit" },
+  );
+  console.log(`[build-dmg] Compiled & signed native input helper at ${inputHelperDest}`);
+}
+
 // 6. Sign the app bundle (prefers Developer ID Application w/ Hardened Runtime inside-out signing, falls back to Apple Development or ad-hoc)
 const ENTITLEMENTS_PATH = path.join(REPO_ROOT, "scripts/entitlements.mac.plist");
 const ENTITLEMENT_FLAGS =
@@ -409,11 +429,28 @@ if (IS_DEVELOPER_ID) {
     if (fs.existsSync(bin)) signFile(bin, false);
   }
 
-  // 6c. Sign nested Helper .app bundles with Electron Hardened Runtime entitlements
+  // 6c. Rewrite Electron Helper CFBundleIdentifiers to io.3pace.desktop.helper* and sign with entitlements
   if (fs.existsSync(frameworksDir)) {
+    const helperBundleIds = {
+      "Electron Helper.app": "io.3pace.desktop.helper",
+      "Electron Helper (Renderer).app": "io.3pace.desktop.helper.renderer",
+      "Electron Helper (GPU).app": "io.3pace.desktop.helper.gpu",
+      "Electron Helper (Plugin).app": "io.3pace.desktop.helper.plugin",
+    };
     for (const entry of fs.readdirSync(frameworksDir)) {
       const full = path.join(frameworksDir, entry);
       if (entry.endsWith(".app")) {
+        const helperPlist = path.join(full, "Contents/Info.plist");
+        const nextBundleId = helperBundleIds[entry];
+        if (nextBundleId && fs.existsSync(helperPlist)) {
+          try {
+            execFileSync("/usr/libexec/PlistBuddy", ["-c", `Set :CFBundleIdentifier ${nextBundleId}`, helperPlist], {
+              stdio: "ignore",
+            });
+          } catch {
+            // ignore if plist key structure differs
+          }
+        }
         signFile(full, true);
       }
     }

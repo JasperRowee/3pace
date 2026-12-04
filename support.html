@@ -3,53 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="page-key" content="support" />
-    <title>支持 — 3pace</title>
-    <meta name="description" content="3pace 的帮助与支持：下载、连接手机、常见问题和反馈渠道。" />
-    <meta name="theme-color" content="#050505" />
-    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <title>技术支持 — 3pace</title>
+    <meta name="theme-color" content="#FFFFFF" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   </head>
   <body>
-    <div id="site-header"></div>
-    <main id="main" class="legal">
-      <div class="wrap">
-        <div class="lang-block" data-lang="zh">
-          <h1>需要帮忙？</h1>
-          <p class="meta">遇到问题、有建议，都可以在下面找到办法。</p>
-          <div class="card-grid">
-            <a href="https://github.com/JasperRowee/3pace/issues/new" target="_blank" rel="noopener"><b>报告问题或提建议</b><span>在 GitHub Issues 里描述你遇到的情况，最好附上截图和 3pace 版本号。</span></a>
-            <a href="https://github.com/JasperRowee/3pace/releases" target="_blank" rel="noopener"><b>下载与更新日志</b><span>最新的安装包和每个版本改了什么。3pace 也会在应用里提示更新。</span></a>
-          </div>
-          <article>
-            <h2>常见问题</h2>
-            <details><summary>3pace 要钱吗？</summary><p>3pace 免费、开源。你需要自己的 AI 订阅或 API Key（例如 Claude、Codex、Gemini），费用由这些服务商向你收取。</p></details>
-            <details><summary>支持哪些系统？</summary><p>电脑端支持 Apple 芯片（M 系列）的 Mac。手机端需要 iOS 18 或更新版本的 iPhone。</p></details>
-            <details><summary>怎么把 iPhone 连到电脑？</summary><p>在电脑上的 3pace 里打开“设置 → 连接与手机”，会显示一个配对二维码。打开 iPhone 上的 3pace，扫这个二维码就连上了。在同一个 Wi-Fi 下会直接连接；在外面可以开启远程连接。</p></details>
-            <details><summary>我的数据存在哪里？</summary><p>都在你自己的 Mac 上，默认在 <code>~/.3pace</code> 文件夹。手机只缓存最近的内容。详情见<a class="link" href="privacy.html">隐私政策</a>。</p></details>
-            <details><summary>Bot 会不会乱动我的电脑？</summary><p>改文件、运行命令、操作网页后台之前，Bot 会先递一张确认卡，你允许了它才会做。你也可以在设置里调整哪些操作需要先问你。</p></details>
-            <details><summary>怎么彻底删除 3pace？</summary><p>把 3pace 从“应用程序”里删掉，再删除 <code>~/.3pace</code> 文件夹。iPhone 上长按图标删除 App 即可。</p></details>
-          </article>
-        </div>
-        <div class="lang-block" data-lang="en" hidden>
-          <h1>Need a hand?</h1>
-          <p class="meta">Problems, questions or ideas — here's where to go.</p>
-          <div class="card-grid">
-            <a href="https://github.com/JasperRowee/3pace/issues/new" target="_blank" rel="noopener"><b>Report a problem or suggest something</b><span>Describe what happened on GitHub Issues. Screenshots and your 3pace version help a lot.</span></a>
-            <a href="https://github.com/JasperRowee/3pace/releases" target="_blank" rel="noopener"><b>Downloads and release notes</b><span>The latest installers and what changed in each version. 3pace also tells you about updates in the app.</span></a>
-          </div>
-          <article>
-            <h2>Common questions</h2>
-            <details><summary>Does 3pace cost anything?</summary><p>3pace is free and open source. You bring your own AI subscriptions or API keys (for example Claude, Codex or Gemini); those providers bill you directly.</p></details>
-            <details><summary>What does it run on?</summary><p>The desktop app runs on Macs with Apple silicon (M-series). The phone app needs an iPhone on iOS 18 or later.</p></details>
-            <details><summary>How do I connect my iPhone?</summary><p>In 3pace on your Mac, open Settings → Connect &amp; Phone to show a pairing QR code. Open 3pace on your iPhone and scan it. On the same Wi-Fi it connects directly; when you're out, turn on remote access.</p></details>
-            <details><summary>Where is my data?</summary><p>On your own Mac, in the <code>~/.3pace</code> folder by default. The phone only caches recent content. See the <a class="link" href="privacy.html">Privacy Policy</a> for details.</p></details>
-            <details><summary>Can a bot do things on my Mac without asking?</summary><p>Before editing files, running commands or operating a web dashboard, a bot shows you a card and waits for your approval. You can choose in Settings which actions need asking first.</p></details>
-            <details><summary>How do I remove 3pace completely?</summary><p>Delete 3pace from Applications, then delete the <code>~/.3pace</code> folder. On iPhone, long-press the icon and delete the app.</p></details>
-          </article>
-        </div>
-      </div>
-    </main>
-    <div id="site-footer"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <div id="root"></div>
+    <script type="module" src="/src/entries/support.tsx"></script>
   </body>
 </html>

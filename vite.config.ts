@@ -1,17 +1,18 @@
 import { resolve } from "node:path";
+import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-// Served from https://jasperrowee.github.io/3pace/ (GitHub Pages, project site).
 export default defineConfig({
-  base: "/3pace/",
+  plugins: [react()],
+  base: "./",
   build: {
+    outDir: "dist",
     rollupOptions: {
       input: {
-        index: resolve(import.meta.dirname, "index.html"),
-        privacy: resolve(import.meta.dirname, "privacy.html"),
-        support: resolve(import.meta.dirname, "support.html"),
-        terms: resolve(import.meta.dirname, "terms.html"),
-        notFound: resolve(import.meta.dirname, "404.html"),
+        main: resolve(__dirname, "index.html"),
+        privacy: resolve(__dirname, "privacy.html"),
+        terms: resolve(__dirname, "terms.html"),
+        support: resolve(__dirname, "support.html"),
       },
     },
   },

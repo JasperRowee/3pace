@@ -1,15 +1,21 @@
-# 3pace website
+# 3pace Website
 
-The official site of [3pace](https://github.com/JasperRowee/3pace), served at **https://jasperrowee.github.io/3pace/**.
+Official website for **3pace** (`https://jasperrowee.github.io/3pace/`).
 
-- `index.html` — home page: an exploded 3D view of the app that closes as you scroll and plays a chat, a scroll story, live bot mascots, live GitHub stars and the latest release
-- `privacy.html`, `terms.html`, `support.html` — the pages the App Store listing links to (Chinese and English)
-- `vendor/grok-avatar-engine/` — the same self-hosted avatar engine 3pace ships (MIT); the mascots on the page are drawn live by it
+## Mock ↔ Live Switch
+Edit `src/config/site.ts`:
+- `mode: "mock"` — preview DMG placeholder, mock TestFlight URL, and mock GitHub star count.
+- `mode: "live"` — fetches live GitHub Stars and latest `.dmg` release assets automatically from `JasperRowee/3pace`.
 
+## Pages
+- `index.html` — Home page
+- `privacy.html` — Bilingual Privacy Policy (App Store / TestFlight ready)
+- `terms.html` — Terms of Use
+- `support.html` — Support & FAQ
+
+## Commands
 ```bash
 npm install
-npm run dev     # http://localhost:15400/3pace/
-npm run build   # → dist/, published to the gh-pages branch
+npm run dev      # http://127.0.0.1:15410/
+npm run build    # outputs static multi-page bundle to dist/
 ```
-
-Source lives on the `website` branch; the built site lives on `gh-pages`.

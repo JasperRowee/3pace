@@ -3,66 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="page-key" content="terms" />
     <title>使用条款 — 3pace</title>
-    <meta name="theme-color" content="#050505" />
-    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   </head>
   <body>
-    <div id="site-header"></div>
-    <main id="main" class="legal">
-      <div class="wrap">
-        <div class="lang-block" data-lang="zh">
-          <h1>使用条款</h1>
-          <p class="meta">生效日期：2026 年 12 月 4 日</p>
-          <article>
-            <p>3pace 由 <strong>Jasper</strong> 开发，免费提供。使用 3pace（macOS 版、iOS 版）即表示你同意下面的条款。</p>
-            <h2>开源许可</h2>
-            <p>3pace 的源代码以 <a class="link" href="https://github.com/JasperRowee/3pace/blob/main/LICENSE" target="_blank" rel="noopener">MIT 许可证</a> 发布。你可以按该许可证使用、修改和分发代码。</p>
-            <h2>你的 AI 服务</h2>
-            <p>3pace 通过你自己接入的 AI 服务（例如 Claude、Codex、Gemini）工作。你需要遵守这些服务各自的条款，并为你账户里的用量和费用负责。</p>
-            <h2>AI 的输出和操作</h2>
-            <ul>
-              <li>AI 生成的内容可能出错。请在使用前自行检查，尤其是代码、数据和对外发送的内容。</li>
-              <li>Bot 在你的电脑上执行的操作（例如修改文件、运行命令、操作网页后台）由你授权。请只批准你理解并愿意承担后果的操作。</li>
-            </ul>
-            <h2>合理使用</h2>
-            <p>请不要用 3pace 做违法的事，或侵犯他人权利，或攻击、滥用他人的系统和服务。</p>
-            <h2>免责声明</h2>
-            <p>3pace 按“现状”提供，不附带任何明示或默示的保证。在法律允许的最大范围内，对于因使用或无法使用 3pace 造成的任何损失，包括数据丢失，我不承担责任。请定期备份重要数据。</p>
-            <h2>条款变更</h2>
-            <p>如果条款有变化，我会更新本页面和生效日期。变更后继续使用 3pace，即视为接受新条款。</p>
-            <h2>联系</h2>
-            <p>有问题请在 <a class="link" href="https://github.com/JasperRowee/3pace/issues" target="_blank" rel="noopener">GitHub Issues</a> 提出。</p>
-          </article>
-        </div>
-        <div class="lang-block" data-lang="en" hidden>
-          <h1>Terms of Use</h1>
-          <p class="meta">Effective December 4, 2026</p>
-          <article>
-            <p>3pace is built by <strong>Jasper</strong> and offered free of charge. By using 3pace (for macOS or iOS) you agree to these terms.</p>
-            <h2>Open-source license</h2>
-            <p>The source code of 3pace is released under the <a class="link" href="https://github.com/JasperRowee/3pace/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>. You may use, modify and distribute it under that license.</p>
-            <h2>Your AI services</h2>
-            <p>3pace works through the AI services you connect, such as Claude, Codex or Gemini. You must follow their terms and are responsible for the usage and charges on your accounts.</p>
-            <h2>AI output and actions</h2>
-            <ul>
-              <li>AI-generated content can be wrong. Check it before you rely on it, especially code, data and anything you send to others.</li>
-              <li>Actions a bot takes on your computer — editing files, running commands, operating web dashboards — happen with your authorization. Only approve actions you understand and accept the consequences of.</li>
-            </ul>
-            <h2>Acceptable use</h2>
-            <p>Don't use 3pace to break the law, infringe others' rights, or attack or abuse other people's systems and services.</p>
-            <h2>Disclaimer</h2>
-            <p>3pace is provided “as is”, without warranties of any kind, express or implied. To the fullest extent permitted by law, I am not liable for any loss arising from the use of or inability to use 3pace, including loss of data. Back up anything important.</p>
-            <h2>Changes</h2>
-            <p>If these terms change, I'll update this page and the effective date. Continuing to use 3pace after a change means you accept the new terms.</p>
-            <h2>Contact</h2>
-            <p>Questions are welcome on <a class="link" href="https://github.com/JasperRowee/3pace/issues" target="_blank" rel="noopener">GitHub Issues</a>.</p>
-          </article>
-        </div>
-      </div>
-    </main>
-    <div id="site-footer"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <div id="root"></div>
+    <script type="module" src="/src/entries/terms.tsx"></script>
   </body>
 </html>

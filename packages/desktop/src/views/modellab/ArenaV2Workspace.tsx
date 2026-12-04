@@ -12,14 +12,12 @@ import {
   type EngineAccountStatus,
   type SkillItem,
 } from "@3pace/shared";
-import { BotAvatar, Button, Switch, cn } from "@3pace/ui";
+import { BotAvatar, Button, PersonAvatar, Switch, cn } from "@3pace/ui";
 import {
   AlertCircle,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Clock,
   Code2,
   Copy,
@@ -36,8 +34,10 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
+  Square,
   Trash2,
   User,
   Volume2,
@@ -48,6 +48,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
+import { BOT_NAME_POOL } from "../contacts/nameRegistry.ts";
 import { StreamingMarkdown } from "../messages/StreamingMarkdown.tsx";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 
@@ -65,43 +66,16 @@ export interface ArenaV2WorkspaceProps {
   engineStatuses: readonly EngineAccountStatus[];
   selectableModels: readonly ArenaV2ModelOption[];
   skills: readonly SkillItem[];
+  currentUser?: {
+    name?: string | null;
+    avatarUrl?: string | null;
+  };
 }
 
 type EffortLevel = NonNullable<Bot["effortLevel"]>;
 type WorkMode = NonNullable<ArenaContestantWorkflowConfig["workMode"]>;
 type ExecutionStyle = NonNullable<ArenaContestantWorkflowConfig["executionStyle"]>;
 type VerificationMode = NonNullable<ArenaContestantWorkflowConfig["verificationMode"]>;
-
-const RANDOM_CODENAMES: readonly string[] = [
-  "星尘",
-  "棱镜",
-  "微风",
-  "赤道",
-  "回声",
-  "琥珀",
-  "远航",
-  "青岚",
-  "白昼",
-  "素影",
-  "浮光",
-  "松烟",
-  "潮汐",
-  "霜降",
-  "辰砂",
-  "墨竹",
-  "折纸",
-  "清泉",
-  "晚风",
-  "云岫",
-  "孤帆",
-  "浅夏",
-  "寒露",
-  "长风",
-  "苍穹",
-  "素雪",
-  "听雨",
-  "栖霞",
-];
 
 const EFFORT_OPTIONS: ReadonlyArray<{ value: EffortLevel; label: string }> = [
   { value: "low", label: "低" },
@@ -228,7 +202,6 @@ interface DraftContestant {
   effortLevel: EffortLevel;
   useSystemPrompt: boolean;
   workflow: ArenaContestantWorkflowConfig;
-  expanded: boolean;
 }
 
 interface DraftJudge {
@@ -258,12 +231,12 @@ function generateRandomPersona(usedCodenames: ReadonlySet<string>): {
   avatarShape: string;
   avatarColor: string;
 } {
-  const available = RANDOM_CODENAMES.filter((name) => !usedCodenames.has(name));
+  const available = BOT_NAME_POOL.filter((name) => !usedCodenames.has(name));
   let codename: string;
   if (available.length > 0) {
-    codename = pickRandomItem(available, "星尘");
+    codename = pickRandomItem(available, "Nova");
   } else {
-    const base = pickRandomItem(RANDOM_CODENAMES, "星尘");
+    const base = pickRandomItem(BOT_NAME_POOL, "Nova");
     let suffix = 2;
     while (usedCodenames.has(`${base}${suffix}`)) {
       suffix += 1;
@@ -391,14 +364,6 @@ function extractPreviewHtmlFallback(outputText: string): string | null {
     if (startIdx >= 0) return outputText.slice(startIdx).trim();
   }
   return null;
-}
-
-function stripMarkdownPreview(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, " [代码块] ")
-    .replace(/[#>*_`~]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 function defaultWorkflowConfig(): ArenaContestantWorkflowConfig {
@@ -596,10 +561,12 @@ function AdaptiveSubmissionBody({
   mediaKind,
   run,
   compact = false,
+  onOpenFullscreen,
 }: {
   mediaKind: ArenaMediaKind;
   run: ArenaContestantRunState | undefined;
   compact?: boolean;
+  onOpenFullscreen?: () => void;
 }) {
   const effectivePreviewHtml = useMemo(() => {
     if (!run) return null;
@@ -608,16 +575,19 @@ function AdaptiveSubmissionBody({
     return null;
   }, [mediaKind, run]);
 
-  const [codeTab, setCodeTab] = useState<"preview" | "source">(() =>
-    effectivePreviewHtml ? "preview" : "source",
+  const hasCodeDiff = Boolean(run?.codeDiff && run.codeDiff.trim());
+  const isCodeArtifact = mediaKind === "code" || Boolean(effectivePreviewHtml) || hasCodeDiff;
+
+  const [codeTab, setCodeTab] = useState<"preview" | "source" | "notes">(() =>
+    effectivePreviewHtml ? "preview" : hasCodeDiff ? "source" : "notes",
   );
   const [imageZoom, setImageZoom] = useState<number>(1);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    setCodeTab(effectivePreviewHtml ? "preview" : "source");
+    setCodeTab(effectivePreviewHtml ? "preview" : hasCodeDiff ? "source" : "notes");
     setImageZoom(1);
-  }, [run?.contestantId, effectivePreviewHtml]);
+  }, [run?.contestantId, effectivePreviewHtml, hasCodeDiff]);
 
   if (!run) {
     return (
@@ -630,7 +600,7 @@ function AdaptiveSubmissionBody({
   const resolvedMedia = resolveArenaMediaUrl(run.mediaUrl);
 
   const handleCopy = async () => {
-    const content = run.codeDiff || run.outputText || "";
+    const content = run.codeDiff || effectivePreviewHtml || run.outputText || "";
     if (!content) return;
     try {
       await navigator.clipboard.writeText(content);
@@ -643,27 +613,29 @@ function AdaptiveSubmissionBody({
 
   if (mediaKind === "video") {
     return (
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3">
         {resolvedMedia ? (
           <AdaptiveVideoPlayer src={resolvedMedia} title={run.title} compact={compact} />
         ) : (
           <div
-            className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-10 text-center"
+            className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-8 text-center"
             style={{
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-              color: "var(--ink-muted)",
+              background: run.error ? "rgba(220, 38, 38, 0.05)" : "var(--bg-subtle)",
+              border: run.error
+                ? "0.5px solid rgba(220, 38, 38, 0.24)"
+                : "0.5px solid var(--edge-hairline)",
+              color: run.error ? "#B91C1C" : "var(--ink-muted)",
             }}
           >
-            <Film size={20} />
-            <span style={{ fontSize: 12.5 }}>
-              {run.error ? `视频生成未完成：${run.error}` : "未返回可播放的视频地址"}
+            {run.error ? <AlertCircle size={18} /> : <Film size={18} />}
+            <span style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+              {run.error ? run.error : "未返回可播放的视频地址"}
             </span>
           </div>
         )}
         {run.outputText.trim() ? (
           <div
-            className="rounded-[12px] p-4"
+            className="rounded-[12px] p-3.5"
             style={{
               background: "var(--bg-subtle)",
               border: "0.5px solid var(--edge-hairline)",
@@ -678,7 +650,7 @@ function AdaptiveSubmissionBody({
 
   if (mediaKind === "image") {
     return (
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3">
         {resolvedMedia ? (
           <div
             className="flex flex-col overflow-hidden rounded-[12px]"
@@ -687,83 +659,93 @@ function AdaptiveSubmissionBody({
               border: "0.5px solid var(--edge-hairline)",
             }}
           >
-            <div
-              className="flex items-center justify-between px-3 py-2"
-              style={{
-                background: "var(--bg-card)",
-                borderBottom: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                缩放 {Math.round(imageZoom * 100)}%
-              </span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setImageZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-                  className="tp-press inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
-                  aria-label="缩小图片"
-                >
-                  <ZoomOut size={12} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setImageZoom(1)}
-                  className="tp-press rounded-md px-2 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ fontSize: 11, color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  100%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setImageZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
-                  className="tp-press inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
-                  aria-label="放大图片"
-                >
-                  <ZoomIn size={12} />
-                </button>
+            {!compact ? (
+              <div
+                className="flex items-center justify-between px-3 py-2"
+                style={{
+                  background: "var(--bg-card)",
+                  borderBottom: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  缩放 {Math.round(imageZoom * 100)}%
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setImageZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                    className="tp-press inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
+                    aria-label="缩小图片"
+                  >
+                    <ZoomOut size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImageZoom(1)}
+                    className="tp-press rounded-md px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                    style={{ fontSize: 11, color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    100%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImageZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+                    className="tp-press inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--ink-secondary)", border: "0.5px solid var(--edge-hairline)" }}
+                    aria-label="放大图片"
+                  >
+                    <ZoomIn size={12} />
+                  </button>
+                </div>
               </div>
-            </div>
+            ) : null}
             <div
-              className="flex items-center justify-center overflow-auto p-4"
-              style={{ maxHeight: compact ? 320 : "64vh" }}
+              className="flex items-center justify-center overflow-auto p-3"
+              style={{ maxHeight: compact ? 300 : "64vh" }}
             >
               <img
                 src={resolvedMedia}
                 alt={run.title || "图片作品"}
-                onClick={() => setImageZoom((z) => (z === 1 ? 1.5 : 1))}
+                onClick={() => {
+                  if (compact && onOpenFullscreen) {
+                    onOpenFullscreen();
+                  } else {
+                    setImageZoom((z) => (z === 1 ? 1.5 : 1));
+                  }
+                }}
                 style={{
-                  transform: `scale(${imageZoom})`,
+                  transform: compact ? undefined : `scale(${imageZoom})`,
                   transformOrigin: "center center",
                   transition: "transform 160ms ease",
-                  maxHeight: compact ? 280 : "58vh",
+                  maxHeight: compact ? 276 : "58vh",
                   maxWidth: "100%",
                   borderRadius: 8,
-                  cursor: imageZoom === 1 ? "zoom-in" : "zoom-out",
+                  cursor: compact && onOpenFullscreen ? "zoom-in" : imageZoom === 1 ? "zoom-in" : "zoom-out",
                 }}
               />
             </div>
           </div>
         ) : (
           <div
-            className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-10 text-center"
+            className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-8 text-center"
             style={{
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-              color: "var(--ink-muted)",
+              background: run.error ? "rgba(220, 38, 38, 0.05)" : "var(--bg-subtle)",
+              border: run.error
+                ? "0.5px solid rgba(220, 38, 38, 0.24)"
+                : "0.5px solid var(--edge-hairline)",
+              color: run.error ? "#B91C1C" : "var(--ink-muted)",
             }}
           >
-            <ImageIcon size={20} />
-            <span style={{ fontSize: 12.5 }}>
-              {run.error ? `图片生成未完成：${run.error}` : "未返回可展示的图片地址"}
+            {run.error ? <AlertCircle size={18} /> : <ImageIcon size={18} />}
+            <span style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+              {run.error ? run.error : "未返回可展示的图片地址"}
             </span>
           </div>
         )}
         {run.outputText.trim() ? (
           <div
-            className="rounded-[12px] p-4"
+            className="rounded-[12px] p-3.5"
             style={{
               background: "var(--bg-subtle)",
               border: "0.5px solid var(--edge-hairline)",
@@ -776,9 +758,28 @@ function AdaptiveSubmissionBody({
     );
   }
 
-  if (mediaKind === "code") {
+  if (isCodeArtifact) {
+    const hasAnyArtifact = Boolean(effectivePreviewHtml || hasCodeDiff || run.outputText.trim());
+    if (run.error && !hasAnyArtifact) {
+      return (
+        <div
+          className="flex items-start gap-2 rounded-[10px] px-3.5 py-3"
+          style={{
+            background: "rgba(220, 38, 38, 0.06)",
+            border: "0.5px solid rgba(220, 38, 38, 0.24)",
+            fontSize: 12.5,
+            lineHeight: 1.55,
+            color: "#B91C1C",
+          }}
+        >
+          <AlertCircle size={15} className="mt-0.5 shrink-0" />
+          <span>{run.error}</span>
+        </div>
+      );
+    }
+
     return (
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div
             className="inline-flex items-center rounded-[9px] p-0.5"
@@ -787,37 +788,46 @@ function AdaptiveSubmissionBody({
               border: "0.5px solid var(--edge-hairline)",
             }}
           >
-            <button
-              type="button"
-              onClick={() => setCodeTab("preview")}
-              disabled={!effectivePreviewHtml}
-              className="tp-press rounded-[7px] px-2.5 py-1 transition-colors"
-              style={{
-                fontSize: 12,
-                fontWeight: codeTab === "preview" ? 500 : 400,
-                background: codeTab === "preview" ? "var(--bg-card)" : "transparent",
-                color: !effectivePreviewHtml
-                  ? "var(--ink-muted)"
-                  : codeTab === "preview"
-                    ? "var(--ink-primary)"
-                    : "var(--ink-secondary)",
-                opacity: effectivePreviewHtml ? 1 : 0.5,
-              }}
-            >
-              实时预览
-            </button>
+            {effectivePreviewHtml ? (
+              <button
+                type="button"
+                onClick={() => setCodeTab("preview")}
+                className="tp-press rounded-[7px] px-2.5 py-1 transition-colors"
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: codeTab === "preview" ? 500 : 400,
+                  background: codeTab === "preview" ? "var(--bg-card)" : "transparent",
+                  color: codeTab === "preview" ? "var(--ink-primary)" : "var(--ink-secondary)",
+                }}
+              >
+                在线预览
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => setCodeTab("source")}
               className="tp-press rounded-[7px] px-2.5 py-1 transition-colors"
               style={{
-                fontSize: 12,
+                fontSize: 11.5,
                 fontWeight: codeTab === "source" ? 500 : 400,
                 background: codeTab === "source" ? "var(--bg-card)" : "transparent",
                 color: codeTab === "source" ? "var(--ink-primary)" : "var(--ink-secondary)",
               }}
             >
-              代码 / Diff 源码
+              代码 / Diff
+            </button>
+            <button
+              type="button"
+              onClick={() => setCodeTab("notes")}
+              className="tp-press rounded-[7px] px-2.5 py-1 transition-colors"
+              style={{
+                fontSize: 11.5,
+                fontWeight: codeTab === "notes" ? 500 : 400,
+                background: codeTab === "notes" ? "var(--bg-card)" : "transparent",
+                color: codeTab === "notes" ? "var(--ink-primary)" : "var(--ink-secondary)",
+              }}
+            >
+              执行说明
             </button>
           </div>
           <button
@@ -835,6 +845,21 @@ function AdaptiveSubmissionBody({
           </button>
         </div>
 
+        {run.error ? (
+          <div
+            className="flex items-start gap-2 rounded-[9px] px-3 py-2"
+            style={{
+              background: "rgba(220, 38, 38, 0.06)",
+              border: "0.5px solid rgba(220, 38, 38, 0.22)",
+              fontSize: 12,
+              color: "#B91C1C",
+            }}
+          >
+            <AlertCircle size={13.5} className="mt-0.5 shrink-0" />
+            <span>{run.error}</span>
+          </div>
+        ) : null}
+
         {codeTab === "preview" && effectivePreviewHtml ? (
           <div
             className="overflow-hidden rounded-[12px]"
@@ -844,21 +869,86 @@ function AdaptiveSubmissionBody({
             }}
           >
             <iframe
-              sandbox="allow-scripts"
+              sandbox="allow-scripts allow-forms allow-modals"
               srcDoc={effectivePreviewHtml}
-              title={run.title || "代码实时预览"}
+              title={run.title || "代码在线预览"}
               className="w-full border-0"
               style={{ height: compact ? 360 : "64vh", background: "#ffffff" }}
             />
           </div>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {run.codeDiff && run.codeDiff.trim() ? (
+        ) : codeTab === "source" ? (
+          <div
+            className="flex flex-col gap-3 overflow-y-auto"
+            style={{ maxHeight: compact ? 360 : "64vh" }}
+          >
+            {hasCodeDiff && run.codeDiff ? (
               <div className="flex flex-col gap-1.5">
                 <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
                   工作区变更 Diff
                 </span>
                 <CodeDiffView diff={run.codeDiff} />
+              </div>
+            ) : null}
+            {effectivePreviewHtml ? (
+              <pre
+                className="font-mono-code overflow-x-auto rounded-[10px] p-3 text-[12px] leading-[1.6]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-primary)",
+                  margin: 0,
+                }}
+              >
+                <code>{effectivePreviewHtml}</code>
+              </pre>
+            ) : !hasCodeDiff && run.outputText.trim() ? (
+              <pre
+                className="font-mono-code overflow-x-auto rounded-[10px] p-3 text-[12px] leading-[1.6]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-primary)",
+                  margin: 0,
+                }}
+              >
+                <code>{run.outputText}</code>
+              </pre>
+            ) : !hasCodeDiff ? (
+              <div className="py-6 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                暂无代码输出
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div
+            className="flex flex-col gap-3 overflow-y-auto"
+            style={{ maxHeight: compact ? 360 : "64vh" }}
+          >
+            {run.stepsLog.length > 0 ? (
+              <div
+                className="flex flex-col gap-1.5 rounded-[10px] px-3 py-2.5"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {run.stepsLog.map((step) => (
+                  <div key={step.id} className="flex items-start gap-2" style={{ fontSize: 11.5 }}>
+                    <span className="mt-0.5 shrink-0">
+                      {step.status === "failed" ? (
+                        <AlertCircle size={11.5} style={{ color: "#B91C1C" }} />
+                      ) : (
+                        <Check size={11.5} style={{ color: "#15803D" }} />
+                      )}
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
+                      <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>{step.label}</span>
+                      {step.detail ? (
+                        <span style={{ color: "var(--ink-muted)" }}>{step.detail}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : null}
             {run.outputText.trim() ? (
@@ -873,7 +963,7 @@ function AdaptiveSubmissionBody({
               </div>
             ) : (
               <div className="py-6 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                {run.error ? `执行失败：${run.error}` : "暂无源码输出"}
+                暂无执行说明
               </div>
             )}
           </div>
@@ -884,49 +974,63 @@ function AdaptiveSubmissionBody({
 
   // Default: text Markdown reader
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-end">
-        <button
-          type="button"
-          onClick={() => void handleCopy()}
-          className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
-          style={{
-            fontSize: 11.5,
-            color: "var(--ink-secondary)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? "已复制" : "复制全文"}</span>
-        </button>
-      </div>
+    <div className="flex flex-col gap-2.5">
+      {!compact ? (
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              fontSize: 11.5,
+              color: "var(--ink-secondary)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copied ? "已复制" : "复制全文"}</span>
+          </button>
+        </div>
+      ) : null}
       {run.error ? (
         <div
-          className="flex items-center gap-2 rounded-[10px] px-3.5 py-2.5"
+          className="flex items-start gap-2 rounded-[10px] px-3.5 py-2.5"
           style={{
             background: "rgba(220, 38, 38, 0.06)",
             border: "0.5px solid rgba(220, 38, 38, 0.22)",
             fontSize: 12.5,
+            lineHeight: 1.5,
             color: "#B91C1C",
           }}
         >
-          <AlertCircle size={14} />
+          <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>{run.error}</span>
         </div>
       ) : null}
-      <div
-        className="rounded-[12px] p-5"
-        style={{
-          background: "var(--bg-subtle)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        {run.outputText.trim() ? (
+      {run.outputText.trim() ? (
+        <div
+          className="overflow-y-auto rounded-[12px] p-4"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+            maxHeight: compact ? 340 : undefined,
+          }}
+        >
           <StreamingMarkdown text={run.outputText} />
-        ) : (
-          <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>（空输出）</span>
-        )}
-      </div>
+        </div>
+      ) : !run.error ? (
+        <div
+          className="rounded-[12px] p-5 text-center"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 12.5,
+            color: "var(--ink-muted)",
+          }}
+        >
+          （空输出）
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -935,7 +1039,10 @@ export function ArenaV2Workspace({
   engineStatuses,
   selectableModels,
   skills,
+  currentUser,
 }: ArenaV2WorkspaceProps) {
+  const realUserName = currentUser?.name?.trim() || "我";
+  const realUserAvatarUrl = currentUser?.avatarUrl ?? undefined;
   // Build clean connected models list (fall back to all selectable models if none marked available)
   const modelOptions = useMemo<ArenaV2ModelOption[]>(() => {
     const map = new Map<string, ArenaV2ModelOption>();
@@ -980,19 +1087,21 @@ export function ArenaV2Workspace({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [activeSession, setActiveSession] = useState<ArenaV2Session | null>(null);
 
-  // Setup state
+  // Setup state (starts from 0: empty contestants & empty judges)
   const [contestants, setContestants] = useState<DraftContestant[]>([]);
   const [judges, setJudges] = useState<DraftJudge[]>([]);
   const [mediaKind, setMediaKind] = useState<ArenaMediaKind>("text");
   const [prompt, setPrompt] = useState("");
   const [starting, setStarting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const initializedRef = useRef(false);
+  const [workflowModalContestantId, setWorkflowModalContestantId] = useState<string | null>(null);
+  const [skillSearch, setSkillSearch] = useState("");
 
   // Running phase UI state
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [zoomedPaneId, setZoomedPaneId] = useState<string | null>(null);
   const [approvingIds, setApprovingIds] = useState<Record<string, boolean>>({});
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
 
   // Judging phase UI state
   const [expandedBlindCardId, setExpandedBlindCardId] = useState<string | null>(null);
@@ -1019,84 +1128,6 @@ export function ArenaV2Workspace({
   useEffect(() => {
     void loadSessions();
   }, [loadSessions]);
-
-  // Initialize default 2 contestants + 1 human judge + 1 AI judge once models are ready
-  useEffect(() => {
-    if (initializedRef.current || modelOptions.length === 0) return;
-    initializedRef.current = true;
-
-    const used = new Set<string>();
-    const pickModel = (idx: number): ArenaV2ModelOption => {
-      // Try picking distinct vendors for initial defaults
-      if (idx === 0) return modelOptions[0]!;
-      const firstVendor = modelOptions[0]?.vendor;
-      const diffVendor = modelOptions.find((m) => m.vendor !== firstVendor);
-      return diffVendor ?? modelOptions[idx % modelOptions.length] ?? modelOptions[0]!;
-    };
-
-    const m0 = pickModel(0);
-    const m1 = pickModel(1);
-    const p0 = generateRandomPersona(used);
-    used.add(p0.codename);
-    const p1 = generateRandomPersona(used);
-    used.add(p1.codename);
-
-    setContestants([
-      {
-        id: makeUid("cont"),
-        codename: p0.codename,
-        avatarColor: p0.avatarColor,
-        avatarShape: p0.avatarShape,
-        engine: m0.engine,
-        model: m0.model,
-        accountProfileId: m0.accountProfileId ?? null,
-        effortLevel: "medium",
-        useSystemPrompt: false,
-        workflow: defaultWorkflowConfig(),
-        expanded: false,
-      },
-      {
-        id: makeUid("cont"),
-        codename: p1.codename,
-        avatarColor: p1.avatarColor,
-        avatarShape: p1.avatarShape,
-        engine: m1.engine,
-        model: m1.model,
-        accountProfileId: m1.accountProfileId ?? null,
-        effortLevel: "medium",
-        useSystemPrompt: false,
-        workflow: defaultWorkflowConfig(),
-        expanded: false,
-      },
-    ]);
-
-    const jHuman = generateRandomPersona(used);
-    used.add(jHuman.codename);
-    const jAi = generateRandomPersona(used);
-    used.add(jAi.codename);
-
-    setJudges([
-      {
-        id: makeUid("jdg_me"),
-        codename: jHuman.codename,
-        avatarColor: jHuman.avatarColor,
-        avatarShape: jHuman.avatarShape,
-        kind: "human",
-        effortLevel: "medium",
-      },
-      {
-        id: makeUid("jdg_ai"),
-        codename: jAi.codename,
-        avatarColor: jAi.avatarColor,
-        avatarShape: jAi.avatarShape,
-        kind: "ai",
-        engine: m0.engine,
-        model: m0.model,
-        accountProfileId: m0.accountProfileId ?? null,
-        effortLevel: "high",
-      },
-    ]);
-  }, [modelOptions]);
 
   // Poll active session every 1.2s while running or judging
   useEffect(() => {
@@ -1166,17 +1197,18 @@ export function ArenaV2Workspace({
     setHumanDraftComments(nextComments);
   }, [activeSessionId]);
 
-  // Escape closes full-screen viewer or pane zoom
+  // Escape closes modals or pane zoom
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (viewerContestantId) setViewerContestantId(null);
+        if (workflowModalContestantId) setWorkflowModalContestantId(null);
+        else if (viewerContestantId) setViewerContestantId(null);
         else if (zoomedPaneId) setZoomedPaneId(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [viewerContestantId, zoomedPaneId]);
+  }, [workflowModalContestantId, viewerContestantId, zoomedPaneId]);
 
   // Setup mutations
   const collectUsedCodenames = (): Set<string> => {
@@ -1204,7 +1236,6 @@ export function ArenaV2Workspace({
         effortLevel: "medium",
         useSystemPrompt: false,
         workflow: defaultWorkflowConfig(),
-        expanded: true,
       },
     ]);
   };
@@ -1249,6 +1280,9 @@ export function ArenaV2Workspace({
 
   const handleRemoveContestant = (id: string) => {
     setContestants((prev) => prev.filter((c) => c.id !== id));
+    if (workflowModalContestantId === id) {
+      setWorkflowModalContestantId(null);
+    }
   };
 
   const hasHumanJudgeInDraft = judges.some((j) => j.kind === "human");
@@ -1256,24 +1290,34 @@ export function ArenaV2Workspace({
   const handleAddJudge = (kind: "human" | "ai") => {
     if (judges.length >= 8) return;
     if (kind === "human" && hasHumanJudgeInDraft) return;
+    if (kind === "human") {
+      setJudges((prev) => [
+        ...prev,
+        {
+          id: makeUid("jdg_me"),
+          codename: realUserName,
+          avatarColor: "",
+          avatarShape: "",
+          kind: "human",
+          effortLevel: "medium",
+        },
+      ]);
+      return;
+    }
     const used = collectUsedCodenames();
     const persona = generateRandomPersona(used);
     const defaultOpt = modelOptions[0];
     setJudges((prev) => [
       ...prev,
       {
-        id: makeUid(kind === "human" ? "jdg_me" : "jdg_ai"),
+        id: makeUid("jdg_ai"),
         codename: persona.codename,
         avatarColor: persona.avatarColor,
         avatarShape: persona.avatarShape,
-        kind,
-        ...(kind === "ai"
-          ? {
-              engine: defaultOpt?.engine ?? "openai",
-              model: defaultOpt?.model ?? "gpt-4o",
-              accountProfileId: defaultOpt?.accountProfileId ?? null,
-            }
-          : {}),
+        kind: "ai",
+        engine: defaultOpt?.engine ?? "openai",
+        model: defaultOpt?.model ?? "gpt-4o",
+        accountProfileId: defaultOpt?.accountProfileId ?? null,
         effortLevel: "high",
       },
     ]);
@@ -1320,7 +1364,7 @@ export function ArenaV2Workspace({
     try {
       const payloadContestants: ArenaContestantSpec[] = contestants.map((c) => ({
         id: c.id,
-        codename: c.codename.trim() || "星尘",
+        codename: c.codename.trim() || "Nova",
         avatarColor: c.avatarColor,
         avatarShape: c.avatarShape,
         engine: c.engine,
@@ -1332,9 +1376,9 @@ export function ArenaV2Workspace({
 
       const payloadJudges: ArenaJudgeSpec[] = judges.map((j) => ({
         id: j.id,
-        codename: j.codename.trim() || (j.kind === "human" ? "我" : "评委"),
-        avatarColor: j.avatarColor,
-        avatarShape: j.avatarShape,
+        codename: j.kind === "human" ? realUserName : j.codename.trim() || "Judge",
+        avatarColor: j.kind === "human" ? "" : j.avatarColor,
+        avatarShape: j.kind === "human" ? "" : j.avatarShape,
         kind: j.kind,
         ...(j.kind === "ai"
           ? {
@@ -1375,6 +1419,19 @@ export function ArenaV2Workspace({
       }
     } finally {
       setApprovingIds((prev) => ({ ...prev, [contestantId]: false }));
+    }
+  };
+
+  const handleStopContestant = async (sessionId: string, contestantId: string) => {
+    setStoppingIds((prev) => ({ ...prev, [contestantId]: true }));
+    try {
+      const res = await desktopApi.stopArenaV2Contestant(sessionId, contestantId);
+      if (res.ok && res.session) {
+        setActiveSession(res.session);
+        setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      }
+    } finally {
+      setStoppingIds((prev) => ({ ...prev, [contestantId]: false }));
     }
   };
 
@@ -1519,8 +1576,13 @@ export function ArenaV2Workspace({
                 type="button"
                 onClick={() => {
                   setActiveSession(null);
+                  setContestants([]);
+                  setJudges([]);
+                  setPrompt("");
+                  setErrorMsg(null);
                   setZoomedPaneId(null);
                   setViewerContestantId(null);
+                  setWorkflowModalContestantId(null);
                 }}
                 className="tp-press inline-flex items-center gap-1.5 rounded-[9px] px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                 style={{
@@ -1635,7 +1697,7 @@ export function ArenaV2Workspace({
             }}
           >
             <History size={13} />
-            <span>历史竞技</span>
+            <span>历史记录</span>
             {sessions.length > 0 ? (
               <span
                 className="tp-tabular rounded-full px-1.5"
@@ -1756,7 +1818,7 @@ export function ArenaV2Workspace({
       {/* PHASE 1: MINIMALIST SETUP VIEW                                    */}
       {/* ================================================================= */}
       {!activeSession ? (
-        <div className="mx-auto flex w-full max-w-[980px] flex-col gap-5">
+        <div className="mx-auto flex w-full max-w-[1160px] flex-col gap-5">
           {/* 1. Contestants Card */}
           <section
             className="flex flex-col gap-3.5 rounded-[15px] p-5"
@@ -1782,7 +1844,7 @@ export function ArenaV2Workspace({
                   {contestants.length} 位
                 </span>
                 <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                  随机分配代号与形象 · 可按需开启系统提示词定制工作流
+                  从零自由添加选手，可按需开启系统提示词定制 3pace 工作流
                 </span>
               </div>
               <Button
@@ -1798,14 +1860,14 @@ export function ArenaV2Workspace({
 
             {contestants.length === 0 ? (
               <div
-                className="flex flex-col items-center justify-center gap-2 rounded-[12px] py-8"
+                className="flex flex-col items-center justify-center gap-2.5 rounded-[12px] py-8"
                 style={{
                   background: "var(--bg-subtle)",
                   border: "0.5px dashed var(--edge-hairline)",
                 }}
               >
                 <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                  还没有选手，点击上方按钮添加第一位参赛选手
+                  暂无参赛选手，点击添加开始组建你的盲测阵容
                 </span>
                 <Button size="xs" variant="primary" onClick={handleAddContestant}>
                   <Plus size={12} />
@@ -1813,22 +1875,23 @@ export function ArenaV2Workspace({
                 </Button>
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                 {contestants.map((c) => {
                   const brandSlug = resolveBrandSlug(c.model, c.engine);
                   const modelLabel = lookupModelLabel(c.model, c.engine);
+                  const selectedSkillCount = c.workflow.skillIds?.length ?? 0;
                   return (
                     <div
                       key={c.id}
-                      className="flex flex-col overflow-hidden rounded-[12px] transition-colors"
+                      className="flex flex-col gap-3 rounded-[13px] p-3.5 transition-colors"
                       style={{
-                        background: "var(--bg-card)",
+                        background: "var(--bg-subtle)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
-                      {/* Compact Summary Row */}
-                      <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-                        <div className="flex min-w-0 items-center gap-2.5">
+                      {/* Card Top Row: Avatar + English Name + Reroll + Delete */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
                           <BotAvatar
                             bot={{
                               id: c.id,
@@ -1836,453 +1899,155 @@ export function ArenaV2Workspace({
                               avatarShape: c.avatarShape,
                               avatarColor: c.avatarColor,
                             }}
-                            size={28}
+                            size={26}
                             staticOnly
                             bleed={false}
                           />
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              style={{
-                                fontSize: 13,
-                                fontWeight: 500,
-                                color: "var(--ink-primary)",
-                              }}
-                            >
-                              {c.codename}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleRerollContestantPersona(c.id)}
-                              className="tp-press inline-flex h-5 w-5 items-center justify-center rounded-md opacity-55 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
-                              style={{ color: "var(--ink-secondary)" }}
-                              title="随机更换代号与形象"
-                              aria-label="随机更换代号与形象"
-                            >
-                              <Dices size={11.5} />
-                            </button>
-                          </div>
-
                           <span
+                            className="truncate"
                             style={{
-                              width: 1,
-                              height: 14,
-                              background: "var(--edge-hairline)",
-                            }}
-                          />
-
-                          <div className="flex items-center gap-1.5">
-                            <BrandLogo slug={brandSlug} name={modelLabel} size={20} iconSize={12} />
-                            <span
-                              className="truncate"
-                              style={{
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                color: "var(--ink-primary)",
-                                maxWidth: 210,
-                              }}
-                            >
-                              {modelLabel}
-                            </span>
-                          </div>
-
-                          <span
-                            className="rounded-full px-2 py-0.5"
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 400,
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-secondary)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            思考 · {formatEffortLabel(c.effortLevel)}
-                          </span>
-
-                          <span
-                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                            style={{
-                              fontSize: 11,
+                              fontSize: 13.5,
                               fontWeight: 500,
-                              background: c.useSystemPrompt ? "var(--ink-primary)" : "var(--bg-subtle)",
-                              color: c.useSystemPrompt ? "var(--bg-card)" : "var(--ink-secondary)",
-                              border: "0.5px solid var(--edge-hairline)",
+                              color: "var(--ink-primary)",
                             }}
                           >
-                            {c.useSystemPrompt ? "3pace 工作流" : "原生"}
+                            {c.codename}
                           </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRerollContestantPersona(c.id)}
+                            className="tp-press inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md opacity-55 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                            style={{ color: "var(--ink-secondary)" }}
+                            title="随机更换英文代号与形象"
+                            aria-label="随机更换英文代号与形象"
+                          >
+                            <Dices size={11.5} />
+                          </button>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateContestant(c.id, { expanded: !c.expanded })}
-                            className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: 400,
-                              color: "var(--ink-secondary)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <SlidersHorizontal size={11.5} />
-                            <span>{c.expanded ? "收起" : "自定义"}</span>
-                            {c.expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveContestant(c.id)}
-                            className="tp-press inline-flex h-7 w-7 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--bg-hover)]"
-                            style={{ color: "var(--ink-muted)" }}
-                            aria-label="移除选手"
-                          >
-                            <Trash2 size={13} />
-                          </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveContestant(c.id)}
+                          className="tp-press inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{ color: "var(--ink-muted)" }}
+                          aria-label="移除选手"
+                        >
+                          <Trash2 size={12.5} />
+                        </button>
+                      </div>
+
+                      {/* Model Selector */}
+                      <div className="flex items-center gap-2">
+                        <BrandLogo slug={brandSlug} name={modelLabel} size={22} iconSize={13} />
+                        <select
+                          value={`${c.engine}::${c.model}`}
+                          onChange={(e) => {
+                            const [eng, ...rest] = e.target.value.split("::");
+                            const mod = rest.join("::");
+                            const matched = modelOptions.find(
+                              (o) => o.engine === eng && o.model === mod,
+                            );
+                            handleUpdateContestant(c.id, {
+                              engine: (eng as AiEngineId) || c.engine,
+                              model: mod || c.model,
+                              accountProfileId: matched?.accountProfileId ?? null,
+                            });
+                          }}
+                          className="tp-input min-w-0 flex-1"
+                          style={{ height: 30, fontSize: 12 }}
+                        >
+                          {modelOptions.map((opt) => (
+                            <option key={`${opt.engine}::${opt.model}`} value={`${opt.engine}::${opt.model}`}>
+                              {opt.label} ({opt.vendor || opt.engine})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Thinking Effort */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-secondary)" }}>
+                          思考强度
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {EFFORT_OPTIONS.map((opt) => {
+                            const active = c.effortLevel === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => handleUpdateContestant(c.id, { effortLevel: opt.value })}
+                                className="tp-press rounded-[6px] px-2 py-0.5 transition-colors"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: active ? 500 : 400,
+                                  background: active ? "var(--ink-primary)" : "var(--bg-card)",
+                                  color: active ? "var(--bg-card)" : "var(--ink-secondary)",
+                                  border: active
+                                    ? "0.5px solid var(--ink-primary)"
+                                    : "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
-                      {/* Expanded Config Panel */}
-                      {c.expanded ? (
+                      {/* System Prompt Switch */}
+                      <div
+                        className="flex items-center justify-between gap-2 pt-2.5"
+                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            系统提示词
+                          </span>
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            {c.useSystemPrompt ? "3pace 工作流" : "原生模式"}
+                          </span>
+                        </div>
+                        <Switch
+                          checked={c.useSystemPrompt}
+                          onChange={(next) => handleUpdateContestant(c.id, { useSystemPrompt: next })}
+                        />
+                      </div>
+
+                      {/* Compact 1-Line Workflow Summary + Modal Trigger */}
+                      {c.useSystemPrompt ? (
                         <div
-                          className="flex flex-col gap-4 px-4 py-3.5"
+                          className="flex items-center justify-between gap-2 rounded-[9px] px-2.5 py-2"
                           style={{
-                            background: "var(--bg-subtle)",
-                            borderTop: "0.5px solid var(--edge-hairline)",
+                            background: "var(--bg-card)",
+                            border: "0.5px solid var(--edge-hairline)",
                           }}
                         >
-                          {/* Row 1: Model + Contestant Self Effort */}
-                          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                            <label className="flex flex-col gap-1.5">
-                              <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                模型（已连接引擎）
-                              </span>
-                              <select
-                                value={`${c.engine}::${c.model}`}
-                                onChange={(e) => {
-                                  const [eng, ...rest] = e.target.value.split("::");
-                                  const mod = rest.join("::");
-                                  const matched = modelOptions.find(
-                                    (o) => o.engine === eng && o.model === mod,
-                                  );
-                                  handleUpdateContestant(c.id, {
-                                    engine: (eng as AiEngineId) || c.engine,
-                                    model: mod || c.model,
-                                    accountProfileId: matched?.accountProfileId ?? null,
-                                  });
-                                }}
-                                className="tp-input"
-                                style={{ height: 32, fontSize: 12.5 }}
-                              >
-                                {modelOptions.map((opt) => (
-                                  <option key={`${opt.engine}::${opt.model}`} value={`${opt.engine}::${opt.model}`}>
-                                    {opt.label} ({opt.vendor || opt.engine}{opt.available ? "" : " · 未连接"})
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-
-                            <div className="flex flex-col gap-1.5">
-                              <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                思考强度（选手自身）
-                              </span>
-                              <div className="flex items-center gap-1.5">
-                                {EFFORT_OPTIONS.map((opt) => {
-                                  const active = c.effortLevel === opt.value;
-                                  return (
-                                    <button
-                                      key={opt.value}
-                                      type="button"
-                                      onClick={() => handleUpdateContestant(c.id, { effortLevel: opt.value })}
-                                      className="tp-press flex-1 rounded-[8px] py-1.5 transition-colors"
-                                      style={{
-                                        fontSize: 12,
-                                        fontWeight: active ? 500 : 400,
-                                        background: active ? "var(--ink-primary)" : "var(--bg-card)",
-                                        color: active ? "var(--bg-card)" : "var(--ink-secondary)",
-                                        border: active
-                                          ? "0.5px solid var(--ink-primary)"
-                                          : "0.5px solid var(--edge-hairline)",
-                                      }}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Row 2: System Prompt Switch */}
-                          <div
-                            className="flex flex-wrap items-center justify-between gap-2 pt-3"
-                            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-secondary)" }}
+                            title={`工作流配置 · 技能 (已选 ${selectedSkillCount}) · ${formatWorkModeLabel(c.workflow.workMode)}`}
                           >
-                            <div className="flex flex-col gap-0.5">
-                              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                系统提示词
-                              </span>
-                              <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                关闭时按模型原生方式直出；开启后可精细配置 3pace 工作流参数
-                              </span>
-                            </div>
-                            <Switch
-                              checked={c.useSystemPrompt}
-                              onChange={(next) => handleUpdateContestant(c.id, { useSystemPrompt: next })}
-                              label={c.useSystemPrompt ? "已开启" : "已关闭"}
-                            />
-                          </div>
-
-                          {/* Conditional Workflow Block */}
-                          {!c.useSystemPrompt ? (
-                            <div
-                              className="rounded-[10px] px-3.5 py-2.5"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                fontSize: 12,
-                                fontWeight: 400,
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              完全原生模式：保留模型最原始输出与步骤，不注入 3pace 提示词与工作流
-                            </div>
-                          ) : (
-                            <div
-                              className="flex flex-col gap-3.5 rounded-[11px] p-3.5"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              {/* Skills Multi-Select */}
-                              <div className="flex flex-col gap-1.5">
-                                <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                  技能（可多选）
-                                </span>
-                                {skills.length === 0 ? (
-                                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                    当前工作区暂无可用技能，可在「技能」页添加后于此处勾选
-                                  </span>
-                                ) : (
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {skills.map((sk) => {
-                                      const selected = (c.workflow.skillIds ?? []).includes(sk.id);
-                                      return (
-                                        <button
-                                          key={sk.id}
-                                          type="button"
-                                          onClick={() => handleToggleContestantSkill(c.id, sk.id)}
-                                          className="tp-press inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors"
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: selected ? 500 : 400,
-                                            background: selected ? "var(--ink-primary)" : "var(--bg-subtle)",
-                                            color: selected ? "var(--bg-card)" : "var(--ink-secondary)",
-                                            border: "0.5px solid var(--edge-hairline)",
-                                          }}
-                                        >
-                                          {selected ? <Check size={11} /> : null}
-                                          <span>{sk.name}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-
-                              {/* 2-Column Compact Workflow Grid */}
-                              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                {/* Work Mode */}
-                                <div className="flex flex-col gap-1.5">
-                                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                    工作方式
-                                  </span>
-                                  <div className="flex flex-wrap gap-1">
-                                    {WORK_MODE_OPTIONS.map((opt) => {
-                                      const active = (c.workflow.workMode ?? "auto") === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() =>
-                                            handleUpdateContestantWorkflow(c.id, { workMode: opt.value })
-                                          }
-                                          className="tp-press rounded-[7px] px-2 py-1"
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: active ? 500 : 400,
-                                            background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                                            color: active ? "var(--bg-card)" : "var(--ink-secondary)",
-                                            border: "0.5px solid var(--edge-hairline)",
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                {/* Execution Style */}
-                                <div className="flex flex-col gap-1.5">
-                                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                    执行方式
-                                  </span>
-                                  <div className="flex flex-wrap gap-1">
-                                    {EXECUTION_STYLE_OPTIONS.map((opt) => {
-                                      const active = (c.workflow.executionStyle ?? "auto") === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() =>
-                                            handleUpdateContestantWorkflow(c.id, { executionStyle: opt.value })
-                                          }
-                                          className="tp-press rounded-[7px] px-2 py-1"
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: active ? 500 : 400,
-                                            background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                                            color: active ? "var(--bg-card)" : "var(--ink-secondary)",
-                                            border: "0.5px solid var(--edge-hairline)",
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                {/* Spec & Approval Switches */}
-                                <div
-                                  className="flex items-center justify-between rounded-[9px] px-3 py-2"
-                                  style={{
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}>
-                                    规格拆分
-                                  </span>
-                                  <Switch
-                                    checked={Boolean(c.workflow.specEnabled)}
-                                    onChange={(next) =>
-                                      handleUpdateContestantWorkflow(c.id, { specEnabled: next })
-                                    }
-                                  />
-                                </div>
-
-                                <div
-                                  className="flex items-center justify-between rounded-[9px] px-3 py-2"
-                                  style={{
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                  }}
-                                >
-                                  <div className="flex flex-col">
-                                    <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}>
-                                      执行审批
-                                    </span>
-                                    <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                                      执行前暂停交由你确认方案
-                                    </span>
-                                  </div>
-                                  <Switch
-                                    checked={Boolean(c.workflow.approvalRequired)}
-                                    onChange={(next) =>
-                                      handleUpdateContestantWorkflow(c.id, { approvalRequired: next })
-                                    }
-                                  />
-                                </div>
-
-                                {/* Dispatch Effort */}
-                                <div className="flex flex-col gap-1.5">
-                                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                    派单思考强度
-                                  </span>
-                                  <div className="flex items-center gap-1">
-                                    {EFFORT_OPTIONS.map((opt) => {
-                                      const active = (c.workflow.dispatchEffort ?? "medium") === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() =>
-                                            handleUpdateContestantWorkflow(c.id, { dispatchEffort: opt.value })
-                                          }
-                                          className="tp-press flex-1 rounded-[7px] py-1"
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: active ? 500 : 400,
-                                            background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                                            color: active ? "var(--bg-card)" : "var(--ink-secondary)",
-                                            border: "0.5px solid var(--edge-hairline)",
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                {/* Verification Mode */}
-                                <div className="flex flex-col gap-1.5">
-                                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                    验收方式
-                                  </span>
-                                  <div className="flex flex-wrap gap-1">
-                                    {VERIFICATION_MODE_OPTIONS.map((opt) => {
-                                      const active = (c.workflow.verificationMode ?? "basic") === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() =>
-                                            handleUpdateContestantWorkflow(c.id, { verificationMode: opt.value })
-                                          }
-                                          className="tp-press rounded-[7px] px-2 py-1"
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: active ? 500 : 400,
-                                            background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                                            color: active ? "var(--bg-card)" : "var(--ink-secondary)",
-                                            border: "0.5px solid var(--edge-hairline)",
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                {/* Verifier Model */}
-                                <label className="flex flex-col gap-1.5 md:col-span-2">
-                                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                                    验收模型
-                                  </span>
-                                  <select
-                                    value={c.workflow.verifierModel ?? ""}
-                                    onChange={(e) =>
-                                      handleUpdateContestantWorkflow(c.id, {
-                                        verifierModel: e.target.value || null,
-                                      })
-                                    }
-                                    className="tp-input"
-                                    style={{ height: 30, fontSize: 12 }}
-                                  >
-                                    <option value="">跟随默认（同选手模型）</option>
-                                    {modelOptions.map((opt) => (
-                                      <option key={`v_${opt.engine}_${opt.model}`} value={opt.model}>
-                                        {opt.label} ({opt.vendor || opt.engine})
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                              </div>
-                            </div>
-                          )}
+                            工作流配置 · 技能 (已选 {selectedSkillCount}) ·{" "}
+                            {formatWorkModeLabel(c.workflow.workMode)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSkillSearch("");
+                              setWorkflowModalContestantId(c.id);
+                            }}
+                            className="tp-press inline-flex shrink-0 items-center gap-1 rounded-[7px] px-2 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 500,
+                              color: "var(--ink-primary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            <SlidersHorizontal size={11} />
+                            <span>配置工作流</span>
+                          </button>
                         </div>
                       ) : null}
                     </div>
@@ -2318,8 +2083,10 @@ export function ArenaV2Workspace({
                 </span>
                 <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                   {hasHumanJudgeInDraft
-                    ? "含我自己：全部完成后将等你手动盲评打分，再统一揭晓"
-                    : "纯 AI 评审：全部 AI 评委打分完成后自动揭晓与结算"}
+                    ? "含自己参与评审：全部完成后等你盲评打分，再统一揭晓"
+                    : judges.length > 0
+                      ? "纯 AI 评审：全部 AI 评委打分完成后自动揭晓与结算"
+                      : "按需添加自己或 AI 评委"}
                 </span>
               </div>
 
@@ -2332,7 +2099,7 @@ export function ArenaV2Workspace({
                     onClick={() => handleAddJudge("human")}
                   >
                     <User size={12} />
-                    <span>添加我自己</span>
+                    <span>添加自己为评委</span>
                   </Button>
                 ) : null}
                 <Button
@@ -2376,88 +2143,61 @@ export function ArenaV2Workspace({
                       }}
                     >
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <BotAvatar
-                          bot={{
-                            id: j.id,
-                            name: j.codename,
-                            avatarShape: j.avatarShape,
-                            avatarColor: j.avatarColor,
-                          }}
-                          size={26}
-                          staticOnly
-                          bleed={false}
-                        />
-                        <div className="flex items-center gap-1">
-                          <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                            {j.codename}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleRerollJudgePersona(j.id)}
-                            className="tp-press inline-flex h-5 w-5 items-center justify-center rounded-md opacity-55 hover:bg-[var(--bg-hover)] hover:opacity-100"
-                            style={{ color: "var(--ink-secondary)" }}
-                            title="随机更换评委代号与形象"
-                            aria-label="随机更换评委代号与形象"
-                          >
-                            <Dices size={11.5} />
-                          </button>
-                        </div>
-
-                        {/* Kind Segmented Pill */}
-                        <div
-                          className="inline-flex items-center rounded-[8px] p-0.5"
-                          style={{
-                            background: "var(--bg-subtle)",
-                            border: "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <button
-                            type="button"
-                            disabled={!isHuman && hasHumanJudgeInDraft}
-                            onClick={() =>
-                              handleUpdateJudge(j.id, {
-                                kind: "human",
-                                engine: undefined,
-                                model: undefined,
-                              })
-                            }
-                            className="tp-press rounded-[6px] px-2 py-0.5 transition-colors"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: isHuman ? 500 : 400,
-                              background: isHuman ? "var(--bg-card)" : "transparent",
-                              color:
-                                !isHuman && hasHumanJudgeInDraft
-                                  ? "var(--ink-muted)"
-                                  : isHuman
-                                    ? "var(--ink-primary)"
-                                    : "var(--ink-secondary)",
-                              opacity: !isHuman && hasHumanJudgeInDraft ? 0.45 : 1,
-                            }}
-                          >
-                            我自己
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const opt = modelOptions[0];
-                              handleUpdateJudge(j.id, {
-                                kind: "ai",
-                                engine: j.engine ?? opt?.engine ?? "openai",
-                                model: j.model ?? opt?.model ?? "gpt-4o",
-                              });
-                            }}
-                            className="tp-press rounded-[6px] px-2 py-0.5 transition-colors"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: !isHuman ? 500 : 400,
-                              background: !isHuman ? "var(--bg-card)" : "transparent",
-                              color: !isHuman ? "var(--ink-primary)" : "var(--ink-secondary)",
-                            }}
-                          >
-                            AI 评委
-                          </button>
-                        </div>
+                        {isHuman ? (
+                          <>
+                            <PersonAvatar
+                              name={realUserName}
+                              avatarUrl={realUserAvatarUrl}
+                              size={26}
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                {realUserName}
+                              </span>
+                              <span
+                                className="rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 500,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-secondary)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                自己
+                              </span>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <BotAvatar
+                              bot={{
+                                id: j.id,
+                                name: j.codename,
+                                avatarShape: j.avatarShape,
+                                avatarColor: j.avatarColor,
+                              }}
+                              size={26}
+                              staticOnly
+                              bleed={false}
+                            />
+                            <div className="flex items-center gap-1">
+                              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                {j.codename}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleRerollJudgePersona(j.id)}
+                                className="tp-press inline-flex h-5 w-5 items-center justify-center rounded-md opacity-55 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                                style={{ color: "var(--ink-secondary)" }}
+                                title="随机更换评委代号与形象"
+                                aria-label="随机更换评委代号与形象"
+                              >
+                                <Dices size={11.5} />
+                              </button>
+                            </div>
+                          </>
+                        )}
 
                         {!isHuman ? (
                           <div className="flex flex-wrap items-center gap-2">
@@ -2828,6 +2568,29 @@ export function ArenaV2Workspace({
                           </span>
                         </span>
 
+                        {status === "running" || status === "pending" || status === "awaiting_approval" ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(stoppingIds[c.id])}
+                            onClick={() => void handleStopContestant(activeSession.id, c.id)}
+                            className="tp-press inline-flex items-center gap-1 rounded-[7px] px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 400,
+                              color: "var(--ink-secondary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                            title="提前结束此选手并收集当前已生成产物"
+                          >
+                            {stoppingIds[c.id] ? (
+                              <Loader2 size={10} className="animate-spin" />
+                            ) : (
+                              <Square size={9} />
+                            )}
+                            <span>提前结束</span>
+                          </button>
+                        ) : null}
+
                         <button
                           type="button"
                           onClick={() => setZoomedPaneId(isZoomed ? null : c.id)}
@@ -3021,22 +2784,30 @@ export function ArenaV2Workspace({
                       border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
-                    <BotAvatar
-                      bot={{
-                        id: j.id,
-                        name: j.codename,
-                        avatarShape: j.avatarShape,
-                        avatarColor: j.avatarColor,
-                      }}
-                      size={18}
-                      staticOnly
-                      bleed={false}
-                    />
+                    {j.kind === "human" ? (
+                      <PersonAvatar
+                        name={realUserName}
+                        avatarUrl={realUserAvatarUrl}
+                        size={18}
+                      />
+                    ) : (
+                      <BotAvatar
+                        bot={{
+                          id: j.id,
+                          name: j.codename,
+                          avatarShape: j.avatarShape,
+                          avatarColor: j.avatarColor,
+                        }}
+                        size={18}
+                        staticOnly
+                        bleed={false}
+                      />
+                    )}
                     <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}>
-                      {j.codename}
+                      {j.kind === "human" ? realUserName : j.codename}
                     </span>
                     <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                      {j.kind === "human" ? "我" : "AI 评委"}
+                      {j.kind === "human" ? "自己" : "AI 评委"}
                     </span>
                     <span
                       className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5"
@@ -3109,19 +2880,15 @@ export function ArenaV2Workspace({
             {activeSession.contestants.map((c, idx) => {
               const slot = slotLetter(idx);
               const run = activeSession.runs[c.id];
-              const isExpanded = expandedBlindCardId === c.id;
-              const resolvedMedia = resolveArenaMediaUrl(run?.mediaUrl);
+              const isWide = expandedBlindCardId === c.id;
               const currentScore = humanDraftScores[c.id];
-              const hasHtmlPreview =
-                activeSession.mediaKind === "code" &&
-                Boolean(run?.previewHtml || extractPreviewHtmlFallback(run?.outputText ?? ""));
 
               return (
                 <article
                   key={c.id}
                   className={cn(
                     "flex flex-col overflow-hidden rounded-[15px] transition-colors",
-                    isExpanded ? "md:col-span-2" : "",
+                    isWide ? "md:col-span-2" : "",
                   )}
                   style={{
                     background: "var(--bg-card)",
@@ -3135,7 +2902,7 @@ export function ArenaV2Workspace({
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span
-                        className="rounded-full px-2.5 py-0.5"
+                        className="shrink-0 rounded-full px-2.5 py-0.5"
                         style={{
                           fontSize: 11.5,
                           fontWeight: 500,
@@ -3146,7 +2913,7 @@ export function ArenaV2Workspace({
                         作品 {slot}
                       </span>
                       <span
-                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
                         style={{
                           fontSize: 11,
                           background: "var(--bg-subtle)",
@@ -3157,9 +2924,20 @@ export function ArenaV2Workspace({
                         <MediaKindIcon kind={activeSession.mediaKind} size={11} />
                         <span>{formatMediaKindLabel(activeSession.mediaKind)}</span>
                       </span>
+                      <span
+                        className="truncate"
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 500,
+                          color: "var(--ink-primary)",
+                        }}
+                        title={run?.title || `匿名作品 ${slot}`}
+                      >
+                        {run?.title || `匿名作品 ${slot}`}
+                      </span>
                       {run?.status === "failed" ? (
                         <span
-                          className="rounded-full px-2 py-0.5"
+                          className="shrink-0 rounded-full px-2 py-0.5"
                           style={{
                             fontSize: 11,
                             background: "rgba(220, 38, 38, 0.08)",
@@ -3171,20 +2949,19 @@ export function ArenaV2Workspace({
                       ) : null}
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setExpandedBlindCardId(isExpanded ? null : c.id)}
+                        onClick={() => setExpandedBlindCardId(isWide ? null : c.id)}
                         className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
                           fontSize: 11.5,
                           fontWeight: 400,
-                          color: "var(--ink-primary)",
+                          color: "var(--ink-secondary)",
                           border: "0.5px solid var(--edge-hairline)",
                         }}
                       >
-                        {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                        <span>{isExpanded ? "收起" : "翻开查看"}</span>
+                        <span>{isWide ? "双栏" : "宽屏"}</span>
                       </button>
                       <button
                         type="button"
@@ -3193,7 +2970,7 @@ export function ArenaV2Workspace({
                         style={{
                           fontSize: 11.5,
                           fontWeight: 400,
-                          color: "var(--ink-secondary)",
+                          color: "var(--ink-primary)",
                           border: "0.5px solid var(--edge-hairline)",
                         }}
                       >
@@ -3203,108 +2980,14 @@ export function ArenaV2Workspace({
                     </div>
                   </div>
 
-                  {/* Card Title & Clickable Preview / Expanded Content */}
+                  {/* Direct Front-and-Center Adaptive Artifact Preview */}
                   <div className="flex flex-1 flex-col gap-3 p-4">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedBlindCardId(isExpanded ? null : c.id)}
-                      className="flex flex-col gap-2 text-left"
-                    >
-                      <h4
-                        style={{
-                          margin: 0,
-                          fontSize: 15,
-                          fontWeight: 500,
-                          color: "var(--ink-primary)",
-                          lineHeight: 1.4,
-                        }}
-                      >
-                        {run?.title || `匿名作品 ${slot}`}
-                      </h4>
-
-                      {!isExpanded ? (
-                        activeSession.mediaKind === "image" && resolvedMedia ? (
-                          <div
-                            className="flex items-center justify-center overflow-hidden rounded-[10px] p-2"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              height: 180,
-                            }}
-                          >
-                            <img
-                              src={resolvedMedia}
-                              alt={`作品 ${slot}`}
-                              style={{ maxHeight: 164, maxWidth: "100%", borderRadius: 6, objectFit: "contain" }}
-                            />
-                          </div>
-                        ) : activeSession.mediaKind === "video" && resolvedMedia ? (
-                          <div
-                            className="relative flex items-center justify-center overflow-hidden rounded-[10px]"
-                            style={{
-                              background: "#0B0C0E",
-                              border: "0.5px solid var(--edge-hairline)",
-                              height: 180,
-                            }}
-                          >
-                            <video
-                              src={resolvedMedia}
-                              muted
-                              playsInline
-                              className="h-full w-full object-contain opacity-90"
-                            />
-                            <span
-                              className="absolute inline-flex items-center gap-1 rounded-full px-3 py-1"
-                              style={{
-                                background: "rgba(17, 19, 21, 0.78)",
-                                color: "#ffffff",
-                                fontSize: 11.5,
-                              }}
-                            >
-                              <Play size={11} />
-                              <span>点击翻开播放</span>
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="flex flex-col gap-2">
-                            {hasHtmlPreview ? (
-                              <span
-                                className="inline-flex w-fit items-center gap-1 rounded-md px-2 py-0.5"
-                                style={{
-                                  fontSize: 11,
-                                  background: "var(--bg-subtle)",
-                                  color: "var(--ink-secondary)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                <Code2 size={11} />
-                                <span>支持实时网页预览与源码 Diff</span>
-                              </span>
-                            ) : null}
-                            <p
-                              className="line-clamp-3"
-                              style={{
-                                margin: 0,
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                color: "var(--ink-secondary)",
-                                lineHeight: 1.6,
-                              }}
-                            >
-                              {stripMarkdownPreview(run?.outputText || "") ||
-                                (run?.error ? `执行异常：${run.error}` : "点击翻开查看完整作品内容")}
-                            </p>
-                          </div>
-                        )
-                      ) : null}
-                    </button>
-
-                    {/* Expanded Inline Adaptive Viewer */}
-                    {isExpanded ? (
-                      <div className="pt-1">
-                        <AdaptiveSubmissionBody mediaKind={activeSession.mediaKind} run={run} compact />
-                      </div>
-                    ) : null}
+                    <AdaptiveSubmissionBody
+                      mediaKind={activeSession.mediaKind}
+                      run={run}
+                      compact
+                      onOpenFullscreen={() => setViewerContestantId(c.id)}
+                    />
                   </div>
 
                   {/* Human 10-Point Scoring Control */}
@@ -3552,20 +3235,30 @@ export function ArenaV2Workspace({
                           >
                             <Check size={9.5} strokeWidth={2.5} />
                           </span>
-                          <BotAvatar
-                            bot={{
-                              id: j.id,
-                              name: j.codename,
-                              avatarShape: j.avatarShape,
-                              avatarColor: j.avatarColor,
-                            }}
-                            size={17}
-                            staticOnly
-                            bleed={false}
-                          />
-                          <span style={{ fontSize: 12, fontWeight: 500 }}>{j.codename}</span>
                           {j.kind === "human" ? (
-                            <span style={{ fontSize: 11, opacity: 0.78 }}>我</span>
+                            <PersonAvatar
+                              name={realUserName}
+                              avatarUrl={realUserAvatarUrl}
+                              size={17}
+                            />
+                          ) : (
+                            <BotAvatar
+                              bot={{
+                                id: j.id,
+                                name: j.codename,
+                                avatarShape: j.avatarShape,
+                                avatarColor: j.avatarColor,
+                              }}
+                              size={17}
+                              staticOnly
+                              bleed={false}
+                            />
+                          )}
+                          <span style={{ fontSize: 12, fontWeight: 500 }}>
+                            {j.kind === "human" ? realUserName : j.codename}
+                          </span>
+                          {j.kind === "human" ? (
+                            <span style={{ fontSize: 11, opacity: 0.78 }}>自己</span>
                           ) : (
                             <span className="inline-flex items-center gap-1" style={{ fontSize: 11, opacity: 0.82 }}>
                               <BrandLogo slug={brandSlug} name={jModelLabel} size={15} iconSize={9} />
@@ -3773,26 +3466,34 @@ export function ArenaV2Workspace({
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex min-w-0 items-center gap-1.5">
-                                <BotAvatar
-                                  bot={{
-                                    id: judge.id,
-                                    name: judge.codename,
-                                    avatarShape: judge.avatarShape,
-                                    avatarColor: judge.avatarColor,
-                                  }}
-                                  size={18}
-                                  staticOnly
-                                  bleed={false}
-                                />
+                                {judge.kind === "human" ? (
+                                  <PersonAvatar
+                                    name={realUserName}
+                                    avatarUrl={realUserAvatarUrl}
+                                    size={18}
+                                  />
+                                ) : (
+                                  <BotAvatar
+                                    bot={{
+                                      id: judge.id,
+                                      name: judge.codename,
+                                      avatarShape: judge.avatarShape,
+                                      avatarColor: judge.avatarColor,
+                                    }}
+                                    size={18}
+                                    staticOnly
+                                    bleed={false}
+                                  />
+                                )}
                                 <span
                                   className="truncate"
                                   style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
                                 >
-                                  {judge.codename}
+                                  {judge.kind === "human" ? realUserName : judge.codename}
                                 </span>
                                 <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
                                   {judge.kind === "human"
-                                    ? "我"
+                                    ? "自己"
                                     : lookupModelLabel(judge.model ?? "", judge.engine)}
                                 </span>
                               </div>
@@ -4038,6 +3739,427 @@ export function ArenaV2Workspace({
           </div>
         </div>
       ) : null}
+
+      {/* ================================================================= */}
+      {/* COMPACT WORKFLOW CONFIGURATION MODAL                              */}
+      {/* ================================================================= */}
+      {(() => {
+        const targetContestant = workflowModalContestantId
+          ? contestants.find((c) => c.id === workflowModalContestantId) ?? null
+          : null;
+        if (!targetContestant) return null;
+
+        const selectedSkillIds = targetContestant.workflow.skillIds ?? [];
+        const q = skillSearch.trim().toLowerCase();
+        const filteredSkills = q
+          ? skills.filter(
+              (sk) =>
+                sk.name.toLowerCase().includes(q) ||
+                (sk.description ?? "").toLowerCase().includes(q),
+            )
+          : skills;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: "rgba(13, 13, 13, 0.48)", backdropFilter: "blur(4px)" }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setWorkflowModalContestantId(null);
+            }}
+          >
+            <div
+              className="flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-[16px]"
+              style={{
+                background: "var(--bg-card)",
+                border: "0.5px solid var(--edge-hairline)",
+                boxShadow: "0 20px 56px rgba(0, 0, 0, 0.24)",
+              }}
+            >
+              {/* Modal Header */}
+              <div
+                className="flex items-center justify-between gap-3 px-5 py-3.5"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar
+                    bot={{
+                      id: targetContestant.id,
+                      name: targetContestant.codename,
+                      avatarShape: targetContestant.avatarShape,
+                      avatarColor: targetContestant.avatarColor,
+                    }}
+                    size={24}
+                    staticOnly
+                    bleed={false}
+                  />
+                  <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    {targetContestant.codename}
+                  </span>
+                  <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>3pace 工作流配置</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWorkflowModalContestantId(null)}
+                  className="tp-press inline-flex h-7 w-7 items-center justify-center rounded-[8px] hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--ink-secondary)" }}
+                  aria-label="关闭工作流配置"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              {/* Modal Body */}
+              <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-5">
+                {/* Searchable, Scrollable Compact Skill Picker */}
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      技能选择
+                      <span
+                        className="tp-tabular ml-1.5"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                      >
+                        已选 {selectedSkillIds.length} / {skills.length}
+                      </span>
+                    </span>
+                    {selectedSkillIds.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateContestantWorkflow(targetContestant.id, { skillIds: [] })
+                        }
+                        className="tp-press rounded-md px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                        style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                      >
+                        清空已选
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {skills.length === 0 ? (
+                    <div
+                      className="rounded-[10px] px-3 py-4 text-center"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        fontSize: 12,
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      当前工作区暂无可用技能，可在「技能」页添加后于此处勾选
+                    </div>
+                  ) : (
+                    <>
+                      <div className="relative">
+                        <Search
+                          size={13}
+                          className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                          style={{ color: "var(--ink-muted)" }}
+                        />
+                        <input
+                          type="text"
+                          value={skillSearch}
+                          onChange={(e) => setSkillSearch(e.target.value)}
+                          placeholder="搜索技能名称或描述…"
+                          className="tp-input w-full"
+                          style={{ height: 30, paddingLeft: 28, fontSize: 12 }}
+                        />
+                      </div>
+
+                      <div
+                        className="flex max-h-[180px] flex-col divide-y overflow-y-auto rounded-[10px]"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          borderColor: "var(--edge-hairline)",
+                        }}
+                      >
+                        {filteredSkills.length === 0 ? (
+                          <div
+                            className="py-5 text-center"
+                            style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                          >
+                            未找到匹配的技能
+                          </div>
+                        ) : (
+                          filteredSkills.map((sk) => {
+                            const checked = selectedSkillIds.includes(sk.id);
+                            return (
+                              <button
+                                key={sk.id}
+                                type="button"
+                                onClick={() =>
+                                  handleToggleContestantSkill(targetContestant.id, sk.id)
+                                }
+                                className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{ borderColor: "var(--edge-hairline)" }}
+                              >
+                                <span
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px]"
+                                  style={{
+                                    background: checked ? "var(--ink-primary)" : "var(--bg-card)",
+                                    color: checked ? "var(--bg-card)" : "transparent",
+                                    border: checked
+                                      ? "0.5px solid var(--ink-primary)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                  }}
+                                >
+                                  <Check size={10} strokeWidth={2.5} />
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div
+                                    className="truncate"
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: checked ? 500 : 400,
+                                      color: "var(--ink-primary)",
+                                    }}
+                                  >
+                                    {sk.name}
+                                  </div>
+                                  {sk.description ? (
+                                    <div
+                                      className="truncate"
+                                      style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                                    >
+                                      {sk.description}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* 2-Column Compact Workflow Grid */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {/* Work Mode */}
+                  <div className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      工作方式
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {WORK_MODE_OPTIONS.map((opt) => {
+                        const active = (targetContestant.workflow.workMode ?? "auto") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateContestantWorkflow(targetContestant.id, {
+                                workMode: opt.value,
+                              })
+                            }
+                            className="tp-press rounded-[7px] px-2 py-1"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                              color: active ? "var(--bg-card)" : "var(--ink-secondary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Execution Style */}
+                  <div className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      执行方式
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {EXECUTION_STYLE_OPTIONS.map((opt) => {
+                        const active =
+                          (targetContestant.workflow.executionStyle ?? "auto") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateContestantWorkflow(targetContestant.id, {
+                                executionStyle: opt.value,
+                              })
+                            }
+                            className="tp-press rounded-[7px] px-2 py-1"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                              color: active ? "var(--bg-card)" : "var(--ink-secondary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Spec Toggle */}
+                  <div
+                    className="flex items-center justify-between rounded-[9px] px-3 py-2"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}>
+                      规格拆分
+                    </span>
+                    <Switch
+                      checked={Boolean(targetContestant.workflow.specEnabled)}
+                      onChange={(next) =>
+                        handleUpdateContestantWorkflow(targetContestant.id, { specEnabled: next })
+                      }
+                    />
+                  </div>
+
+                  {/* Approval Toggle */}
+                  <div
+                    className="flex items-center justify-between rounded-[9px] px-3 py-2"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <div className="flex flex-col">
+                      <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-primary)" }}>
+                        执行审批
+                      </span>
+                      <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                        执行前暂停交由你确认方案
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(targetContestant.workflow.approvalRequired)}
+                      onChange={(next) =>
+                        handleUpdateContestantWorkflow(targetContestant.id, {
+                          approvalRequired: next,
+                        })
+                      }
+                    />
+                  </div>
+
+                  {/* Dispatch Effort */}
+                  <div className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      派单思考强度
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {EFFORT_OPTIONS.map((opt) => {
+                        const active =
+                          (targetContestant.workflow.dispatchEffort ?? "medium") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateContestantWorkflow(targetContestant.id, {
+                                dispatchEffort: opt.value,
+                              })
+                            }
+                            className="tp-press flex-1 rounded-[7px] py-1"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                              color: active ? "var(--bg-card)" : "var(--ink-secondary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Verification Mode */}
+                  <div className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      验收方式
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {VERIFICATION_MODE_OPTIONS.map((opt) => {
+                        const active =
+                          (targetContestant.workflow.verificationMode ?? "basic") === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateContestantWorkflow(targetContestant.id, {
+                                verificationMode: opt.value,
+                              })
+                            }
+                            className="tp-press rounded-[7px] px-2 py-1"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                              color: active ? "var(--bg-card)" : "var(--ink-secondary)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Verifier Model */}
+                  <label className="flex flex-col gap-1.5 sm:col-span-2">
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      验收模型
+                    </span>
+                    <select
+                      value={targetContestant.workflow.verifierModel ?? ""}
+                      onChange={(e) =>
+                        handleUpdateContestantWorkflow(targetContestant.id, {
+                          verifierModel: e.target.value || null,
+                        })
+                      }
+                      className="tp-input"
+                      style={{ height: 30, fontSize: 12 }}
+                    >
+                      <option value="">跟随默认（同选手模型）</option>
+                      {modelOptions.map((opt) => (
+                        <option key={`v_${opt.engine}_${opt.model}`} value={opt.model}>
+                          {opt.label} ({opt.vendor || opt.engine})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {/* Modal Footer */}
+              <div
+                className="flex items-center justify-end px-5 py-3"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Button
+                  size="xs"
+                  variant="primary"
+                  onClick={() => setWorkflowModalContestantId(null)}
+                >
+                  完成
+                </Button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

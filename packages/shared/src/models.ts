@@ -453,6 +453,20 @@ export interface LiveTaskCardPayload {
   blindResult?: LiveTaskBlindResult;
 }
 
+export type SharedScreenKind = "cloud_computer" | "sandbox" | "host_screen" | "miniapp" | "browser";
+
+export interface GroupSharedScreenState {
+  activeKind: SharedScreenKind | null;
+  /** For host_screen, defaults to true so bots can use Computer Use directly when host screen is opened. */
+  computerUseEnabled?: boolean;
+  /** Optional current URL when activeKind === "browser" */
+  browserUrl?: string | null;
+  /** Optional active miniapp id when activeKind === "miniapp" */
+  miniAppId?: string | null;
+  openedBy?: string | null;
+  updatedAt: number;
+}
+
 export interface Group {
   id: string;
   name: string;
@@ -472,6 +486,8 @@ export interface Group {
   requirePlanApproval?: boolean;
   /** Optional read-only discussion channel state for this group */
   discussionState?: DiscussionChannelState | null;
+  /** Optional shared screen state visible to all members & bots in this group */
+  sharedScreen?: GroupSharedScreenState | null;
   /** Group-level ordered norm docs when group has no parent project */
   normDocs?: ProjectNormDoc[];
   thinkingPresetId?: string | null;

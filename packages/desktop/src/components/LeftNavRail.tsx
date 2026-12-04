@@ -7,15 +7,15 @@ import type {
 } from "@3pace/shared";
 import { PersonAvatar, cn } from "@3pace/ui";
 import {
+  AppWindow,
   ArrowUpCircle,
   CalendarCheck2,
   Check,
   Copy,
   FileText,
   FlaskConical,
-  LayoutGrid,
   Mail,
-  MessageCircle,
+  MessageSquare,
   Moon,
   Puzzle,
   RefreshCw,
@@ -47,12 +47,12 @@ const RAIL_ITEMS: Array<{
   id: NavSection;
   label: string;
   shortcut?: string;
-  Icon: typeof MessageCircle;
+  Icon: typeof MessageSquare;
 }> = [
-  { id: "messages", label: "消息", Icon: MessageCircle },
+  { id: "messages", label: "消息", Icon: MessageSquare },
   { id: "inbox", label: "收件箱", Icon: Mail },
   { id: "docs", label: "文档与代码", Icon: FileText },
-  { id: "apps", label: "小程序", Icon: LayoutGrid },
+  { id: "apps", label: "小程序", Icon: AppWindow },
   { id: "routines", label: "计划", Icon: CalendarCheck2 },
   { id: "contacts", label: "通讯录", Icon: Users },
   { id: "modellab", label: "模型实验室", Icon: FlaskConical },

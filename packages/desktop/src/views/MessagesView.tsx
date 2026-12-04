@@ -1,15 +1,24 @@
+import type { Bot, GroupSharedScreenState, SharedScreenKind } from "@3pace/shared";
 import { SplitPane, cn } from "@3pace/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { desktopApi } from "../lib/api.ts";
+import { useAppState } from "../state/AppStateContext.tsx";
 import { ChatStream } from "./messages/ChatStream.tsx";
+import type { FilesSubTab, OsSubTab } from "./messages/DockTaskAndLive.tsx";
 import {
-  UnifiedRightSidebar,
-  type FilesSubTab,
-  type OsSubTab,
-  type RightPanelTab,
-} from "./messages/DockTaskAndLive.tsx";
+  RightFloatingDock,
+  StandaloneFileSidebar,
+  type DockSection,
+  type InlineFileItem,
+} from "./messages/RightFloatingDock.tsx";
+import {
+  FloatingScreenWindow,
+  FullscreenScreenOverlay,
+  StandaloneScreenSidebar,
+  type ScreenDisplayMode,
+} from "./messages/SharedScreenSurface.tsx";
 import type { ThreadInfoTab } from "./messages/ThreadInfoModal.tsx";
 import {
-  RightDock,
   useRightMenuCounts,
   type UpperDockTab,
   type WorkspaceToolKind,
@@ -25,77 +34,36 @@ export interface FocusLiveSurfaceOpts {
 
 export type RightSidebarMode = "none" | "stage";
 
-const DETAIL_MIN_W = 360;
-const DETAIL_MAX_W = 740;
-const DETAIL_DEFAULT_W = 440;
-
-function mapSurfaceToRightTab(surface: UpperDockTab | WorkspaceToolKind): {
-  tab: RightPanelTab;
-  osSubTab?: OsSubTab;
-  filesSubTab?: FilesSubTab;
-} {
-  switch (surface) {
-    case "terminal":
-      return { tab: "os", osSubTab: "terminal" };
-    case "web":
-    case "browser":
-    case "screen":
-      return { tab: "os", osSubTab: "background_mac" };
-    case "miniapp":
-      return { tab: "os", osSubTab: "miniapp" };
-    case "file":
-    case "files":
-      return { tab: "files", filesSubTab: "files" };
-  }
-}
-
-function mapLegacyRoomSection(sec?: ThreadInfoTab): {
-  tab: RightPanelTab;
-  filesSubTab?: FilesSubTab;
-} {
-  switch (sec) {
-    case "members":
-      return { tab: "members" };
-    case "skills":
-    case "settings":
-      return { tab: "settings" };
-    case "overview":
-    default:
-      return { tab: "files", filesSubTab: "knowledge" };
-  }
-}
+const SIDEBAR_MIN_W = 360;
+const SIDEBAR_MAX_W = 820;
+const SIDEBAR_DEFAULT_W = 480;
 
 export function MessagesView() {
+  const { snapshot, activeThreadId, refreshSnapshot } = useAppState();
   const chatWrapperRef = useRef<HTMLDivElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const menuCounts = useRightMenuCounts();
 
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [hasOpenedSidebar, setHasOpenedSidebar] = useState(false);
+  const [activeDockSection, setActiveDockSection] = useState<DockSection>("tasks");
+  const [floatingDockVisible, setFloatingDockVisible] = useState(true);
+  const [screenDisplayMode, setScreenDisplayMode] = useState<ScreenDisplayMode>("dock");
+  const [expandedFile, setExpandedFile] = useState<InlineFileItem | null>(null);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
-  const [openTabs, setOpenTabs] = useState<RightPanelTab[]>([]);
-  const [activeTab, setActiveTab] = useState<RightPanelTab>("os");
-  const [osSubTab, setOsSubTab] = useState<OsSubTab>("background_mac");
-  const [filesSubTab, setFilesSubTab] = useState<FilesSubTab>("knowledge");
 
-  const [floatingMenuVisible, setFloatingMenuVisible] = useState(true);
-  const [menuPopoverOpen, setMenuPopoverOpen] = useState(false);
-  const [tasksExpanded, setTasksExpanded] = useState(() => {
-    if (typeof window === "undefined") return false;
-    return window.localStorage.getItem("3pace-right-menu-tasks-open") === "true";
-  });
+  const [optimisticScreenByThread, setOptimisticScreenByThread] = useState<
+    Record<string, GroupSharedScreenState | null>
+  >({});
 
-  const [detailWidth, setDetailWidth] = useState(() => {
-    if (typeof window === "undefined") return DETAIL_DEFAULT_W;
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    if (typeof window === "undefined") return SIDEBAR_DEFAULT_W;
     const saved = Number(window.localStorage.getItem("3pace-detail-width"));
-    return Number.isFinite(saved) && saved >= DETAIL_MIN_W && saved <= DETAIL_MAX_W
+    return Number.isFinite(saved) && saved >= SIDEBAR_MIN_W && saved <= SIDEBAR_MAX_W
       ? saved
-      : DETAIL_DEFAULT_W;
+      : SIDEBAR_DEFAULT_W;
   });
 
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
-  const [focusedReviewId, setFocusedReviewId] = useState<string | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
 
   const [pendingInsert, setPendingInsert] = useState<{
@@ -104,93 +72,182 @@ export function MessagesView() {
     mentionName?: string;
   } | null>(null);
 
-  useEffect(() => {
-    if (sidebarOpen) {
-      setHasOpenedSidebar(true);
-    }
-  }, [sidebarOpen]);
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
+    [snapshot.threads, activeThreadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
 
-  // Close popover whenever sidebar closes
-  useEffect(() => {
-    if (!sidebarOpen && menuPopoverOpen) {
-      setMenuPopoverOpen(false);
+  const memberBots = useMemo(() => {
+    const map = new Map(snapshot.bots.map((b) => [b.id, b]));
+    if (group) {
+      return group.memberBotIds.map((id) => map.get(id)).filter((b): b is Bot => Boolean(b));
     }
-  }, [sidebarOpen, menuPopoverOpen]);
+    return dmBot ? [dmBot] : [];
+  }, [group, dmBot, snapshot.bots]);
 
-  // Close active right sidebar on Escape (when no modal or popover is handling it)
+  const activeThreadKey = thread?.id ?? "";
+  const effectiveSharedScreen: GroupSharedScreenState | null = useMemo(() => {
+    if (activeThreadKey && activeThreadKey in optimisticScreenByThread) {
+      return optimisticScreenByThread[activeThreadKey] ?? null;
+    }
+    return group?.sharedScreen ?? null;
+  }, [activeThreadKey, optimisticScreenByThread, group?.sharedScreen]);
+
+  const activeScreenKind = effectiveSharedScreen?.activeKind ?? null;
+
+  // Reset standalone expanded overlays when switching threads
   useEffect(() => {
-    if (!sidebarOpen || menuPopoverOpen) return;
+    setExpandedFile(null);
+    setScreenDisplayMode("dock");
+  }, [activeThreadKey]);
+
+  // If shared screen is closed externally, return display mode to dock
+  useEffect(() => {
+    if (!activeScreenKind && screenDisplayMode !== "dock") {
+      setScreenDisplayMode("dock");
+    }
+  }, [activeScreenKind, screenDisplayMode]);
+
+  const standaloneSidebarKind: "screen" | "file" | null =
+    activeScreenKind && screenDisplayMode === "sidebar"
+      ? "screen"
+      : expandedFile
+        ? "file"
+        : null;
+
+  const standaloneSidebarOpen = standaloneSidebarKind !== null;
+
+  // Close standalone sidebar on Escape
+  useEffect(() => {
+    if (!standaloneSidebarOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector(".tp-modal-backdrop")) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-      setSidebarOpen(false);
+      if (standaloneSidebarKind === "screen") {
+        setScreenDisplayMode("dock");
+      } else {
+        setExpandedFile(null);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sidebarOpen, menuPopoverOpen]);
+  }, [standaloneSidebarOpen, standaloneSidebarKind]);
 
-  const handleTasksExpandedChange = useCallback((next: boolean) => {
-    setTasksExpanded(next);
-    try {
-      window.localStorage.setItem("3pace-right-menu-tasks-open", String(next));
-    } catch {
-      // ignore
+  const handleUpdateSharedScreen = useCallback(
+    (patch: {
+      activeKind: SharedScreenKind | null;
+      computerUseEnabled?: boolean;
+      browserUrl?: string | null;
+      miniAppId?: string | null;
+    }) => {
+      if (!activeThreadKey) return;
+      const openedBy = snapshot.me?.name ?? "Me";
+      const nextState: GroupSharedScreenState | null = patch.activeKind
+        ? {
+            activeKind: patch.activeKind,
+            computerUseEnabled:
+              patch.computerUseEnabled ??
+              (patch.activeKind === "host_screen"
+                ? (effectiveSharedScreen?.computerUseEnabled ?? true)
+                : undefined),
+            browserUrl:
+              patch.browserUrl !== undefined
+                ? patch.browserUrl
+                : effectiveSharedScreen?.browserUrl ?? null,
+            miniAppId:
+              patch.miniAppId !== undefined
+                ? patch.miniAppId
+                : effectiveSharedScreen?.miniAppId ?? null,
+            openedBy,
+            updatedAt: Date.now(),
+          }
+        : null;
+
+      setOptimisticScreenByThread((prev) => ({ ...prev, [activeThreadKey]: nextState }));
+
+      if (!patch.activeKind) {
+        setScreenDisplayMode("dock");
+      }
+
+      if (group) {
+        void desktopApi
+          .patchGroupSharedScreen(group.id, {
+            activeKind: patch.activeKind,
+            computerUseEnabled:
+              patch.activeKind === "host_screen"
+                ? (patch.computerUseEnabled ?? true)
+                : patch.computerUseEnabled,
+            browserUrl: patch.browserUrl,
+            miniAppId: patch.miniAppId,
+            openedBy,
+          })
+          .then(() => refreshSnapshot())
+          .finally(() => {
+            setOptimisticScreenByThread((prev) => {
+              const next = { ...prev };
+              delete next[activeThreadKey];
+              return next;
+            });
+          });
+      }
+    },
+    [activeThreadKey, effectiveSharedScreen, group, snapshot.me?.name, refreshSnapshot],
+  );
+
+  const handleSelectScreenKind = useCallback(
+    (kind: SharedScreenKind | null) => {
+      handleUpdateSharedScreen({
+        activeKind: kind,
+        computerUseEnabled: kind === "host_screen" ? true : undefined,
+      });
+    },
+    [handleUpdateSharedScreen],
+  );
+
+  const handleChangeScreenDisplayMode = useCallback((mode: ScreenDisplayMode) => {
+    if (mode === "sidebar") {
+      setExpandedFile(null);
     }
+    setScreenDisplayMode(mode);
   }, []);
 
-  const openRightTab = useCallback((tab: RightPanelTab, opts?: FocusLiveSurfaceOpts) => {
-    setOpenTabs((prev) => (prev.includes(tab) ? prev : [...prev, tab]));
-    setActiveTab(tab);
-    if (opts?.osSubTab) setOsSubTab(opts.osSubTab);
-    if (opts?.filesSubTab) setFilesSubTab(opts.filesSubTab);
-    if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
-    if (opts?.reviewId !== undefined) setFocusedReviewId(opts.reviewId);
-    if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
-    setSidebarOpen(true);
-    setMenuPopoverOpen(false);
+  const handleExpandFileSidebar = useCallback((item: InlineFileItem) => {
+    setScreenDisplayMode((prev) => (prev === "sidebar" ? "dock" : prev));
+    setExpandedFile(item);
   }, []);
 
-  const closeRightTab = useCallback((tab: RightPanelTab) => {
-    setOpenTabs((prev) => {
-      const idx = prev.indexOf(tab);
-      const next = prev.filter((t) => t !== tab);
-      if (next.length === 0) {
-        setSidebarOpen(false);
-      } else {
-        setActiveTab((curr) => {
-          if (curr !== tab) return curr;
-          const fallbackIdx = Math.max(0, Math.min(idx - 1, next.length - 1));
-          return next[fallbackIdx]!;
-        });
-      }
-      return next;
-    });
-  }, []);
-
-  const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((prev) => {
-      if (!prev) {
-        setOpenTabs((curr) => (curr.length > 0 ? curr : ["os"]));
-        return true;
-      }
-      return false;
-    });
-    setMenuPopoverOpen(false);
-  }, []);
+  const handleToggleDock = useCallback(() => {
+    if (standaloneSidebarOpen) {
+      setExpandedFile(null);
+      setScreenDisplayMode("dock");
+    } else {
+      setFloatingDockVisible((prev) => !prev);
+    }
+  }, [standaloneSidebarOpen]);
 
   const handleToggleMenu = useCallback(() => {
-    if (sidebarOpen) {
-      setMenuPopoverOpen((prev) => !prev);
+    if (standaloneSidebarOpen) {
+      setExpandedFile(null);
+      setScreenDisplayMode("dock");
+      setFloatingDockVisible(true);
     } else {
-      setFloatingMenuVisible((prev) => !prev);
+      setFloatingDockVisible((prev) => !prev);
     }
-  }, [sidebarOpen]);
+  }, [standaloneSidebarOpen]);
 
-  const handleDetailWidthChange = useCallback((w: number) => {
-    const clamped = Math.min(DETAIL_MAX_W, Math.max(DETAIL_MIN_W, w));
-    setDetailWidth(clamped);
+  const handleSidebarWidthChange = useCallback((w: number) => {
+    const clamped = Math.min(SIDEBAR_MAX_W, Math.max(SIDEBAR_MIN_W, w));
+    setSidebarWidth(clamped);
     try {
       window.localStorage.setItem("3pace-detail-width", String(clamped));
     } catch {
@@ -208,46 +265,51 @@ export function MessagesView() {
     setPendingInsert(null);
   }, []);
 
-  const handleOpenRoomPanel = useCallback(
-    (sec?: ThreadInfoTab) => {
-      const mapped = mapLegacyRoomSection(sec);
-      openRightTab(mapped.tab, { filesSubTab: mapped.filesSubTab });
-    },
-    [openRightTab],
-  );
+  const handleOpenRoomPanel = useCallback((sec?: ThreadInfoTab) => {
+    setFloatingDockVisible(true);
+    if (sec === "members") {
+      setActiveDockSection("members");
+    } else if (sec === "skills" || sec === "settings") {
+      setActiveDockSection("settings");
+    } else {
+      setActiveDockSection("files");
+    }
+  }, []);
 
   const handleOpenThreadInfo = useCallback(
     (tab: ThreadInfoTab) => {
-      const mapped = mapLegacyRoomSection(tab);
-      openRightTab(mapped.tab, { filesSubTab: mapped.filesSubTab });
+      handleOpenRoomPanel(tab);
     },
-    [openRightTab],
+    [handleOpenRoomPanel],
   );
 
   const handleFocusLiveSurface = useCallback(
     (surface: UpperDockTab | WorkspaceToolKind, opts?: FocusLiveSurfaceOpts) => {
-      const mapped = mapSurfaceToRightTab(surface);
-      openRightTab(mapped.tab, {
-        ...opts,
-        osSubTab: opts?.osSubTab ?? mapped.osSubTab,
-        filesSubTab: opts?.filesSubTab ?? mapped.filesSubTab,
-      });
-    },
-    [openRightTab],
-  );
+      setFloatingDockVisible(true);
+      if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
+      if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
 
-  const handleSelectFileFocus = useCallback(
-    (next: { docId?: string | null; reviewId?: string | null }) => {
-      if (next.docId !== undefined) setFocusedDocId(next.docId);
-      if (next.reviewId !== undefined) setFocusedReviewId(next.reviewId);
+      if (surface === "terminal") {
+        setActiveDockSection("terminal");
+      } else if (surface === "file" || surface === "files") {
+        setActiveDockSection("files");
+      } else {
+        setActiveDockSection("screen");
+        if (surface === "browser" || surface === "web") {
+          handleSelectScreenKind("browser");
+        } else if (surface === "miniapp") {
+          handleSelectScreenKind("miniapp");
+        }
+      }
     },
-    [],
+    [handleSelectScreenKind],
   );
 
   const hasActiveBadge =
     menuCounts.pendingApprovalCount > 0 || menuCounts.runningTaskCount > 0;
 
-  const floatingRightInset = !sidebarOpen && floatingMenuVisible ? 316 : 0;
+  const showFloatingDock = !standaloneSidebarOpen && floatingDockVisible;
+  const floatingRightInset = showFloatingDock ? 316 : 0;
 
   return (
     <div className="relative flex h-full w-full overflow-hidden">
@@ -256,11 +318,11 @@ export function MessagesView() {
         className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
       >
         <ChatStream
-          dockOpen={sidebarOpen}
+          dockOpen={standaloneSidebarOpen}
           roomPanelOpen={false}
-          onToggleDock={handleToggleSidebar}
-          menuOpen={sidebarOpen ? menuPopoverOpen : false}
-          menuMuted={!sidebarOpen && !floatingMenuVisible}
+          onToggleDock={handleToggleDock}
+          menuOpen={false}
+          menuMuted={!standaloneSidebarOpen && !floatingDockVisible}
           onToggleMenu={handleToggleMenu}
           menuTriggerRef={menuTriggerRef}
           menuPendingCount={menuCounts.pendingApprovalCount}
@@ -273,74 +335,96 @@ export function MessagesView() {
           onConsumeInsert={consumePendingInsert}
         />
 
-        {/* Always-Present Right Dock (Group Avatar+Name + 操作系统/文件/成员/设置 + 任务) */}
-        <RightDock
-          sidebarOpen={sidebarOpen}
-          floatingVisible={floatingMenuVisible}
-          popoverOpen={menuPopoverOpen}
-          onPopoverOpenChange={setMenuPopoverOpen}
-          popoverAnchorRef={menuTriggerRef}
-          tasksExpanded={tasksExpanded}
-          onTasksExpandedChange={handleTasksExpandedChange}
-          activeStageTab={sidebarOpen ? activeTab : null}
-          onSelectStageTab={(tab) => openRightTab(tab)}
+        {/* Redesigned Right Floating Dock: Top 3×2 Grid + Bottom Unified Inline Card */}
+        <RightFloatingDock
+          visible={showFloatingDock}
+          activeSection={activeDockSection}
+          onSelectSection={setActiveDockSection}
+          sharedScreen={effectiveSharedScreen}
+          screenDisplayMode={screenDisplayMode}
+          onSelectScreenKind={handleSelectScreenKind}
+          onUpdateSharedScreen={handleUpdateSharedScreen}
+          onChangeScreenDisplayMode={handleChangeScreenDisplayMode}
+          onExpandFileSidebar={handleExpandFileSidebar}
+          onMentionBot={handleMentionBot}
           focusedBotId={focusedBotId}
+          focusedDocId={focusedDocId}
         />
       </div>
 
-      {/* Unified Tabbed Right Panel (replaces legacy RoomDetailSidebar drawer) */}
+      {/* Pure Tabless Standalone Right Sidebar (ONLY for expanded File Preview OR expanded Single Screen) */}
       <div
-        aria-hidden={!sidebarOpen}
+        aria-hidden={!standaloneSidebarOpen}
         className={cn(
           "relative h-full shrink-0 overflow-hidden",
           !isResizingSidebar &&
             "transition-[width,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
-          !sidebarOpen && "pointer-events-none",
+          !standaloneSidebarOpen && "pointer-events-none",
         )}
         style={{
-          width: sidebarOpen ? detailWidth : 0,
-          opacity: sidebarOpen ? 1 : 0,
+          width: standaloneSidebarOpen ? sidebarWidth : 0,
+          opacity: standaloneSidebarOpen ? 1 : 0,
         }}
       >
-        {hasOpenedSidebar || sidebarOpen ? (
+        {standaloneSidebarOpen ? (
           <SplitPane
             side="right"
-            width={detailWidth}
-            minWidth={DETAIL_MIN_W}
-            maxWidth={DETAIL_MAX_W}
-            onWidthChange={handleDetailWidthChange}
+            width={sidebarWidth}
+            minWidth={SIDEBAR_MIN_W}
+            maxWidth={SIDEBAR_MAX_W}
+            onWidthChange={handleSidebarWidthChange}
             onDraggingChange={setIsResizingSidebar}
           >
             <div
-              aria-label="右侧工作区面板"
+              aria-label={standaloneSidebarKind === "screen" ? "共享屏幕侧边栏" : "文件预览侧边栏"}
               className="relative h-full w-full overflow-hidden"
               style={{
                 background: "var(--bg-canvas)",
                 borderLeft: "0.5px solid var(--edge-hairline)",
               }}
             >
-              <UnifiedRightSidebar
-                openTabs={openTabs}
-                activeTab={activeTab}
-                osSubTab={osSubTab}
-                filesSubTab={filesSubTab}
-                onSelectTab={setActiveTab}
-                onAddTab={(tab) => openRightTab(tab)}
-                onCloseTab={closeRightTab}
-                onOsSubTabChange={setOsSubTab}
-                onFilesSubTabChange={setFilesSubTab}
-                onClose={() => setSidebarOpen(false)}
-                focusedDocId={focusedDocId}
-                focusedReviewId={focusedReviewId}
-                focusedBotId={focusedBotId}
-                onSelectBotFocus={setFocusedBotId}
-                onSelectFileFocus={handleSelectFileFocus}
-                onMentionBot={handleMentionBot}
-              />
+              {standaloneSidebarKind === "screen" && activeScreenKind ? (
+                <StandaloneScreenSidebar
+                  kind={activeScreenKind}
+                  sharedScreen={effectiveSharedScreen}
+                  memberBots={memberBots}
+                  onUpdateSharedScreen={handleUpdateSharedScreen}
+                  onReturnToDock={() => setScreenDisplayMode("dock")}
+                  onCloseScreen={() => handleSelectScreenKind(null)}
+                />
+              ) : standaloneSidebarKind === "file" && expandedFile ? (
+                <StandaloneFileSidebar
+                  item={expandedFile}
+                  onClose={() => setExpandedFile(null)}
+                />
+              ) : null}
             </div>
           </SplitPane>
         ) : null}
       </div>
+
+      {/* Draggable Floating Screen Window (when screenDisplayMode === "floating") */}
+      {activeScreenKind && screenDisplayMode === "floating" ? (
+        <FloatingScreenWindow
+          kind={activeScreenKind}
+          sharedScreen={effectiveSharedScreen}
+          memberBots={memberBots}
+          onUpdateSharedScreen={handleUpdateSharedScreen}
+          onSwitchMode={handleChangeScreenDisplayMode}
+          onCloseScreen={() => handleSelectScreenKind(null)}
+        />
+      ) : null}
+
+      {/* Pure Fullscreen Screen Overlay (when screenDisplayMode === "fullscreen") */}
+      {activeScreenKind && screenDisplayMode === "fullscreen" ? (
+        <FullscreenScreenOverlay
+          kind={activeScreenKind}
+          sharedScreen={effectiveSharedScreen}
+          memberBots={memberBots}
+          onUpdateSharedScreen={handleUpdateSharedScreen}
+          onExitFullscreen={() => setScreenDisplayMode("dock")}
+        />
+      ) : null}
     </div>
   );
 }

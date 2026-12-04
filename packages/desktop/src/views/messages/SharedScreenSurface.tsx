@@ -1,0 +1,1377 @@
+import type {
+  Bot,
+  GroupSharedScreenState,
+  RuntimeEnvironmentStatus,
+  SandboxSessionItem,
+  SharedScreenKind,
+} from "@3pace/shared";
+import { BotAvatar, cn } from "@3pace/ui";
+import {
+  AppWindow,
+  ArrowLeft,
+  Box,
+  Check,
+  Globe,
+  Laptop,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  PanelRight,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  RotateCw,
+  X,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import { createPortal } from "react-dom";
+import type { ElectronWebviewElement } from "../../env.d.ts";
+import { desktopApi } from "../../lib/api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
+
+export type ScreenDisplayMode = "dock" | "floating" | "sidebar" | "fullscreen";
+
+export const SHARED_SCREEN_OPTIONS: ReadonlyArray<{
+  kind: SharedScreenKind;
+  label: string;
+  subtitle: string;
+  Icon: typeof Monitor;
+}> = [
+  { kind: "cloud_computer", label: "后台电脑", subtitle: "独立后台桌面与自动化会话", Icon: Monitor },
+  { kind: "sandbox", label: "隔离沙箱", subtitle: "Linux 容器与临时 Worktree", Icon: Box },
+  { kind: "host_screen", label: "本机屏幕", subtitle: "本机实时直播 · Computer Use", Icon: Laptop },
+  { kind: "miniapp", label: "小程序", subtitle: "纯净无导航栏应用画面", Icon: AppWindow },
+  { kind: "browser", label: "浏览器", subtitle: "内置持久化共享浏览器", Icon: Globe },
+];
+
+export function getSharedScreenLabel(kind: SharedScreenKind): string {
+  return SHARED_SCREEN_OPTIONS.find((o) => o.kind === kind)?.label ?? "共享屏幕";
+}
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:"
+    ? "http://127.0.0.1:19300"
+    : "";
+
+const DEFAULT_BROWSER_URL = "https://www.google.com";
+
+function normalizeBrowserUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_BROWSER_URL;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+interface SandboxStatusPayload {
+  ok: boolean;
+  tier1: { mode: "worktree_ephemeral"; available: boolean; detail: string };
+  tier2: {
+    mode: "isolated_container";
+    available: boolean;
+    runtime: string | null;
+    detail: string;
+    installGuide?: string;
+    appleContainerNote?: string | null;
+  };
+  sessions: SandboxSessionItem[];
+}
+
+export interface SharedScreenSurfaceProps {
+  kind: SharedScreenKind;
+  sharedScreen?: GroupSharedScreenState | null;
+  memberBots: Bot[];
+  compact?: boolean;
+  onUpdateSharedScreen: (patch: {
+    activeKind: SharedScreenKind | null;
+    computerUseEnabled?: boolean;
+    browserUrl?: string | null;
+    miniAppId?: string | null;
+  }) => void;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1. 后台电脑 (cloud_computer)                                                */
+/* -------------------------------------------------------------------------- */
+
+function CloudComputerScreen({
+  memberBots,
+  compact,
+}: {
+  memberBots: Bot[];
+  compact?: boolean;
+}) {
+  const { snapshot, updateBot } = useAppState();
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+  const [bgMacEnv, setBgMacEnv] = useState<RuntimeEnvironmentStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const loadEnv = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await desktopApi.fetchSystemPermissions();
+      setBgMacEnv(res.environments.find((e) => e.id === "background_mac") ?? null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEnv();
+  }, [loadEnv]);
+
+  const ownBots = useMemo(
+    () => (memberBots.length > 0 ? memberBots : snapshot.bots).filter((b) => !b.isRemoteFriendBot),
+    [memberBots, snapshot.bots],
+  );
+  const activeBgBots = useMemo(
+    () => ownBots.filter((b) => b.runtimeTarget === "background_mac"),
+    [ownBots],
+  );
+  const fallbackUrl =
+    snapshot.miniApps.find((m) => m.kind === "url" && m.url)?.url ?? "http://127.0.0.1:19300";
+
+  if (compact) {
+    return (
+      <div
+        className="flex h-full w-full flex-col justify-between p-2.5 select-none"
+        style={{ background: "var(--bg-panel)", color: "var(--ink-primary)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)]">
+            <Monitor size={12} strokeWidth={1.75} className="text-[var(--ink-secondary)]" />
+            <span>后台电脑</span>
+          </span>
+          <span
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px] font-normal"
+            style={{
+              background: "var(--bg-subtle)",
+              color: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-tertiary)",
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                background: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-muted)",
+              }}
+            />
+            {loading ? "检测中" : bgMacEnv?.available ? "在线" : "独立会话"}
+          </span>
+        </div>
+
+        <div className="text-[10.5px] leading-[1.45] text-[var(--ink-tertiary)] line-clamp-2">
+          {bgMacEnv?.detail || "独立后台 macOS 目录与无焦点浏览器会话，不打断前台窗口。"}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--ink-muted)]">
+          <span>
+            {activeBgBots.length > 0
+              ? `${activeBgBots.length} 位成员运行中`
+              : "点击下方展开查看实时桌面"}
+          </span>
+          {activeBgBots.length > 0 ? (
+            <span className="flex items-center -space-x-1">
+              {activeBgBots.slice(0, 3).map((b) => (
+                <BotAvatar key={b.id} bot={b} size={14} staticOnly />
+              ))}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+    >
+      <div
+        className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5"
+        style={{
+          background: "var(--bg-panel)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Monitor size={13.5} strokeWidth={1.75} className="text-[var(--ink-secondary)]" />
+            <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">后台电脑会话</span>
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-normal"
+              style={{
+                background: "var(--bg-subtle)",
+                color: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-tertiary)",
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{
+                  background: bgMacEnv?.available ? "var(--status-online)" : "var(--ink-muted)",
+                }}
+              />
+              {loading ? "检测中" : bgMacEnv?.available ? "就绪" : "独立工作目录"}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadEnv()}
+            title="刷新状态"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+          </button>
+        </div>
+
+        {ownBots.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {ownBots.map((bot) => {
+              const isBg = bot.runtimeTarget === "background_mac";
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  onClick={() =>
+                    void updateBot(bot.id, {
+                      runtimeTarget: isBg ? "local_mac" : "background_mac",
+                    })
+                  }
+                  className={cn(
+                    "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11px] transition-colors",
+                    isBg
+                      ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                      : "bg-[var(--bg-subtle)] font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                  )}
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <BotAvatar bot={bot} size={14} staticOnly />
+                  <span className="max-w-[84px] truncate">{bot.name}</span>
+                  {isBg ? <Check size={10} /> : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="relative flex min-h-0 flex-1 flex-col bg-white dark:bg-[#111113]">
+        {isElectron ? (
+          <webview
+            src={fallbackUrl}
+            partition="persist:3pace-background-mac"
+            allowpopups={true}
+            className="h-full w-full flex-1 bg-white"
+          />
+        ) : (
+          <div
+            className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center"
+            style={{ background: "var(--bg-canvas)" }}
+          >
+            <Monitor size={22} strokeWidth={1.5} className="text-[var(--ink-muted)]" />
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+              后台电脑实时工作台
+            </div>
+            <div className="max-w-[300px] text-[11.5px] leading-[1.55] text-[var(--ink-tertiary)]">
+              {bgMacEnv?.detail ||
+                "独立后台 macOS 目录与无焦点浏览器会话，Bot 在后台执行构建与自动化时不打断前台操作。"}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. 隔离沙箱 (sandbox)                                                       */
+/* -------------------------------------------------------------------------- */
+
+function SandboxScreen({
+  memberBots,
+  compact,
+}: {
+  memberBots: Bot[];
+  compact?: boolean;
+}) {
+  const { snapshot, updateBot } = useAppState();
+  const [status, setStatus] = useState<SandboxStatusPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const loadStatus = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await desktopApi.fetchSandboxStatus();
+      if (res) setStatus(res);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  const ownBots = useMemo(
+    () => (memberBots.length > 0 ? memberBots : snapshot.bots).filter((b) => !b.isRemoteFriendBot),
+    [memberBots, snapshot.bots],
+  );
+  const runningSessions = useMemo(
+    () => (status?.sessions ?? []).filter((s) => s.status === "running"),
+    [status],
+  );
+
+  if (compact) {
+    return (
+      <div
+        className="flex h-full w-full flex-col justify-between p-2.5 select-none"
+        style={{ background: "var(--bg-panel)", color: "var(--ink-primary)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)]">
+            <Box size={12} strokeWidth={1.75} className="text-[var(--ink-secondary)]" />
+            <span>隔离沙箱</span>
+          </span>
+          <span
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px]"
+            style={{
+              background: "var(--bg-subtle)",
+              color:
+                status?.tier2.available || status?.tier1.available
+                  ? "var(--status-online)"
+                  : "var(--ink-tertiary)",
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                background:
+                  status?.tier2.available || status?.tier1.available
+                    ? "var(--status-online)"
+                    : "var(--ink-muted)",
+              }}
+            />
+            {loading
+              ? "检测中"
+              : status?.tier2.available
+                ? status.tier2.runtime || "容器就绪"
+                : status?.tier1.available
+                  ? "Worktree"
+                  : "待检测"}
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
+          <div className="flex items-center justify-between">
+            <span>Tier 1 · Worktree</span>
+            <span className="text-[var(--ink-secondary)]">
+              {status?.tier1.available ? "可用" : "未就绪"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span>Tier 2 · Linux 容器</span>
+            <span className="text-[var(--ink-secondary)]">
+              {status?.tier2.available ? status.tier2.runtime || "已就绪" : "未安装"}
+            </span>
+          </div>
+        </div>
+
+        <div className="tp-tabular text-[10px] text-[var(--ink-muted)]">
+          活跃容器会话：{runningSessions.length} / {status?.sessions.length ?? 0}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-y-auto p-4 gap-3"
+      style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+    >
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Box size={14} strokeWidth={1.75} className="text-[var(--ink-secondary)]" />
+          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+            双层 Linux 隔离沙箱
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadStatus()}
+          className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-elevated)" }}
+        >
+          <RefreshCw size={11} className={loading ? "animate-spin" : ""} />
+          <span>刷新</span>
+        </button>
+      </div>
+
+      {loading && !status ? (
+        <div className="flex items-center justify-center gap-2 py-10 text-[12px] text-[var(--ink-tertiary)]">
+          <Loader2 size={13} className="animate-spin" />
+          <span>正在检测沙盒运行环境…</span>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div
+              className="flex flex-col gap-1 rounded-[11px] p-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium">Tier 1 · Worktree</span>
+                <span
+                  className="text-[10.5px]"
+                  style={{
+                    color: status?.tier1.available ? "var(--status-online)" : "var(--ink-muted)",
+                  }}
+                >
+                  {status?.tier1.available ? "可用" : "未就绪"}
+                </span>
+              </div>
+              <div className="text-[11px] leading-[1.5] text-[var(--ink-tertiary)]">
+                {status?.tier1.detail || "基于 Git Worktree 的毫秒级临时代码隔离目录。"}
+              </div>
+            </div>
+
+            <div
+              className="flex flex-col gap-1 rounded-[11px] p-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium">Tier 2 · Linux 容器</span>
+                <span
+                  className="text-[10.5px]"
+                  style={{
+                    color: status?.tier2.available ? "var(--status-online)" : "var(--ink-muted)",
+                  }}
+                >
+                  {status?.tier2.available ? status.tier2.runtime || "已就绪" : "未安装"}
+                </span>
+              </div>
+              <div className="text-[11px] leading-[1.5] text-[var(--ink-tertiary)]">
+                {status?.tier2.detail || "Docker / OrbStack / Apple Container 隔离环境。"}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              <span>活跃沙盒会话</span>
+              <span className="tp-tabular text-[var(--ink-muted)]">
+                {status?.sessions.length ?? 0}
+              </span>
+            </div>
+            {!status || status.sessions.length === 0 ? (
+              <div
+                className="rounded-[11px] px-3 py-6 text-center text-[11.5px] text-[var(--ink-tertiary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px dashed var(--edge-hairline)",
+                }}
+              >
+                当前没有运行中的隔离沙盒会话
+              </div>
+            ) : (
+              <div
+                className="flex flex-col divide-y overflow-hidden rounded-[11px]"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  borderColor: "var(--edge-hairline)",
+                }}
+              >
+                {status.sessions.map((sess) => (
+                  <div
+                    key={sess.id}
+                    className="flex flex-col gap-0.5 px-3 py-2"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono-code truncate text-[11.5px] font-medium">
+                        {sess.runtime || sess.mode} · {sess.id.slice(0, 8)}
+                      </span>
+                      <span
+                        className="text-[10.5px]"
+                        style={{
+                          color:
+                            sess.status === "running"
+                              ? "var(--status-online)"
+                              : "var(--ink-tertiary)",
+                        }}
+                      >
+                        {sess.status === "running"
+                          ? "运行中"
+                          : sess.status === "stopped"
+                            ? "已停止"
+                            : "已清理"}
+                      </span>
+                    </div>
+                    <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                      {sess.workDir}
+                      {sess.port ? ` · :${sess.port}` : ""}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {ownBots.length > 0 ? (
+            <div
+              className="flex flex-col gap-2 rounded-[11px] p-3"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                切换本群成员至 Linux 沙盒
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {ownBots.map((bot) => {
+                  const active = bot.runtimeTarget === "linux_sandbox";
+                  return (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      onClick={() =>
+                        void updateBot(bot.id, {
+                          runtimeTarget: active ? "local_mac" : "linux_sandbox",
+                        })
+                      }
+                      className={cn(
+                        "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11px] transition-colors",
+                        active
+                          ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                          : "bg-[var(--bg-subtle)] font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                      )}
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <BotAvatar bot={bot} size={14} staticOnly />
+                      <span className="max-w-[84px] truncate">{bot.name}</span>
+                      {active ? <Check size={10} /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. 本机屏幕 (host_screen) — Live Mac feed + Computer Use badge/toggle       */
+/* -------------------------------------------------------------------------- */
+
+function HostLiveScreen({
+  computerUseEnabled,
+  compact,
+  onToggleComputerUse,
+}: {
+  computerUseEnabled: boolean;
+  compact?: boolean;
+  onToggleComputerUse: () => void;
+}) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pausedFeed, setPausedFeed] = useState(false);
+
+  const fetchFrame = useCallback(async () => {
+    try {
+      const width = compact ? 640 : 1280;
+      const res = await fetch(
+        `${API_ORIGIN}/api/remote-control/screen?width=${width}&format=json&t=${Date.now()}`,
+      );
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        dataUrl?: string;
+        error?: string;
+        message?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.dataUrl) {
+        setErrorMsg(data?.message || data?.error || "获取本机屏幕失败，请检查屏幕录制权限");
+        return;
+      }
+      setDataUrl(data.dataUrl);
+      setErrorMsg(null);
+    } catch {
+      setErrorMsg("连接本机屏幕流失败");
+    }
+  }, [compact]);
+
+  useEffect(() => {
+    void fetchFrame();
+    if (pausedFeed) return;
+    const timer = window.setInterval(() => {
+      void fetchFrame();
+    }, compact ? 1500 : 1000);
+    return () => window.clearInterval(timer);
+  }, [fetchFrame, pausedFeed, compact]);
+
+  return (
+    <div
+      className="relative flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "#0d0d0f", color: "#f4f4f6" }}
+    >
+      {/* Live Video/Frame Viewport */}
+      <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+        {dataUrl ? (
+          <img
+            src={dataUrl}
+            alt="本机实时屏幕"
+            draggable={false}
+            className="h-full w-full object-contain select-none"
+          />
+        ) : (
+          <div className="flex flex-col items-center justify-center gap-2 px-4 text-center">
+            {errorMsg ? (
+              <>
+                <span className="text-[11px] leading-[1.45] text-white/75">{errorMsg}</span>
+                {!compact ? (
+                  <button
+                    type="button"
+                    onClick={() => void desktopApi.requestSystemPermission("screen_recording")}
+                    className="cursor-pointer rounded-full border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                  >
+                    前往授予屏幕录制权限
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <div className="flex items-center gap-1.5 text-[11px] text-white/60">
+                <Loader2 size={12} className="animate-spin" />
+                <span>正在连接本机画面…</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Subtle Top-Left Status Badge */}
+        <div className="pointer-events-auto absolute top-2 left-2 flex items-center gap-1.5">
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2 py-[3px] text-[10px] font-medium backdrop-blur-md"
+            style={{
+              background: "rgba(15, 15, 18, 0.72)",
+              border: "0.5px solid rgba(255, 255, 255, 0.16)",
+              color: "#f4f4f6",
+            }}
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                computerUseEnabled ? "animate-pulse" : "",
+              )}
+              style={{
+                background: computerUseEnabled ? "#34d399" : "#a1a1aa",
+              }}
+            />
+            <span>
+              {computerUseEnabled
+                ? "本机直播 · Computer Use 已默认开启"
+                : "本机直播 · Computer Use 已暂停"}
+            </span>
+          </span>
+
+          {!compact ? (
+            <>
+              <button
+                type="button"
+                onClick={onToggleComputerUse}
+                title={computerUseEnabled ? "暂停 Computer Use" : "恢复 Computer Use"}
+                className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium backdrop-blur-md transition-colors hover:bg-white/20"
+                style={{
+                  background: "rgba(15, 15, 18, 0.72)",
+                  border: "0.5px solid rgba(255, 255, 255, 0.16)",
+                  color: "#f4f4f6",
+                }}
+              >
+                {computerUseEnabled ? <Pause size={9.5} /> : <Play size={9.5} />}
+                <span>{computerUseEnabled ? "暂停操控" : "恢复操控"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPausedFeed((p) => !p)}
+                title={pausedFeed ? "恢复画面刷新" : "暂停画面刷新"}
+                className="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full backdrop-blur-md transition-colors hover:bg-white/20"
+                style={{
+                  background: "rgba(15, 15, 18, 0.72)",
+                  border: "0.5px solid rgba(255, 255, 255, 0.16)",
+                  color: "#f4f4f6",
+                }}
+              >
+                <RotateCw size={10} className={!pausedFeed ? "" : "opacity-50"} />
+              </button>
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. 小程序 (miniapp) — Pure content mode WITHOUT navigation bar              */
+/* -------------------------------------------------------------------------- */
+
+function MiniAppPureScreen({
+  miniAppId,
+  compact,
+  onSelectMiniApp,
+}: {
+  miniAppId?: string | null;
+  compact?: boolean;
+  onSelectMiniApp: (id: string) => void;
+}) {
+  const { snapshot, activeMiniAppId } = useAppState();
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  const chosen = useMemo(() => {
+    return (
+      snapshot.miniApps.find((m) => m.id === miniAppId) ??
+      snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
+      snapshot.miniApps[0]
+    );
+  }, [snapshot.miniApps, miniAppId, activeMiniAppId]);
+
+  if (!chosen) {
+    return (
+      <div
+        className="flex h-full w-full flex-col items-center justify-center gap-1.5 p-4 text-center"
+        style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
+      >
+        <AppWindow size={18} strokeWidth={1.6} className="text-[var(--ink-muted)]" />
+        <span className="text-[11.5px]">暂无已挂载的小程序</span>
+      </div>
+    );
+  }
+
+  const partition =
+    (chosen as typeof chosen & { partition?: string }).partition ||
+    (chosen.permissions?.isolateSession
+      ? `persist:3pace-app-${chosen.id}`
+      : "persist:3pace-shared");
+
+  return (
+    <div className="group/mini relative flex h-full w-full flex-col overflow-hidden bg-white">
+      {/* Pure content mode: NO navigation bar. Only subtle hover switcher if >1 miniapp in full mode */}
+      {!compact && snapshot.miniApps.length > 1 ? (
+        <div
+          className="pointer-events-auto absolute top-2 left-2 z-20 flex max-w-[75%] items-center gap-1 overflow-x-auto rounded-full p-1 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/mini:opacity-100"
+          style={{
+            background: "rgba(18, 18, 20, 0.72)",
+            border: "0.5px solid rgba(255, 255, 255, 0.14)",
+          }}
+        >
+          {snapshot.miniApps.map((app) => {
+            const active = app.id === chosen.id;
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => onSelectMiniApp(app.id)}
+                className={cn(
+                  "h-[22px] shrink-0 cursor-pointer rounded-full border-0 px-2.5 text-[11px] outline-none transition-colors",
+                  active
+                    ? "bg-white font-medium text-[#111]"
+                    : "bg-transparent font-normal text-white/80 hover:text-white",
+                )}
+              >
+                {app.name}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <div
+        className={cn(
+          "relative flex min-h-0 flex-1 flex-col",
+          compact && "pointer-events-none",
+        )}
+      >
+        {chosen.kind === "url" && chosen.url ? (
+          isElectron ? (
+            <webview
+              key={`${chosen.id}:${partition}`}
+              src={chosen.url}
+              partition={partition}
+              allowpopups={true}
+              className="h-full w-full flex-1 bg-white"
+            />
+          ) : (
+            <iframe
+              key={chosen.id}
+              title={chosen.name}
+              src={chosen.url}
+              className="h-full w-full flex-1 border-0 bg-white"
+            />
+          )
+        ) : chosen.kind === "html" ? (
+          <iframe
+            key={chosen.id}
+            title={chosen.name}
+            sandbox="allow-scripts allow-forms"
+            srcDoc={chosen.htmlContent ?? ""}
+            className="h-full w-full flex-1 border-0 bg-white"
+          />
+        ) : (
+          <div
+            className="flex h-full w-full items-center justify-center text-[11.5px]"
+            style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
+          >
+            {chosen.name}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. 浏览器 (browser) — Minimal URL bar + Electron <webview> / <iframe>       */
+/* -------------------------------------------------------------------------- */
+
+function BrowserSharedScreen({
+  browserUrl,
+  compact,
+  onPersistUrl,
+}: {
+  browserUrl?: string | null;
+  compact?: boolean;
+  onPersistUrl: (nextUrl: string) => void;
+}) {
+  const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+  const resolvedInitial = normalizeBrowserUrl(browserUrl || DEFAULT_BROWSER_URL);
+  const [currentUrl, setCurrentUrl] = useState(resolvedInitial);
+  const [urlInput, setUrlInput] = useState(resolvedInitial);
+  const webviewRef = useRef<ElectronWebviewElement | null>(null);
+
+  useEffect(() => {
+    const next = normalizeBrowserUrl(browserUrl || DEFAULT_BROWSER_URL);
+    setCurrentUrl(next);
+    setUrlInput(next);
+  }, [browserUrl]);
+
+  useEffect(() => {
+    const el = webviewRef.current;
+    if (!el || !isElectron) return;
+    const syncUrl = () => {
+      try {
+        const next = el.getURL();
+        if (next) setUrlInput(next);
+      } catch {
+        // ignore
+      }
+    };
+    el.addEventListener("did-navigate", syncUrl);
+    el.addEventListener("did-navigate-in-page", syncUrl);
+    return () => {
+      el.removeEventListener("did-navigate", syncUrl);
+      el.removeEventListener("did-navigate-in-page", syncUrl);
+    };
+  }, [isElectron, currentUrl]);
+
+  const handleNavigate = () => {
+    const next = normalizeBrowserUrl(urlInput);
+    setUrlInput(next);
+    setCurrentUrl(next);
+    onPersistUrl(next);
+    try {
+      void webviewRef.current?.loadURL(next);
+    } catch {
+      // handled via src prop
+    }
+  };
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      {/* Minimal URL bar */}
+      {!compact ? (
+        <div
+          className="flex h-[34px] shrink-0 items-center gap-1 px-2"
+          style={{
+            background: "var(--bg-panel)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <button
+            type="button"
+            disabled={!isElectron}
+            title="后退"
+            onClick={() => {
+              try {
+                webviewRef.current?.goBack();
+              } catch {
+                // ignore
+              }
+            }}
+            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
+          >
+            <ArrowLeft size={12} />
+          </button>
+          <button
+            type="button"
+            title="刷新"
+            onClick={() => {
+              if (isElectron) {
+                try {
+                  webviewRef.current?.reload();
+                } catch {
+                  // ignore
+                }
+              } else {
+                setCurrentUrl((prev) => prev);
+              }
+            }}
+            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <RotateCw size={11.5} />
+          </button>
+          <input
+            type="text"
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleNavigate();
+            }}
+            placeholder="输入网址并回车…"
+            className="font-mono-code min-w-0 flex-1 rounded-[6px] px-2 py-[3px] text-[11px] outline-none"
+            style={{
+              background: "var(--bg-canvas)",
+              border: "0.5px solid var(--edge-hairline)",
+              color: "var(--ink-primary)",
+            }}
+          />
+        </div>
+      ) : (
+        <div
+          className="flex h-[22px] shrink-0 items-center gap-1.5 px-2 select-none"
+          style={{
+            background: "var(--bg-panel)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <Globe size={10.5} className="shrink-0 text-[var(--ink-muted)]" />
+          <span className="font-mono-code truncate text-[10px] text-[var(--ink-tertiary)]">
+            {currentUrl.replace(/^https?:\/\//, "")}
+          </span>
+        </div>
+      )}
+
+      <div
+        className={cn(
+          "relative flex min-h-0 flex-1 flex-col bg-white",
+          compact && "pointer-events-none",
+        )}
+      >
+        {isElectron ? (
+          <webview
+            ref={webviewRef}
+            src={currentUrl}
+            partition="persist:3pace-browser"
+            allowpopups={true}
+            className="h-full w-full flex-1 bg-white"
+          />
+        ) : (
+          <iframe
+            title="共享浏览器"
+            src={currentUrl}
+            className="h-full w-full flex-1 border-0 bg-white"
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unified SharedScreenSurface Dispatcher                                     */
+/* -------------------------------------------------------------------------- */
+
+export function SharedScreenSurface({
+  kind,
+  sharedScreen,
+  memberBots,
+  compact = false,
+  onUpdateSharedScreen,
+}: SharedScreenSurfaceProps) {
+  const computerUseEnabled = sharedScreen?.computerUseEnabled ?? true;
+
+  switch (kind) {
+    case "cloud_computer":
+      return <CloudComputerScreen memberBots={memberBots} compact={compact} />;
+    case "sandbox":
+      return <SandboxScreen memberBots={memberBots} compact={compact} />;
+    case "host_screen":
+      return (
+        <HostLiveScreen
+          computerUseEnabled={computerUseEnabled}
+          compact={compact}
+          onToggleComputerUse={() =>
+            onUpdateSharedScreen({
+              activeKind: "host_screen",
+              computerUseEnabled: !computerUseEnabled,
+            })
+          }
+        />
+      );
+    case "miniapp":
+      return (
+        <MiniAppPureScreen
+          miniAppId={sharedScreen?.miniAppId}
+          compact={compact}
+          onSelectMiniApp={(id) =>
+            onUpdateSharedScreen({
+              activeKind: "miniapp",
+              miniAppId: id,
+            })
+          }
+        />
+      );
+    case "browser":
+      return (
+        <BrowserSharedScreen
+          browserUrl={sharedScreen?.browserUrl}
+          compact={compact}
+          onPersistUrl={(nextUrl) =>
+            onUpdateSharedScreen({
+              activeKind: "browser",
+              browserUrl: nextUrl,
+            })
+          }
+        />
+      );
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure Standalone Right Sidebar for Single Screen (ZERO tabs, ZERO toolbars) */
+/* -------------------------------------------------------------------------- */
+
+export function StandaloneScreenSidebar({
+  kind,
+  sharedScreen,
+  memberBots,
+  onUpdateSharedScreen,
+  onReturnToDock,
+  onCloseScreen,
+}: {
+  kind: SharedScreenKind;
+  sharedScreen?: GroupSharedScreenState | null;
+  memberBots: Bot[];
+  onUpdateSharedScreen: SharedScreenSurfaceProps["onUpdateSharedScreen"];
+  onReturnToDock: () => void;
+  onCloseScreen: () => void;
+}) {
+  return (
+    <div
+      className="group/side relative flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      <SharedScreenSurface
+        kind={kind}
+        sharedScreen={sharedScreen}
+        memberBots={memberBots}
+        compact={false}
+        onUpdateSharedScreen={onUpdateSharedScreen}
+      />
+
+      {/* Tiny floating/hover collapse & close pill — ZERO tabs, ZERO extra toolbars */}
+      <div
+        className="pointer-events-auto absolute top-2 right-2 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-60 backdrop-blur-md transition-opacity duration-150 group-hover/side:opacity-100"
+        style={{
+          background: "rgba(18, 18, 20, 0.72)",
+          border: "0.5px solid rgba(255, 255, 255, 0.16)",
+        }}
+      >
+        <button
+          type="button"
+          title="收回到卡片"
+          aria-label="收回到卡片"
+          onClick={onReturnToDock}
+          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-white/85 transition-colors hover:bg-white/15 hover:text-white"
+        >
+          <Minimize2 size={11.5} strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
+          title="关闭共享屏幕"
+          aria-label="关闭共享屏幕"
+          onClick={onCloseScreen}
+          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-white/85 transition-colors hover:bg-white/15 hover:text-white"
+        >
+          <X size={12} strokeWidth={1.9} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Draggable & Resizable Floating Screen Window (fixed z-50)                  */
+/* -------------------------------------------------------------------------- */
+
+export function FloatingScreenWindow({
+  kind,
+  sharedScreen,
+  memberBots,
+  onUpdateSharedScreen,
+  onSwitchMode,
+  onCloseScreen,
+}: {
+  kind: SharedScreenKind;
+  sharedScreen?: GroupSharedScreenState | null;
+  memberBots: Bot[];
+  onUpdateSharedScreen: SharedScreenSurfaceProps["onUpdateSharedScreen"];
+  onSwitchMode: (mode: ScreenDisplayMode) => void;
+  onCloseScreen: () => void;
+}) {
+  const [rect, setRect] = useState(() => ({
+    x: typeof window !== "undefined" ? Math.max(48, window.innerWidth - 620) : 180,
+    y: 72,
+    w: 560,
+    h: 380,
+  }));
+  const dragStateRef = useRef<{
+    type: "move" | "resize";
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origW: number;
+    origH: number;
+  } | null>(null);
+
+  const onHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.preventDefault();
+    dragStateRef.current = {
+      type: "move",
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: rect.x,
+      origY: rect.y,
+      origW: rect.w,
+      origH: rect.h,
+    };
+  };
+
+  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragStateRef.current = {
+      type: "resize",
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: rect.x,
+      origY: rect.y,
+      origW: rect.w,
+      origH: rect.h,
+    };
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const st = dragStateRef.current;
+      if (!st) return;
+      const dx = e.clientX - st.startX;
+      const dy = e.clientY - st.startY;
+      if (st.type === "move") {
+        const maxX = Math.max(0, window.innerWidth - 160);
+        const maxY = Math.max(0, window.innerHeight - 80);
+        setRect((prev) => ({
+          ...prev,
+          x: Math.max(0, Math.min(maxX, st.origX + dx)),
+          y: Math.max(0, Math.min(maxY, st.origY + dy)),
+        }));
+      } else {
+        setRect((prev) => ({
+          ...prev,
+          w: Math.max(320, Math.min(window.innerWidth - 40, st.origW + dx)),
+          h: Math.max(220, Math.min(window.innerHeight - 60, st.origH + dy)),
+        }));
+      }
+    };
+    const onPointerUp = () => {
+      dragStateRef.current = null;
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
+
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      className="fixed z-50 flex flex-col overflow-hidden rounded-[14px]"
+      style={{
+        left: rect.x,
+        top: rect.y,
+        width: rect.w,
+        height: rect.h,
+        background: "var(--bg-elevated)",
+        border: "0.5px solid var(--edge-strong)",
+        boxShadow: "var(--shadow-popover)",
+      }}
+    >
+      {/* Draggable minimal monochrome header */}
+      <div
+        onPointerDown={onHeaderPointerDown}
+        className="flex h-[32px] shrink-0 cursor-grab items-center justify-between gap-2 px-2.5 select-none active:cursor-grabbing"
+        style={{
+          background: "var(--bg-panel)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <PictureInPicture2 size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
+          <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+            {getSharedScreenLabel(kind)}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            title="在侧边栏展开"
+            onClick={() => onSwitchMode("sidebar")}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <PanelRight size={11.5} />
+          </button>
+          <button
+            type="button"
+            title="全屏"
+            onClick={() => onSwitchMode("fullscreen")}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <Maximize2 size={11.5} />
+          </button>
+          <button
+            type="button"
+            title="收回到卡片"
+            onClick={() => onSwitchMode("dock")}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <Minimize2 size={11.5} />
+          </button>
+          <button
+            type="button"
+            title="关闭共享屏幕"
+            onClick={onCloseScreen}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      </div>
+
+      {/* Screen Content */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <SharedScreenSurface
+          kind={kind}
+          sharedScreen={sharedScreen}
+          memberBots={memberBots}
+          compact={false}
+          onUpdateSharedScreen={onUpdateSharedScreen}
+        />
+      </div>
+
+      {/* Bottom-Right Resize Handle */}
+      <div
+        onPointerDown={onResizePointerDown}
+        title="拖拽调整尺寸"
+        className="absolute right-0 bottom-0 z-20 h-3.5 w-3.5 cursor-nwse-resize"
+      />
+    </div>,
+    document.body,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure Fullscreen Overlay (fixed inset-0 z-50, single screen + tiny exit)    */
+/* -------------------------------------------------------------------------- */
+
+export function FullscreenScreenOverlay({
+  kind,
+  sharedScreen,
+  memberBots,
+  onUpdateSharedScreen,
+  onExitFullscreen,
+}: {
+  kind: SharedScreenKind;
+  sharedScreen?: GroupSharedScreenState | null;
+  memberBots: Bot[];
+  onUpdateSharedScreen: SharedScreenSurfaceProps["onUpdateSharedScreen"];
+  onExitFullscreen: () => void;
+}) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onExitFullscreen();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onExitFullscreen]);
+
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      <SharedScreenSurface
+        kind={kind}
+        sharedScreen={sharedScreen}
+        memberBots={memberBots}
+        compact={false}
+        onUpdateSharedScreen={onUpdateSharedScreen}
+      />
+
+      {/* Tiny exit button */}
+      <button
+        type="button"
+        title="退出全屏 (Esc)"
+        aria-label="退出全屏"
+        onClick={onExitFullscreen}
+        className="fixed top-3 right-3 z-[60] inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium backdrop-blur-md transition-opacity opacity-75 hover:opacity-100"
+        style={{
+          background: "rgba(18, 18, 20, 0.78)",
+          border: "0.5px solid rgba(255, 255, 255, 0.18)",
+          color: "#ffffff",
+        }}
+      >
+        <Minimize2 size={12} />
+        <span>退出全屏</span>
+      </button>
+    </div>,
+    document.body,
+  );
+}

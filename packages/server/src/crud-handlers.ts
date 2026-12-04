@@ -1,4 +1,15 @@
-import type { AppBootstrapSnapshot, Bot, BotSlashCommand, Friend, Group, Project, ProjectNormDoc, UserProfile } from "@3pace/shared";
+import type {
+  AppBootstrapSnapshot,
+  Bot,
+  BotSlashCommand,
+  Friend,
+  Group,
+  GroupSharedScreenState,
+  Project,
+  ProjectNormDoc,
+  SharedScreenKind,
+  UserProfile,
+} from "@3pace/shared";
 import { handleAssetAndStudioMutations } from "./crud-studio.ts";
 import { type ThreePaceStore, buildDefaultProjectNormDocs } from "./db.ts";
 import { makeId } from "./permissions.ts";
@@ -27,6 +38,79 @@ function enforceExclusiveBotProjectInvariant(snap: AppBootstrapSnapshot): void {
       }
     }
   }
+}
+
+const VALID_SHARED_SCREEN_KINDS = new Set<SharedScreenKind>([
+  "cloud_computer",
+  "sandbox",
+  "host_screen",
+  "miniapp",
+  "browser",
+]);
+
+function sanitizeSharedScreenState(
+  raw: Partial<GroupSharedScreenState> | null | undefined,
+  prev: GroupSharedScreenState | null | undefined,
+  now = Date.now(),
+): GroupSharedScreenState | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object") return prev ?? null;
+
+  const hasExplicitKind = "activeKind" in raw;
+  let activeKind: SharedScreenKind | null;
+  if (hasExplicitKind) {
+    activeKind =
+      typeof raw.activeKind === "string" && VALID_SHARED_SCREEN_KINDS.has(raw.activeKind as SharedScreenKind)
+        ? (raw.activeKind as SharedScreenKind)
+        : null;
+  } else {
+    activeKind = prev?.activeKind ?? null;
+  }
+
+  let computerUseEnabled: boolean | undefined;
+  if (typeof raw.computerUseEnabled === "boolean") {
+    computerUseEnabled = raw.computerUseEnabled;
+  } else if (activeKind === "host_screen") {
+    computerUseEnabled = true;
+  } else if (activeKind === null) {
+    computerUseEnabled = false;
+  } else if (!hasExplicitKind && typeof prev?.computerUseEnabled === "boolean") {
+    computerUseEnabled = prev.computerUseEnabled;
+  }
+
+  const browserUrl =
+    activeKind === null
+      ? null
+      : "browserUrl" in raw
+        ? typeof raw.browserUrl === "string" && raw.browserUrl.trim()
+          ? raw.browserUrl.trim()
+          : null
+        : (prev?.browserUrl ?? null);
+
+  const miniAppId =
+    activeKind === null
+      ? null
+      : "miniAppId" in raw
+        ? typeof raw.miniAppId === "string" && raw.miniAppId.trim()
+          ? raw.miniAppId.trim()
+          : null
+        : (prev?.miniAppId ?? null);
+
+  const openedBy =
+    "openedBy" in raw
+      ? typeof raw.openedBy === "string" && raw.openedBy.trim()
+        ? raw.openedBy.trim()
+        : null
+      : (prev?.openedBy ?? null);
+
+  return {
+    activeKind,
+    ...(computerUseEnabled !== undefined ? { computerUseEnabled } : {}),
+    browserUrl,
+    miniAppId,
+    openedBy,
+    updatedAt: now,
+  };
 }
 
 function sanitizeNormDocs(raw: unknown, prefixId: string, now = Date.now()): ProjectNormDoc[] {
@@ -412,6 +496,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if (!group) throw new Error(`Group not found: ${groupId}`);
         const now = Date.now();
         const prevNormDocs = group.normDocs;
+        const prevSharedScreen = group.sharedScreen;
         Object.assign(group, body, { id: group.id });
         if ("activeWorkflowId" in body) {
           group.activeWorkflowId = body.activeWorkflowId ?? null;
@@ -421,6 +506,11 @@ export function handleEntityMutations(store: ThreePaceStore) {
         }
         if ("discussionState" in body) {
           group.discussionState = body.discussionState ?? null;
+        }
+        if ("sharedScreen" in body) {
+          group.sharedScreen = sanitizeSharedScreenState(body.sharedScreen, prevSharedScreen, now);
+        } else {
+          group.sharedScreen = prevSharedScreen;
         }
         if ("recipientRouting" in body && body.recipientRouting) {
           group.recipientRouting = body.recipientRouting;
@@ -458,6 +548,16 @@ export function handleEntityMutations(store: ThreePaceStore) {
           }
         }
         return { ok: true, group };
+      });
+    },
+
+    patchGroupSharedScreen(groupId: string, body: Partial<GroupSharedScreenState> | null) {
+      return store.mutate("group_shared_screen_updated", (snap) => {
+        const group = snap.groups.find((g) => g.id === groupId);
+        if (!group) throw new Error(`Group not found: ${groupId}`);
+        const now = Date.now();
+        group.sharedScreen = sanitizeSharedScreenState(body, group.sharedScreen, now);
+        return { ok: true, group, sharedScreen: group.sharedScreen };
       });
     },
 

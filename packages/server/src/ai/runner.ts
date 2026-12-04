@@ -1394,6 +1394,34 @@ export function buildSystemContext(
       parts.push(`[Group: ${group.name} — Norms & Memory]\n${formattedGroupNorms}`);
     }
   }
+  const sharedScreen = group?.sharedScreen;
+  const activeScreenKind = sharedScreen?.activeKind ?? null;
+  if (sharedScreen && activeScreenKind) {
+    const screenLabels: Record<typeof activeScreenKind, string> = {
+      cloud_computer: "后台电脑",
+      sandbox: "隔离沙箱",
+      host_screen: "本机屏幕",
+      miniapp: "小程序",
+      browser: "浏览器",
+    };
+    const label = screenLabels[activeScreenKind] ?? activeScreenKind;
+    const ssLines: string[] = [
+      `[群聊共享屏幕 — 当前已开启：${label}]`,
+      `当前群聊的所有成员都在实时观看并共享这个「${label}」屏幕。所有可视化展示、界面检查、页面操作或屏幕交互都应直接在此共享屏幕上进行，方便群内所有人实时同步看到结果。`,
+    ];
+    if (activeScreenKind === "browser" && sharedScreen.browserUrl) {
+      ssLines.push(`当前浏览器共享地址：${sharedScreen.browserUrl}`);
+    }
+    if (activeScreenKind === "miniapp" && sharedScreen.miniAppId) {
+      ssLines.push(`当前共享小程序 ID：${sharedScreen.miniAppId}`);
+    }
+    if (activeScreenKind === "host_screen" && sharedScreen.computerUseEnabled !== false) {
+      ssLines.push(
+        "用户已开启本机 Mac 实时共享屏幕，且默认开启了 Computer Use 权限：你可以直接在用户的 Mac 屏幕上执行 Computer Use 键鼠与界面操作，用户正在实时观看。",
+      );
+    }
+    parts.push(ssLines.join("\n"));
+  }
   if (contextCapsule) {
     const doc = snap.docs.find((d) => d.id === contextCapsule.targetId);
     if (doc?.kind === "sheet" && doc.sheets?.[0]) {

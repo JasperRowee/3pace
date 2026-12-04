@@ -19,6 +19,8 @@ import type {
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
+  GroupSharedScreenState,
+  SharedScreenKind,
   LiveTaskCardPayload,
   LocalFileNode,
   McpServerItem,
@@ -506,6 +508,21 @@ export const desktopApi = {
 
   patchGroup: (groupId: string, patch: Partial<Group>) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  patchGroupSharedScreen: (
+    groupId: string,
+    payload: {
+      activeKind: SharedScreenKind | null;
+      computerUseEnabled?: boolean;
+      browserUrl?: string | null;
+      miniAppId?: string | null;
+      openedBy?: string | null;
+    },
+  ) =>
+    reqJson<{ ok?: boolean; sharedScreen?: GroupSharedScreenState | null }>(
+      `/api/groups/${encodeURIComponent(groupId)}/shared-screen`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
 
   deleteGroup: (groupId: string) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }).then((r) => r.ok),
@@ -1418,6 +1435,14 @@ export const desktopApi = {
   async approveArenaV2Contestant(sessionId: string, contestantId: string): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
     const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
       `/api/arena/sessions/${encodeURIComponent(sessionId)}/contestants/${encodeURIComponent(contestantId)}/approve`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async stopArenaV2Contestant(sessionId: string, contestantId: string): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+      `/api/arena/sessions/${encodeURIComponent(sessionId)}/contestants/${encodeURIComponent(contestantId)}/stop`,
       { method: "POST", body: "{}" },
     );
     return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };

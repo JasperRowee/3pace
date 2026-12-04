@@ -708,6 +708,9 @@ export function createRequestHandler(
         }
         return sendJson(res, 200, created);
       }
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId/shared-screen"))) {
+        return sendJson(res, 200, crud.patchGroupSharedScreen(params.groupId!, body));
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/groups/:groupId"))) {
         const prevGroup = store.getSnapshot().groups.find((g) => g.id === params!.groupId);
         const prevMemberFriendIds = prevGroup ? [...prevGroup.memberFriendIds] : [];

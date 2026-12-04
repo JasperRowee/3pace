@@ -39,6 +39,7 @@ import {
   listArenaV2Sessions,
   listModelLabRuns,
   revealArenaV2Session,
+  stopArenaV2Contestant,
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
 import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
@@ -1026,6 +1027,19 @@ export async function handleExtendedMutationRoute(
   if (arenaApproveParams?.id && arenaApproveParams?.contestantId) {
     try {
       const session = approveArenaV2Contestant(store, arenaApproveParams.id, arenaApproveParams.contestantId);
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found") ? 404 : 400;
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const arenaStopParams =
+    method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/contestants/:cid/stop") : null;
+  if (arenaStopParams?.id && arenaStopParams?.cid) {
+    try {
+      const session = await stopArenaV2Contestant(store, arenaStopParams.id, arenaStopParams.cid);
       return { handled: true, status: 200, payload: { ok: true, session } };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

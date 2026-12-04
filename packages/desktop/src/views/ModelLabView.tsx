@@ -11,7 +11,7 @@ import {
   type TierRoutingDomainId,
   detectModelFamily,
 } from "@3pace/shared";
-import { Badge, Button, Switch } from "@3pace/ui";
+import { Badge, Button } from "@3pace/ui";
 import {
   ArrowDown,
   ArrowUp,
@@ -50,7 +50,7 @@ import { useAppState } from "../state/AppStateContext.tsx";
 import { ArenaV2Workspace } from "./modellab/ArenaV2Workspace.tsx";
 import { BrandLogo } from "./studio/BrandLogo.tsx";
 
-type ModelLabTab = "tier_routing" | "blind_arena" | "domain_scoreboard" | "history";
+type ModelLabTab = "domain_scoreboard" | "tier_routing" | "blind_arena";
 type AaFilterMode = "all" | "local";
 type ModelFamilyFilter =
   | "all"
@@ -2151,7 +2151,7 @@ export interface ModelLabViewProps {
 
 export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewProps = {}) {
   const { snapshot, refreshSnapshot } = useAppState();
-  const [tab, setTab] = useState<ModelLabTab>("tier_routing");
+  const [tab, setTab] = useState<ModelLabTab>("domain_scoreboard");
 
   // Tab 1: Tier Priority Routing & Auto-Fallback State
   const [tierRouting, setTierRouting] = useState<ModelTierRoutingConfig>(() =>
@@ -2200,7 +2200,6 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const [aaFilter, setAaFilter] = useState<AaFilterMode>("all");
   const [aaFamilyFilter, setAaFamilyFilter] = useState<ModelFamilyFilter>("all");
   const [showAllEffortTiers, setShowAllEffortTiers] = useState(false);
-  const [showUnboundModels, setShowUnboundModels] = useState(false);
   const [syncingAa, setSyncingAa] = useState(false);
   const [aaMeta, setAaMeta] = useState<{ source?: string; updatedAt?: string; hasApiKey?: boolean }>({});
 
@@ -2657,21 +2656,18 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     return set;
   }, [engineStatuses, unifiedScoreboardEntries]);
 
-  /** Dynamic platform filter pills: only connected platforms by default, or all 8 when showUnboundModels is toggled on. */
+  /** Dynamic platform filter pills for connected-only pickers (tier routing / arena). */
   const visibleFamilyFilters = useMemo(() => {
-    if (showUnboundModels || connectedPlatforms.size === 0) {
+    if (connectedPlatforms.size === 0) {
       return MODEL_FAMILY_FILTERS;
     }
     return MODEL_FAMILY_FILTERS.filter(
       (f) => f.id === "all" || connectedPlatforms.has(f.id),
     );
-  }, [showUnboundModels, connectedPlatforms]);
+  }, [connectedPlatforms]);
 
   useEffect(() => {
-    if (showUnboundModels || connectedPlatforms.size === 0) return;
-    if (aaFamilyFilter !== "all" && !connectedPlatforms.has(aaFamilyFilter)) {
-      setAaFamilyFilter("all");
-    }
+    if (connectedPlatforms.size === 0) return;
     if (tierPickerFamily !== "all" && !connectedPlatforms.has(tierPickerFamily)) {
       setTierPickerFamily("all");
     }
@@ -2682,9 +2678,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       setJudgeFamilyFilter("all");
     }
   }, [
-    showUnboundModels,
     connectedPlatforms,
-    aaFamilyFilter,
     tierPickerFamily,
     contenderFamilyFilter,
     judgeFamilyFilter,
@@ -2722,7 +2716,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   useEffect(() => {
     if (!pendingRun) return;
-    setTab("history");
+    setTab("blind_arena");
     if (pendingRun.runId) {
       setActiveHistoryRunId(pendingRun.runId);
       setExpandedHistoryRunId(pendingRun.runId);
@@ -2841,9 +2835,6 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   const displayedDomainRows = useMemo<ScoreboardComputedRow[]>(() => {
     let rows = globalOrderedDomainRows;
-    if (!showUnboundModels && connectedPlatforms.size > 0) {
-      rows = rows.filter((r) => connectedPlatforms.has(r.familyBucket));
-    }
     if (aaFilter === "local") {
       rows = rows.filter((r) => r.entry.connected);
     }
@@ -2861,7 +2852,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       rows = topOnly;
     }
     return rows;
-  }, [globalOrderedDomainRows, showUnboundModels, connectedPlatforms, aaFilter, aaFamilyFilter, showAllEffortTiers]);
+  }, [globalOrderedDomainRows, aaFilter, aaFamilyFilter, showAllEffortTiers]);
 
   const firstConnectedKeyInDomain = useMemo(
     () => globalOrderedDomainRows.find((r) => r.entry.connected)?.canonicalKey ?? null,
@@ -3186,7 +3177,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const filteredContenderOptions = useMemo(() => {
     const q = contenderSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
-      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+      if (connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
         return false;
       }
       if (contenderFamilyFilter !== "all" && m.familyBucket !== contenderFamilyFilter) {
@@ -3199,12 +3190,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, showUnboundModels, connectedPlatforms, contenderSearch, contenderFamilyFilter]);
+  }, [selectableModels, connectedPlatforms, contenderSearch, contenderFamilyFilter]);
 
   const filteredJudgeOptions = useMemo(() => {
     const q = judgeSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
-      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+      if (connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
         return false;
       }
       if (judgeFamilyFilter !== "all" && m.familyBucket !== judgeFamilyFilter) {
@@ -3217,7 +3208,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, showUnboundModels, connectedPlatforms, judgeSearch, judgeFamilyFilter]);
+  }, [selectableModels, connectedPlatforms, judgeSearch, judgeFamilyFilter]);
 
   const makeSlot = (
     modelOptionId: string,
@@ -4138,7 +4129,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const filteredTierPickerModels = useMemo(() => {
     const q = tierPickerSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
-      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+      if (connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
         return false;
       }
       if (tierPickerTierId && !canModelCompeteInTier(m.priceTier, tierPickerTierId)) {
@@ -4155,7 +4146,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, showUnboundModels, connectedPlatforms, tierPickerTierId, tierPickerSearch, tierPickerFamily]);
+  }, [selectableModels, connectedPlatforms, tierPickerTierId, tierPickerSearch, tierPickerFamily]);
 
   const activeRoutingDomainMeta = useMemo(
     () => ROUTING_DOMAINS.find((d) => d.id === routingDomain) ?? ROUTING_DOMAINS[0]!,
@@ -4190,26 +4181,11 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 模型实验室
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                按「板块 × 模型档次」配置顺位链与额度自动降级；实验对比优胜模型可一键设为顺位 1，AA 榜单作客观参考基准。
+                按「板块 × 模型档次」配置顺位链与额度自动降级；实验对比优胜模型可一键设为顺位 1，机构榜单作客观参考基准。
               </p>
             </div>
 
             <div className="app-no-drag flex flex-wrap items-center gap-2">
-              <div
-                className="inline-flex h-[28px] items-center rounded-full px-3"
-                style={{
-                  background: "var(--bg-card)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-                title="默认仅展示已连接平台的模型；开启后可在榜单中查看未绑定平台参考分"
-              >
-                <Switch
-                  checked={showUnboundModels}
-                  onChange={setShowUnboundModels}
-                  label="显示未绑定模型"
-                />
-              </div>
-
               {toastMessage ? (
                 <span
                   className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-3"
@@ -4250,10 +4226,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
           >
             {(
               [
+                ["domain_scoreboard", "机构榜单"],
                 ["tier_routing", "档次路由"],
                 ["blind_arena", "实验对比"],
-                ["domain_scoreboard", "AA 榜单"],
-                ["history", "历史记录"],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -4261,7 +4236,6 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 type="button"
                 onClick={() => {
                   setTab(val);
-                  if (val === "history") void fetchSavedRuns();
                   if (val === "tier_routing") {
                     void loadEngines();
                     void loadTierRouting();
@@ -4271,19 +4245,6 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 style={{ fontWeight: tab === val ? 500 : 400 }}
               >
                 <span>{label}</span>
-                {val === "history" && savedRuns.length > 0 ? (
-                  <span
-                    className="tp-tabular ml-1.5 inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full px-1"
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 500,
-                      background: "var(--bg-subtle)",
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    {savedRuns.length}
-                  </span>
-                ) : null}
               </button>
             ))}
           </div>
@@ -5360,7 +5321,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               {/* Filter Strip: Family Filter + Local Toggle + Effort Tiers Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex flex-wrap items-center gap-1" role="group" aria-label="模型家族筛选">
-                  {visibleFamilyFilters.map((fam) => {
+                  {MODEL_FAMILY_FILTERS.map((fam) => {
                     const active = aaFamilyFilter === fam.id;
                     return (
                       <button
@@ -5689,8 +5650,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                     {TIER_LABEL_MAP[basePriceTier]}
                                   </span>
 
-                                  {showUnboundModels &&
-                                  connectedPlatforms.size > 0 &&
+                                  {connectedPlatforms.size > 0 &&
                                   !connectedPlatforms.has(row.familyBucket) ? (
                                     <span
                                       className="shrink-0 rounded-full px-1.5 py-0.5"
@@ -6223,288 +6183,17 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 </div>
               </div>
             </section>
-          ) : tab === "blind_arena" ? (
-            /* Tab 2 — 10-Point Split-Screen Blind Arena v2 */
+          ) : (
+            /* Tab 3 — 10-Point Split-Screen Blind Arena v2 */
             <ArenaV2Workspace
               engineStatuses={engineStatuses}
               selectableModels={selectableModels}
               skills={snapshot.skills}
+              currentUser={{
+                name: snapshot.me.name,
+                avatarUrl: snapshot.me.avatarUrl,
+              }}
             />
-          ) : (
-            /* Tab 3 — 实验记录 (Persistent Arena History) */
-            <section className="flex flex-col gap-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 style={{ fontSize: 15, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
-                    实验记录
-                  </h2>
-                  <p style={{ margin: "2px 0 0", fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                    自动保存最近 100 次盲测结果（含提示词、思考档位、系统提示词模式、技能/工作流、耗时、Token 与费用估算），点击任意记录即可加载并排输出。
-                  </p>
-                </div>
-
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={loadingRuns}
-                  onClick={() => void fetchSavedRuns()}
-                >
-                  <RefreshCw size={12} className={loadingRuns ? "animate-spin" : ""} />
-                  <span>刷新记录</span>
-                </Button>
-              </div>
-
-              {loadingRuns && savedRuns.length === 0 ? (
-                <div
-                  className="flex min-h-[180px] flex-col items-center justify-center gap-2 rounded-[15px] p-6"
-                  style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <Loader2 size={18} className="animate-spin" style={{ color: "var(--ink-tertiary)" }} />
-                  <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>正在加载实验记录…</span>
-                </div>
-              ) : savedRuns.length === 0 ? (
-                <div
-                  className="flex min-h-[180px] flex-col items-center justify-center gap-2.5 rounded-[15px] p-8 text-center"
-                  style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <Clock size={20} style={{ color: "var(--ink-muted)" }} />
-                  <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    暂无实验记录
-                  </div>
-                  <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
-                    在「多模型盲测」中完成一次运行后，系统会自动归档至本机实验记录。
-                  </p>
-                  <Button size="xs" variant="primary" onClick={() => setTab("blind_arena")}>
-                    前往多模型盲测
-                  </Button>
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  {savedRuns.map((run) => {
-                    const domainLabel =
-                      SCOREBOARD_DOMAINS.find((d) => d.id === run.domain)?.label ?? null;
-                    const contestantCount = run.results?.length ?? 0;
-                    const totalCost = (run.results ?? []).reduce(
-                      (acc, r) => acc + (typeof r.estimatedCostUsd === "number" ? r.estimatedCostUsd : 0),
-                      0,
-                    );
-                    const previewItems = (run.results ?? []).slice(0, 4);
-
-                    const isHighlighted = activeHistoryRunId === run.id;
-                    const isInlineExpanded = expandedHistoryRunId === run.id;
-
-                    return (
-                      <div
-                        key={run.id}
-                        className="flex flex-col overflow-hidden rounded-[14px] transition-colors"
-                        style={{
-                          background: isHighlighted ? "var(--bg-subtle)" : "var(--bg-card)",
-                          border: isHighlighted
-                            ? "1px solid var(--ink-primary)"
-                            : "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => handleLoadSavedRun(run)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              handleLoadSavedRun(run);
-                            }
-                          }}
-                          className="group flex cursor-pointer items-start justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
-                        >
-                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className="tp-tabular"
-                              style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
-                            >
-                              {formatRunTimestamp(run.createdAt)}
-                            </span>
-                            {domainLabel ? (
-                              <span
-                                className="inline-flex h-[18px] items-center rounded-full px-2"
-                                style={{
-                                  background: "var(--bg-elevated)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                  fontSize: 10.5,
-                                  color: "var(--ink-secondary)",
-                                }}
-                              >
-                                {domainLabel}
-                              </span>
-                            ) : null}
-                            <span
-                              className="tp-tabular"
-                              style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
-                            >
-                              {contestantCount} 个候选
-                            </span>
-                            {typeof run.bestScore === "number" ? (
-                              <Badge tone="online">最高均分 {run.bestScore.toFixed(1)}</Badge>
-                            ) : null}
-                            {totalCost > 0 ? (
-                              <span
-                                className="tp-tabular"
-                                style={{ fontSize: 11, color: "var(--ink-muted)" }}
-                              >
-                                预估总费 {formatEstimatedCostUsd(totalCost)}
-                              </span>
-                            ) : null}
-                          </div>
-
-                          <div
-                            className="line-clamp-2"
-                            style={{
-                              fontSize: 13,
-                              fontWeight: 500,
-                              lineHeight: 1.45,
-                              color: "var(--ink-primary)",
-                            }}
-                          >
-                            {run.prompt}
-                          </div>
-
-                          {previewItems.length > 0 ? (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {previewItems.map((r, rIdx) => {
-                                const eff = formatEffortLevelShort(r.effortLevel);
-                                const pMode = formatSystemPromptModeBadge(
-                                  r.systemPromptMode,
-                                  r.sourceBotName,
-                                );
-                                const tags = [eff ? `思考:${eff}` : null, pMode].filter(Boolean);
-                                return (
-                                  <span
-                                    key={`${run.id}_${r.id}_${rIdx}`}
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                                    style={{
-                                      background: "var(--bg-elevated)",
-                                      border: "0.5px solid var(--edge-hairline)",
-                                      fontSize: 10.5,
-                                      fontWeight: 400,
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    <span style={{ fontWeight: 500, color: "var(--ink-primary)" }}>
-                                      {formatCleanModelLabel(r.model, r.label)}
-                                    </span>
-                                    {tags.length > 0 ? (
-                                      <span style={{ color: "var(--ink-muted)" }}>
-                                        · {tags.join(" · ")}
-                                      </span>
-                                    ) : null}
-                                  </span>
-                                );
-                              })}
-                              {contestantCount > 4 ? (
-                                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                                  等 {contestantCount} 项
-                                </span>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedHistoryRunId((prev) => (prev === run.id ? null : run.id));
-                            }}
-                            className="inline-flex h-[26px] items-center rounded-full px-2.5 cursor-pointer"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              fontSize: 11.5,
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            {isInlineExpanded ? "收起对比" : "并排预览"}
-                          </button>
-                          <span
-                            className="inline-flex h-[26px] items-center rounded-full px-2.5"
-                            style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              fontSize: 11.5,
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            查看结果
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="删除此实验记录"
-                            title="删除此实验记录"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteSavedRun(run.id);
-                            }}
-                            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
-                            style={{ color: "var(--ink-muted)" }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                        </div>
-
-                        {isInlineExpanded && (run.results?.length ?? 0) > 0 ? (
-                          <div
-                            className="grid gap-2.5 px-4 py-3"
-                            style={{
-                              borderTop: "0.5px solid var(--edge-hairline)",
-                              background: "var(--bg-elevated)",
-                              gridTemplateColumns: `repeat(${Math.min(3, Math.max(1, run.results.length))}, minmax(0, 1fr))`,
-                            }}
-                          >
-                            {run.results.map((resItem, rIdx) => (
-                              <div
-                                key={`${run.id}:preview:${resItem.id}:${rIdx}`}
-                                className="flex flex-col gap-1.5 rounded-[10px] p-2.5"
-                                style={{
-                                  background: "var(--bg-card)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span
-                                    className="truncate"
-                                    style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
-                                  >
-                                    {formatCleanModelLabel(resItem.model, resItem.label)}
-                                  </span>
-                                  <span
-                                    className="tp-tabular shrink-0"
-                                    style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
-                                  >
-                                    {(resItem.durationMs / 1000).toFixed(1)}s
-                                  </span>
-                                </div>
-                                <div
-                                  className="max-h-[220px] overflow-y-auto whitespace-pre-wrap"
-                                  style={{
-                                    fontSize: 11.5,
-                                    lineHeight: 1.55,
-                                    color: resItem.ok ? "var(--ink-secondary)" : "var(--status-danger)",
-                                  }}
-                                >
-                                  {resItem.ok ? resItem.output : resItem.error || "调用失败"}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
           )}
         </div>
       </div>

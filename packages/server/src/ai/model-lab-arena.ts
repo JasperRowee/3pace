@@ -868,7 +868,7 @@ export async function runModelLabArena(
 
 export const ARENA_V2_SESSIONS_FILENAME = "arena-v2-sessions.json";
 const MAX_PERSISTED_ARENA_V2_SESSIONS = 100;
-const ARENA_V2_EXEC_TIMEOUT_MS = 120_000;
+const ARENA_V2_EXEC_TIMEOUT_MS = 600_000;
 const ARENA_V2_PLAN_TIMEOUT_MS = 45_000;
 const ARENA_V2_JUDGE_TIMEOUT_MS = 45_000;
 const ARENA_V2_STREAM_PERSIST_MS = 350;
@@ -877,30 +877,30 @@ const MAX_CODE_DIFF_BYTES = 32 * 1024;
 const MAX_PREVIEW_HTML_BYTES = 256 * 1024;
 
 const ARENA_V2_CODENAMES = [
-  "星尘",
-  "棱镜",
-  "微风",
-  "赤道",
-  "回声",
-  "琥珀",
-  "远航",
-  "青岚",
-  "白昼",
-  "深空",
-  "折光",
-  "浮标",
-  "雾岛",
-  "晨汐",
-  "云帆",
-  "星轨",
-  "砾石",
-  "静潮",
-  "光栅",
-  "雪松",
-  "曜石",
-  "风铃",
-  "原野",
-  "月影",
+  "Nova",
+  "Atlas",
+  "Juno",
+  "Orion",
+  "Lyra",
+  "Echo",
+  "Vega",
+  "Kira",
+  "Milo",
+  "Sora",
+  "Nora",
+  "Finn",
+  "Iris",
+  "Zara",
+  "Cora",
+  "Theo",
+  "Maya",
+  "Liam",
+  "Aria",
+  "Ezra",
+  "Cleo",
+  "Sage",
+  "Wren",
+  "Lumi",
 ] as const;
 
 const ARENA_V2_AVATAR_SHAPES = ["circle", "squircle", "shield", "hex", "capsule"] as const;
@@ -985,7 +985,12 @@ const liveArenaV2Sessions = new Map<string, ArenaV2Session>();
 const arenaV2AccountOverrides = new Map<string, string | null>();
 const arenaV2JudgingStarted = new Set<string>();
 const arenaV2ActiveHandles = new Map<string, Set<StreamRunHandle>>();
+const arenaV2ContestantHandles = new Map<string, { handle: StreamRunHandle; manualStop: boolean }>();
 const arenaV2LastStreamPersist = new Map<string, number>();
+
+function arenaV2ContestantKey(sessionId: string, contestantId: string): string {
+  return `${sessionId}:${contestantId}`;
+}
 
 function arenaV2CacheKey(dataDir: string, sessionId: string): string {
   return `${path.resolve(dataDir)}::${sessionId}`;
@@ -1113,6 +1118,18 @@ export function deleteArenaV2Session(dataDir: string, id: string): boolean {
       }
     }
     arenaV2ActiveHandles.delete(key);
+  }
+  const contestantPrefix = `${cleanId}:`;
+  for (const [ckey, entry] of arenaV2ContestantHandles.entries()) {
+    if (ckey.startsWith(contestantPrefix)) {
+      try {
+        entry.handle.controller.abort();
+        entry.handle.child?.kill("SIGTERM");
+      } catch {
+        // ignore abort failures
+      }
+      arenaV2ContestantHandles.delete(ckey);
+    }
   }
 
   const hadLive = liveArenaV2Sessions.delete(key);
@@ -1389,22 +1406,34 @@ async function prepareArenaCodeSandbox(store: ThreePaceStore): Promise<{ workDir
   }
 }
 
-async function captureArenaCodeArtifacts(
-  workDir: string | null,
-  outputText: string,
-): Promise<{ codeDiff: string | null; previewHtml: string | null }> {
+export interface CollectedSandboxArtifacts {
+  codeDiff: string | null;
+  previewHtml: string | null;
+  files: string[];
+  fileSummary: string | null;
+}
+
+const COLLECTIBLE_TEXT_EXT_RE =
+  /\.(html?|css|scss|less|js|mjs|cjs|jsx|ts|tsx|json|md|txt|py|rb|go|rs|java|kt|swift|sh|yaml|yml|toml|svg|xml|sql|vue|svelte)$/i;
+
+export async function collectSandboxArtifacts(
+  worktreeDir: string | null,
+  outputText = "",
+): Promise<CollectedSandboxArtifacts> {
   let codeDiff: string | null = null;
   let previewHtml: string | null = null;
+  let relFiles: string[] = [];
 
-  if (workDir && fs.existsSync(workDir)) {
-    const files = walkFilesLimited(workDir, 3, 40);
+  if (worktreeDir && fs.existsSync(worktreeDir)) {
+    const files = walkFilesLimited(worktreeDir, 2, 40);
+    relFiles = files.map((f) => path.relative(worktreeDir, f));
 
     // 1. Look for generated HTML files (prefer index.html)
     const htmlFiles = files.filter((f) => /\.(html|htm)$/i.test(f));
     htmlFiles.sort((a, b) => {
       const aIndex = path.basename(a).toLowerCase() === "index.html" ? 0 : 1;
       const bIndex = path.basename(b).toLowerCase() === "index.html" ? 0 : 1;
-      return aIndex - bIndex;
+      return aIndex - bIndex || a.length - b.length;
     });
     if (htmlFiles[0]) {
       try {
@@ -1417,22 +1446,31 @@ async function captureArenaCodeArtifacts(
       }
     }
 
-    // 2. Capture git diff if workDir is inside a git worktree
+    // 2. Capture git diff + untracked files if worktreeDir is inside a git repo
     const diffChunks: string[] = [];
+    let totalDiffBytes = 0;
     let gotGitDiff = false;
+    const pushChunk = (chunk: string) => {
+      if (!chunk || totalDiffBytes >= MAX_CODE_DIFF_BYTES) return;
+      const remaining = MAX_CODE_DIFF_BYTES - totalDiffBytes;
+      const clipped = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+      diffChunks.push(clipped);
+      totalDiffBytes += clipped.length;
+    };
+
     try {
-      const { stdout: trackedDiff } = await execFileAsync("git", ["-C", workDir, "diff", "HEAD"], {
+      const { stdout: trackedDiff } = await execFileAsync("git", ["-C", worktreeDir, "diff", "HEAD"], {
         timeout: 10_000,
         maxBuffer: 2 * 1024 * 1024,
         encoding: "utf8",
       });
       if (trackedDiff.trim()) {
-        diffChunks.push(trackedDiff.trim());
+        pushChunk(trackedDiff.trim());
         gotGitDiff = true;
       }
       const { stdout: statusOut } = await execFileAsync(
         "git",
-        ["-C", workDir, "status", "--porcelain"],
+        ["-C", worktreeDir, "status", "--porcelain"],
         { timeout: 10_000, encoding: "utf8" },
       );
       const untracked = statusOut
@@ -1440,13 +1478,17 @@ async function captureArenaCodeArtifacts(
         .filter((line) => line.startsWith("?? "))
         .map((line) => line.slice(3).trim())
         .filter(Boolean);
-      for (const rel of untracked.slice(0, 12)) {
-        const abs = path.join(workDir, rel);
+      for (const rel of untracked.slice(0, 16)) {
+        if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
+        const abs = path.join(worktreeDir, rel);
         try {
           if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-          const content = fs.readFileSync(abs, "utf8").slice(0, 4096);
+          const stat = fs.statSync(abs);
+          if (stat.size > 128 * 1024) continue;
+          const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
+          const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
           const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
-          diffChunks.push(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+          pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
           gotGitDiff = true;
         } catch {
           // skip unreadable/binary
@@ -1456,15 +1498,25 @@ async function captureArenaCodeArtifacts(
       // not a git repo — fall back to created files scan
     }
 
+    // 3. Fallback: read key generated source files directly (e.g. non-git sandbox or empty git diff)
     if (!gotGitDiff && files.length > 0) {
-      for (const abs of files.slice(0, 12)) {
-        const rel = path.relative(workDir, abs);
+      const sortedFiles = files.slice().sort((a, b) => {
+        const aScore = path.basename(a).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(a) ? 1 : 2;
+        const bScore = path.basename(b).toLowerCase() === "index.html" ? 0 : COLLECTIBLE_TEXT_EXT_RE.test(b) ? 1 : 2;
+        return aScore - bScore || a.length - b.length;
+      });
+      for (const abs of sortedFiles.slice(0, 16)) {
+        if (totalDiffBytes >= MAX_CODE_DIFF_BYTES) break;
+        const rel = path.relative(worktreeDir, abs);
         try {
           const stat = fs.statSync(abs);
-          if (stat.size > 64 * 1024) continue;
-          const content = fs.readFileSync(abs, "utf8").slice(0, 4096);
+          if (stat.size > 128 * 1024) continue;
+          if (!COLLECTIBLE_TEXT_EXT_RE.test(abs) && stat.size > 16 * 1024) continue;
+          const perFileCap = Math.min(16 * 1024, MAX_CODE_DIFF_BYTES - totalDiffBytes);
+          const content = fs.readFileSync(abs, "utf8").slice(0, perFileCap);
+          if (content.includes("\u0000")) continue; // skip binary
           const lines = content.split(/\r?\n/).map((l) => `+${l}`).join("\n");
-          diffChunks.push(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
+          pushChunk(`--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${content.split(/\r?\n/).length} @@\n${lines}`);
         } catch {
           // ignore
         }
@@ -1487,7 +1539,12 @@ async function captureArenaCodeArtifacts(
     }
   }
 
-  return { codeDiff, previewHtml };
+  const fileSummary =
+    relFiles.length > 0
+      ? `已生成文件 (${relFiles.length}): ${relFiles.slice(0, 15).join(", ")}${relFiles.length > 15 ? " ..." : ""}`
+      : null;
+
+  return { codeDiff, previewHtml, files: relFiles, fileSummary };
 }
 
 async function loadMediaGenModuleSafe(): Promise<DynamicMediaGenModule | null> {
@@ -1783,6 +1840,9 @@ async function executeArenaV2Contestant(
   const execStepId = run.stepsLog[run.stepsLog.length - 1]?.id ?? "";
   const inputTokens = estimateTokenCount(systemContext ? `${systemContext}\n\n${session.prompt}` : session.prompt);
   const runHandle: StreamRunHandle = { controller: new AbortController() };
+  const contestantKey = arenaV2ContestantKey(session.id, contestant.id);
+  const contestantEntry = { handle: runHandle, manualStop: false };
+  arenaV2ContestantHandles.set(contestantKey, contestantEntry);
   const unregister = registerArenaV2Handle(store.dataDir, session.id, runHandle);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1866,8 +1926,8 @@ async function executeArenaV2Contestant(
       }
     }
 
-    if (session.mediaKind === "code") {
-      const artifacts = await captureArenaCodeArtifacts(workDir, run.outputText);
+    if (session.mediaKind === "code" || workDir) {
+      const artifacts = await collectSandboxArtifacts(workDir, run.outputText);
       run.codeDiff = artifacts.codeDiff;
       run.previewHtml = artifacts.previewHtml;
     }
@@ -1882,21 +1942,56 @@ async function executeArenaV2Contestant(
     run.error = null;
     if (execStepId) updateRunStepStatus(run, execStepId, "done", "生成完成");
   } catch (err) {
+    if (contestantEntry.manualStop) {
+      // Already finalized by stopArenaV2Contestant
+      return;
+    }
     const errMsg = timedOut
       ? `${Math.round(ARENA_V2_EXEC_TIMEOUT_MS / 1000)}s 评测超时已自动终止`
       : err instanceof Error
         ? err.message
         : String(err);
+
+    const artifacts =
+      session.mediaKind === "code" || workDir
+        ? await collectSandboxArtifacts(workDir, run.outputText)
+        : { codeDiff: null, previewHtml: null, files: [], fileSummary: null };
+
+    if (artifacts.codeDiff) run.codeDiff = artifacts.codeDiff;
+    if (artifacts.previewHtml) run.previewHtml = artifacts.previewHtml;
+
+    const hasRealArtifacts = Boolean(
+      artifacts.previewHtml || artifacts.codeDiff || artifacts.files.length > 0,
+    );
+    const wasAbortedOrTimedOut = timedOut || runHandle.controller.signal.aborted;
+
     run.completedAt = Date.now();
     run.durationMs = Math.max(1, run.completedAt - startedAt);
+    if (!run.outputText.trim() && artifacts.fileSummary) {
+      run.outputText = artifacts.fileSummary;
+    }
     run.tokens = inputTokens + estimateTokenCount(run.outputText);
     run.estimatedUsd = estimateCostUsd(contestant.model, inputTokens, estimateTokenCount(run.outputText));
     run.title = run.title || extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
-    run.status = "failed";
-    run.error = errMsg;
-    if (execStepId) updateRunStepStatus(run, execStepId, "failed", errMsg);
+
+    if (wasAbortedOrTimedOut && hasRealArtifacts) {
+      run.status = "done";
+      run.error = null;
+      const finishNote = timedOut
+        ? "已收集已生成产物（执行超时自动收尾）"
+        : "已收集已生成产物（执行中止自动收尾）";
+      if (execStepId) updateRunStepStatus(run, execStepId, "done", finishNote);
+      appendRunStep(run, finishNote, "done", artifacts.fileSummary ?? undefined);
+    } else {
+      run.status = "failed";
+      run.error = errMsg;
+      if (execStepId) updateRunStepStatus(run, execStepId, "failed", errMsg);
+    }
   } finally {
     if (timer) clearTimeout(timer);
+    if (arenaV2ContestantHandles.get(contestantKey) === contestantEntry) {
+      arenaV2ContestantHandles.delete(contestantKey);
+    }
     unregister();
   }
 
@@ -2011,7 +2106,7 @@ function buildArenaV2BlindJudgePrompt(
   const blocks = anonymizedWorks
     .map(
       (w) =>
-        `=== ${w.label} ===\n${(w.content || "（空输出）").slice(0, 5000)}\n=== ${w.label} 结束 ===`,
+        `=== ${w.label} ===\n${(w.content || "（空输出）").slice(0, 12000)}\n=== ${w.label} 结束 ===`,
     )
     .join("\n\n");
 
@@ -2242,7 +2337,13 @@ async function maybeTransitionArenaV2ToJudging(store: ThreePaceStore, session: A
       parts.push(run.outputText.replace(/^\[[^\]]+\]\s*/, "").trim());
     }
     if (run?.codeDiff) {
-      parts.push(`[代码变更]\n${run.codeDiff.slice(0, 2000)}`);
+      parts.push(`[代码产物与变更]\n${run.codeDiff.slice(0, 6000)}`);
+    }
+    if (run?.previewHtml) {
+      const htmlSnippet = run.previewHtml.slice(0, 6000);
+      if (!run.codeDiff || !run.codeDiff.includes(htmlSnippet.slice(0, 120))) {
+        parts.push(`[HTML 预览源码]\n${htmlSnippet}`);
+      }
     }
     if (run?.mediaUrl) {
       parts.push(`[媒体产物] ${session.mediaKind} 已生成 (${run.mediaUrl.slice(0, 120)})`);
@@ -2445,6 +2546,99 @@ export function approveArenaV2Contestant(
   queueMicrotask(() => {
     if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
     void executeArenaV2Contestant(store, session, contestant, { skipApprovalCheck: true });
+  });
+
+  return snapshot;
+}
+
+export async function stopArenaV2Contestant(
+  store: ThreePaceStore,
+  sessionId: string,
+  contestantId: string,
+): Promise<ArenaV2Session> {
+  const session = getMutableArenaV2Session(store.dataDir, sessionId);
+  if (!session) {
+    throw new Error(`Arena session not found: ${sessionId}`);
+  }
+  const contestant = session.contestants.find((c) => c.id === contestantId);
+  const run = session.runs[contestantId];
+  if (!contestant || !run) {
+    throw new Error(`Contestant not found: ${contestantId}`);
+  }
+  if (run.status === "done" || run.status === "failed") {
+    return structuredClone(session);
+  }
+
+  const ckey = arenaV2ContestantKey(sessionId, contestantId);
+  const activeEntry = arenaV2ContestantHandles.get(ckey);
+  if (activeEntry) {
+    activeEntry.manualStop = true;
+    arenaV2ContestantHandles.delete(ckey);
+    try {
+      activeEntry.handle.controller.abort();
+      activeEntry.handle.child?.kill("SIGTERM");
+    } catch {
+      // ignore abort errors
+    }
+  }
+
+  const artifacts =
+    session.mediaKind === "code" || run.worktreeDir
+      ? await collectSandboxArtifacts(run.worktreeDir ?? null, run.outputText)
+      : { codeDiff: null, previewHtml: null, files: [], fileSummary: null };
+
+  if (artifacts.codeDiff) run.codeDiff = artifacts.codeDiff;
+  if (artifacts.previewHtml) run.previewHtml = artifacts.previewHtml;
+
+  const hasRealArtifacts = Boolean(
+    artifacts.previewHtml || artifacts.codeDiff || artifacts.files.length > 0,
+  );
+  const hasOutput = Boolean(run.outputText && run.outputText.trim().length > 0);
+  const now = Date.now();
+  const startedAt = run.startedAt ?? now;
+
+  if (!hasOutput && artifacts.fileSummary) {
+    run.outputText = artifacts.fileSummary;
+  }
+
+  run.completedAt = now;
+  run.durationMs = Math.max(1, now - startedAt);
+  const inTokens = estimateTokenCount(session.prompt);
+  const outTokens = estimateTokenCount(run.outputText);
+  run.tokens = Math.max(run.tokens, inTokens + outTokens);
+  run.estimatedUsd = Math.max(run.estimatedUsd, estimateCostUsd(contestant.model, inTokens, outTokens));
+  run.title = run.title || extractCleanSubmissionTitle(run.outputText, session.prompt, session.mediaKind);
+
+  if (hasRealArtifacts || hasOutput) {
+    run.status = "done";
+    run.error = null;
+    for (const step of run.stepsLog) {
+      if (step.status === "running") {
+        step.status = "done";
+        step.detail = "已手动停止并收尾";
+        step.at = now;
+      }
+    }
+    appendRunStep(run, "已手动停止并收集已生成产物", "done", artifacts.fileSummary ?? undefined);
+  } else {
+    run.status = "failed";
+    run.error = "已手动停止执行";
+    for (const step of run.stepsLog) {
+      if (step.status === "running") {
+        step.status = "failed";
+        step.detail = "已手动停止";
+        step.at = now;
+      }
+    }
+    appendRunStep(run, "已手动停止执行", "failed");
+  }
+
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_contestant_stopped");
+  const snapshot = structuredClone(session);
+
+  queueMicrotask(() => {
+    if (!isArenaV2SessionAlive(store.dataDir, session.id)) return;
+    void maybeTransitionArenaV2ToJudging(store, session);
   });
 
   return snapshot;

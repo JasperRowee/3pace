@@ -922,29 +922,40 @@ function shellSingleQuote(val: string): string {
   return `'${val.replace(/'/g, `'\\''`)}'`;
 }
 
+const LOGIN_PATH_BOOTSTRAP =
+  'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"';
+
 export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, isDefault: boolean): string {
   const meta = ENGINE_META.find((m) => m.engine === engine);
-  const baseCmd =
-    engine === "codex"
-      ? "codex login"
-      : engine === "claude"
-        ? "claude login"
-        : engine === "gemini"
-          ? "gemini"
-          : engine === "antigravity" || engine === "antigravity-acp"
-            ? "agy auth login"
-            : `echo '${meta?.label ?? engine} API 模式请在设置中填入 API Key'`;
-  if (isDefault || OPENAI_COMPAT_ENGINES.has(engine)) return baseCmd;
   const xdgDir = path.join(profileDir, ".config");
-  const envPrefix =
-    engine === "codex"
-      ? `CODEX_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)}`
+  const envPrefix = isDefault
+    ? ""
+    : engine === "codex"
+      ? `CODEX_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
       : engine === "claude"
-        ? `CLAUDE_CONFIG_DIR=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)}`
+        ? `CLAUDE_CONFIG_DIR=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
         : engine === "gemini"
-          ? `GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)}`
-          : `XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)}`;
-  return `${envPrefix} ${baseCmd}`;
+          ? `GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
+          : engine === "grok"
+            ? `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
+            : `XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} `;
+
+  if (engine === "codex") {
+    return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v codex >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then echo "正在自动安装 Codex CLI..." && npm install -g @openai/codex; else echo "未检测到 Node.js / npm，请先安装 Node.js (https://nodejs.org) 或在 3pace 中改用 API Key 连接" && exit 1; fi; fi; ${envPrefix}codex login`;
+  }
+  if (engine === "claude") {
+    return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v claude >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then echo "正在自动安装 Claude Code CLI..." && npm install -g @anthropic-ai/claude-code; else echo "未检测到 Node.js / npm，请先安装 Node.js (https://nodejs.org) 或在 3pace 中改用 API Key 连接" && exit 1; fi; fi; ${envPrefix}claude`;
+  }
+  if (engine === "gemini") {
+    return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v gemini >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then echo "正在自动安装 Gemini CLI..." && npm install -g @google/gemini-cli; else echo "未检测到 Node.js / npm，请先安装 Node.js (https://nodejs.org) 或在 3pace 中改用 API Key 连接" && exit 1; fi; fi; ${envPrefix}gemini`;
+  }
+  if (engine === "grok") {
+    return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v grok >/dev/null 2>&1; then echo "正在自动安装 Grok CLI..." && curl -fsSL https://grok.x.ai/install.sh | sh; fi; ${envPrefix}grok`;
+  }
+  if (engine === "antigravity" || engine === "antigravity-acp") {
+    return `${LOGIN_PATH_BOOTSTRAP}; ${envPrefix}agy auth login`;
+  }
+  return `echo '${meta?.label ?? engine} API 模式请在设置中填入 API Key'`;
 }
 
 export interface AddEngineAccountInput extends AccountBillingMetadata {
@@ -1690,8 +1701,9 @@ export function getEngineStatuses(
       quotaGuard: defGuard,
       createdAt: 0,
     };
+    const defaultConnected = cliInstalled || sysApiKeyConfigured;
     const rawAccounts: EngineAccountProfile[] = [
-      defaultAccount,
+      ...(defaultConnected ? [defaultAccount] : []),
       ...customForEngine.map((rec) => {
         const pub = toPublicAccountProfile(rec);
         pub.quota = computeQuotaForEngine(meta.engine, pub.profileDir, pub.id, false, Boolean(pub.authenticated || cliInstalled), store);
@@ -1700,7 +1712,9 @@ export function getEngineStatuses(
     ];
     const savedActive = storedAccounts.activeByEngine[meta.engine];
     const activeAccountId =
-      savedActive && rawAccounts.some((a) => a.id === savedActive) ? savedActive : defaultAccount.id;
+      savedActive && rawAccounts.some((a) => a.id === savedActive)
+        ? savedActive
+        : (rawAccounts[0]?.id ?? null);
     const accounts: EngineAccountProfile[] = rawAccounts.map((acc) => {
       const liveQuota = getCachedLiveQuota(meta.engine, acc.profileDir);
       let inferredRenewalDay = liveQuota?.inferredRenewalDay ?? null;
@@ -1719,12 +1733,12 @@ export function getEngineStatuses(
         inferredRenewalDay,
       );
     });
-    const activeProfile = accounts.find((a) => a.id === activeAccountId) ?? accounts[0]!;
+    const activeProfile = accounts.find((a) => a.id === activeAccountId) ?? accounts[0] ?? null;
 
     return {
       engine: meta.engine,
       label: meta.label,
-      accountName: activeProfile.label,
+      ...(activeProfile ? { accountName: activeProfile.label } : {}),
       cliInstalled,
       cliPath,
       apiKeyConfigured,
@@ -1734,7 +1748,7 @@ export function getEngineStatuses(
       models,
       accounts,
       activeAccountId,
-      quota: activeProfile.quota ?? computeQuotaForEngine(meta.engine, homeDir, null, true, available, store),
+      quota: activeProfile?.quota ?? computeQuotaForEngine(meta.engine, homeDir, null, true, available, store),
       available,
     };
   });

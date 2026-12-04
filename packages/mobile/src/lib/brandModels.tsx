@@ -338,30 +338,41 @@ export function BrandLogoIcon({ brand, size = 15 }: { brand: UnifiedBrandId; siz
     );
   }
 
-  // Gemini — exact official 4-color Google Gemini sparkle (#3186FF / #08B962 / #F94543 / #FABC12)
-  const g0 = `gem_g0_${gradId}`;
-  const g1 = `gem_g1_${gradId}`;
-  const g2 = `gem_g2_${gradId}`;
+  // Gemini — official 2025-2026 4-color Google brand sparkle (#EA4335 / #FBBC04 / #34A853 / #4285F4)
+  const gGreen = `gem_grn_${gradId}`;
+  const gYellow = `gem_ylw_${gradId}`;
+  const gRed = `gem_red_${gradId}`;
+  const gBlue = `gem_blu_${gradId}`;
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
       <defs>
-        <linearGradient id={g0} x1="7" y1="15.5" x2="11" y2="12" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#08B962" />
-          <stop offset="1" stopColor="#08B962" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={g1} x1="8" y1="5.5" x2="11.5" y2="11" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#F94543" />
-          <stop offset="1" stopColor="#F94543" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={g2} x1="3.5" y1="13.5" x2="17.5" y2="12" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#FABC12" />
-          <stop offset="0.46" stopColor="#FABC12" stopOpacity="0" />
-        </linearGradient>
+        <radialGradient id={gGreen} cx="11.5" cy="21" r="11.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#34A853" />
+          <stop offset="58%" stopColor="#34A853" />
+          <stop offset="100%" stopColor="#34A853" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={gYellow} cx="3.5" cy="12" r="11.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FBBC04" />
+          <stop offset="56%" stopColor="#FBBC04" />
+          <stop offset="100%" stopColor="#FBBC04" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={gRed} cx="11.5" cy="3" r="10.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#EA4335" />
+          <stop offset="55%" stopColor="#EA4335" />
+          <stop offset="82%" stopColor="#FBBC04" stopOpacity="0.65" />
+          <stop offset="100%" stopColor="#FBBC04" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={gBlue} cx="20.5" cy="12" r="11" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4285F4" />
+          <stop offset="56%" stopColor="#4285F4" />
+          <stop offset="100%" stopColor="#4285F4" stopOpacity="0" />
+        </radialGradient>
       </defs>
-      <path d={GEMINI_PATH} fill="#3186FF" />
-      <path d={GEMINI_PATH} fill={`url(#${g0})`} />
-      <path d={GEMINI_PATH} fill={`url(#${g1})`} />
-      <path d={GEMINI_PATH} fill={`url(#${g2})`} />
+      <path d={GEMINI_PATH} fill="#4285F4" />
+      <path d={GEMINI_PATH} fill={`url(#${gGreen})`} />
+      <path d={GEMINI_PATH} fill={`url(#${gYellow})`} />
+      <path d={GEMINI_PATH} fill={`url(#${gRed})`} />
+      <path d={GEMINI_PATH} fill={`url(#${gBlue})`} />
     </svg>
   );
 }

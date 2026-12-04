@@ -946,7 +946,7 @@ function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): Re
     );
   }
 
-  // 2. Google / Gemini (Official 4-pointed curved sparkle star with Gemini gradient)
+  // 2. Google / Gemini (Official 2025-2026 4-color Google brand sparkle: Red / Yellow / Green / Blue)
   if (
     norm === "gemini" ||
     norm === "googlegemini" ||
@@ -954,19 +954,42 @@ function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): Re
     norm === "antigravity" ||
     norm === "antigravityacp"
   ) {
-    const gradId = `gem_grad_${uid}`;
+    const gGreen = `gem_grn_${uid}`;
+    const gYellow = `gem_ylw_${uid}`;
+    const gRed = `gem_red_${uid}`;
+    const gBlue = `gem_blu_${uid}`;
     const starD =
       "M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z";
     return (
       <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <defs>
-          <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <radialGradient id={gGreen} cx="11.5" cy="21" r="11.5" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#34A853" />
+            <stop offset="58%" stopColor="#34A853" />
+            <stop offset="100%" stopColor="#34A853" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={gYellow} cx="3.5" cy="12" r="11.5" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FBBC04" />
+            <stop offset="56%" stopColor="#FBBC04" />
+            <stop offset="100%" stopColor="#FBBC04" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={gRed} cx="11.5" cy="3" r="10.5" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#EA4335" />
+            <stop offset="55%" stopColor="#EA4335" />
+            <stop offset="82%" stopColor="#FBBC04" stopOpacity="0.65" />
+            <stop offset="100%" stopColor="#FBBC04" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={gBlue} cx="20.5" cy="12" r="11" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="52%" stopColor="#9B72CB" />
-            <stop offset="100%" stopColor="#D96570" />
-          </linearGradient>
+            <stop offset="56%" stopColor="#4285F4" />
+            <stop offset="100%" stopColor="#4285F4" stopOpacity="0" />
+          </radialGradient>
         </defs>
-        <path d={starD} fill={`url(#${gradId})`} />
+        <path d={starD} fill="#4285F4" />
+        <path d={starD} fill={`url(#${gGreen})`} />
+        <path d={starD} fill={`url(#${gYellow})`} />
+        <path d={starD} fill={`url(#${gRed})`} />
+        <path d={starD} fill={`url(#${gBlue})`} />
       </svg>
     );
   }

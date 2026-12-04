@@ -35,6 +35,7 @@ interface PlatformSection {
   name: string;
   logoSlug: string;
   addEngineId: AiEngineId;
+  keyPlaceholder: string;
   ready: boolean;
   statusText: string;
   accounts: PlatformAccountItem[];
@@ -323,12 +324,18 @@ export function AiSettingsTab({
   const [openCodeFeedback, setOpenCodeFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [concurrencyDraft, setConcurrencyDraft] = useState(String(settings.ai.maxConcurrency));
 
-  // Add-account inline form state
+  // Add-account inline form state (for platforms with existing accounts)
   const [addingForPlatform, setAddingForPlatform] = useState<PlatformSection["id"] | null>(null);
   const [newAccLabel, setNewAccLabel] = useState("");
   const [newAccKey, setNewAccKey] = useState("");
   const [creatingAcc, setCreatingAcc] = useState(false);
   const [platformFeedback, setPlatformFeedback] = useState<{ platformId: PlatformSection["id"]; text: string } | null>(null);
+
+  // Disconnected platform 2-path connect state (OAuth CLI vs API Key)
+  const [connectingPlatform, setConnectingPlatform] = useState<PlatformSection["id"] | null>(null);
+  const [connectApiKey, setConnectApiKey] = useState("");
+  const [launchingOAuthFor, setLaunchingOAuthFor] = useState<PlatformSection["id"] | null>(null);
+  const [savingConnectKey, setSavingConnectKey] = useState(false);
 
   // Official OpenAI-compatible API platform inline key config state
   const [editingApiEngine, setEditingApiEngine] = useState<OfficialApiPlatformSpec["engine"] | null>(null);
@@ -434,7 +441,8 @@ export function AiSettingsTab({
       const activeId = eng.activeAccountId || defaultAcc.id;
       const unified = resolveUnifiedEngineQuota(eng, engines);
 
-      return normalized.map((acc) => {
+      const items: PlatformAccountItem[] = [];
+      for (const acc of normalized) {
         const isActive =
           acc.id === activeId ||
           (Boolean(acc.isDefault) && (!eng.activeAccountId || !normalized.some((a) => a.id === eng.activeAccountId)));
@@ -449,20 +457,23 @@ export function AiSettingsTab({
             (acc.isDefault && eng.available) ||
             hasLiveQuotaSignal(quota),
         );
+        // Never render a fake disconnected "默认账号" row on a fresh machine
+        if (acc.isDefault && !isConnected) continue;
         const displayName = normalizeAccountDisplayName(
           eng.engine,
           acc.label || (acc.isDefault ? eng.accountName : undefined),
           acc.isDefault,
         );
-        return {
+        items.push({
           engine: eng,
           account: acc,
           displayName,
           isActive,
           isConnected,
           quota,
-        };
-      });
+        });
+      }
+      return items;
     };
 
     const sections: PlatformSection[] = [];
@@ -474,8 +485,9 @@ export function AiSettingsTab({
       name: "ChatGPT",
       logoSlug: "chatgpt",
       addEngineId: "codex",
+      keyPlaceholder: "sk-...",
       ready: codexEng.available,
-      statusText: codexEng.available ? (codexEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
+      statusText: codexEng.available ? (codexEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
       accounts: buildSingleEngineAccounts(codexEng),
     });
 
@@ -486,8 +498,9 @@ export function AiSettingsTab({
       name: "Claude",
       logoSlug: "claude",
       addEngineId: "claude",
+      keyPlaceholder: "sk-ant-...",
       ready: claudeEng.available,
-      statusText: claudeEng.available ? (claudeEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
+      statusText: claudeEng.available ? (claudeEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
       accounts: buildSingleEngineAccounts(claudeEng),
     });
 
@@ -501,8 +514,9 @@ export function AiSettingsTab({
     const primaryGemini =
       geminiCandidates.find((e) => e.available && hasLiveQuotaSignal(e.quota)) ??
       geminiCandidates.find((e) => e.available) ??
-      agEng ??
+      (agEng?.cliInstalled ? agEng : undefined) ??
       geminiCliEng ??
+      agEng ??
       agAcpEng ??
       makeFallbackEngine("gemini", "Gemini");
 
@@ -521,7 +535,6 @@ export function AiSettingsTab({
       for (const acc of list) {
         if (acc.isDefault) {
           if (addedDefaultGemini) continue;
-          addedDefaultGemini = true;
           const quota = hasLiveQuotaSignal(acc.quota) ? acc.quota : unifiedGeminiQuota;
           const isConnected = Boolean(
             acc.authenticated ||
@@ -530,6 +543,8 @@ export function AiSettingsTab({
               anyGeminiApiKey ||
               hasLiveQuotaSignal(quota),
           );
+          if (!isConnected) continue;
+          addedDefaultGemini = true;
           const isActive =
             eng.activeAccountId
               ? acc.id === eng.activeAccountId
@@ -562,8 +577,9 @@ export function AiSettingsTab({
       name: "Gemini",
       logoSlug: "gemini",
       addEngineId: primaryGemini.engine === "antigravity-acp" ? "antigravity" : primaryGemini.engine,
+      keyPlaceholder: "AIza...",
       ready: anyGeminiAvailable,
-      statusText: anyGeminiAvailable ? (anyGeminiCliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
+      statusText: anyGeminiAvailable ? (anyGeminiCliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
       accounts: geminiAccountItems,
     });
 
@@ -578,8 +594,9 @@ export function AiSettingsTab({
       name: "Grok",
       logoSlug: "grok",
       addEngineId: "grok",
+      keyPlaceholder: "xai-...",
       ready: grokEng.available,
-      statusText: grokEng.available ? (grokEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未配置",
+      statusText: grokEng.available ? (grokEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
       accounts: buildSingleEngineAccounts(grokEng),
     });
 
@@ -658,6 +675,58 @@ export function AiSettingsTab({
     setConcurrencyDraft(String(clamped));
     if (clamped !== settings.ai.maxConcurrency) {
       void onPatchSettings({ ai: { maxConcurrency: clamped } });
+    }
+  };
+
+  const handleLaunchOAuth = async (section: PlatformSection) => {
+    if (launchingOAuthFor) return;
+    setLaunchingOAuthFor(section.id);
+    setPlatformFeedback(null);
+    try {
+      const res = await desktopApi.launchEngineAccountLogin(`default_${section.addEngineId}`);
+      if (res.ok) {
+        setPlatformFeedback({
+          platformId: section.id,
+          text: res.message ?? `已为 ${section.name} 启动终端登录，完成后点击「刷新状态」即可生效`,
+        });
+      } else {
+        setPlatformFeedback({
+          platformId: section.id,
+          text: res.error ?? `启动 ${section.name} 终端登录失败`,
+        });
+      }
+    } finally {
+      setLaunchingOAuthFor(null);
+    }
+  };
+
+  const handleConnectApiKey = async (section: PlatformSection) => {
+    const trimmedKey = connectApiKey.trim();
+    if (!trimmedKey || savingConnectKey) return;
+    setSavingConnectKey(true);
+    setPlatformFeedback(null);
+    try {
+      const res = await desktopApi.saveEngineConfig({
+        engine: section.addEngineId,
+        apiKey: trimmedKey,
+      });
+      if (res.ok) {
+        setConnectApiKey("");
+        setConnectingPlatform(null);
+        setPlatformFeedback({
+          platformId: section.id,
+          text: `已保存 ${section.name} API Key 并连接`,
+        });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReload();
+      } else {
+        setPlatformFeedback({
+          platformId: section.id,
+          text: res.error ?? "保存 API Key 失败，请检查本机服务连接",
+        });
+      }
+    } finally {
+      setSavingConnectKey(false);
     }
   };
 
@@ -791,7 +860,170 @@ export function AiSettingsTab({
 
         {platformSections.map((section) => {
           const isAddingHere = addingForPlatform === section.id;
+          const isConnectingHere = connectingPlatform === section.id;
+          const isDisconnected = section.accounts.length === 0;
           const msg = platformFeedback?.platformId === section.id ? platformFeedback.text : null;
+
+          if (isDisconnected) {
+            return (
+              <section
+                key={section.id}
+                className="flex flex-col overflow-hidden rounded-[12px]"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {/* Clean Disconnected Platform Card Header — zero fake account rows */}
+                <div className="flex items-center justify-between gap-3 px-3.5 py-3">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BrandLogo slug={section.logoSlug} name={section.name} size={26} iconSize={15} />
+                    <span
+                      className="truncate font-medium"
+                      style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                    >
+                      {section.name}
+                    </span>
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 500,
+                        background: "var(--bg-subtle)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ background: "var(--edge-strong)" }}
+                      />
+                      未连接
+                    </span>
+                  </div>
+
+                  <Button
+                    size="xs"
+                    variant={isConnectingHere ? "secondary" : "primary"}
+                    onClick={() => {
+                      setConnectingPlatform(isConnectingHere ? null : section.id);
+                      setConnectApiKey("");
+                      setPlatformFeedback(null);
+                    }}
+                  >
+                    {isConnectingHere ? "收起" : "连接账号"}
+                  </Button>
+                </div>
+
+                {/* Clean 2-Path Connect Panel: Official OAuth CLI vs API Key Direct */}
+                {isConnectingHere ? (
+                  <div
+                    className="flex flex-col gap-2.5 px-3.5 py-3"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {/* Path 1: Official Subscription OAuth */}
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                      style={{
+                        background: "var(--bg-panel)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Terminal size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                          <span
+                            className="font-medium"
+                            style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            订阅账号登录 (官方 OAuth)
+                          </span>
+                        </div>
+                        <p
+                          className="mt-1 mb-0"
+                          style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                        >
+                          自动检测并安装官方 CLI 后拉起浏览器登录，关闭官方客户端仍可独立运行
+                        </p>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={launchingOAuthFor === section.id}
+                        onClick={() => void handleLaunchOAuth(section)}
+                      >
+                        {launchingOAuthFor === section.id ? (
+                          <Loader2 size={11.5} className="animate-spin" />
+                        ) : (
+                          <Terminal size={11.5} />
+                        )}
+                        <span>{launchingOAuthFor === section.id ? "启动中…" : "打开终端登录"}</span>
+                      </Button>
+                    </div>
+
+                    {/* Path 2: API Key Direct */}
+                    <div
+                      className="flex flex-col gap-2 rounded-[10px] px-3 py-2.5"
+                      style={{
+                        background: "var(--bg-panel)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <KeyRound size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                          <span
+                            className="font-medium"
+                            style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            API Key 直连
+                          </span>
+                        </div>
+                        <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                          无需安装 CLI，密钥仅加密保存在本机
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          value={connectApiKey}
+                          onChange={(e) => setConnectApiKey(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && void handleConnectApiKey(section)}
+                          placeholder={section.keyPlaceholder}
+                          className="tp-input font-mono-code flex-1"
+                          style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
+                        />
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          disabled={!connectApiKey.trim() || savingConnectKey}
+                          onClick={() => void handleConnectApiKey(section)}
+                        >
+                          {savingConnectKey ? "连接中…" : "保存并连接"}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {msg ? (
+                  <div
+                    className="px-3.5 py-2"
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--ink-secondary)",
+                      background: "var(--bg-subtle)",
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {msg}
+                  </div>
+                ) : null}
+              </section>
+            );
+          }
 
           return (
             <section
@@ -1393,7 +1625,6 @@ export function AiSettingsTab({
             >
               {unboundApiItems.map((item) => {
                 const isEditing = editingApiEngine === item.spec.engine;
-                const billingBadge = formatBillingBadge(item.account);
                 const rowFeedback = apiFeedback?.engine === item.spec.engine ? apiFeedback : null;
 
                 return (
@@ -1402,87 +1633,42 @@ export function AiSettingsTab({
                     className="flex flex-col"
                     style={{ borderColor: "var(--edge-hairline)" }}
                   >
-                    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDetailTarget({
-                            engineId: item.engine.engine,
-                            accountId: item.account.id,
-                          })
-                        }
-                        className="flex min-w-0 flex-1 items-center gap-3 border-0 bg-transparent p-0 text-left cursor-pointer outline-none focus:outline-none"
-                      >
-                        <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={28} iconSize={16} />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className="truncate font-medium"
-                              style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                            >
-                              {item.spec.name}
-                            </span>
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                              style={{
-                                fontSize: 10.5,
-                                fontWeight: 500,
-                                background: "var(--bg-subtle)",
-                                color: "var(--ink-muted)",
-                              }}
-                            >
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{ background: "var(--edge-strong)" }}
-                              />
-                              未配置
-                            </span>
-                            {billingBadge ? (
-                              <span
-                                className="tp-tabular rounded-full px-2 py-0.5"
-                                style={{
-                                  fontSize: 10.5,
-                                  background: "var(--bg-subtle)",
-                                  color: "var(--ink-tertiary)",
-                                }}
-                              >
-                                {billingBadge}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div
-                            className="font-mono-code mt-0.5 truncate"
-                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
-                            title={item.effectiveBaseUrl}
+                    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <BrandLogo slug={item.spec.logoSlug} name={item.spec.name} size={26} iconSize={15} />
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <span
+                            className="truncate font-medium"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
                           >
-                            {item.effectiveBaseUrl}
-                          </div>
+                            {item.spec.name}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-muted)",
+                            }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ background: "var(--edge-strong)" }}
+                            />
+                            未连接
+                          </span>
                         </div>
-                      </button>
+                      </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 items-center">
                         <Button
                           size="xs"
-                          variant="secondary"
+                          variant={isEditing ? "secondary" : "primary"}
                           onClick={() => handleOpenApiEditor(item)}
                         >
-                          <KeyRound size={11.5} />
-                          {isEditing ? "收起" : "配置 Key"}
+                          {isEditing ? "收起" : "连接账号"}
                         </Button>
-                        <button
-                          type="button"
-                          aria-label={`查看 ${item.spec.name} 账号详情`}
-                          onClick={() =>
-                            setDetailTarget({
-                              engineId: item.engine.engine,
-                              accountId: item.account.id,
-                            })
-                          }
-                          className="tp-icon-btn tp-icon-btn-sm shrink-0"
-                          style={{ color: "var(--ink-muted)" }}
-                        >
-                          <ChevronRight size={14} />
-                        </button>
                       </div>
                     </div>
 

@@ -1098,7 +1098,7 @@ export function StandaloneScreenSidebar({
 
       {/* Tiny floating/hover collapse & close pill — ZERO tabs, ZERO extra toolbars */}
       <div
-        className="pointer-events-auto absolute top-2 right-2 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-60 backdrop-blur-md transition-opacity duration-150 group-hover/side:opacity-100"
+        className="app-no-drag pointer-events-auto absolute top-2 right-2 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-60 backdrop-blur-md transition-opacity duration-150 group-hover/side:opacity-100"
         style={{
           background: "rgba(18, 18, 20, 0.72)",
           border: "0.5px solid rgba(255, 255, 255, 0.16)",
@@ -1344,7 +1344,7 @@ export function FullscreenScreenOverlay({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex flex-col overflow-hidden"
+      className="app-no-drag fixed inset-0 z-[9999] flex flex-col overflow-hidden"
       style={{ background: "var(--bg-canvas)" }}
     >
       <SharedScreenSurface
@@ -1361,7 +1361,7 @@ export function FullscreenScreenOverlay({
         title="退出全屏 (Esc)"
         aria-label="退出全屏"
         onClick={onExitFullscreen}
-        className="fixed top-3 right-3 z-[60] inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium backdrop-blur-md transition-opacity opacity-75 hover:opacity-100"
+        className="app-no-drag fixed top-4 right-4 z-[10000] inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium backdrop-blur-md transition-opacity opacity-85 hover:opacity-100"
         style={{
           background: "rgba(18, 18, 20, 0.78)",
           border: "0.5px solid rgba(255, 255, 255, 0.18)",

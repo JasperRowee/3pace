@@ -47,6 +47,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { BOT_NAME_POOL } from "../contacts/nameRegistry.ts";
 import { StreamingMarkdown } from "../messages/StreamingMarkdown.tsx";
@@ -3543,28 +3544,32 @@ export function ArenaV2Workspace({
       {/* ================================================================= */}
       {/* FULL-SCREEN ADAPTIVE VIEWER MODAL (BLIND OR REVEALED)             */}
       {/* ================================================================= */}
-      {activeSession && viewerContestant ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
-          style={{ background: "rgba(13, 13, 13, 0.56)", backdropFilter: "blur(6px)" }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setViewerContestantId(null);
-          }}
-        >
-          <div
-            className="flex h-[90vh] w-full max-w-[1200px] flex-col overflow-hidden rounded-[16px]"
-            style={{
-              background: "var(--bg-card)",
-              border: "0.5px solid var(--edge-hairline)",
-              boxShadow: "0 24px 64px rgba(0, 0, 0, 0.28)",
-            }}
-          >
-            {/* Viewer Header */}
+      {activeSession && viewerContestant && typeof document !== "undefined"
+        ? createPortal(
             <div
-              className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              className="app-no-drag fixed inset-0 z-[9999] flex items-center justify-center px-4 pb-5 pt-11 md:px-6"
+              style={{
+                background: "rgba(13, 13, 13, 0.56)",
+                backdropFilter: "blur(6px)",
+              }}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setViewerContestantId(null);
+              }}
             >
-              <div className="flex min-w-0 items-center gap-2.5">
+              <div
+                className="app-no-drag flex h-[88vh] w-full max-w-[1200px] flex-col overflow-hidden rounded-[16px]"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "0 24px 64px rgba(0, 0, 0, 0.28)",
+                }}
+              >
+                {/* Viewer Header */}
+                <div
+                  className="app-no-drag flex shrink-0 items-center justify-between gap-3 px-5 py-3.5"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
                 {isViewerBlind ? (
                   <>
                     <span
@@ -3621,7 +3626,7 @@ export function ArenaV2Workspace({
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="app-no-drag flex shrink-0 items-center gap-1.5">
                 {activeSession.contestants.length > 1 ? (
                   <>
                     <button
@@ -3633,7 +3638,7 @@ export function ArenaV2Workspace({
                         const target = activeSession.contestants[prevIdx];
                         if (target) setViewerContestantId(target.id);
                       }}
-                      className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2 py-1 hover:bg-[var(--bg-hover)]"
+                      className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-[8px] px-2 py-1 hover:bg-[var(--bg-hover)]"
                       style={{
                         fontSize: 11.5,
                         color: "var(--ink-secondary)",
@@ -3650,7 +3655,7 @@ export function ArenaV2Workspace({
                         const target = activeSession.contestants[nextIdx];
                         if (target) setViewerContestantId(target.id);
                       }}
-                      className="tp-press inline-flex items-center gap-1 rounded-[8px] px-2 py-1 hover:bg-[var(--bg-hover)]"
+                      className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-[8px] px-2 py-1 hover:bg-[var(--bg-hover)]"
                       style={{
                         fontSize: 11.5,
                         color: "var(--ink-secondary)",
@@ -3666,11 +3671,18 @@ export function ArenaV2Workspace({
                 <button
                   type="button"
                   onClick={() => setViewerContestantId(null)}
-                  className="tp-press inline-flex h-8 w-8 items-center justify-center rounded-[8px] hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--ink-secondary)" }}
+                  className="app-no-drag tp-press inline-flex h-8 cursor-pointer items-center gap-1 rounded-[8px] px-2.5 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 500,
+                    color: "var(--ink-primary)",
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
                   aria-label="关闭全屏查看"
                 >
-                  <X size={16} />
+                  <X size={14} />
+                  <span>关闭</span>
                 </button>
               </div>
             </div>
@@ -3737,8 +3749,10 @@ export function ArenaV2Workspace({
               </div>
             ) : null}
           </div>
-        </div>
-      ) : null}
+        </div>,
+            document.body,
+          )
+        : null}
 
       {/* ================================================================= */}
       {/* COMPACT WORKFLOW CONFIGURATION MODAL                              */}
@@ -3747,7 +3761,7 @@ export function ArenaV2Workspace({
         const targetContestant = workflowModalContestantId
           ? contestants.find((c) => c.id === workflowModalContestantId) ?? null
           : null;
-        if (!targetContestant) return null;
+        if (!targetContestant || typeof document === "undefined") return null;
 
         const selectedSkillIds = targetContestant.workflow.skillIds ?? [];
         const q = skillSearch.trim().toLowerCase();
@@ -3759,11 +3773,11 @@ export function ArenaV2Workspace({
             )
           : skills;
 
-        return (
+        return createPortal(
           <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            className="app-no-drag fixed inset-0 z-[9999] flex items-center justify-center p-4"
             style={{ background: "rgba(13, 13, 13, 0.48)", backdropFilter: "blur(4px)" }}
-            onClick={(e) => {
+            onMouseDown={(e) => {
               if (e.target === e.currentTarget) setWorkflowModalContestantId(null);
             }}
           >
@@ -4157,7 +4171,8 @@ export function ArenaV2Workspace({
                 </Button>
               </div>
             </div>
-          </div>
+          </div>,
+          document.body,
         );
       })()}
     </div>

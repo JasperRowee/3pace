@@ -33,12 +33,13 @@ import {
 } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
-import { MobileRootHeader, type CapsuleOption } from "../MobileHeader.tsx";
+import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
 export interface HubTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  connectionState?: ConnectionState;
   routineEnabledOverrides: Record<string, boolean>;
   routineLastRunOverrides: Record<string, number>;
   miniAppSignedInOverrides: Record<string, boolean>;
@@ -125,6 +126,7 @@ function renderMiniAppIcon(app: MiniAppItem) {
 export function HubTab({
   snapshot,
   api,
+  connectionState,
   routineEnabledOverrides,
   routineLastRunOverrides,
   miniAppSignedInOverrides,
@@ -360,6 +362,7 @@ export function HubTab({
         title="工作台"
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
+        connectionState={connectionState}
         capsuleLabel={snapshot.projects.length > 0 ? activeProjectLabel : undefined}
         capsuleOptions={snapshot.projects.length > 0 ? capsuleOptions : undefined}
         capsuleValue={projectFilter}

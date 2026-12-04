@@ -107,6 +107,32 @@ export interface MobileApiClient {
   fetchArtifactContent: (id: string) => Promise<ArtifactPreviewMeta | null>;
   approveTaskCard: (taskLineId: string) => Promise<boolean>;
   cancelTaskCard: (taskLineId: string) => Promise<boolean>;
+  stopTaskCard: (taskLineId: string) => Promise<boolean>;
+  adoptBlindContender: (taskLineId: string, workerId: string) => Promise<boolean>;
+  saveBlindReference: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
+  requestPeerRemoteControl: (friendId: string) => Promise<{ ok: boolean; status?: string; sessionId?: string; error?: string }>;
+  fetchPeerRemoteControlStatus: (
+    friendId: string,
+    sessionId: string,
+  ) => Promise<{ ok: boolean; status?: string; sessionId?: string; error?: string }>;
+  fetchPeerRemoteControlScreen: (
+    friendId: string,
+    sessionId: string,
+    width?: number,
+  ) => Promise<{
+    ok: boolean;
+    base64?: string;
+    mimeType?: string;
+    width?: number;
+    displayWidth?: number;
+    displayHeight?: number;
+    error?: string;
+  }>;
+  sendPeerRemoteControlAction: (
+    friendId: string,
+    payload: Record<string, unknown>,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  endPeerRemoteControl: (friendId: string, sessionId: string) => Promise<boolean>;
   updateEngineAccountBilling: (
     accountId: string,
     patch: {
@@ -459,6 +485,137 @@ export function createMobileApi(
         body: JSON.stringify({}),
       });
       await refresh();
+      return res.ok;
+    },
+
+    async stopTaskCard(taskLineId) {
+      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/stop`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async adoptBlindContender(taskLineId, workerId) {
+      const res = await requestJson(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/adopt-blind`, {
+        method: "POST",
+        body: JSON.stringify({ workerId }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async saveBlindReference(taskLineId) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/task-cards/${encodeURIComponent(taskLineId)}/save-blind-reference`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      await refresh();
+      if (res.ok && res.data?.ok !== false) {
+        return { ok: true };
+      }
+      return { ok: false, error: res.data?.error ?? "保存失败" };
+    },
+
+    async requestPeerRemoteControl(friendId) {
+      try {
+        const res = await fetch(`${base}/api/remote-control/peers/${encodeURIComponent(friendId)}/request`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          status?: string;
+          sessionId?: string;
+          error?: string;
+        } | null;
+        return {
+          ok: Boolean(res.ok && data?.ok !== false),
+          status: data?.status,
+          sessionId: data?.sessionId,
+          error: data?.error,
+        };
+      } catch {
+        return { ok: false, error: "无法连接好友节点" };
+      }
+    },
+
+    async fetchPeerRemoteControlStatus(friendId, sessionId) {
+      try {
+        const qs = new URLSearchParams({ sessionId });
+        const res = await fetch(
+          `${base}/api/remote-control/peers/${encodeURIComponent(friendId)}/status?${qs.toString()}`,
+          { headers: getAuthHeaders() },
+        );
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          status?: string;
+          sessionId?: string;
+          error?: string;
+        } | null;
+        return {
+          ok: Boolean(res.ok && data?.ok !== false),
+          status: data?.status,
+          sessionId: data?.sessionId,
+          error: data?.error,
+        };
+      } catch {
+        return { ok: false, error: "状态查询失败" };
+      }
+    },
+
+    async fetchPeerRemoteControlScreen(friendId, sessionId, width = 960) {
+      try {
+        const qs = new URLSearchParams({ sessionId, width: String(width) });
+        const res = await fetch(
+          `${base}/api/remote-control/peers/${encodeURIComponent(friendId)}/screen?${qs.toString()}`,
+          { headers: getAuthHeaders() },
+        );
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          base64?: string;
+          mimeType?: string;
+          width?: number;
+          displayWidth?: number;
+          displayHeight?: number;
+          error?: string;
+        } | null;
+        if (!res.ok || !data || data.ok === false) {
+          return { ok: false, error: data?.error ?? "画面获取失败" };
+        }
+        return { ...data, ok: true };
+      } catch {
+        return { ok: false, error: "画面连接中断" };
+      }
+    },
+
+    async sendPeerRemoteControlAction(friendId, payload) {
+      try {
+        const res = await fetch(`${base}/api/remote-control/peers/${encodeURIComponent(friendId)}/action`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        return {
+          ok: Boolean(res.ok && data?.ok !== false),
+          error: data?.error,
+        };
+      } catch {
+        return { ok: false, error: "操作发送失败" };
+      }
+    },
+
+    async endPeerRemoteControl(friendId, sessionId) {
+      const res = await requestJson(`${base}/api/remote-control/peers/${encodeURIComponent(friendId)}/end`, {
+        method: "POST",
+        body: JSON.stringify({ sessionId }),
+      });
       return res.ok;
     },
 

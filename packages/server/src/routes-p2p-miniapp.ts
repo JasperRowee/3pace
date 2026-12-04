@@ -1611,6 +1611,187 @@ export function registerP2pAndMiniAppRoutes(
     return buildFilePreviewMeta(ctx.store, { id, artifactId, attachmentId, reqPath });
   };
 
+  // ==================== Friend P2P Remote Screen Control Routes ====================
+
+  const onPatchFriendRemoteControlPolicy = async (
+    friendId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const policy = body.policy;
+    if (policy !== "off" && policy !== "ask" && policy !== "direct") {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: 'Invalid policy: must be "off", "ask", or "direct"' },
+      };
+    }
+
+    const existing = ctx.store.getSnapshot().friends.find((f) => f.id === friendId);
+    if (!existing) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Friend not found: ${friendId}` },
+      };
+    }
+
+    const updatedFriend = ctx.store.mutate("friend_remote_control_policy_updated", (draft) => {
+      const target = draft.friends.find((f) => f.id === friendId);
+      if (!target) return null;
+      target.remoteControlPolicy = policy;
+      return structuredClone(target);
+    });
+
+    if (policy === "off") {
+      sync.endIncomingRemoteControlSessionsForFriend(friendId);
+    }
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        friend: updatedFriend,
+        policy,
+      },
+    };
+  };
+
+  const onP2pRemoteControlRequest = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteControlRequest(body);
+    return { handled: true, status: 200, payload: result };
+  };
+
+  const onP2pRemoteControlSessionStatusGet = async (searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
+    const sessionId = searchParams?.get("sessionId")?.trim() || "";
+    const fromNodeId = searchParams?.get("fromNodeId")?.trim() || undefined;
+    const result = sync.handleIncomingRemoteControlStatus({
+      sessionId,
+      ...(fromNodeId ? { fromNodeId } : {}),
+    });
+    return { handled: true, status: 200, payload: result };
+  };
+
+  const onP2pRemoteControlSessionStatusPost = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteControlStatus(body);
+    return { handled: true, status: 200, payload: result };
+  };
+
+  const onP2pRemoteControlScreen = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = await sync.handleIncomingRemoteControlScreen(body);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onP2pRemoteControlAction = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = await sync.handleIncomingRemoteControlAction(body);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onP2pRemoteControlEnd = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteControlEnd(body);
+    return { handled: true, status: 200, payload: result };
+  };
+
+  const onRemoteControlIncomingList = async (): Promise<ExtRouteResult> => ({
+    handled: true,
+    status: 200,
+    payload: {
+      ok: true,
+      sessions: sync.listIncomingRemoteControlSessions(),
+    },
+  });
+
+  const onRemoteControlIncomingRespond = async (
+    sessionId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const action = body.action;
+    if (action !== "approve" && action !== "deny" && action !== "disconnect") {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: 'Invalid action: must be "approve", "deny", or "disconnect"' },
+      };
+    }
+    const result = sync.respondIncomingRemoteControlSession(sessionId, action);
+    return {
+      handled: true,
+      status: result.statusCode ?? (result.ok ? 200 : 400),
+      payload: result,
+    };
+  };
+
+  const onRemoteControlPeerRequest = async (friendId: string): Promise<ExtRouteResult> => {
+    const result = await sync.requestPeerRemoteControl(friendId);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onRemoteControlPeerStatus = async (
+    friendId: string,
+    searchParams?: URLSearchParams,
+  ): Promise<ExtRouteResult> => {
+    const sessionId = searchParams?.get("sessionId")?.trim() || "";
+    if (!sessionId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
+    }
+    const result = await sync.getPeerRemoteControlStatus(friendId, sessionId);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onRemoteControlPeerScreen = async (
+    friendId: string,
+    searchParams?: URLSearchParams,
+  ): Promise<ExtRouteResult> => {
+    const sessionId = searchParams?.get("sessionId")?.trim() || "";
+    if (!sessionId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
+    }
+    const widthParam = searchParams?.get("width");
+    const scaleParam = searchParams?.get("scale");
+    const displayParam = searchParams?.get("display");
+    const width = widthParam !== null ? Number(widthParam) : 960;
+    const scale = scaleParam !== null ? Number(scaleParam) : undefined;
+    const display = displayParam !== null ? Number(displayParam) : undefined;
+    const result = await sync.getPeerRemoteControlScreen(friendId, {
+      sessionId,
+      width: Number.isFinite(width) && width > 0 ? width : 960,
+      scale: typeof scale === "number" && Number.isFinite(scale) ? scale : undefined,
+      display: typeof display === "number" && Number.isInteger(display) ? display : undefined,
+    });
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onRemoteControlPeerAction = async (
+    friendId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
+    }
+    const result = await sync.sendPeerRemoteControlAction(friendId, body);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
+  const onRemoteControlPeerEnd = async (
+    friendId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Missing sessionId" } };
+    }
+    const result = await sync.endPeerRemoteControl(friendId, sessionId);
+    const status = typeof result.statusCode === "number" ? result.statusCode : 200;
+    return { handled: true, status, payload: result };
+  };
+
   // Optional router registration when mounted onto a registrar-style app object
   if (app?.get) {
     app.get("/api/p2p/sync/status", () => onSyncStatus());
@@ -1619,6 +1800,14 @@ export function registerP2pAndMiniAppRoutes(
     app.get("/api/p2p/attachment-blob", (req) => onAttachmentBlobGet(req.searchParams));
     app.get("/api/files/preview-meta", (req) => onFilePreviewMeta(req.searchParams));
     app.get("/api/p2p/avatar/:botId", (req) => onAvatarGet(req.params?.botId ?? "", req.searchParams));
+    app.get("/api/p2p/remote-control/session-status", (req) => onP2pRemoteControlSessionStatusGet(req.searchParams));
+    app.get("/api/remote-control/incoming", () => onRemoteControlIncomingList());
+    app.get("/api/remote-control/peers/:friendId/status", (req) =>
+      onRemoteControlPeerStatus(req.params?.friendId ?? "", req.searchParams),
+    );
+    app.get("/api/remote-control/peers/:friendId/screen", (req) =>
+      onRemoteControlPeerScreen(req.params?.friendId ?? "", req.searchParams),
+    );
     app.get("/api/mini-apps/:id/favicon", (req) => onGetMiniAppFavicon(req.params?.id ?? "", req.searchParams));
     app.get("/api/plans", () => onListPlans());
   }
@@ -1631,6 +1820,23 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/attachments/:attId/sync", (req) => onAttachmentSync(req.params?.attId ?? "", req.body ?? {}));
     app.post("/api/p2p/friends/lookup", (req) => onFriendsLookup(req.body ?? {}));
     app.post("/api/p2p/friends/request", (req) => onFriendsRequest(req.body ?? {}));
+    app.post("/api/p2p/remote-control/request", (req) => onP2pRemoteControlRequest(req.body ?? {}));
+    app.post("/api/p2p/remote-control/session-status", (req) => onP2pRemoteControlSessionStatusPost(req.body ?? {}));
+    app.post("/api/p2p/remote-control/screen", (req) => onP2pRemoteControlScreen(req.body ?? {}));
+    app.post("/api/p2p/remote-control/action", (req) => onP2pRemoteControlAction(req.body ?? {}));
+    app.post("/api/p2p/remote-control/end", (req) => onP2pRemoteControlEnd(req.body ?? {}));
+    app.post("/api/remote-control/incoming/:sessionId/respond", (req) =>
+      onRemoteControlIncomingRespond(req.params?.sessionId ?? "", req.body ?? {}),
+    );
+    app.post("/api/remote-control/peers/:friendId/request", (req) =>
+      onRemoteControlPeerRequest(req.params?.friendId ?? ""),
+    );
+    app.post("/api/remote-control/peers/:friendId/action", (req) =>
+      onRemoteControlPeerAction(req.params?.friendId ?? "", req.body ?? {}),
+    );
+    app.post("/api/remote-control/peers/:friendId/end", (req) =>
+      onRemoteControlPeerEnd(req.params?.friendId ?? "", req.body ?? {}),
+    );
     app.post("/api/skills/import-shared", (req) => onImportSharedSkill(req.body ?? {}));
     app.post("/api/skills/:skillId/share-to-thread", (req) => onShareSkillToThread(req.params?.skillId ?? "", req.body ?? {}));
     app.post("/api/skills/:skillId/send", (req) => onShareSkillToThread(req.params?.skillId ?? "", req.body ?? {}));
@@ -1647,6 +1853,9 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
   if (app?.patch) {
+    app.patch("/api/friends/:friendId/remote-control-policy", (req) =>
+      onPatchFriendRemoteControlPolicy(req.params?.friendId ?? "", req.body ?? {}),
+    );
     app.patch("/api/mini-apps/:id", (req) => onPatchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/plans/:id", (req) => onPatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -1660,10 +1869,18 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/sync/status") return onSyncStatus();
     if (pathname === "/api/p2p/my-card" || pathname === "/api/p2p/card") return onMyCard();
     if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobGet(searchParams);
+    if (pathname === "/api/p2p/remote-control/session-status") {
+      return onP2pRemoteControlSessionStatusGet(searchParams);
+    }
+    if (pathname === "/api/remote-control/incoming") return onRemoteControlIncomingList();
     if (pathname === "/api/files/preview-meta") return onFilePreviewMeta(searchParams);
     if (pathname === "/api/plans") return onListPlans();
     const avatarParams = defaultMatchPath(pathname, "/api/p2p/avatar/:botId");
     if (avatarParams?.botId) return onAvatarGet(avatarParams.botId, searchParams);
+    const peerStatusParams = defaultMatchPath(pathname, "/api/remote-control/peers/:friendId/status");
+    if (peerStatusParams?.friendId) return onRemoteControlPeerStatus(peerStatusParams.friendId, searchParams);
+    const peerScreenParams = defaultMatchPath(pathname, "/api/remote-control/peers/:friendId/screen");
+    if (peerScreenParams?.friendId) return onRemoteControlPeerScreen(peerScreenParams.friendId, searchParams);
     const faviconParams = defaultMatchPath(pathname, "/api/mini-apps/:id/favicon");
     if (faviconParams?.id) return onGetMiniAppFavicon(faviconParams.id, searchParams);
     return { handled: false };
@@ -1678,6 +1895,10 @@ export function registerP2pAndMiniAppRoutes(
     const upper = method.toUpperCase();
 
     if (upper === "PATCH") {
+      const patchFriendRcParams = matchPathFn(pathname, "/api/friends/:friendId/remote-control-policy");
+      if (patchFriendRcParams?.friendId) {
+        return onPatchFriendRemoteControlPolicy(patchFriendRcParams.friendId, body);
+      }
       const patchAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (patchAppParams?.id) return onPatchMiniApp(patchAppParams.id, body);
       const patchPlanParams = matchPathFn(pathname, "/api/plans/:id");
@@ -1704,6 +1925,11 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobPost(body);
     if (pathname === "/api/p2p/friends/lookup") return onFriendsLookup(body);
     if (pathname === "/api/p2p/friends/request") return onFriendsRequest(body);
+    if (pathname === "/api/p2p/remote-control/request") return onP2pRemoteControlRequest(body);
+    if (pathname === "/api/p2p/remote-control/session-status") return onP2pRemoteControlSessionStatusPost(body);
+    if (pathname === "/api/p2p/remote-control/screen") return onP2pRemoteControlScreen(body);
+    if (pathname === "/api/p2p/remote-control/action") return onP2pRemoteControlAction(body);
+    if (pathname === "/api/p2p/remote-control/end") return onP2pRemoteControlEnd(body);
     if (pathname === "/api/skills/import-shared") return onImportSharedSkill(body);
     if (pathname === "/api/messages/forward") return onForwardMessage(body);
     if (pathname === "/api/mini-apps") return onCreateMiniApp(body);
@@ -1732,6 +1958,18 @@ export function registerP2pAndMiniAppRoutes(
 
     const domResParams = matchPathFn(pathname, "/api/mini-apps/:id/dom-result");
     if (domResParams?.id) return onMiniAppDomResult(domResParams.id, body);
+
+    const rcRespondParams = matchPathFn(pathname, "/api/remote-control/incoming/:sessionId/respond");
+    if (rcRespondParams?.sessionId) return onRemoteControlIncomingRespond(rcRespondParams.sessionId, body);
+
+    const rcPeerReqParams = matchPathFn(pathname, "/api/remote-control/peers/:friendId/request");
+    if (rcPeerReqParams?.friendId) return onRemoteControlPeerRequest(rcPeerReqParams.friendId);
+
+    const rcPeerActParams = matchPathFn(pathname, "/api/remote-control/peers/:friendId/action");
+    if (rcPeerActParams?.friendId) return onRemoteControlPeerAction(rcPeerActParams.friendId, body);
+
+    const rcPeerEndParams = matchPathFn(pathname, "/api/remote-control/peers/:friendId/end");
+    if (rcPeerEndParams?.friendId) return onRemoteControlPeerEnd(rcPeerEndParams.friendId, body);
 
     return { handled: false };
   };

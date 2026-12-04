@@ -252,7 +252,12 @@ export function createRequestHandler(
         return;
       }
 
-      if (pathname.startsWith("/api/remote-control/") || pathname === "/api/remote-control") {
+      if (
+        pathname === "/api/remote-control" ||
+        pathname === "/api/remote-control/status" ||
+        pathname === "/api/remote-control/screen" ||
+        pathname === "/api/remote-control/action"
+      ) {
         if (!remoteAccessMgr.isRemoteControlEnabled()) {
           sendJson(res, 403, {
             error: "remote_control_disabled",

@@ -42,7 +42,7 @@ import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
-import { FilePreviewModal } from "./FilePreviewModal.tsx";
+import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
@@ -1036,6 +1036,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const [editDraft, setEditDraft] = useState(msg.text);
   const [busyAction, setBusyAction] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
+  const [previewLocalFile, setPreviewLocalFile] = useState<FilePreviewTarget | null>(null);
   const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
@@ -1196,6 +1197,61 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   };
 
   const handleOpenForwardAttachment = (att: ChatAttachment) => {
+    setForwardTarget({
+      sourceThreadId: msg.threadId,
+      attachments: [att],
+      title: att.name,
+    });
+  };
+
+  const buildLocalFileAttachment = (filePath: string, label: string): ChatAttachment => {
+    const cleanName = label.trim() || filePath.split(/[\\/]/).pop() || "本地文件";
+    const lower = cleanName.toLowerCase();
+    const isImage = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(lower);
+    const mimeType = lower.endsWith(".pdf")
+      ? "application/pdf"
+      : lower.endsWith(".png")
+        ? "image/png"
+        : lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+          ? "image/jpeg"
+          : lower.endsWith(".webp")
+            ? "image/webp"
+            : lower.endsWith(".md") || lower.endsWith(".markdown")
+              ? "text/markdown"
+              : lower.endsWith(".html") || lower.endsWith(".htm")
+                ? "text/html"
+                : lower.endsWith(".csv")
+                  ? "text/csv"
+                  : lower.endsWith(".json")
+                    ? "application/json"
+                    : "application/octet-stream";
+    return {
+      id: `local-att-${encodeURIComponent(filePath)}`,
+      name: cleanName,
+      mimeType,
+      sizeBytes: 0,
+      kind: isImage ? "image" : "file",
+      url: `/api/files/raw?path=${encodeURIComponent(filePath)}`,
+      localPath: filePath,
+    };
+  };
+
+  const handlePreviewLocalFile = (filePath: string, label: string) => {
+    const att = buildLocalFileAttachment(filePath, label);
+    setPreviewAttachment(null);
+    setPreviewLocalFile({
+      name: att.name,
+      mimeType: att.mimeType,
+      url: att.url,
+      localPath: filePath,
+      attachment: att,
+      sourceThreadId: msg.threadId,
+      messageId: msg.id,
+    });
+  };
+
+  const handleForwardLocalFile = (filePath: string, label: string) => {
+    const att = buildLocalFileAttachment(filePath, label);
     setForwardTarget({
       sourceThreadId: msg.threadId,
       attachments: [att],
@@ -1563,7 +1619,12 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               style={{ fontSize: 14.5, lineHeight: 1.65, color: "var(--ink-primary)" }}
             >
               {hasTextBody ? (
-                <StreamingMarkdown text={bodyText} isStreaming={isStreaming} />
+                <StreamingMarkdown
+                  text={bodyText}
+                  isStreaming={isStreaming}
+                  onPreviewLocalFile={handlePreviewLocalFile}
+                  onForwardLocalFile={handleForwardLocalFile}
+                />
               ) : null}
               {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
                 <div className="my-1.5 flex flex-col gap-1" style={{ minWidth: 260 }}>
@@ -1681,15 +1742,20 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
       <FilePreviewModal
         target={
-          previewAttachment
-            ? {
-                attachment: previewAttachment,
-                sourceThreadId: msg.threadId,
-                messageId: msg.id,
-              }
-            : null
+          previewLocalFile
+            ? previewLocalFile
+            : previewAttachment
+              ? {
+                  attachment: previewAttachment,
+                  sourceThreadId: msg.threadId,
+                  messageId: msg.id,
+                }
+              : null
         }
-        onClose={() => setPreviewAttachment(null)}
+        onClose={() => {
+          setPreviewAttachment(null);
+          setPreviewLocalFile(null);
+        }}
         onRefresh={onRefresh}
       />
       <ForwardMessageModal

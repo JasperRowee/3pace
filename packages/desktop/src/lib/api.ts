@@ -1274,6 +1274,115 @@ export const desktopApi = {
     );
     return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
+
+  async stopTaskLine(taskLineId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/stop`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async saveBlindReference(taskLineId: string): Promise<{ ok: boolean; labRunId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; labRunId?: string; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/save-blind-reference`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, labRunId: res.data?.labRunId, error: res.data?.error };
+  },
+
+  async setFriendRemoteControlPolicy(
+    friendId: string,
+    policy: "off" | "ask" | "direct",
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/friends/${encodeURIComponent(friendId)}/remote-control-policy`,
+      { method: "PATCH", body: JSON.stringify({ policy }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async fetchIncomingRemoteSessions(): Promise<Array<{
+    sessionId: string;
+    friendId: string;
+    friendName: string;
+    status: "pending" | "active" | "denied" | "ended";
+    policy: "ask" | "direct";
+    createdAt: number;
+  }>> {
+    const res = await reqJson<{ ok?: boolean; sessions?: Array<{
+      sessionId: string;
+      friendId: string;
+      friendName: string;
+      status: "pending" | "active" | "denied" | "ended";
+      policy: "ask" | "direct";
+      createdAt: number;
+    }> }>("/api/remote-control/incoming");
+    return res.ok && Array.isArray(res.data?.sessions) ? res.data.sessions : [];
+  },
+
+  async respondIncomingRemoteSession(
+    sessionId: string,
+    action: "approve" | "deny" | "disconnect",
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/remote-control/incoming/${encodeURIComponent(sessionId)}/respond`,
+      { method: "POST", body: JSON.stringify({ action }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async requestPeerRemoteControl(friendId: string): Promise<{ ok: boolean; status?: string; sessionId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; status?: string; sessionId?: string; error?: string }>(
+      `/api/remote-control/peers/${encodeURIComponent(friendId)}/request`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, status: res.data?.status, sessionId: res.data?.sessionId, error: res.data?.error };
+  },
+
+  async fetchPeerRemoteControlStatus(friendId: string, sessionId: string): Promise<{ ok: boolean; status?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; status?: string; error?: string }>(
+      `/api/remote-control/peers/${encodeURIComponent(friendId)}/status?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    return { ok: res.ok && res.data?.ok !== false, status: res.data?.status, error: res.data?.error };
+  },
+
+  async fetchPeerRemoteControlScreen(
+    friendId: string,
+    sessionId: string,
+    width = 960,
+  ): Promise<{ ok: boolean; mimeType?: string; base64?: string; displayWidth?: number; displayHeight?: number; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; mimeType?: string; base64?: string; displayWidth?: number; displayHeight?: number; error?: string }>(
+      `/api/remote-control/peers/${encodeURIComponent(friendId)}/screen?sessionId=${encodeURIComponent(sessionId)}&width=${width}`,
+    );
+    return { ok: res.ok && res.data?.ok !== false, ...res.data };
+  },
+
+  async sendPeerRemoteControlAction(
+    friendId: string,
+    payload: { sessionId: string; action: string; [key: string]: unknown },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/remote-control/peers/${encodeURIComponent(friendId)}/action`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async endPeerRemoteControl(friendId: string, sessionId: string): Promise<{ ok: boolean }> {
+    const res = await reqJson<{ ok?: boolean }>(
+      `/api/remote-control/peers/${encodeURIComponent(friendId)}/end`,
+      { method: "POST", body: JSON.stringify({ sessionId }) },
+    );
+    return { ok: res.ok };
+  },
+
+  async fetchApnsConfig(): Promise<{ ok: boolean; configured: boolean; keyId?: string; teamId?: string; bundleId?: string; keyExists?: boolean } | null> {
+    const res = await reqJson<{ ok: boolean; configured: boolean; keyId?: string; teamId?: string; bundleId?: string; keyExists?: boolean }>(
+      "/api/mobile/push/apns-config",
+    );
+    return res.ok && res.data ? res.data : null;
+  },
 };
 
 export interface StorageAndUsageStatsClient {

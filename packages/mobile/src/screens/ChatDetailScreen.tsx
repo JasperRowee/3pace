@@ -80,7 +80,7 @@ export function ChatDetailScreen({
   onInstallSkillLocal,
   onUpdateDiffLocal,
   onOpenDoc,
-  onOpenLocalFile,
+  onOpenLocalFile: _onOpenLocalFile,
   onBack,
   inline = false,
 }: ChatDetailScreenProps) {
@@ -465,9 +465,21 @@ export function ChatDetailScreen({
     await api.cancelTaskCard(taskLineId);
   };
 
+  const handleStopTaskCard = async (taskLineId: string) => {
+    await api.stopTaskCard(taskLineId);
+  };
+
+  const handleAdoptBlind = async (taskLineId: string, workerId: string) => {
+    return api.adoptBlindContender(taskLineId, workerId);
+  };
+
+  const handleSaveBlindReference = async (taskLineId: string) => {
+    return api.saveBlindReference(taskLineId);
+  };
+
   const openCapsule = (cap: FileContextCapsule) => {
     if (cap.targetKind === "local_file" && cap.targetId.includes("/")) {
-      onOpenLocalFile(cap.targetId, cap.title);
+      setPreviewTarget({ localFilePath: cap.targetId, title: cap.title });
     } else {
       onOpenDoc(cap.targetId);
     }
@@ -477,6 +489,39 @@ export function ChatDetailScreen({
     setPreviewTarget({ attachment: att, resolvedUrl });
     return true;
   };
+
+  const handleOpenLocalFileLink = (filePath: string, label: string) => {
+    setPreviewTarget({ localFilePath: filePath, title: label });
+  };
+
+  const threadNeedsApproval = useMemo(() => {
+    const hasNeedsYou = snapshot.needsYou.some(
+      (n) => n.threadId === thread.id && (!n.actionCardId || !cardStatusOverrides[n.actionCardId]),
+    );
+    if (hasNeedsYou) return true;
+    return messages.some(
+      (m) =>
+        m.liveTaskCard?.phase === "awaiting_approval" ||
+        (m.actionCard && (cardStatusOverrides[m.actionCard.id] ?? m.actionCard.status) === "pending"),
+    );
+  }, [snapshot.needsYou, thread.id, cardStatusOverrides, messages]);
+
+  const liveMemberStatus = useMemo<{ dotColor: string; text: string } | null>(() => {
+    if (threadNeedsApproval) {
+      return { dotColor: "#D97706", text: "待你审批" };
+    }
+    if (busyBots.length > 0 || activeStreams.length > 0) {
+      const firstName =
+        busyBots[0]?.name ??
+        (activeStreams[0] ? botMap.get(activeStreams[0].botId)?.name : undefined) ??
+        "AI";
+      return {
+        dotColor: "#16A34A",
+        text: busyBots.length > 1 ? `${firstName} 等 ${busyBots.length} 位执行中` : `${firstName} 执行中`,
+      };
+    }
+    return null;
+  }, [threadNeedsApproval, busyBots, activeStreams, botMap]);
 
   const contextHint = isBotBusy
     ? `${busyBots[0]?.name ?? "AI"} · ${busyBots[0]?.currentActivity ?? "实时输出中…"}`
@@ -631,24 +676,58 @@ export function ChatDetailScreen({
                     padding: "0 2px",
                     flexShrink: 0,
                     display: "inline-flex",
-                    alignItems: "center",
+                    flexDirection: "column",
+                    alignItems: "flex-end",
+                    justifyContent: "center",
+                    gap: 1,
                     cursor: "pointer",
                   }}
                 >
                   <span
                     style={{
                       fontSize: 13.5,
-                      fontWeight: 660,
+                      fontWeight: 500,
                       letterSpacing: "-0.015em",
                       color: "var(--m-ink)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
-                      maxWidth: 96,
+                      maxWidth: 108,
+                      lineHeight: 1.2,
                     }}
                   >
                     {thread.title}
                   </span>
+                  {liveMemberStatus && (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        fontSize: 10.5,
+                        fontWeight: 500,
+                        color: liveMemberStatus.dotColor,
+                        lineHeight: 1.15,
+                        maxWidth: 108,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 5.5,
+                          height: 5.5,
+                          borderRadius: 999,
+                          background: liveMemberStatus.dotColor,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {liveMemberStatus.text}
+                      </span>
+                    </span>
+                  )}
                 </button>
               </>
             ) : (
@@ -736,8 +815,8 @@ export function ChatDetailScreen({
                   <span
                     style={{
                       fontSize: 15,
-                      fontWeight: 700,
-                      letterSpacing: "-0.02em",
+                      fontWeight: 500,
+                      letterSpacing: "-0.015em",
                       color: "var(--m-ink)",
                       lineHeight: 1.2,
                       maxWidth: "100%",
@@ -748,14 +827,41 @@ export function ChatDetailScreen({
                   >
                     {thread.title}
                   </span>
-                  {headerBots.length === 1 && headerBots[0] ? (
+                  {liveMemberStatus ? (
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4.5,
+                        fontSize: 11,
+                        fontWeight: 500,
+                        color: liveMemberStatus.dotColor,
+                        lineHeight: 1.15,
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 5.5,
+                          height: 5.5,
+                          borderRadius: 999,
+                          background: liveMemberStatus.dotColor,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{liveMemberStatus.text}</span>
+                    </span>
+                  ) : headerBots.length === 1 && headerBots[0] ? (
                     <span
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
                         gap: 3,
                         fontSize: 11,
-                        fontWeight: 550,
+                        fontWeight: 400,
                         color: "var(--m-ink-3)",
                         lineHeight: 1.15,
                         maxWidth: "100%",
@@ -1113,10 +1219,14 @@ export function ChatDetailScreen({
               onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
               onApproveTaskCard={handleApproveTaskCard}
               onCancelTaskCard={handleCancelTaskCard}
+              onStopTaskCard={handleStopTaskCard}
+              onAdoptBlind={handleAdoptBlind}
+              onSaveBlindReference={handleSaveBlindReference}
               onInstallSkill={(id) => void handleInstallSkill(id)}
               onImportSharedSkill={handleImportSharedSkill}
               onOpenCapsule={openCapsule}
               onOpenAttachment={handleOpenAttachment}
+              onOpenLocalFileLink={handleOpenLocalFileLink}
             />
           ))}
         </div>
@@ -1806,10 +1916,18 @@ export function ChatDetailScreen({
           target={previewTarget}
           api={api}
           onForward={(t) => {
+            const label =
+              t.attachment?.name ||
+              t.artifact?.title ||
+              t.title ||
+              (t.localFilePath ? t.localFilePath.split("/").pop() || "文件" : "文件");
             setForwardSource({
-              label: t.attachment?.name || t.artifact?.title || "文件",
+              label,
               ...(t.artifact?.id ? { artifactId: t.artifact.id } : {}),
               ...(t.attachment ? { attachments: [t.attachment] } : {}),
+              ...(t.localFilePath && !t.artifact && !t.attachment
+                ? { text: `[${label}](${t.localFilePath})` }
+                : {}),
             });
           }}
           onClose={() => setPreviewTarget(null)}

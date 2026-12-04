@@ -10,6 +10,10 @@ import {
   type SandboxMode,
 } from "./runtime/linux-sandbox.ts";
 import {
+  getApnsConfigStatus,
+  saveApnsDirectConfig,
+} from "./runtime/push-notify.ts";
+import {
   deleteVaultKey,
   getPairingInfo,
   getStorageAndUsageStats,
@@ -48,6 +52,9 @@ export async function handleSettingsGetRoute(
   }
   if (pathname === "/api/sandbox/status") {
     return { handled: true, status: 200, payload: getLinuxSandboxStatus() };
+  }
+  if (pathname === "/api/mobile/push/apns-config") {
+    return { handled: true, status: 200, payload: getApnsConfigStatus(store.dataDir) };
   }
   return { handled: false };
 }
@@ -171,6 +178,27 @@ export async function handleSettingsMutationRoute(
         ? res
         : { ok: false, error: "sandbox_session_not_found", sessionId: params.id!, removed: false },
     };
+  }
+  if (method === "POST" && pathname === "/api/mobile/push/apns-config") {
+    try {
+      const status = saveApnsDirectConfig(
+        {
+          keyId: typeof body.keyId === "string" ? body.keyId : undefined,
+          teamId: typeof body.teamId === "string" ? body.teamId : undefined,
+          bundleId: typeof body.bundleId === "string" ? body.bundleId : undefined,
+          keyPath: typeof body.keyPath === "string" ? body.keyPath : undefined,
+          keyPem: typeof body.keyPem === "string" ? body.keyPem : undefined,
+        },
+        store.dataDir,
+      );
+      return { handled: true, status: 200, payload: status };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
   }
   if (method === "POST" && pathname === "/api/data/import-backup") {
     return { handled: true, status: 200, payload: importThreePaceBackup(store, body) };

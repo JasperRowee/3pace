@@ -318,6 +318,8 @@ function saveCachedSnapshot(data: AppBootstrapSnapshot): void {
   }
 }
 
+export type ConnectionState = "connected" | "reconnecting" | "offline";
+
 export function useStandaloneBridge({
   snapshot: propSnapshot,
   apiBase,
@@ -331,6 +333,11 @@ export function useStandaloneBridge({
     demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
   );
   const [isOffline, setIsOffline] = useState<boolean>(() => nativeConfig.isConnected === false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>(() => {
+    if (propSnapshot || demoMode) return "connected";
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+    return nativeConfig.isConnected === false ? "reconnecting" : "connected";
+  });
   const [autoTheme, setAutoTheme] = useState<"light" | "dark">(() => {
     if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") {
       return "dark";
@@ -356,6 +363,9 @@ export function useStandaloneBridge({
       setNativeConfig(merged);
       if (typeof merged.isConnected === "boolean") {
         setIsOffline(!merged.isConnected);
+        if (!merged.isConnected) {
+          setConnectionState(merged.apiBase ? "reconnecting" : "offline");
+        }
       }
     };
     window.addEventListener("3pace:native-config", handleNativeConfig);
@@ -372,6 +382,7 @@ export function useStandaloneBridge({
     if (demoMode) return;
     if (!effectiveApiBase && !canUseRelativeOrigin) {
       setIsOffline(true);
+      setConnectionState("offline");
       return;
     }
     const headers = getAuthHeaders();
@@ -387,9 +398,11 @@ export function useStandaloneBridge({
         setAutoSnapshot(data);
         saveCachedSnapshot(data);
         setIsOffline(false);
+        setConnectionState("connected");
         return;
       }
       setIsOffline(true);
+      setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
     } catch {
       if (effectiveApiBase && canUseRelativeOrigin) {
         try {
@@ -399,6 +412,7 @@ export function useStandaloneBridge({
             setAutoSnapshot(data);
             saveCachedSnapshot(data);
             setIsOffline(false);
+            setConnectionState("connected");
             return;
           }
         } catch {
@@ -406,6 +420,7 @@ export function useStandaloneBridge({
         }
       }
       setIsOffline(true);
+      setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
     }
   }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken]);
 
@@ -438,14 +453,22 @@ export function useStandaloneBridge({
       const nextEs = new EventSource(eventsUrl);
       nextEs.onopen = () => {
         setIsOffline(false);
+        setConnectionState("connected");
       };
       nextEs.onmessage = () => {
         setIsOffline(false);
+        setConnectionState("connected");
         void fetchAutoBootstrap();
       };
       nextEs.onerror = () => {
-        if (nextEs.readyState === EventSource.CLOSED) {
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
           setIsOffline(true);
+          setConnectionState("offline");
+        } else if (nextEs.readyState === EventSource.CLOSED) {
+          setIsOffline(true);
+          setConnectionState("offline");
+        } else {
+          setConnectionState("reconnecting");
         }
       };
       es = nextEs;
@@ -460,8 +483,13 @@ export function useStandaloneBridge({
         connectSSE();
       }
     };
+    const onBrowserOffline = () => {
+      setIsOffline(true);
+      setConnectionState("offline");
+    };
     window.addEventListener("visibilitychange", onResume);
     window.addEventListener("online", onResume);
+    window.addEventListener("offline", onBrowserOffline);
     window.addEventListener("focus", onResume);
     return () => {
       disposed = true;
@@ -474,6 +502,7 @@ export function useStandaloneBridge({
       }
       window.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("online", onResume);
+      window.removeEventListener("offline", onBrowserOffline);
       window.removeEventListener("focus", onResume);
     };
   }, [propSnapshot, demoMode, effectiveApiBase, activePairToken, nativeConfig.isConnected, canUseRelativeOrigin, fetchAutoBootstrap]);
@@ -517,6 +546,7 @@ export function useStandaloneBridge({
     snapshot: propSnapshot ?? autoSnapshot,
     theme: propTheme ?? autoTheme,
     isOffline: propSnapshot ? false : isOffline,
+    connectionState: propSnapshot || demoMode ? ("connected" as ConnectionState) : connectionState,
     effectiveApiBase: effectiveApiBase || apiBase,
     onToggleTheme: effectiveToggleTheme,
     onRefresh: effectiveRefresh,

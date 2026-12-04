@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
-import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Mic, Paperclip, Plus, Square, X } from "lucide-react";
+import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Mic, Paperclip, Plus, X } from "lucide-react";
 
 export interface MentionCandidate {
   id: string;
@@ -60,8 +60,8 @@ export function ChatComposerBar({
   contextHint = "本地端到端加密",
   docs,
   mentionCandidates = [],
-  isBotBusy = false,
-  stopping = false,
+  isBotBusy: _isBotBusy = false,
+  stopping: _stopping = false,
   disabled = false,
   disabledHint,
   pickerOpenExternal,
@@ -73,7 +73,6 @@ export function ChatComposerBar({
   workMode: controlledWorkMode,
   onWorkModeChange,
   onUploadAttachment,
-  onStop,
   topDrawer,
   onSlashQueryChange,
   clearDraftSignal,
@@ -662,32 +661,6 @@ export function ChatComposerBar({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {isBotBusy && (
-              <button
-                type="button"
-                aria-label="停止生成"
-                disabled={stopping}
-                onClick={onStop}
-                className="tp-tap"
-                style={{
-                  height: 32,
-                  minHeight: 32,
-                  padding: "0 11px",
-                  borderRadius: 999,
-                  background: "#FEF2F2",
-                  color: "#DC2626",
-                  border: "1px solid #FECACA",
-                  fontSize: 12,
-                  fontWeight: 650,
-                  gap: 5,
-                  flexShrink: 0,
-                  opacity: stopping ? 0.6 : 1,
-                }}
-              >
-                <Square size={10} fill="currentColor" />
-                <span>{stopping ? "停止中" : "停止"}</span>
-              </button>
-            )}
             <button
               type="button"
               aria-label="发送消息"

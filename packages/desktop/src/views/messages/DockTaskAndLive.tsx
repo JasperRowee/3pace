@@ -1,10 +1,14 @@
-import type { ActionCardPayload, ArtifactItem, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell } from "@3pace/shared";
-import { Badge, BotAvatar, Button, IconButton } from "@3pace/ui";
+import type { ActionCardPayload, ArtifactItem, DocItem, NeedsYouItem, ReviewDiffItem, SheetCell, SubagentRun, TaskLineItem } from "@3pace/shared";
+import { Badge, BotAvatar, Button, IconButton, cn } from "@3pace/ui";
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowUpRight,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronRight,
+  Circle,
   CornerDownLeft,
   ExternalLink,
   Eye,
@@ -14,6 +18,7 @@ import {
   Folder,
   Forward,
   Globe,
+  Loader2,
   Maximize2,
   Pencil,
   Pin,
@@ -34,7 +39,533 @@ import { useAppState } from "../../state/AppStateContext.tsx";
 import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 
-export { DockTasksTab } from "./DockTasksTab.tsx";
+export interface DockTasksTabProps {
+  threadId: string;
+  focusedBotId?: string | null;
+}
+
+type TaskStatusFilter = "all" | "running" | "done";
+type TaskScopeOption = "thread" | "all";
+
+function clampTaskPct(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function formatTaskRelativeTime(timestamp?: number | null): string {
+  if (!timestamp || !Number.isFinite(timestamp)) return "刚刚";
+  const now = Date.now();
+  const diffMs = Math.max(0, now - timestamp);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHours = Math.floor(diffMin / 60);
+  const nowDate = new Date(now);
+  const targetDate = new Date(timestamp);
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+  if (timestamp >= startOfToday) return `${diffHours}小时前`;
+  if (timestamp >= startOfYesterday) return "昨天";
+  const diffDays = Math.floor((startOfToday - timestamp) / 86_400_000) + 1;
+  if (diffDays < 7) return `${diffDays}天前`;
+  return `${targetDate.getMonth() + 1}月${targetDate.getDate()}日`;
+}
+
+function DockTaskStatusIndicator({ status }: { status: TaskLineItem["status"] }) {
+  if (status === "running") {
+    return (
+      <span
+        className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
+        title="进行中"
+      />
+    );
+  }
+  if (status === "done") {
+    return <CheckCircle2 size={13.5} strokeWidth={1.85} className="shrink-0 text-emerald-600/75" />;
+  }
+  if (status === "waiting_user") {
+    return <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500/85" title="等待确认" />;
+  }
+  return <AlertCircle size={13.5} strokeWidth={1.85} className="shrink-0 text-rose-500/80" />;
+}
+
+function DockStepStatusIcon({ status }: { status: TaskLineItem["steps"][number]["status"] }) {
+  if (status === "done") {
+    return <CheckCircle2 size={12.5} strokeWidth={1.85} className="shrink-0 text-emerald-600/70" />;
+  }
+  if (status === "running") {
+    return <Loader2 size={12.5} strokeWidth={1.9} className="shrink-0 animate-spin text-[var(--ink-primary)]" />;
+  }
+  if (status === "blocked") {
+    return <AlertCircle size={12.5} strokeWidth={1.85} className="shrink-0 text-amber-500/85" />;
+  }
+  return <Circle size={12} strokeWidth={1.65} className="shrink-0 text-[var(--ink-muted)]" />;
+}
+
+function DockSubagentStatusBadge({ status }: { status: SubagentRun["status"] }) {
+  if (status === "running") return <Badge tone="online">进行中</Badge>;
+  if (status === "failed") return <Badge tone="danger">失败</Badge>;
+  return <Badge tone="neutral">已完成</Badge>;
+}
+
+export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
+  const { snapshot, refreshSnapshot } = useAppState();
+  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>("all");
+  const [scopeOverride, setScopeOverride] = useState<TaskScopeOption | null>(null);
+  const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
+  const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setScopeOverride(null);
+  }, [threadId]);
+
+  const botById = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
+  const botByName = useMemo(
+    () => new Map(snapshot.bots.map((b) => [b.name.toLowerCase(), b])),
+    [snapshot.bots],
+  );
+  const threadTitleById = useMemo(
+    () => new Map(snapshot.threads.map((t) => [t.id, t.title])),
+    [snapshot.threads],
+  );
+
+  const threadTasks = useMemo(
+    () => snapshot.taskLines.filter((t) => t.threadId === threadId),
+    [snapshot.taskLines, threadId],
+  );
+  const hasOtherThreadTasks = useMemo(
+    () => snapshot.taskLines.some((t) => t.threadId !== threadId),
+    [snapshot.taskLines, threadId],
+  );
+
+  const effectiveScope: TaskScopeOption = useMemo(() => {
+    if (scopeOverride) return scopeOverride;
+    return threadTasks.length > 0 ? "thread" : "all";
+  }, [scopeOverride, threadTasks.length]);
+
+  const scopedTasks = useMemo(() => {
+    const base = effectiveScope === "thread" ? threadTasks : snapshot.taskLines;
+    const rankStatus = (s: TaskLineItem["status"]) => {
+      if (s === "running") return 3;
+      if (s === "waiting_user") return 2;
+      if (s === "failed") return 1;
+      return 0;
+    };
+    return [...base].sort((a, b) => {
+      const aInThread = a.threadId === threadId ? 1 : 0;
+      const bInThread = b.threadId === threadId ? 1 : 0;
+      if (aInThread !== bInThread) return bInThread - aInThread;
+      if (focusedBotId) {
+        const aFocus = a.leadBotId === focusedBotId ? 1 : 0;
+        const bFocus = b.leadBotId === focusedBotId ? 1 : 0;
+        if (aFocus !== bFocus) return bFocus - aFocus;
+      }
+      const statusDiff = rankStatus(b.status) - rankStatus(a.status);
+      if (statusDiff !== 0) return statusDiff;
+      const aTime = a.completedAt ?? a.updatedAt ?? a.createdAt ?? 0;
+      const bTime = b.completedAt ?? b.updatedAt ?? b.createdAt ?? 0;
+      return bTime - aTime;
+    });
+  }, [effectiveScope, threadTasks, snapshot.taskLines, threadId, focusedBotId]);
+
+  const stats = useMemo(() => {
+    let runningCount = 0;
+    let doneCount = 0;
+    for (const t of scopedTasks) {
+      if (t.status === "running" || t.status === "waiting_user") runningCount += 1;
+      else if (t.status === "done") doneCount += 1;
+    }
+    return { runningCount, doneCount, totalCount: scopedTasks.length };
+  }, [scopedTasks]);
+
+  const filteredTasks = useMemo(() => {
+    if (statusFilter === "running") {
+      return scopedTasks.filter((t) => t.status === "running" || t.status === "waiting_user");
+    }
+    if (statusFilter === "done") {
+      return scopedTasks.filter((t) => t.status === "done");
+    }
+    return scopedTasks;
+  }, [scopedTasks, statusFilter]);
+
+  const handleStopTaskLine = async (taskId: string) => {
+    if (stoppingIds[taskId]) return;
+    setStoppingIds((prev) => ({ ...prev, [taskId]: true }));
+    try {
+      await desktopApi.stopTaskLine(taskId);
+      await refreshSnapshot();
+    } finally {
+      setStoppingIds((prev) => ({ ...prev, [taskId]: false }));
+    }
+  };
+
+  if (snapshot.taskLines.length === 0) {
+    return (
+      <div
+        className="flex min-h-[124px] flex-col items-center justify-center rounded-[12px] px-4 py-7 text-center"
+        style={{
+          background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
+          border: "0.5px dashed var(--edge-hairline)",
+          color: "var(--ink-tertiary)",
+          fontSize: 12,
+          lineHeight: 1.6,
+        }}
+      >
+        暂无任务记录 · 发送任务指令后在此追踪实时与历史完成度
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="flex items-center justify-between gap-2 px-0.5">
+        <div className="flex min-w-0 items-center gap-0.5">
+          {(
+            [
+              { id: "all" as const, label: "全部", count: stats.totalCount },
+              { id: "running" as const, label: "进行中", count: stats.runningCount },
+              { id: "done" as const, label: "已完成", count: stats.doneCount },
+            ]
+          ).map((pill) => {
+            const active = statusFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setStatusFilter(pill.id)}
+                className={cn(
+                  "inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[11.5px] outline-none transition-colors",
+                  active
+                    ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
+                    : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <span>{pill.label}</span>
+                <span className="tp-tabular text-[11px] opacity-75">{pill.count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {hasOtherThreadTasks ? (
+          <div
+            className="inline-flex shrink-0 items-center rounded-[7px] p-0.5"
+            style={{ background: "var(--bg-subtle)" }}
+          >
+            {(
+              [
+                { id: "thread" as const, label: "本会话" },
+                { id: "all" as const, label: "全部" },
+              ]
+            ).map((sc) => {
+              const active = effectiveScope === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => setScopeOverride(sc.id)}
+                  className={cn(
+                    "h-[20px] cursor-pointer rounded-[5px] border-0 px-1.5 text-[10.5px] outline-none transition-colors",
+                    active
+                      ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                      : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                  )}
+                >
+                  {sc.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+
+      {filteredTasks.length === 0 ? (
+        <div
+          className="flex min-h-[88px] items-center justify-center rounded-[10px] px-3 py-5 text-center text-[11.5px] text-[var(--ink-tertiary)]"
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 55%, transparent)",
+            border: "0.5px dashed var(--edge-hairline)",
+          }}
+        >
+          {effectiveScope === "thread" && threadTasks.length === 0 && hasOtherThreadTasks
+            ? "当前会话暂无任务，点击右上角「全部」可查看历史记录"
+            : statusFilter === "running"
+              ? "当前没有进行中的任务"
+              : "暂无符合筛选条件的任务记录"}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {filteredTasks.map((task) => {
+            const defaultExpanded = task.status === "running" || task.status === "waiting_user";
+            const isExpanded = expandedTasks[task.id] ?? defaultExpanded;
+            const hasDetails = task.steps.length > 0 || task.subagents.length > 0;
+            const leadBot = botById.get(task.leadBotId);
+            const totalSteps = task.steps.length;
+            const doneSteps = task.steps.filter((s) => s.status === "done").length;
+
+            const pct =
+              task.status === "done"
+                ? 100
+                : typeof task.progressPct === "number"
+                  ? clampTaskPct(task.progressPct)
+                  : totalSteps > 0
+                    ? clampTaskPct((doneSteps / totalSteps) * 100)
+                    : task.status === "running"
+                      ? 30
+                      : 0;
+
+            const ratioText =
+              totalSteps > 0
+                ? `${doneSteps}/${totalSteps}`
+                : task.status === "done" || typeof task.progressPct === "number"
+                  ? `${pct}%`
+                  : task.status === "running"
+                    ? "进行中"
+                    : task.status === "waiting_user"
+                      ? "待拍板"
+                      : "已中断";
+
+            const showProgressBar =
+              totalSteps > 0 ||
+              task.status === "running" ||
+              task.status === "waiting_user" ||
+              typeof task.progressPct === "number";
+
+            const isHighlighted = Boolean(focusedBotId && task.leadBotId === focusedBotId);
+            const isOtherThread = task.threadId !== threadId;
+            const otherThreadName = isOtherThread ? threadTitleById.get(task.threadId) : undefined;
+            const relTime = formatTaskRelativeTime(task.completedAt ?? task.updatedAt ?? task.createdAt);
+            const isActiveTask = task.status === "running" || task.status === "waiting_user";
+            const isStopping = Boolean(stoppingIds[task.id]);
+
+            return (
+              <div
+                key={task.id}
+                className="flex flex-col overflow-hidden rounded-[10px] transition-colors"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: isHighlighted
+                    ? "0.5px solid var(--edge-strong)"
+                    : "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex w-full flex-col gap-2 px-3 py-2.5">
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!hasDetails) return;
+                        setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }));
+                      }}
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left outline-none",
+                        hasDetails ? "cursor-pointer" : "cursor-default",
+                      )}
+                    >
+                      <DockTaskStatusIndicator status={task.status} />
+                      <span className="truncate text-[12.5px] font-medium leading-[1.45] text-[var(--ink-primary)]">
+                        {task.title}
+                      </span>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "tp-tabular text-[11px]",
+                          task.status === "done"
+                            ? "text-emerald-600/80"
+                            : task.status === "waiting_user"
+                              ? "text-amber-600/90"
+                              : task.status === "running"
+                                ? "font-medium text-[var(--ink-primary)]"
+                                : "text-[var(--ink-muted)]",
+                        )}
+                      >
+                        {ratioText}
+                      </span>
+                      {isActiveTask ? (
+                        <button
+                          type="button"
+                          disabled={isStopping}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleStopTaskLine(task.id);
+                          }}
+                          title="停止此任务"
+                          className="tp-press inline-flex h-[20px] shrink-0 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                          style={{
+                            background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                            border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                            color: "var(--status-danger)",
+                          }}
+                        >
+                          <Square size={7.5} fill="currentColor" className="shrink-0" />
+                          <span>{isStopping ? "停止中" : "停止"}</span>
+                        </button>
+                      ) : null}
+                      {hasDetails ? (
+                        <button
+                          type="button"
+                          aria-label={isExpanded ? "收起步骤" : "展开步骤"}
+                          onClick={() =>
+                            setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }))
+                          }
+                          className="border-0 bg-transparent p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {showProgressBar ? (
+                    <div
+                      className={cn(
+                        "w-full overflow-hidden rounded-full",
+                        isActiveTask ? "h-[3px]" : "h-[2px]",
+                      )}
+                      style={{ background: "var(--bg-subtle)" }}
+                    >
+                      <div
+                        className={cn(
+                          "h-full rounded-full transition-all duration-300",
+                          task.status === "done"
+                            ? "bg-emerald-500/60"
+                            : task.status === "running"
+                              ? "bg-[var(--ink-primary)] animate-pulse"
+                              : task.status === "waiting_user"
+                                ? "bg-amber-500/80"
+                                : "bg-rose-500/75",
+                        )}
+                        style={{
+                          width: `${Math.max(pct, task.status === "running" ? 12 : 0)}%`,
+                        }}
+                      />
+                    </div>
+                  ) : null}
+
+                  <div className="flex w-full items-center justify-between gap-2 text-[11px] text-[var(--ink-tertiary)]">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <BotAvatar
+                        bot={leadBot ?? { id: task.leadBotId || task.id, name: "AI" }}
+                        size={14}
+                        staticOnly
+                      />
+                      <span className="truncate">{leadBot?.name ?? "AI 助手"}</span>
+                      {otherThreadName ? (
+                        <span className="max-w-[96px] truncate text-[var(--ink-muted)]">
+                          · {otherThreadName}
+                        </span>
+                      ) : null}
+                    </span>
+
+                    <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                      {relTime}
+                    </span>
+                  </div>
+                </div>
+
+                {hasDetails && isExpanded ? (
+                  <div
+                    className="flex flex-col gap-2 px-3 pt-2 pb-2.5"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    {task.steps.length > 0 ? (
+                      <div className="flex flex-col gap-1.5">
+                        {task.steps.map((st) => {
+                          const stepBot = st.assigneeName
+                            ? botByName.get(st.assigneeName.toLowerCase())
+                            : undefined;
+                          return (
+                            <div
+                              key={st.id}
+                              className="flex items-center justify-between gap-2 py-0.5 text-[11.5px]"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <DockStepStatusIcon status={st.status} />
+                                <span
+                                  className={cn(
+                                    "truncate",
+                                    st.status === "done"
+                                      ? "font-normal text-[var(--ink-muted)]"
+                                      : st.status === "running"
+                                        ? "font-medium text-[var(--ink-primary)]"
+                                        : "font-normal text-[var(--ink-secondary)]",
+                                  )}
+                                >
+                                  {st.title}
+                                </span>
+                              </div>
+
+                              {st.assigneeName ? (
+                                <span className="flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
+                                  {stepBot ? <BotAvatar bot={stepBot} size={13} staticOnly /> : null}
+                                  <span>{st.assigneeName}</span>
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
+                    {task.subagents.length > 0 ? (
+                      <div
+                        className="flex flex-col gap-1.5 pt-1.5"
+                        style={{
+                          borderTop: task.steps.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                        }}
+                      >
+                        <span className="text-[10.5px] font-medium text-[var(--ink-tertiary)]">
+                          协作子代理 ({task.subagents.length})
+                        </span>
+                        {task.subagents.map((sub) => {
+                          const subBot = botById.get(sub.botId);
+                          return (
+                            <div
+                              key={sub.id}
+                              className="flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {sub.status === "running" ? (
+                                    <Loader2
+                                      size={11}
+                                      className="shrink-0 animate-spin text-emerald-600/80"
+                                    />
+                                  ) : subBot ? (
+                                    <BotAvatar bot={subBot} size={14} staticOnly />
+                                  ) : null}
+                                  <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                                    {sub.role}
+                                  </span>
+                                </div>
+                                <DockSubagentStatusBadge status={sub.status} />
+                              </div>
+                              {sub.summary ? (
+                                <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
+                                  {sub.summary}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /* -------------------------------------------------------------------------- */
 /* Unified Line-by-Line Diff Engine (GitHub / Cursor style)                   */
@@ -1842,7 +2373,8 @@ interface UnifiedApprovalEntry {
   threadId: string;
   threadTitle: string;
   actionCardId?: string;
-  kind: "permission" | "login" | "routine_error";
+  remoteSessionId?: string;
+  kind: NeedsYouItem["kind"];
   botId?: string;
   botName?: string;
   summary: string;
@@ -1879,6 +2411,7 @@ export function DockApprovalsTab({
         threadId: item.threadId,
         threadTitle: item.threadTitle,
         actionCardId: item.actionCardId,
+        remoteSessionId: item.remoteSessionId,
         kind: item.kind,
         botId: item.botId,
         botName: item.botName,
@@ -2050,6 +2583,37 @@ export function DockApprovalsTab({
                           已登录，继续
                         </Button>
                       ) : null}
+                    </div>
+                  ) : item.kind === "approval" || item.kind === "blind_pick" ? (
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        onClick={() => openThread(item.threadId)}
+                      >
+                        {item.kind === "approval" ? "去审批" : "去选方案"}
+                      </Button>
+                    </div>
+                  ) : item.kind === "remote_control" && item.remoteSessionId ? (
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          void desktopApi.respondIncomingRemoteSession(item.remoteSessionId!, "deny")
+                        }
+                      >
+                        拒绝
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        onClick={() =>
+                          void desktopApi.respondIncomingRemoteSession(item.remoteSessionId!, "approve")
+                        }
+                      >
+                        同意控制
+                      </Button>
                     </div>
                   ) : null}
                 </div>

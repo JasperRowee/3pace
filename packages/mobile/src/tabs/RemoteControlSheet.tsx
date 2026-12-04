@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Friend } from "@3pace/shared";
 import {
   AlertCircle,
   ArrowDown,
@@ -7,7 +8,9 @@ import {
   Coffee,
   CornerDownLeft,
   Keyboard,
+  Loader2,
   Lock,
+  Monitor,
   MousePointer2,
   Power,
   RefreshCw,
@@ -18,6 +21,7 @@ import {
   appendAuthTokenToUrl,
   getAuthHeaders,
   getNativeConfig,
+  type MobileApiClient,
   type ThreePaceNativeConfig,
 } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
@@ -38,6 +42,8 @@ interface ActionBannerError {
 
 export interface RemoteControlSheetProps {
   apiBase: string;
+  api?: MobileApiClient;
+  friends?: Friend[];
   onClose: () => void;
 }
 
@@ -75,8 +81,24 @@ function classifyErrorHint(code: string | undefined, fallbackMessage?: string): 
   }
 }
 
-export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps) {
+export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: RemoteControlSheetProps) {
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
+
+  // Eligible online accepted friends for peer remote control
+  const onlineFriends = useMemo(
+    () => friends.filter((f) => !f.removedByPeer && f.status === "online"),
+    [friends],
+  );
+  const [selectedTarget, setSelectedTarget] = useState<"self" | string>("self");
+  const [peerSessionId, setPeerSessionId] = useState<string | null>(null);
+  const [peerState, setPeerState] = useState<"idle" | "requesting" | "pending" | "active" | "error">("idle");
+  const [peerError, setPeerError] = useState<string | null>(null);
+  const activePeerRef = useRef<{ friendId: string; sessionId: string } | null>(null);
+
+  const selectedFriend = useMemo(
+    () => (selectedTarget === "self" ? null : onlineFriends.find((f) => f.id === selectedTarget) ?? friends.find((f) => f.id === selectedTarget) ?? null),
+    [selectedTarget, onlineFriends, friends],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -153,12 +175,220 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
+  const endActivePeerSession = useCallback(async () => {
+    const active = activePeerRef.current;
+    if (!active) return;
+    activePeerRef.current = null;
+    try {
+      if (api) {
+        await api.endPeerRemoteControl(active.friendId, active.sessionId);
+      } else {
+        const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(active.friendId)}/end`);
+        if (url) {
+          await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+            body: JSON.stringify({ sessionId: active.sessionId }),
+          });
+        }
+      }
+    } catch {
+      // ignore teardown errors
+    }
+  }, [api, buildUrl]);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      void endActivePeerSession();
     };
-  }, []);
+  }, [endActivePeerSession]);
+
+  const handleClose = useCallback(() => {
+    void endActivePeerSession();
+    onClose();
+  }, [endActivePeerSession, onClose]);
+
+  const fetchPeerScreen = useCallback(
+    async (friendId: string, sessionId: string) => {
+      if (screenInFlightRef.current) return;
+      screenInFlightRef.current = true;
+      setScreenLoading(true);
+      try {
+        let data: {
+          ok: boolean;
+          base64?: string;
+          mimeType?: string;
+          displayWidth?: number;
+          displayHeight?: number;
+          error?: string;
+        };
+        if (api) {
+          data = await api.fetchPeerRemoteControlScreen(friendId, sessionId, 960);
+        } else {
+          const qs = new URLSearchParams({ sessionId, width: "960" });
+          const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(friendId)}/screen?${qs.toString()}`);
+          if (!url) {
+            data = { ok: false, error: "未连接到宿主机" };
+          } else {
+            const res = await fetch(url, { headers: getAuthHeaders(), cache: "no-store" });
+            const json = (await res.json().catch(() => null)) as typeof data | null;
+            data = res.ok && json && json.ok !== false ? { ...json, ok: true } : { ok: false, error: json?.error ?? "画面获取失败" };
+          }
+        }
+        if (!data.ok || !data.base64) {
+          setScreenError({ code: "peer_screen_failed", message: data.error || "无法获取好友屏幕画面" });
+          return;
+        }
+        if (data.displayWidth && data.displayHeight && data.displayWidth > 0 && data.displayHeight > 0) {
+          setDisplayAspect(data.displayWidth / data.displayHeight);
+        }
+        const mime = data.mimeType || "image/jpeg";
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+          blobUrlRef.current = null;
+        }
+        setScreenBlobUrl(`data:${mime};base64,${data.base64}`);
+        setScreenError(null);
+      } catch {
+        setScreenError({ code: "network_error", message: "无法获取好友屏幕画面" });
+      } finally {
+        screenInFlightRef.current = false;
+        setScreenLoading(false);
+      }
+    },
+    [api, buildUrl],
+  );
+
+  const startPeerRequest = useCallback(
+    async (friendId: string) => {
+      await endActivePeerSession();
+      setPeerSessionId(null);
+      setPeerError(null);
+      setScreenError(null);
+      setActionError(null);
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+      setScreenBlobUrl(null);
+      setPeerState("requesting");
+
+      try {
+        let res: { ok: boolean; status?: string; sessionId?: string; error?: string };
+        if (api) {
+          res = await api.requestPeerRemoteControl(friendId);
+        } else {
+          const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(friendId)}/request`);
+          if (!url) {
+            res = { ok: false, error: "未连接到宿主机" };
+          } else {
+            const r = await fetch(url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+              body: JSON.stringify({}),
+            });
+            const json = (await r.json().catch(() => null)) as typeof res | null;
+            res = { ok: Boolean(r.ok && json?.ok !== false), ...json };
+          }
+        }
+        if (!res.ok) {
+          setPeerState("error");
+          setPeerError(res.error || "对方未开启好友远程控制权限");
+          return;
+        }
+        if (res.sessionId) {
+          setPeerSessionId(res.sessionId);
+          activePeerRef.current = { friendId, sessionId: res.sessionId };
+        }
+        if (res.status === "active" && res.sessionId) {
+          setPeerState("active");
+          void fetchPeerScreen(friendId, res.sessionId);
+        } else if (res.status === "pending" && res.sessionId) {
+          setPeerState("pending");
+        } else {
+          setPeerState("error");
+          setPeerError(res.error || "未能建立远程控制会话");
+        }
+      } catch {
+        setPeerState("error");
+        setPeerError("连接好友节点失败，请稍后重试");
+      }
+    },
+    [api, buildUrl, endActivePeerSession, fetchPeerScreen],
+  );
+
+  const handleSelectTarget = useCallback(
+    (nextTarget: "self" | string) => {
+      if (nextTarget === selectedTarget) return;
+      setSelectedTarget(nextTarget);
+      if (nextTarget === "self") {
+        void endActivePeerSession();
+        setPeerSessionId(null);
+        setPeerState("idle");
+        setPeerError(null);
+        setScreenError(null);
+        setActionError(null);
+        setScreenBlobUrl(null);
+      } else {
+        void startPeerRequest(nextTarget);
+      }
+    },
+    [selectedTarget, endActivePeerSession, startPeerRequest],
+  );
+
+  // Poll peer approval status while pending
+  useEffect(() => {
+    if (selectedTarget === "self" || peerState !== "pending" || !peerSessionId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        let res: { ok: boolean; status?: string; error?: string };
+        if (api) {
+          res = await api.fetchPeerRemoteControlStatus(selectedTarget, peerSessionId);
+        } else {
+          const qs = new URLSearchParams({ sessionId: peerSessionId });
+          const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(selectedTarget)}/status?${qs.toString()}`);
+          if (!url) return;
+          const r = await fetch(url, { headers: getAuthHeaders() });
+          const json = (await r.json().catch(() => null)) as typeof res | null;
+          res = { ok: Boolean(r.ok && json?.ok !== false), ...json };
+        }
+        if (cancelled) return;
+        if (res.status === "active") {
+          setPeerState("active");
+          void fetchPeerScreen(selectedTarget, peerSessionId);
+        } else if (res.status === "rejected" || res.status === "denied") {
+          activePeerRef.current = null;
+          setPeerState("error");
+          setPeerError("对方拒绝了远程控制请求");
+        } else if (res.status === "ended" || res.status === "disconnected") {
+          activePeerRef.current = null;
+          setPeerState("error");
+          setPeerError("远程控制会话已结束");
+        }
+      } catch {
+        // transient poll error
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedTarget, peerState, peerSessionId, api, buildUrl, fetchPeerScreen]);
+
+  // Auto-refresh peer screen while active
+  useEffect(() => {
+    if (selectedTarget === "self" || peerState !== "active" || !peerSessionId) return;
+    void fetchPeerScreen(selectedTarget, peerSessionId);
+    if (!autoRefresh) return;
+    const timer = window.setInterval(() => {
+      void fetchPeerScreen(selectedTarget, peerSessionId);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [selectedTarget, peerState, peerSessionId, autoRefresh, fetchPeerScreen]);
 
   const fetchStatus = useCallback(async () => {
     const url = buildUrl("/api/remote-control/status");
@@ -289,6 +519,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
   }, [fetchStatus]);
 
   useEffect(() => {
+    if (selectedTarget !== "self") return;
     if (!status?.enabled) return;
     void fetchScreen();
     if (!autoRefresh) return;
@@ -296,7 +527,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
       void fetchScreen();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [status?.enabled, autoRefresh, fetchScreen]);
+  }, [selectedTarget, status?.enabled, autoRefresh, fetchScreen]);
 
   const handleToggleEnabled = async (next: boolean) => {
     const url = buildUrl("/api/connect/mobile/config");
@@ -329,6 +560,47 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
 
   const runAction = useCallback(
     async (payload: Record<string, unknown>, refreshAfter = false) => {
+      // Peer computer remote control action forwarding
+      if (selectedTarget !== "self") {
+        if (!peerSessionId || peerState !== "active") {
+          showToast("好友远程会话未就绪", false);
+          return;
+        }
+        try {
+          let res: { ok: boolean; error?: string };
+          if (api) {
+            res = await api.sendPeerRemoteControlAction(selectedTarget, {
+              sessionId: peerSessionId,
+              ...payload,
+            });
+          } else {
+            const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(selectedTarget)}/action`);
+            if (!url) {
+              showToast("未连接到宿主机", false);
+              return;
+            }
+            const r = await fetch(url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+              body: JSON.stringify({ sessionId: peerSessionId, ...payload }),
+            });
+            const json = (await r.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+            res = { ok: Boolean(r.ok && json?.ok !== false), error: json?.error };
+          }
+          if (!res.ok) {
+            showToast(res.error || "好友端操作未送达（可能已断开）", false);
+            return;
+          }
+          setActionError(null);
+          if (refreshAfter) {
+            window.setTimeout(() => void fetchPeerScreen(selectedTarget, peerSessionId), 260);
+          }
+        } catch {
+          showToast("网络异常，操作未送达", false);
+        }
+        return;
+      }
+
       const url = buildUrl("/api/remote-control/action");
       if (!url) {
         showToast("未连接到电脑宿主机", false);
@@ -388,7 +660,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
         showToast("网络异常，操作未送达", false);
       }
     },
-    [buildUrl, fetchScreen, showToast],
+    [selectedTarget, peerSessionId, peerState, api, buildUrl, fetchScreen, fetchPeerScreen, showToast],
   );
 
   const triggerClickAt = useCallback(
@@ -431,8 +703,11 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
     void runAction({ action: "hotkey", keys }, true);
   };
 
+  const isPeerMode = selectedTarget !== "self";
+  const isControlReady = isPeerMode ? peerState === "active" : Boolean(status?.enabled);
+
   return (
-    <SwipeBackScreen onBack={onClose}>
+    <SwipeBackScreen onBack={handleClose}>
       <div
         style={{
           flex: 1,
@@ -442,21 +717,21 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
           flexDirection: "column",
         }}
       >
-        {/* Minimal Header */}
+        {/* Minimal Header + Target Selector Pill */}
         <div
           className="tp-safe-top tp-hairline-b"
           style={{
             background: "var(--m-surface)",
             paddingLeft: 10,
             paddingRight: 14,
-            paddingBottom: 6,
+            paddingBottom: onlineFriends.length > 0 ? 8 : 6,
           }}
         >
           <div style={{ height: 46, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleClose}
                 aria-label="返回"
                 className="tp-tap"
                 style={{
@@ -473,8 +748,10 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 <ArrowLeft size={19} strokeWidth={2.1} />
               </button>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)" }}>远程控制 Mac</div>
-                {status?.hostname && (
+                <div style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)" }}>
+                  {isPeerMode ? `${selectedFriend?.name ?? "好友"} 的电脑` : "远程控制电脑"}
+                </div>
+                {!isPeerMode && status?.hostname ? (
                   <div
                     style={{
                       fontSize: 11,
@@ -487,11 +764,21 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                     {status.hostname}
                     {status.frontmostApp ? ` · ${status.frontmostApp}` : ""}
                   </div>
-                )}
+                ) : isPeerMode ? (
+                  <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                    {peerState === "active"
+                      ? "已连接 · 实时可控"
+                      : peerState === "pending"
+                        ? "等待对方同意…"
+                        : peerState === "requesting"
+                          ? "正在发起连接…"
+                          : "未连接"}
+                  </div>
+                ) : null}
               </div>
             </div>
 
-            {status?.enabled && (
+            {isControlReady && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
@@ -511,32 +798,40 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 >
                   {autoRefresh ? "实时" : "暂停"}
                 </button>
+                {!isPeerMode && status && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runAction({
+                        action: "toggle_caffeinate",
+                        active: !status.caffeinateActive,
+                      })
+                    }
+                    aria-label="防休眠"
+                    className="tp-tap"
+                    style={{
+                      width: 30,
+                      minWidth: 30,
+                      height: 30,
+                      minHeight: 30,
+                      borderRadius: 999,
+                      border: "none",
+                      background: status.caffeinateActive ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      color: status.caffeinateActive ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    }}
+                  >
+                    <Coffee size={13.5} />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() =>
-                    void runAction({
-                      action: "toggle_caffeinate",
-                      active: !status.caffeinateActive,
-                    })
-                  }
-                  aria-label="防休眠"
-                  className="tp-tap"
-                  style={{
-                    width: 30,
-                    minWidth: 30,
-                    height: 30,
-                    minHeight: 30,
-                    borderRadius: 999,
-                    border: "none",
-                    background: status.caffeinateActive ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    color: status.caffeinateActive ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                  onClick={() => {
+                    if (isPeerMode && peerSessionId) {
+                      void fetchPeerScreen(selectedTarget, peerSessionId);
+                    } else {
+                      void fetchScreen();
+                    }
                   }}
-                >
-                  <Coffee size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void fetchScreen()}
                   aria-label="刷新画面"
                   className="tp-tap"
                   style={{
@@ -552,26 +847,100 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 >
                   <RefreshCw size={13.5} className={screenLoading ? "animate-spin" : undefined} />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void runAction({ action: "lock_screen" })}
-                  aria-label="锁屏"
-                  className="tp-tap"
-                  style={{
-                    width: 30,
-                    minWidth: 30,
-                    height: 30,
-                    minHeight: 30,
-                    borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-subtle)",
-                    color: "var(--m-ink-2)",
-                  }}
-                >
-                  <Lock size={13.5} />
-                </button>
+                {!isPeerMode && (
+                  <button
+                    type="button"
+                    onClick={() => void runAction({ action: "lock_screen" })}
+                    aria-label="锁屏"
+                    className="tp-tap"
+                    style={{
+                      width: 30,
+                      minWidth: 30,
+                      height: 30,
+                      minHeight: 30,
+                      borderRadius: 999,
+                      border: "none",
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-2)",
+                    }}
+                  >
+                    <Lock size={13.5} />
+                  </button>
+                )}
               </div>
             )}
+          </div>
+
+          {/* Target Selector Pills: 我的电脑 + 在线好友电脑 */}
+          <div
+            className="tp-no-scrollbar"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              overflowX: "auto",
+              paddingLeft: 4,
+              paddingTop: 2,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => handleSelectTarget("self")}
+              className="tp-tap"
+              style={{
+                height: 28,
+                minHeight: 28,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: selectedTarget === "self" ? "0.5px solid var(--m-capsule-bg)" : "0.5px solid var(--m-border)",
+                background: selectedTarget === "self" ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
+                color: selectedTarget === "self" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                fontSize: 12,
+                fontWeight: 500,
+                gap: 5,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              <Monitor size={12} />
+              <span>我的电脑</span>
+            </button>
+            {onlineFriends.map((friend) => {
+              const active = selectedTarget === friend.id;
+              return (
+                <button
+                  key={friend.id}
+                  type="button"
+                  onClick={() => handleSelectTarget(friend.id)}
+                  className="tp-tap"
+                  style={{
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: active ? "0.5px solid var(--m-capsule-bg)" : "0.5px solid var(--m-border)",
+                    background: active ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
+                    color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    gap: 5,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      background: active ? "#4ADE80" : "#16A34A",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>{friend.name} 的电脑</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -611,7 +980,100 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
             gap: 10,
           }}
         >
-          {loading ? (
+          {isPeerMode && peerState !== "active" ? (
+            <div
+              style={{
+                marginTop: 28,
+                borderRadius: 20,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                padding: "26px 20px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 12,
+                textAlign: "center",
+              }}
+            >
+              {peerState === "requesting" || peerState === "pending" ? (
+                <>
+                  <Loader2 size={24} className="animate-spin" style={{ color: "var(--m-ink-2)" }} />
+                  <div style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                    {peerState === "pending" ? "等待对方同意…" : `正在连接 ${selectedFriend?.name ?? "好友"} 的电脑…`}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
+                    {peerState === "pending"
+                      ? `已向 ${selectedFriend?.name ?? "好友"} 发送远程协助请求，对方同意后画面会自动显示。`
+                      : "正在通过加密 P2P 通道协商远程控制会话…"}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTarget("self")}
+                    className="tp-tap"
+                    style={{
+                      marginTop: 4,
+                      height: 36,
+                      padding: "0 20px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-card-soft)",
+                      color: "var(--m-ink-2)",
+                      fontSize: 13,
+                      fontWeight: 500,
+                    }}
+                  >
+                    取消并返回我的电脑
+                  </button>
+                </>
+              ) : (
+                <>
+                  <AlertCircle size={22} style={{ color: "var(--m-ink-2)" }} />
+                  <div style={{ fontSize: 15, fontWeight: 500, color: "var(--m-ink)" }}>
+                    无法控制 {selectedFriend?.name ?? "好友"} 的电脑
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
+                    {peerError || "对方未开启好友远程控制权限或已断开连接"}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectTarget("self")}
+                      className="tp-tap"
+                      style={{
+                        height: 36,
+                        padding: "0 16px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-card-soft)",
+                        color: "var(--m-ink-2)",
+                        fontSize: 13,
+                        fontWeight: 500,
+                      }}
+                    >
+                      切回我的电脑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void startPeerRequest(selectedTarget)}
+                      className="tp-tap"
+                      style={{
+                        height: 36,
+                        padding: "0 18px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: "var(--m-capsule-bg)",
+                        color: "var(--m-capsule-ink)",
+                        fontSize: 13,
+                        fontWeight: 500,
+                      }}
+                    >
+                      重试请求
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : !isPeerMode && loading ? (
             <div
               style={{
                 flex: 1,
@@ -624,7 +1086,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
             >
               正在连接 Mac…
             </div>
-          ) : statusError ? (
+          ) : !isPeerMode && statusError ? (
             <div
               style={{
                 marginTop: 28,
@@ -666,7 +1128,7 @@ export function RemoteControlSheet({ apiBase, onClose }: RemoteControlSheetProps
                 重新连接
               </button>
             </div>
-          ) : !status?.enabled ? (
+          ) : !isPeerMode && !status?.enabled ? (
             <div
               style={{
                 marginTop: 28,

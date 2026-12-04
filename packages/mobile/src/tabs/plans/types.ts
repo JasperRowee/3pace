@@ -7,7 +7,7 @@ import type {
 } from "@3pace/shared";
 import type { MobilePlanItem, MobilePlanPriority, MobilePlanRepeatRule } from "../../api.ts";
 
-export type PlansSubTab = "plans" | "routines" | "billing";
+export type PlansSubTab = "plans" | "routines";
 
 export interface MobilePlanDraft {
   id?: string;
@@ -46,9 +46,13 @@ export interface QuotaResetCardRow {
 export interface CalendarQuotaMarker {
   dateKey: string;
   kind: "renewal" | "reset";
+  isPast?: boolean;
+  amountUsd?: number | null;
+  shortStatus?: string;
   label: string;
   accountName: string;
   engineTag: string;
+  accountId?: string;
 }
 
 export interface QuotaMilestone {
@@ -306,9 +310,29 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "codex",
   "antigravity",
   "gemini",
-  "openai",
+  "grok",
   "antigravity-acp",
 ];
+
+const PAYG_API_ENGINES = new Set<string>(["openai", "deepseek", "kimi", "qwen", "glm"]);
+
+export function isSubscriptionEngine(engine: string, billingCycle?: string | null): boolean {
+  if (billingCycle === "payg") return false;
+  if (PAYG_API_ENGINES.has(engine.toLowerCase())) return false;
+  return true;
+}
+
+export function formatUsd(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return "$0";
+  return amount % 1 === 0 ? `$${amount.toFixed(0)}` : `$${amount.toFixed(2)}`;
+}
+
+export function getEffectiveMonthlyUsd(row: QuotaResetCardRow): number {
+  if (typeof row.monthlyCostUsd !== "number" || !Number.isFinite(row.monthlyCostUsd) || row.monthlyCostUsd <= 0) {
+    return 0;
+  }
+  return row.monthlyCostUsd;
+}
 
 function isGeminiEngine(engine: AiEngineId): boolean {
   return engine === "antigravity" || engine === "antigravity-acp" || engine === "gemini";
@@ -350,6 +374,8 @@ function getEngineTag(engine: AiEngineId): string {
     case "antigravity-acp":
     case "gemini":
       return "Gemini";
+    case "grok":
+      return "Grok";
     case "openai":
       return "OpenAI";
     default:
@@ -469,6 +495,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
   }
 
   for (const eng of orderedEngines) {
+    if (!isSubscriptionEngine(eng.engine)) continue;
     if (hasAntigravityConnected && eng.engine === "antigravity-acp") continue;
 
     const rawAccounts: EngineAccountProfile[] =
@@ -492,6 +519,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
           : [];
 
     for (const acc of rawAccounts) {
+      if (!isSubscriptionEngine(eng.engine, acc.billingCycle)) continue;
       const q = (acc.quota ?? (acc.isDefault ? eng.quota : undefined)) as QuotaReadingWithAliases | undefined;
       const isConnected = Boolean(
         acc.authenticated || acc.apiKeyConfigured || (acc.isDefault && eng.available) || hasLiveQuotaWindow(q),
@@ -649,6 +677,7 @@ export function buildCalendarBillingMarkers(
   };
 
   const now = new Date(nowMs);
+  const todayKey = toDateKey(startOfDay(now));
   const targetYear = referenceYear ?? now.getFullYear();
   const targetMonth = referenceMonth ?? now.getMonth();
 
@@ -660,16 +689,26 @@ export function buildCalendarBillingMarkers(
   ];
 
   for (const row of quotaCards) {
+    if (!isSubscriptionEngine(row.engine, row.billingCycle)) continue;
     if (row.renewalDay && row.renewalDay >= 1 && row.renewalDay <= 31) {
+      const amount = getEffectiveMonthlyUsd(row);
+      const amountText = amount > 0 ? ` · ${formatUsd(amount)}` : "";
       for (const ym of monthsToProject) {
         const lastDay = new Date(ym.y, ym.m + 1, 0).getDate();
         const d = new Date(ym.y, ym.m, Math.min(row.renewalDay, lastDay));
+        const dKey = toDateKey(d);
+        const isPast = dKey < todayKey;
+        const shortStatus = `${isPast ? "已续费" : "即将续费"}${amountText}`;
         pushMarker({
-          dateKey: toDateKey(d),
+          dateKey: dKey,
           kind: "renewal",
-          label: `${row.accountName} 续费日`,
+          isPast,
+          amountUsd: amount > 0 ? amount : null,
+          shortStatus,
+          label: `${row.accountName} · ${shortStatus}`,
           accountName: row.accountName,
           engineTag: row.engineTag,
+          accountId: row.accountId,
         });
       }
     }
@@ -680,7 +719,9 @@ export function buildCalendarBillingMarkers(
     pushMarker({
       dateKey: m.dateKey,
       kind: "reset",
-      label: `${m.accountName} ${m.windowLabel}`,
+      isPast: m.dateKey < todayKey,
+      shortStatus: m.timeLabel ? `${m.windowLabel} ${m.timeLabel}` : m.windowLabel,
+      label: `${m.accountName} · ${m.windowLabel}`,
       accountName: m.accountName,
       engineTag: m.engineTag,
     });

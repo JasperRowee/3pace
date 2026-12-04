@@ -1,4 +1,4 @@
-import type { Friend, Project } from "@3pace/shared";
+import type { Friend, FriendRemoteControlPolicy, Project } from "@3pace/shared";
 import {
   Badge,
   BotAvatar,
@@ -19,6 +19,7 @@ import {
   Hash,
   Lock,
   MessageSquare,
+  Monitor,
   Pencil,
   Plus,
   Radio,
@@ -36,6 +37,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
 import { desktopApi, type P2pSyncStatusClient } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import {
+  RemoteScreenControlModal,
+  type RemoteScreenControlTarget,
+} from "../RemoteScreenControlModal.tsx";
 import { applyBotExclusiveAffiliation } from "./botAffiliation.ts";
 
 function SimpleMarkdownPreview({ markdown }: { markdown: string }) {
@@ -1250,6 +1255,11 @@ export function FriendInspector({
   const [deleting, setDeleting] = useState(false);
   const [syncStatus, setSyncStatus] = useState<P2pSyncStatusExtended | null>(null);
   const [probingSync, setProbingSync] = useState(false);
+  const [rcPolicy, setRcPolicy] = useState<FriendRemoteControlPolicy>(
+    friend.remoteControlPolicy ?? "ask",
+  );
+  const [savingRcPolicy, setSavingRcPolicy] = useState(false);
+  const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
 
   const joinedGroups = useMemo(
     () => snapshot.groups.filter((g) => (g.memberFriendIds ?? []).includes(friend.id)),
@@ -1275,7 +1285,24 @@ export function FriendInspector({
     setPullFeedback(null);
     setConfirmDelete(false);
     setDeleting(false);
-  }, [friend.id, availableGroups.length]);
+    setRcPolicy(friend.remoteControlPolicy ?? "ask");
+  }, [friend.id, friend.remoteControlPolicy, availableGroups.length]);
+
+  const handleChangeRcPolicy = async (next: FriendRemoteControlPolicy) => {
+    if (savingRcPolicy || next === rcPolicy) return;
+    setRcPolicy(next);
+    setSavingRcPolicy(true);
+    try {
+      const res = await desktopApi.setFriendRemoteControlPolicy(friend.id, next);
+      if (res.ok) {
+        await refreshSnapshot();
+      } else {
+        setRcPolicy(friend.remoteControlPolicy ?? "ask");
+      }
+    } finally {
+      setSavingRcPolicy(false);
+    }
+  };
 
   useEffect(() => {
     void loadSyncStatus();
@@ -1630,6 +1657,75 @@ export function FriendInspector({
           </div>
         </div>
       </div>
+
+      {/* Remote Screen Control Section */}
+      <div
+        className="flex flex-col gap-4 rounded-[16px] p-5"
+        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Monitor size={15} style={{ color: "var(--ink-secondary)" }} />
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                远程屏幕控制
+              </div>
+              <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                通过 P2P 端到端加密通道远程协助或控制彼此的电脑屏幕
+              </div>
+            </div>
+          </div>
+
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!isOnline}
+            title={isOnline ? `向 ${friend.name} 发起远程屏幕控制` : "对方离线时无法发起远程控制"}
+            onClick={() =>
+              setRcTarget({
+                mode: "peer",
+                friendId: friend.id,
+                friendName: friend.name || "好友",
+              })
+            }
+          >
+            <Monitor size={13.5} />
+            <span>请求控制对方电脑</span>
+          </Button>
+        </div>
+
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="min-w-0">
+            <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              允许 {friend.name || "该好友"} 控制我的电脑
+            </div>
+            <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+              {rcPolicy === "off"
+                ? "已关闭：自动拒绝对方的远程控制请求。"
+                : rcPolicy === "direct"
+                  ? "信任直连：对方发起请求时直接接入，顶部始终保留一键断开安全栏。"
+                  : "每次询问：对方请求时弹出审批提示，经你同意后方可接入。"}
+            </div>
+          </div>
+
+          <div className="shrink-0">
+            <SegmentedControl<FriendRemoteControlPolicy>
+              value={rcPolicy}
+              onChange={(val) => void handleChangeRcPolicy(val)}
+              options={[
+                { value: "off", label: "关闭" },
+                { value: "ask", label: "每次询问" },
+                { value: "direct", label: "信任直连" },
+              ]}
+            />
+          </div>
+        </div>
+      </div>
+
+      <RemoteScreenControlModal target={rcTarget} onClose={() => setRcTarget(null)} />
     </div>
   );
 }

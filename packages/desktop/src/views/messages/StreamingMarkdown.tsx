@@ -1,7 +1,550 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward } from "lucide-react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
 
-const MemoMarkdownBlock = memo(function MemoMarkdownBlock({ text }: { text: string }) {
+const LOCAL_FILE_EXT_RE =
+  /\.(pdf|png|jpe?g|webp|gif|svg|md|markdown|html?|csv|tsv|json|tsx?|jsx?|py|txt|docx?|xlsx?|pptx?|zip|tar|gz|log|yaml|yml|xml|sql|sh)$/i;
+
+const LOCAL_PREFIX_RE = /^(?:\/Users\/|\/Volumes\/|\/tmp\/|~\/|file:\/\/)/i;
+
+function isLocalFileHref(rawHref: string): boolean {
+  const href = rawHref.trim();
+  if (!href) return false;
+  if (/^(?:https?:|mailto:|tel:|data:|javascript:|#)/i.test(href)) return false;
+  if (LOCAL_PREFIX_RE.test(href)) return true;
+  const withoutHash = href.replace(/#L?\d+.*$/i, "").replace(/\?.*$/, "");
+  return LOCAL_FILE_EXT_RE.test(withoutHash);
+}
+
+function normalizeLocalFilePath(rawHref: string): string {
+  let cleaned = rawHref.trim().replace(/#L?\d+.*$/i, "");
+  if (/^file:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^file:\/\//i, "");
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // keep raw path if malformed percent-encoding
+    }
+  }
+  return cleaned;
+}
+
+function basenameFromPath(filePath: string): string {
+  const clean = filePath.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+function openUrlSafely(url: string) {
+  if (window.threePace?.openExternal) {
+    void window.threePace.openExternal(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+function revealPathSafely(absPath: string) {
+  if (window.threePace?.revealInFinder) {
+    void window.threePace.revealInFinder(absPath);
+  }
+}
+
+interface LocalFileHandlers {
+  onPreviewLocalFile?: (filePath: string, label: string) => void;
+  onForwardLocalFile?: (filePath: string, label: string) => void;
+}
+
+function InlineLocalFileChip({
+  filePath,
+  label,
+  onPreviewLocalFile,
+  onForwardLocalFile,
+}: {
+  filePath: string;
+  label: string;
+} & LocalFileHandlers) {
+  const displayLabel = label.trim() || basenameFromPath(filePath);
+  return (
+    <span
+      className="group/mdfile my-0.5 inline-flex max-w-full items-center gap-1 rounded-[8px] px-2 py-[2px] align-baseline transition-colors hover:bg-[var(--bg-hover)]"
+      style={{
+        background: "var(--bg-subtle)",
+        border: "0.5px solid var(--edge-hairline)",
+        verticalAlign: "baseline",
+      }}
+    >
+      <button
+        type="button"
+        title={`${filePath} · 点击预览`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (onPreviewLocalFile) {
+            onPreviewLocalFile(filePath, displayLabel);
+          } else {
+            revealPathSafely(filePath);
+          }
+        }}
+        className="inline-flex min-w-0 items-center gap-1.5 border-0 bg-transparent p-0 text-left text-[13px] font-medium text-[var(--ink-primary)] cursor-pointer"
+      >
+        <FileText size={12.5} strokeWidth={1.8} className="shrink-0 text-[var(--ink-secondary)]" />
+        <span className="max-w-[260px] truncate">{displayLabel}</span>
+      </button>
+
+      {onPreviewLocalFile || onForwardLocalFile ? (
+        <span className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 opacity-75 transition-opacity group-hover/mdfile:opacity-100">
+          {onPreviewLocalFile ? (
+            <button
+              type="button"
+              title="预览文件"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onPreviewLocalFile(filePath, displayLabel);
+              }}
+              className="inline-flex h-[19px] items-center gap-0.5 rounded px-1.5 text-[11px] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--ink-primary)] border-0 bg-transparent cursor-pointer"
+            >
+              <Eye size={10.5} />
+              <span>预览</span>
+            </button>
+          ) : null}
+          {onForwardLocalFile ? (
+            <button
+              type="button"
+              title="转发文件"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onForwardLocalFile(filePath, displayLabel);
+              }}
+              className="inline-flex h-[19px] items-center gap-0.5 rounded px-1.5 text-[11px] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--ink-primary)] border-0 bg-transparent cursor-pointer"
+            >
+              <Forward size={10.5} />
+              <span>转发</span>
+            </button>
+          ) : null}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard.writeText(code);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+  return (
+    <div
+      className="my-2 overflow-hidden rounded-[12px]"
+      style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+    >
+      <div
+        className="flex h-[30px] items-center justify-between px-3"
+        style={{
+          borderBottom: "0.5px solid var(--edge-hairline)",
+          fontSize: 11,
+          color: "var(--ink-tertiary)",
+        }}
+      >
+        <span className="font-mono-code">{lang || "code"}</span>
+        <button
+          type="button"
+          onClick={copy}
+          className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
+          style={{ fontSize: 11 }}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      <pre
+        className="font-mono-code"
+        style={{
+          margin: 0,
+          padding: "10px 12px",
+          fontSize: 12.5,
+          lineHeight: 1.55,
+          overflowX: "auto",
+          whiteSpace: "pre",
+          color: "var(--ink-primary)",
+        }}
+      >
+        {code}
+      </pre>
+    </div>
+  );
+}
+
+function renderInlineWithFiles(
+  text: string,
+  keyBase: string,
+  handlers: LocalFileHandlers,
+): ReactNode[] {
+  const out: ReactNode[] = [];
+  const re =
+    /(`[^`]+`)|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*[^*\s][^*]*\*)|(\[([^\]]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>()]+)|((?:\/Users\/|\/Volumes\/|\/tmp\/)[^\s,，。；;)"'`<>]+)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let i = 0;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const key = `${keyBase}-${i++}`;
+    const tok = m[0];
+    if (m[1]) {
+      const inner = tok.slice(1, -1);
+      if (isLocalFileHref(inner)) {
+        const filePath = normalizeLocalFilePath(inner);
+        out.push(
+          <InlineLocalFileChip
+            key={key}
+            filePath={filePath}
+            label={basenameFromPath(filePath)}
+            onPreviewLocalFile={handlers.onPreviewLocalFile}
+            onForwardLocalFile={handlers.onForwardLocalFile}
+          />,
+        );
+      } else {
+        out.push(<code key={key}>{inner}</code>);
+      }
+    } else if (m[2]) {
+      out.push(
+        <strong key={key} style={{ fontWeight: 600 }}>
+          {renderInlineWithFiles(tok.slice(2, -2), key, handlers)}
+        </strong>,
+      );
+    } else if (m[3]) {
+      out.push(
+        <del key={key} style={{ opacity: 0.65 }}>
+          {renderInlineWithFiles(tok.slice(2, -2), key, handlers)}
+        </del>,
+      );
+    } else if (m[4]) {
+      out.push(<em key={key}>{tok.slice(1, -1)}</em>);
+    } else if (m[5]) {
+      const label = m[6] ?? "";
+      const href = m[7] ?? "";
+      if (isLocalFileHref(href)) {
+        const filePath = normalizeLocalFilePath(href);
+        out.push(
+          <InlineLocalFileChip
+            key={key}
+            filePath={filePath}
+            label={label}
+            onPreviewLocalFile={handlers.onPreviewLocalFile}
+            onForwardLocalFile={handlers.onForwardLocalFile}
+          />,
+        );
+      } else if (/^https?:\/\//i.test(href)) {
+        out.push(
+          <button
+            key={key}
+            type="button"
+            onClick={() => openUrlSafely(href)}
+            className="inline-flex items-center gap-0.5 underline underline-offset-3 opacity-90 hover:opacity-100 border-0 bg-transparent p-0 text-inherit cursor-pointer"
+          >
+            {label}
+            <ExternalLink size={11} className="shrink-0 opacity-60" />
+          </button>,
+        );
+      } else {
+        out.push(tok);
+      }
+    } else if (m[8]) {
+      const url = m[8].replace(/[.,;:!?)]+$/, "");
+      const trailing = m[8].slice(url.length);
+      out.push(
+        <button
+          key={key}
+          type="button"
+          onClick={() => openUrlSafely(url)}
+          className="inline-flex items-center gap-0.5 underline underline-offset-3 opacity-90 hover:opacity-100 break-all text-left border-0 bg-transparent p-0 text-inherit cursor-pointer"
+        >
+          {url}
+        </button>,
+      );
+      if (trailing) out.push(trailing);
+    } else if (m[9]) {
+      const rawPath = m[9];
+      const filePath = normalizeLocalFilePath(rawPath);
+      if (LOCAL_FILE_EXT_RE.test(filePath) && (handlers.onPreviewLocalFile || handlers.onForwardLocalFile)) {
+        out.push(
+          <InlineLocalFileChip
+            key={key}
+            filePath={filePath}
+            label={basenameFromPath(filePath)}
+            onPreviewLocalFile={handlers.onPreviewLocalFile}
+            onForwardLocalFile={handlers.onForwardLocalFile}
+          />,
+        );
+      } else {
+        out.push(
+          <button
+            key={key}
+            type="button"
+            title="在访达中显示该路径"
+            onClick={() => revealPathSafely(filePath)}
+            className="font-mono-code inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] border-0 cursor-pointer"
+            style={{ background: "var(--bg-subtle)", fontSize: "0.9em", color: "var(--ink-primary)" }}
+          >
+            <FolderOpen size={11} className="shrink-0 opacity-65" />
+            {rawPath}
+          </button>,
+        );
+      }
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+type ListItem = { indent: number; ordered: boolean; text: string };
+
+function renderListWithFiles(
+  items: ListItem[],
+  key: string,
+  handlers: LocalFileHandlers,
+): ReactNode {
+  const base = items[0]!.indent;
+  const ordered = items[0]!.ordered;
+  const groups: { item: ListItem; children: ListItem[] }[] = [];
+  for (const it of items) {
+    if (it.indent > base && groups.length > 0) groups[groups.length - 1]!.children.push(it);
+    else groups.push({ item: it, children: [] });
+  }
+  const Tag = ordered ? "ol" : "ul";
+  return (
+    <Tag key={key} style={{ margin: "4px 0", paddingLeft: 22, listStyle: ordered ? "decimal" : "disc" }}>
+      {groups.map((g, i) => (
+        <li key={`${key}-${i}`} style={{ margin: "3px 0", paddingLeft: 2 }}>
+          {renderInlineWithFiles(g.item.text, `${key}-${i}`, handlers)}
+          {g.children.length > 0 ? renderListWithFiles(g.children, `${key}-${i}-c`, handlers) : null}
+        </li>
+      ))}
+    </Tag>
+  );
+}
+
+function splitTableCells(row: string): string[] {
+  const trimmed = row.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function isTableSeparator(row: string): boolean {
+  const trimmed = row.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  const cells = splitTableCells(trimmed);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function RichMarkdownWithLocalFiles({
+  text,
+  onPreviewLocalFile,
+  onForwardLocalFile,
+}: { text: string } & LocalFileHandlers) {
+  const handlers: LocalFileHandlers = { onPreviewLocalFile, onForwardLocalFile };
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let para: string[] = [];
+  let list: ListItem[] = [];
+  let k = 0;
+
+  const flushPara = () => {
+    if (para.length) {
+      const key = `p${k++}`;
+      blocks.push(
+        <p key={key} style={{ margin: "6px 0" }}>
+          {para.map((l, i) => (
+            <Fragment key={i}>
+              {i > 0 ? <br /> : null}
+              {renderInlineWithFiles(l, `${key}-${i}`, handlers)}
+            </Fragment>
+          ))}
+        </p>,
+      );
+      para = [];
+    }
+  };
+
+  const flushList = () => {
+    if (list.length) {
+      blocks.push(renderListWithFiles(list, `l${k++}`, handlers));
+      list = [];
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fence = line.match(/^\s*```([\w+-]*)\s*$/);
+    if (fence) {
+      flushPara();
+      flushList();
+      const lang = fence[1] ?? "";
+      const code: string[] = [];
+      i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i]!)) code.push(lines[i++]!);
+      blocks.push(<CodeBlock key={`c${k++}`} lang={lang} code={code.join("\n")} />);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
+      flushPara();
+      flushList();
+      const headers = splitTableCells(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i]!.trim().includes("|") && lines[i]!.trim() !== "") {
+        rows.push(splitTableCells(lines[i]!));
+        i++;
+      }
+      i--;
+      const tKey = `tbl${k++}`;
+      blocks.push(
+        <div
+          key={tKey}
+          className="my-2.5 overflow-x-auto rounded-[10px]"
+          style={{ border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <table className="w-full border-collapse text-left" style={{ fontSize: 13 }}>
+            <thead>
+              <tr
+                style={{
+                  background: "var(--bg-panel)",
+                  borderBottom: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {headers.map((h, hi) => (
+                  <th
+                    key={hi}
+                    className="px-3 py-2"
+                    style={{ fontWeight: 500, color: "var(--ink-primary)" }}
+                  >
+                    {renderInlineWithFiles(h, `${tKey}-h-${hi}`, handlers)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, ri) => (
+                <tr
+                  key={ri}
+                  style={{ borderTop: ri > 0 ? "0.5px solid var(--edge-hairline)" : undefined }}
+                >
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-3 py-1.5" style={{ color: "var(--ink-secondary)" }}>
+                      {renderInlineWithFiles(r[ci] ?? "", `${tKey}-r-${ri}-${ci}`, handlers)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    const blockquote = line.match(/^\s*>\s?(.*)$/);
+    if (blockquote) {
+      flushPara();
+      flushList();
+      const qLines: string[] = [blockquote[1]!];
+      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1]!)) {
+        i++;
+        qLines.push(lines[i]!.replace(/^\s*>\s?/, ""));
+      }
+      const qKey = `q${k++}`;
+      blocks.push(
+        <blockquote
+          key={qKey}
+          style={{
+            margin: "8px 0",
+            paddingLeft: 12,
+            borderLeft: "2px solid var(--edge-strong)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          {qLines.map((ql, qi) => (
+            <Fragment key={qi}>
+              {qi > 0 ? <br /> : null}
+              {renderInlineWithFiles(ql, `${qKey}-${qi}`, handlers)}
+            </Fragment>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
+      flushPara();
+      flushList();
+      const level = heading[1]!.length;
+      blocks.push(
+        <div
+          key={`h${k++}`}
+          style={{ margin: "14px 0 6px", fontSize: level <= 2 ? 16 : 14.5, fontWeight: 500 }}
+        >
+          {renderInlineWithFiles(heading[2]!, `h${k}`, handlers)}
+        </div>,
+      );
+      continue;
+    }
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
+      flushPara();
+      flushList();
+      blocks.push(
+        <hr
+          key={`r${k++}`}
+          style={{ border: 0, borderTop: "0.5px solid var(--edge-strong)", margin: "12px 0" }}
+        />,
+      );
+      continue;
+    }
+    const item = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (item) {
+      flushPara();
+      list.push({
+        indent: item[1]!.replace(/\t/g, "  ").length,
+        ordered: /\d/.test(item[2]!),
+        text: item[3]!,
+      });
+      continue;
+    }
+    if (!line.trim()) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    if (list.length && /^\s{2,}/.test(line)) {
+      list[list.length - 1]!.text += ` ${line.trim()}`;
+      continue;
+    }
+    flushList();
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  return <div className="tp-md">{blocks}</div>;
+}
+
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  text,
+  onPreviewLocalFile,
+  onForwardLocalFile,
+}: { text: string } & LocalFileHandlers) {
+  if (onPreviewLocalFile || onForwardLocalFile) {
+    return (
+      <RichMarkdownWithLocalFiles
+        text={text}
+        onPreviewLocalFile={onPreviewLocalFile}
+        onForwardLocalFile={onForwardLocalFile}
+      />
+    );
+  }
   return <Markdown text={text} />;
 });
 
@@ -44,7 +587,7 @@ function splitStreamingMarkdownBlocks(text: string): { completed: string[]; acti
 function isPlainProseBlock(block: string): boolean {
   if (!block || block.includes("\n")) return false;
   if (/^\s*(?:```|#{1,4}\s|>\s?|[-*+]\s|\d+[.)]\s|\|)/.test(block)) return false;
-  if (/[`*_~[\]]|https?:\/\/|\/Users\//.test(block)) return false;
+  if (/[`*_~[\]]|https?:\/\/|\/Users\/|\/Volumes\/|\/tmp\/|file:\/\//.test(block)) return false;
   return true;
 }
 
@@ -61,7 +604,11 @@ function advanceToWordBoundary(text: string, fromLen: number, rawNextLen: number
   }
 
   // Complete a short ASCII word rather than cutting mid-word
-  if (next < targetLen && /[A-Za-z0-9]/.test(text[next - 1] ?? "") && /[A-Za-z0-9]/.test(text[next] ?? "")) {
+  if (
+    next < targetLen &&
+    /[A-Za-z0-9]/.test(text[next - 1] ?? "") &&
+    /[A-Za-z0-9]/.test(text[next] ?? "")
+  ) {
     const maxSnap = Math.min(targetLen, next + 6);
     let probe = next;
     while (probe < maxSnap && /[A-Za-z0-9]/.test(text[probe] ?? "")) {
@@ -78,9 +625,16 @@ function advanceToWordBoundary(text: string, fromLen: number, rawNextLen: number
 export interface StreamingMarkdownProps {
   text: string;
   isStreaming?: boolean;
+  onPreviewLocalFile?: (filePath: string, label: string) => void;
+  onForwardLocalFile?: (filePath: string, label: string) => void;
 }
 
-export function StreamingMarkdown({ text, isStreaming = false }: StreamingMarkdownProps) {
+export function StreamingMarkdown({
+  text,
+  isStreaming = false,
+  onPreviewLocalFile,
+  onForwardLocalFile,
+}: StreamingMarkdownProps) {
   const [revealState, setRevealState] = useState<{
     displayedLen: number;
     prevLen: number;
@@ -112,7 +666,6 @@ export function StreamingMarkdown({ text, isStreaming = false }: StreamingMarkdo
       return;
     }
 
-    // If text was replaced with shorter text, snap immediately
     if (text.length < displayedLenRef.current) {
       displayedLenRef.current = text.length;
       setRevealState((prev) => ({
@@ -180,7 +733,13 @@ export function StreamingMarkdown({ text, isStreaming = false }: StreamingMarkdo
   );
 
   if (!isStreaming) {
-    return <Markdown text={text} />;
+    return (
+      <MemoMarkdownBlock
+        text={text}
+        onPreviewLocalFile={onPreviewLocalFile}
+        onForwardLocalFile={onForwardLocalFile}
+      />
+    );
   }
 
   const freshChunkLen = Math.max(0, revealState.displayedLen - revealState.prevLen);
@@ -190,7 +749,12 @@ export function StreamingMarkdown({ text, isStreaming = false }: StreamingMarkdo
   return (
     <div className="tp-stream-md">
       {completed.map((block, idx) => (
-        <MemoMarkdownBlock key={idx} text={block} />
+        <MemoMarkdownBlock
+          key={idx}
+          text={block}
+          onPreviewLocalFile={onPreviewLocalFile}
+          onForwardLocalFile={onForwardLocalFile}
+        />
       ))}
       {active ? (
         canFadeInlineTail ? (
@@ -204,7 +768,11 @@ export function StreamingMarkdown({ text, isStreaming = false }: StreamingMarkdo
           </div>
         ) : (
           <div key={`active-${completed.length}`} className="tp-stream-fade">
-            <Markdown text={active} />
+            <MemoMarkdownBlock
+              text={active}
+              onPreviewLocalFile={onPreviewLocalFile}
+              onForwardLocalFile={onForwardLocalFile}
+            />
           </div>
         )
       ) : null}

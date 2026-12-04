@@ -71,6 +71,7 @@ export interface TopRoomPillProps {
   onOpenOverview: () => void;
   onOpenBotScreen: (bot: Bot) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
+  onJumpToActiveTask?: () => void;
 }
 
 interface HoveredBotCardState {
@@ -117,6 +118,7 @@ export function TopRoomPill({
   onOpenOverview,
   onOpenBotScreen,
   onUpdateBot,
+  onJumpToActiveTask,
 }: TopRoomPillProps) {
   const [hoverCard, setHoverCard] = useState<HoveredBotCardState | null>(null);
   const [hoverFamilyTab, setHoverFamilyTab] = useState<ModelFamily>("gpt");
@@ -226,9 +228,99 @@ export function TopRoomPill({
     });
   };
 
+  const threadLiveStatus = useMemo(() => {
+    const threadMsgs = snapshot.messagesByThread[thread.id] ?? [];
+    const threadNeeds = snapshot.needsYou.filter((n) => n.threadId === thread.id);
+    const threadTasks = snapshot.taskLines.filter((t) => t.threadId === thread.id);
+
+    const awaitingApprovalBotIds = new Set<string>();
+    const runningTaskBotIds = new Set<string>();
+
+    let approvalCount = 0;
+    let blindPickCount = 0;
+    let activeCardBotName = "";
+    let activeSubtaskCount = 0;
+    let activeStageText = "";
+
+    for (const n of threadNeeds) {
+      if (n.kind === "approval") {
+        approvalCount += 1;
+        if (n.botId) awaitingApprovalBotIds.add(n.botId);
+      } else if (n.kind === "blind_pick") {
+        blindPickCount += 1;
+        if (n.botId) awaitingApprovalBotIds.add(n.botId);
+      }
+    }
+
+    for (const m of threadMsgs) {
+      const card = m.liveTaskCard;
+      if (!card) continue;
+      if (card.phase === "awaiting_approval") {
+        if (card.leadBotId) awaitingApprovalBotIds.add(card.leadBotId);
+        if (approvalCount === 0) approvalCount = 1;
+      } else if (card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing") {
+        if (card.leadBotId) runningTaskBotIds.add(card.leadBotId);
+        const lead = snapshot.bots.find((b) => b.id === card.leadBotId);
+        activeCardBotName = lead?.name ?? activeCardBotName;
+        const workerCount =
+          card.mode === "self_claim"
+            ? (card.claimPool?.tasks.length ?? 0)
+            : card.mode === "solo"
+              ? (card.steps?.length ?? 0)
+              : (card.workers?.length ?? 0);
+        if (workerCount > activeSubtaskCount) activeSubtaskCount = workerCount;
+        activeStageText = card.phase === "summarizing" ? "汇总中" : "执行中";
+      }
+    }
+
+    for (const tl of threadTasks) {
+      if (tl.status === "running") {
+        if (tl.leadBotId) runningTaskBotIds.add(tl.leadBotId);
+        if (!activeCardBotName) {
+          const lead = snapshot.bots.find((b) => b.id === tl.leadBotId);
+          activeCardBotName = lead?.name ?? "";
+        }
+        const subCount = tl.subagents.length || tl.steps.length;
+        if (subCount > activeSubtaskCount) activeSubtaskCount = subCount;
+        if (!activeStageText) activeStageText = "执行中";
+      } else if (tl.status === "waiting_user") {
+        if (tl.leadBotId) awaitingApprovalBotIds.add(tl.leadBotId);
+      }
+    }
+
+    let badge: { tone: "amber" | "active"; label: string } | null = null;
+    if (approvalCount > 0) {
+      badge = { tone: "amber", label: `待你审批 · ${approvalCount} 项` };
+    } else if (blindPickCount > 0) {
+      badge = { tone: "amber", label: "待选盲选方案" };
+    } else if (runningTaskBotIds.size > 0) {
+      const prefix = activeCardBotName ? `${activeCardBotName} ` : "";
+      const suffix = activeSubtaskCount > 0 ? ` · ${activeSubtaskCount} 个子任务` : "";
+      badge = { tone: "active", label: `${prefix}${activeStageText || "执行中"}${suffix}` };
+    } else {
+      const activeBots = (group ? memberBots : dmBot ? [dmBot] : []).filter(
+        (b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting",
+      );
+      if (activeBots.length > 0) {
+        const names = activeBots.slice(0, 2).map((b) => b.name).join("、");
+        badge = {
+          tone: "active",
+          label: activeBots.length > 2 ? `${names} 等执行中` : `${names} 思考中`,
+        };
+      }
+    }
+
+    return { awaitingApprovalBotIds, runningTaskBotIds, badge };
+  }, [snapshot.messagesByThread, snapshot.needsYou, snapshot.taskLines, snapshot.bots, thread.id, group, memberBots, dmBot]);
+
   const renderBotAvatarUnit = (bot: Bot, isGroupStrip: boolean) => {
     const phase = deriveBotTurnPhase(bot, queuedBotIds.has(bot.id));
     const isRecipient = isGroupStrip && recipientBotIds.has(bot.id);
+    const isAwaitingUser = threadLiveStatus.awaitingApprovalBotIds.has(bot.id);
+    const isRunningTask =
+      threadLiveStatus.runningTaskBotIds.has(bot.id) ||
+      phase === "thinking" ||
+      phase === "starting";
     const family = detectModelFamily(bot.model, bot.engine);
     const mascotState = mascotStateForPhase(bot, phase);
 
@@ -253,13 +345,14 @@ export function TopRoomPill({
           }
           className={cn(
             "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer transition-transform hover:scale-105",
-            phase === "queued" && "ring-1 ring-[var(--ink-muted)]",
-            phase === "thinking" && "ring-[1.5px] ring-[var(--ink-primary)] animate-pulse",
-            phase === "idle" && isRecipient && "ring-1 ring-black/15 dark:ring-white/20",
+            isAwaitingUser && "ring-[1.5px] ring-amber-500",
+            !isAwaitingUser && isRunningTask && "ring-[1.5px] ring-emerald-500/85 animate-pulse",
+            !isAwaitingUser && !isRunningTask && phase === "queued" && "ring-1 ring-[var(--ink-muted)]",
+            !isAwaitingUser && !isRunningTask && phase === "idle" && isRecipient && "ring-1 ring-black/15 dark:ring-white/20",
           )}
         >
           {/* Dashed ring overlay for queued phase */}
-          {phase === "queued" ? (
+          {!isAwaitingUser && !isRunningTask && phase === "queued" ? (
             <svg
               viewBox="0 0 34 34"
               className="pointer-events-none absolute -inset-[2px] h-[34px] w-[34px]"
@@ -278,10 +371,18 @@ export function TopRoomPill({
           ) : null}
 
           {/* Animated spinning hairline ring for starting phase */}
-          {phase === "starting" ? (
+          {!isAwaitingUser && phase === "starting" ? (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute -inset-[2px] rounded-full border-[1.5px] border-transparent border-t-[var(--ink-primary)] border-r-[var(--ink-tertiary)] animate-spin"
+              className="pointer-events-none absolute -inset-[2px] rounded-full border-[1.5px] border-transparent border-t-emerald-500 border-r-[var(--ink-primary)] animate-spin"
+            />
+          ) : null}
+
+          {/* Amber corner indicator when awaiting approval / blind pick */}
+          {isAwaitingUser ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-0.5 -left-0.5 z-10 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-[var(--bg-elevated)]"
             />
           ) : null}
 
@@ -418,6 +519,51 @@ export function TopRoomPill({
             </span>
           ) : null}
         </button>
+
+        {threadLiveStatus.badge ? (
+          <>
+            <span className="h-4 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => {
+                if (onJumpToActiveTask) {
+                  onJumpToActiveTask();
+                } else {
+                  onOpenOverview();
+                }
+              }}
+              title="点击跳转到当前活跃任务卡片"
+              className="tp-press inline-flex h-[24px] max-w-[200px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+              style={
+                threadLiveStatus.badge.tone === "amber"
+                  ? {
+                      background: "color-mix(in srgb, var(--status-warning) 13%, transparent)",
+                      border: "0.5px solid color-mix(in srgb, var(--status-warning) 35%, transparent)",
+                      color: "var(--status-warning)",
+                    }
+                  : {
+                      background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                      border: "0.5px solid color-mix(in srgb, var(--status-online) 30%, transparent)",
+                      color: "var(--ink-primary)",
+                    }
+              }
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 shrink-0 rounded-full",
+                  threadLiveStatus.badge.tone === "active" && "animate-pulse",
+                )}
+                style={{
+                  background:
+                    threadLiveStatus.badge.tone === "amber"
+                      ? "var(--status-warning)"
+                      : "var(--status-online)",
+                }}
+              />
+              <span className="truncate">{threadLiveStatus.badge.label}</span>
+            </button>
+          </>
+        ) : null}
       </div>
 
       {/* Portal 272px Swiss Hover Card with Segmented Model Family Switcher & Effort Control */}

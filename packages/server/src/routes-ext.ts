@@ -44,7 +44,9 @@ import {
   listAssignments,
   notifyAssignmentOutcome,
   patchLiveTaskCard,
+  saveBlindReferenceToModelLab,
   spawnWorkers,
+  stopTaskLineById,
 } from "./runtime/assignments.ts";
 
 export interface ExtRouteResult {
@@ -814,6 +816,12 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 
+  const stopTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/stop") : null;
+  if (stopTaskCardParams?.taskLineId) {
+    const res = stopTaskLineById(store, stopTaskCardParams.taskLineId);
+    return { handled: true, status: res.ok ? 200 : 404, payload: res };
+  }
+
   const rewritePromptParams =
     method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/rewrite-prompt") : null;
   if (rewritePromptParams?.taskLineId) {
@@ -871,6 +879,14 @@ export async function handleExtendedMutationRoute(
     const workerId = typeof body.workerId === "string" ? body.workerId.trim() : "";
     const res = adoptBlindContender(store, adoptBlindParams.taskLineId, workerId);
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  const saveBlindRefParams =
+    method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/save-blind-reference") : null;
+  if (saveBlindRefParams?.taskLineId) {
+    const res = saveBlindReferenceToModelLab(store, saveBlindRefParams.taskLineId);
+    const status = res.ok ? 200 : res.error?.includes("not found") ? 404 : 400;
+    return { handled: true, status, payload: res };
   }
 
   const delModelLabRunParams = method === "DELETE" ? matchPath(pathname, "/api/model-lab/runs/:id") : null;

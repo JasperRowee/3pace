@@ -48,7 +48,7 @@ export function MobileApp({
   onToggleTheme: propOnToggleTheme,
   embeddedPreview = false,
 }: MobileAppProps) {
-  const { snapshot, theme, isOffline, effectiveApiBase, onToggleTheme, onRefresh } = useStandaloneBridge({
+  const { snapshot, theme, isOffline, connectionState, effectiveApiBase, onToggleTheme, onRefresh } = useStandaloneBridge({
     snapshot: propSnapshot,
     apiBase,
     onRefresh: propOnRefresh,
@@ -282,6 +282,7 @@ export function MobileApp({
                 <ChatsTab
                   snapshot={snapshot}
                   api={api}
+                  connectionState={connectionState}
                   hiddenOverrides={hiddenOverrides}
                   pinnedOverrides={pinnedOverrides}
                   activeThreadId={effectiveSplitThreadId}
@@ -356,6 +357,7 @@ export function MobileApp({
             <ChatsTab
               snapshot={snapshot}
               api={api}
+              connectionState={connectionState}
               hiddenOverrides={hiddenOverrides}
               pinnedOverrides={pinnedOverrides}
               onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
@@ -369,6 +371,7 @@ export function MobileApp({
           <PlansTab
             snapshot={snapshot}
             api={api}
+            connectionState={connectionState}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
             onToggleRoutineLocal={(id, en) => setRoutineEnabledOverrides((p) => ({ ...p, [id]: en }))}
@@ -381,6 +384,7 @@ export function MobileApp({
           <ContactsTab
             snapshot={snapshot}
             api={api}
+            connectionState={connectionState}
             projectPolicyOverrides={projectPolicyOverrides}
             projectMdOverrides={projectMdOverrides}
             botPolicyOverrides={botPolicyOverrides}
@@ -397,6 +401,7 @@ export function MobileApp({
           <HubTab
             snapshot={snapshot}
             api={api}
+            connectionState={connectionState}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
             miniAppSignedInOverrides={miniAppSignedInOverrides}
@@ -415,7 +420,14 @@ export function MobileApp({
           />
         )}
         {activeTab === "me" && (
-          <MeTab snapshot={snapshot} api={api} theme={theme} onToggleTheme={onToggleTheme} onRefresh={onRefresh} />
+          <MeTab
+            snapshot={snapshot}
+            api={api}
+            connectionState={connectionState}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            onRefresh={onRefresh}
+          />
         )}
       </div>
 

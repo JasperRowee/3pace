@@ -1,13 +1,16 @@
-import type { AppBootstrapSnapshot } from "@3pace/shared";
+import type { AppBootstrapSnapshot, NeedsYouItem } from "@3pace/shared";
 import { Button, PersonAvatar, cn } from "@3pace/ui";
 import {
   ArrowRight,
   Check,
   CheckCheck,
+  ClipboardCheck,
   FileText,
   Info,
   LayoutGrid,
   Mail,
+  Monitor,
+  Trophy,
   UserPlus,
   Users,
 } from "lucide-react";
@@ -53,15 +56,33 @@ export function InboxView() {
     return [...list].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   }, [snapshot]);
 
+  const actionableNeedsYou = useMemo<NeedsYouItem[]>(() => {
+    return (snapshot.needsYou ?? [])
+      .filter(
+        (item) =>
+          item.kind === "approval" ||
+          item.kind === "blind_pick" ||
+          item.kind === "remote_control",
+      )
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  }, [snapshot.needsYou]);
+
   const unreadCount = useMemo(
     () => rawInbox.filter((item) => !item.read || item.status === "pending").length,
     [rawInbox],
   );
 
   const pendingCount = useMemo(
-    () => rawInbox.filter((item) => item.status === "pending" || !item.read).length,
-    [rawInbox],
+    () =>
+      actionableNeedsYou.length +
+      rawInbox.filter((item) => item.status === "pending" || !item.read).length,
+    [actionableNeedsYou.length, rawInbox],
   );
+
+  const visibleNeedsYou = useMemo(() => {
+    if (filter === "shared") return [];
+    return actionableNeedsYou;
+  }, [actionableNeedsYou, filter]);
 
   const filteredItems = useMemo(() => {
     if (filter === "all") return rawInbox;
@@ -76,6 +97,22 @@ export function InboxView() {
         item.kind === "group_removed",
     );
   }, [rawInbox, filter]);
+
+  const handleRespondRemoteControl = async (
+    item: NeedsYouItem,
+    action: "approve" | "deny",
+  ) => {
+    if (!item.remoteSessionId) return;
+    setBusyId(item.id);
+    try {
+      const res = await desktopApi.respondIncomingRemoteSession(item.remoteSessionId, action);
+      if (res.ok) {
+        await refreshSnapshot();
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleRespond = async (item: InboxItemClient, action: "accept" | "ignore" | "read") => {
     setBusyId(item.id);
@@ -139,7 +176,7 @@ export function InboxView() {
   };
 
   const filterTabs: Array<{ id: InboxFilter; label: string; count?: number }> = [
-    { id: "all", label: "全部", count: rawInbox.length },
+    { id: "all", label: "全部", count: rawInbox.length + actionableNeedsYou.length },
     { id: "pending", label: "待处理", count: pendingCount },
     { id: "shared", label: "共享与变动" },
   ];
@@ -199,18 +236,165 @@ export function InboxView() {
       </PageHeader>
 
       <div className="flex-1 overflow-y-auto px-8 pb-12">
-        {filteredItems.length === 0 ? (
+        {filteredItems.length === 0 && visibleNeedsYou.length === 0 ? (
           <EmptyState
             icon={<Mail size={24} strokeWidth={1.6} />}
             title={filter === "pending" ? "没有待处理事项" : "收件箱很安静"}
             body={
               filter === "pending"
-                ? "所有好友申请与新通知都已处理完毕。"
-                : "当有好友申请、群聊邀请或共享文档/小程序同步时，会安静地出现在这里。"
+                ? "所有审批、好友申请与新通知都已处理完毕。"
+                : "当有任务审批、盲选方案、远程控制请求或好友邀请时，会安静地出现在这里。"
             }
           />
         ) : (
           <div className="mx-auto flex max-w-[760px] flex-col gap-3">
+            {visibleNeedsYou.map((item) => {
+              const isBusy = busyId === item.id;
+
+              if (item.kind === "remote_control") {
+                const requester = item.botName || item.threadTitle || "好友";
+                const titleText = item.summary?.includes("请求控制")
+                  ? item.summary
+                  : `${requester} 请求控制你的电脑屏幕`;
+
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-strong)",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        <Monitor size={17} strokeWidth={1.75} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            {titleText}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 500,
+                              background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+                              color: "var(--status-warning)",
+                            }}
+                          >
+                            远程控制
+                          </span>
+                        </div>
+                        <div className="mt-1" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                          同意后对方可实时查看并操作你的 Mac 屏幕，你可以随时在顶部安全栏一键断开。
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 flex-col items-end gap-2">
+                      <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                        {formatRelativeTime(item.createdAt)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy || !item.remoteSessionId}
+                          onClick={() => void handleRespondRemoteControl(item, "deny")}
+                          className="tp-btn tp-btn-ghost tp-btn-xs"
+                          style={{ color: "var(--ink-tertiary)" }}
+                        >
+                          拒绝
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy || !item.remoteSessionId}
+                          onClick={() => void handleRespondRemoteControl(item, "approve")}
+                          className="tp-btn tp-btn-primary tp-btn-xs"
+                        >
+                          <Check size={12.5} />
+                          {isBusy ? "处理中…" : "同意控制"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              const isBlind = item.kind === "blind_pick";
+              return (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-strong)",
+                  }}
+                >
+                  <div className="flex min-w-0 items-start gap-3">
+                    <div
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-primary)",
+                      }}
+                    >
+                      {isBlind ? (
+                        <Trophy size={16} strokeWidth={1.75} />
+                      ) : (
+                        <ClipboardCheck size={16} strokeWidth={1.75} />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          {item.summary}
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 500,
+                            background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+                            color: "var(--status-warning)",
+                          }}
+                        >
+                          {isBlind ? "待选盲选方案" : "待你审批"}
+                        </span>
+                      </div>
+                      <div className="mt-1" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                        {item.botName ? `${item.botName} · ` : ""}
+                        {item.threadTitle || "协作会话"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 flex-col items-end gap-2">
+                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      {formatRelativeTime(item.createdAt)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openThread(item.threadId)}
+                      className="tp-btn tp-btn-primary tp-btn-xs"
+                    >
+                      <span>{isBlind ? "去选方案" : "去审批"}</span>
+                      <ArrowRight size={12} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
             {filteredItems.map((item) => {
               const isUnread = !item.read || item.status === "pending";
               const isBusy = busyId === item.id;

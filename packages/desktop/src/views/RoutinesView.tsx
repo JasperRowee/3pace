@@ -1,17 +1,18 @@
 import type { EngineAccountStatus, RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
-import { Clock, CreditCard, ListChecks, Plus, RefreshCw } from "lucide-react";
+import { ChevronDown, Clock, ListChecks, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
-import { QuotaResetStrip } from "./plans/QuotaResetStrip.tsx";
-import { SubscriptionsTab } from "./plans/SubscriptionsTab.tsx";
+import { SubscriptionBillingModal } from "./plans/SubscriptionBillingModal.tsx";
 import {
   LOCAL_TZ,
   buildConnectedQuotaCards,
+  formatMoneyAmount,
   fromDateKey,
+  summarizeBillingTotals,
   type PlanDraft,
   type PlanItem,
   type PlanStatus,
@@ -40,9 +41,13 @@ export function RoutinesView() {
   const [savingPlanModal, setSavingPlanModal] = useState(false);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
 
-  // Live engines & subscription state
+  // Live engines & subscription state (subscription-eligible engines only)
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(true);
+
+  // Subscription billing quick-edit modal
+  const [billingModalOpen, setBillingModalOpen] = useState(false);
+  const [billingModalFocusId, setBillingModalFocusId] = useState<string | null>(null);
 
   // Plan editor modal state
   const [planModalOpen, setPlanModalOpen] = useState(false);
@@ -123,13 +128,17 @@ export function RoutinesView() {
   useEffect(() => {
     if (activeTab === "plans") {
       void loadPlans();
-    } else if (activeTab === "billing") {
-      void loadEngines();
     }
-  }, [activeTab, loadPlans, loadEngines]);
+  }, [activeTab, loadPlans]);
 
   const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
+  const billingTotals = useMemo(() => summarizeBillingTotals(quotaCards), [quotaCards]);
   const pendingTodoCount = useMemo(() => plans.filter((p) => p.status !== "done").length, [plans]);
+
+  const openBillingModal = (focusRowId?: string | null) => {
+    setBillingModalFocusId(focusRowId ?? null);
+    setBillingModalOpen(true);
+  };
 
   // ── Plan Handlers ──────────────────────────────────────────────────────────
 
@@ -393,17 +402,24 @@ export function RoutinesView() {
     }
   };
 
+  const billingChipLabel =
+    billingTotals.totalUsd > 0
+      ? `订阅 · 本月预计 ${formatMoneyAmount(billingTotals.totalUsd, "USD")}`
+      : quotaCards.length > 0
+        ? `订阅 · ${quotaCards.length} 个账号`
+        : "订阅设置";
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Centered Editorial Header */}
-      <header className="app-drag-region shrink-0 px-8 pt-7 pb-4">
-        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-4">
-          <div className="flex items-end justify-between gap-4">
-            <div className="min-w-0">
+      {/* Clean Editorial Header */}
+      <header className="app-drag-region shrink-0 px-8 pt-7 pb-5">
+        <div className="mx-auto flex w-full max-w-[1000px] flex-col gap-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-5">
               <h1
                 className="tp-title"
                 style={{
-                  fontSize: 24,
+                  fontSize: 22,
                   fontWeight: 500,
                   lineHeight: 1.15,
                   letterSpacing: "-0.025em",
@@ -412,109 +428,96 @@ export function RoutinesView() {
               >
                 计划
               </h1>
-              <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                待办提醒、Bot 定时任务与模型订阅周期
-              </p>
+
+              {/* 2-Tab Crisp Swiss Segmented Switcher */}
+              <div
+                role="tablist"
+                aria-label="计划视图切换"
+                className="app-no-drag inline-flex items-center gap-0.5 rounded-[10px] p-0.5"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {(
+                  [
+                    { id: "plans" as const, label: "待办与提醒", count: pendingTodoCount, Icon: ListChecks },
+                    { id: "routines" as const, label: "定时任务", count: snapshot.routines.length, Icon: Clock },
+                  ] as const
+                ).map(({ id, label, count, Icon }) => {
+                  const selected = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setActiveTab(id)}
+                      className={cn(
+                        "flex items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 cursor-pointer outline-none transition-all duration-150",
+                        selected
+                          ? "shadow-[var(--shadow-xs)]"
+                          : "bg-transparent hover:bg-black/[0.03] dark:hover:bg-white/[0.05]",
+                      )}
+                      style={{
+                        background: selected ? "var(--bg-elevated)" : "transparent",
+                        color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
+                        fontSize: 13,
+                        fontWeight: selected ? 500 : 400,
+                      }}
+                    >
+                      <Icon size={13.5} strokeWidth={selected ? 1.8 : 1.5} />
+                      <span>{label}</span>
+                      {count > 0 ? (
+                        <span
+                          className="tp-tabular"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 400,
+                            color: "var(--ink-muted)",
+                          }}
+                        >
+                          {count}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="app-no-drag flex shrink-0 items-center gap-2">
+            <div className="app-no-drag flex shrink-0 items-center gap-2.5">
+              {/* Single Inline Billing Summary Chip */}
+              <button
+                type="button"
+                onClick={() => openBillingModal(null)}
+                className="tp-tabular inline-flex h-8 items-center gap-1.5 rounded-full px-3 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                  fontSize: 12,
+                  fontWeight: 400,
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <span>{billingChipLabel}</span>
+                <ChevronDown size={12.5} style={{ color: "var(--ink-muted)" }} />
+              </button>
+
               {activeTab === "plans" ? (
                 <Button size="sm" variant="primary" onClick={() => openNewPlanModal()}>
                   <Plus size={14} /> 新建待办
                 </Button>
-              ) : activeTab === "routines" ? (
-                hasBots ? (
-                  <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
-                    <Plus size={14} /> 新建定时任务
-                  </Button>
-                ) : null
-              ) : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={enginesLoading}
-                  onClick={() => void loadEngines()}
-                >
-                  <RefreshCw size={13} className={enginesLoading ? "animate-spin" : ""} />
-                  {enginesLoading ? "刷新中…" : "刷新额度"}
+              ) : hasBots ? (
+                <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
+                  <Plus size={14} /> 新建定时任务
                 </Button>
-              )}
-            </div>
-          </div>
-
-          {/* 3-Tab Swiss Segmented Switcher */}
-          <div className="app-no-drag flex items-center justify-between gap-3">
-            <div
-              role="tablist"
-              aria-label="计划视图切换"
-              className="inline-flex items-center gap-1 rounded-[12px] p-1"
-              style={{ background: "var(--bg-subtle)" }}
-            >
-              {(
-                [
-                  { id: "plans" as const, label: "待办与提醒", count: pendingTodoCount, Icon: ListChecks },
-                  { id: "routines" as const, label: "定时任务", count: snapshot.routines.length, Icon: Clock },
-                  { id: "billing" as const, label: "订阅与重置", count: quotaCards.length, Icon: CreditCard },
-                ] as const
-              ).map(({ id, label, count, Icon }) => {
-                const selected = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => setActiveTab(id)}
-                    className={cn(
-                      "flex items-center gap-1.5 rounded-[9px] border-0 px-3.5 py-1.5 cursor-pointer outline-none transition-all duration-150",
-                      selected
-                        ? "shadow-[var(--shadow-xs)]"
-                        : "bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06]",
-                    )}
-                    style={{
-                      background: selected ? "var(--bg-elevated)" : "transparent",
-                      color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
-                      fontSize: 13,
-                      fontWeight: selected ? 500 : 400,
-                    }}
-                  >
-                    <Icon size={13.5} strokeWidth={selected ? 1.85 : 1.55} />
-                    <span>{label}</span>
-                    {count > 0 ? (
-                      <span
-                        className="tp-tabular rounded-full px-1.5"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 400,
-                          background: selected ? "var(--bg-subtle)" : "transparent",
-                          color: "var(--ink-muted)",
-                        }}
-                      >
-                        {count}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
+              ) : null}
             </div>
           </div>
         </div>
       </header>
 
-      {/* Centered Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-8 pb-12">
-        <div className="mx-auto flex w-full max-w-[920px] flex-col gap-5">
-          {/* Sleek 3-Metric Subscription & Reset Bar on Calendar Tabs */}
-          {activeTab !== "billing" ? (
-            <QuotaResetStrip
-              quotaCards={quotaCards}
-              nowMs={nowMs}
-              loading={enginesLoading}
-              onRefresh={() => void loadEngines()}
-              onOpenBillingTab={() => setActiveTab("billing")}
-            />
-          ) : null}
-
+      {/* Spacious Scrollable Body */}
+      <div className="flex-1 overflow-y-auto px-8 pb-14">
+        <div className="mx-auto flex w-full max-w-[1000px] flex-col">
           {activeTab === "plans" ? (
             <WeekPlansTab
               plans={plans}
@@ -530,9 +533,9 @@ export function RoutinesView() {
               onTogglePlan={handleTogglePlan}
               onDeletePlan={handleDeletePlan}
               onDispatchPlan={handleDispatchPlan}
-              onOpenBillingTab={() => setActiveTab("billing")}
+              onEditSubscription={openBillingModal}
             />
-          ) : activeTab === "routines" ? (
+          ) : (
             <MonthRoutinesTab
               routines={snapshot.routines}
               quotaCards={quotaCards}
@@ -549,18 +552,22 @@ export function RoutinesView() {
               onDeleteRoutine={handleDeleteRoutine}
               onOpenCreate={openCreateRoutineModal}
               onGoToMessages={() => setActiveSection("messages")}
-              onOpenBillingTab={() => setActiveTab("billing")}
-            />
-          ) : (
-            <SubscriptionsTab
-              quotaCards={quotaCards}
-              nowMs={nowMs}
-              loading={enginesLoading}
-              onRefresh={loadEngines}
+              onEditSubscription={openBillingModal}
             />
           )}
         </div>
       </div>
+
+      {/* Inline Subscription Manager Modal */}
+      <SubscriptionBillingModal
+        open={billingModalOpen}
+        onClose={() => setBillingModalOpen(false)}
+        quotaCards={quotaCards}
+        nowMs={nowMs}
+        loading={enginesLoading}
+        initialFocusRowId={billingModalFocusId}
+        onRefresh={loadEngines}
+      />
 
       {/* Create / Edit Plan Modal */}
       <PlanEditorModal

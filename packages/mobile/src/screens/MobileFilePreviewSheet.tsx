@@ -13,6 +13,8 @@ export interface MobileFilePreviewTarget {
   attachment?: ChatAttachment;
   artifact?: ArtifactItem;
   resolvedUrl?: string;
+  localFilePath?: string;
+  title?: string;
 }
 
 export interface MobileFilePreviewSheetProps {
@@ -77,7 +79,11 @@ export function MobileFilePreviewSheet({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const fileName = target?.attachment?.name || target?.artifact?.title || "文件预览";
+  const fileName =
+    target?.attachment?.name ||
+    target?.artifact?.title ||
+    target?.title ||
+    (target?.localFilePath ? target.localFilePath.split("/").pop() || "本地文件" : "文件预览");
   const initialMime = target?.attachment?.mimeType || "";
   const lookupId = target?.artifact?.id || target?.attachment?.id || "";
 
@@ -88,10 +94,13 @@ export function MobileFilePreviewSheet({
     return resolveFullUrl(candidate, api.baseUrl);
   }, [meta?.rawUrl, target?.resolvedUrl, target?.attachment?.url, api.baseUrl]);
 
-  const previewKind = useMemo(
-    () => classifyPreview(fileName, effectiveMime, target?.attachment?.kind),
-    [fileName, effectiveMime, target?.attachment?.kind],
-  );
+  const previewKind = useMemo(() => {
+    if (target?.localFilePath && !target.attachment && !target.artifact) {
+      const classified = classifyPreview(fileName, effectiveMime);
+      return classified === "binary" ? "text" : classified;
+    }
+    return classifyPreview(fileName, effectiveMime, target?.attachment?.kind);
+  }, [fileName, effectiveMime, target?.attachment?.kind, target?.localFilePath, target?.attachment, target?.artifact]);
 
   useEffect(() => {
     if (!target) return;
@@ -103,6 +112,26 @@ export function MobileFilePreviewSheet({
     const run = async () => {
       setLoading(true);
       try {
+        // 0. Local file path (from intercepted Markdown links)
+        if (target.localFilePath && !lookupId) {
+          const content = await api.fetchLocalFileContent(target.localFilePath);
+          if (cancelled) return;
+          if (typeof content === "string") {
+            setMeta({
+              ok: true,
+              title: fileName,
+              filePath: target.localFilePath,
+              textContent: content,
+            });
+            setTextBody(content);
+            setLoading(false);
+            return;
+          }
+          setError("无法读取该本地文件（可能不在已挂载工作区目录中）");
+          setLoading(false);
+          return;
+        }
+
         // 1. Try /api/artifacts/:id/content for artifacts and attachments (server resolves both)
         if (lookupId) {
           const fetched = await api.fetchArtifactContent(lookupId);

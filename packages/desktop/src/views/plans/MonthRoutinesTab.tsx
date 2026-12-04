@@ -1,7 +1,6 @@
 import type { Bot, Group, RoutineItem } from "@3pace/shared";
 import { BotAvatar, Button, Switch, cn } from "@3pace/ui";
 import {
-  ArrowUpRight,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -111,7 +110,7 @@ interface MonthRoutinesTabProps {
   onDeleteRoutine: (id: string) => Promise<void>;
   onOpenCreate: () => void;
   onGoToMessages: () => void;
-  onOpenBillingTab: () => void;
+  onEditSubscription: (rowId?: string | null) => void;
 }
 
 export function MonthRoutinesTab({
@@ -130,7 +129,7 @@ export function MonthRoutinesTab({
   onDeleteRoutine,
   onOpenCreate,
   onGoToMessages,
-  onOpenBillingTab,
+  onEditSubscription,
 }: MonthRoutinesTabProps) {
   const today = useMemo(() => startOfDay(new Date(nowMs)), [Math.floor(nowMs / 60_000)]);
   const todayKey = useMemo(() => toDateKey(today), [today]);
@@ -139,11 +138,11 @@ export function MonthRoutinesTab({
     year: today.getFullYear(),
     month: today.getMonth(),
   }));
-  const [flippedDateKey, setFlippedDateKey] = useState<string | null>(null);
+  const [selectedDateKey, setSelectedDateKey] = useState<string>(() => toDateKey(startOfDay(new Date())));
   const [expandedWeekKey, setExpandedWeekKey] = useState<string | null>(null);
   const [batchUpdatingWeek, setBatchUpdatingWeek] = useState(false);
 
-  // Inline quick time edit state for the flipped day panel
+  // Inline quick time edit state for the day detail panel
   const [editingTimeRoutineId, setEditingTimeRoutineId] = useState<string | null>(null);
   const [editingTimeValue, setEditingTimeValue] = useState("09:00");
   const [savingTime, setSavingTime] = useState(false);
@@ -178,18 +177,19 @@ export function MonthRoutinesTab({
     return map;
   }, [weeks, routines]);
 
-  const flippedDayInfo = useMemo(() => {
-    if (!flippedDateKey) return null;
-    const d = fromDateKey(flippedDateKey);
+  const selectedDayInfo = useMemo(() => {
+    const d = fromDateKey(selectedDateKey);
     const wd = WEEKDAY_LABELS[(d.getDay() + 6) % 7];
     const dayRoutines = routines.filter((rt) => doesRoutineRunOnDate(rt, d));
-    const dayBilling = billingEventsByDate.get(flippedDateKey) ?? [];
-    const label =
-      flippedDateKey === todayKey
-        ? `今天 · ${d.getMonth() + 1}月${d.getDate()}日 周${wd}`
-        : `${d.getMonth() + 1}月${d.getDate()}日 · 周${wd}`;
-    return { date: d, label, routines: dayRoutines, billingEvents: dayBilling };
-  }, [flippedDateKey, routines, billingEventsByDate, todayKey]);
+    const dayBilling =
+      billingEventsByDate.get(selectedDateKey) ??
+      buildCalendarBillingEvents(quotaCards, [d], nowMs).get(selectedDateKey) ??
+      [];
+    const isToday = selectedDateKey === todayKey;
+    const isPast = selectedDateKey < todayKey;
+    const label = `${d.getMonth() + 1}月${d.getDate()}日 · 周${wd}`;
+    return { date: d, label, isToday, isPast, routines: dayRoutines, billingEvents: dayBilling };
+  }, [selectedDateKey, routines, billingEventsByDate, quotaCards, nowMs, todayKey]);
 
   const getWeekSummary = (week: MonthCalendarWeek) => {
     const uniqueRoutines = new Map<string, { routine: RoutineItem; daysCount: number }>();
@@ -221,25 +221,29 @@ export function MonthRoutinesTab({
 
   const hasBots = bots.length > 0;
   const activeRoutineCount = useMemo(() => routines.filter((r) => r.enabled).length, [routines]);
+  const isCurrentMonth =
+    monthCursor.year === today.getFullYear() && monthCursor.month === today.getMonth();
 
-  const goPrevMonth = () => {
+  const shiftMonth = (delta: number) => {
     setExpandedWeekKey(null);
-    setMonthCursor((prev) =>
-      prev.month === 0 ? { year: prev.year - 1, month: 11 } : { year: prev.year, month: prev.month - 1 },
-    );
-  };
-
-  const goNextMonth = () => {
-    setExpandedWeekKey(null);
-    setMonthCursor((prev) =>
-      prev.month === 11 ? { year: prev.year + 1, month: 0 } : { year: prev.year, month: prev.month + 1 },
-    );
+    setEditingTimeRoutineId(null);
+    setMonthCursor((prev) => {
+      const d = new Date(prev.year, prev.month + delta, 1);
+      const nextYear = d.getFullYear();
+      const nextMonth = d.getMonth();
+      // Keep selected date aligned inside the newly navigated month
+      const targetDay =
+        nextYear === today.getFullYear() && nextMonth === today.getMonth() ? today.getDate() : 1;
+      setSelectedDateKey(toDateKey(new Date(nextYear, nextMonth, targetDay)));
+      return { year: nextYear, month: nextMonth };
+    });
   };
 
   const goCurrentMonth = () => {
     setExpandedWeekKey(null);
+    setEditingTimeRoutineId(null);
     setMonthCursor({ year: today.getFullYear(), month: today.getMonth() });
-    setFlippedDateKey(todayKey);
+    setSelectedDateKey(todayKey);
   };
 
   const startInlineTimeEdit = (rt: RoutineItem) => {
@@ -275,500 +279,498 @@ export function MonthRoutinesTab({
   };
 
   return (
-    <div className="flex flex-col gap-6">
-      {/* Swiss Monochrome Month Calendar with 180° Flip & Renewal/Reset Markers */}
-      <section
-        className="flex flex-col gap-3.5 rounded-[18px] px-5 py-4"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-      >
-        {/* Centered Month Header */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="w-[84px]" aria-hidden="true" />
-
-          <div className="flex items-center justify-center gap-2.5">
-            <button
-              type="button"
-              aria-label="上个月"
-              onClick={goPrevMonth}
-              className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <ChevronLeft size={15} strokeWidth={1.7} />
-            </button>
-
-            <button
-              type="button"
-              title="点击回到本月"
-              onClick={goCurrentMonth}
-              className="tp-tabular rounded-full border-0 bg-transparent px-3 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-              style={{
-                fontSize: 14.5,
-                fontWeight: 500,
-                color: "var(--ink-primary)",
-                letterSpacing: "-0.01em",
-              }}
-            >
-              {monthCursor.year}年{monthCursor.month + 1}月
-            </button>
-
-            <button
-              type="button"
-              aria-label="下个月"
-              onClick={goNextMonth}
-              className="flex h-7 w-7 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <ChevronRight size={15} strokeWidth={1.7} />
-            </button>
-          </div>
-
-          <div className="flex w-[84px] items-center justify-end gap-2">
-            <span
-              className="inline-flex items-center gap-1"
-              title="右上角空心环标记表示该日有订阅续费或额度重置"
-              style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}
-            >
-              <span
-                className="h-[6px] w-[6px] rounded-full"
-                style={{ border: "1.3px solid var(--ink-tertiary)" }}
-              />
-              续费/重置
-            </span>
-          </div>
-        </div>
-
-        {/* Weekday Column Labels */}
-        <div className="grid grid-cols-[16px_repeat(7,minmax(0,1fr))] gap-1.5">
-          <div aria-hidden="true" />
-          {WEEKDAY_LABELS.map((wd) => (
-            <div
-              key={wd}
-              className="flex items-center justify-center py-0.5"
-              style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 400 }}
-            >
-              {wd}
+    <div className="flex flex-col gap-9">
+      {/* Apple Calendar / Things 3 Two-Column Editorial Split */}
+      <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,1fr)_336px]">
+        {/* Left Column: Airy Natural Month Grid */}
+        <section className="flex flex-col gap-3">
+          {/* Month Header */}
+          <div className="flex items-center justify-between gap-3 px-0.5">
+            <div className="flex items-baseline gap-3">
+              <h2
+                className="tp-tabular"
+                style={{
+                  fontSize: 16,
+                  fontWeight: 500,
+                  color: "var(--ink-primary)",
+                  letterSpacing: "-0.015em",
+                }}
+              >
+                {monthCursor.year}年{monthCursor.month + 1}月
+              </h2>
+              <div className="hidden items-center gap-3 sm:flex" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-[5px] w-[5px] rounded-full" style={{ background: "var(--ink-primary)", opacity: 0.75 }} />
+                  定时
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-[6px] w-[6px] rounded-full" style={{ border: "1.3px solid var(--ink-tertiary)" }} />
+                  续费/周重置
+                </span>
+              </div>
             </div>
-          ))}
-        </div>
 
-        {/* Week Rows */}
-        <div className="flex flex-col gap-1.5">
-          {weeks.map((week) => {
-            const isWeekExpanded = expandedWeekKey === week.weekKey;
-            const weekHasEnabled = week.days.some(
-              (d) => routinesByDate.get(toDateKey(d))?.some((r) => r.enabled) ?? false,
-            );
-            const weekHasAny = week.days.some((d) => (routinesByDate.get(toDateKey(d))?.length ?? 0) > 0);
-            const summary = isWeekExpanded ? getWeekSummary(week) : null;
-
-            return (
-              <div key={week.weekKey} className="flex flex-col gap-1.5">
-                <div className="grid grid-cols-[16px_repeat(7,minmax(0,1fr))] gap-1.5">
-                  {/* Slim Vertical Left Week Rail Pill */}
-                  <button
-                    type="button"
-                    aria-label="管理本周定时任务"
-                    title="点击管理本周定时任务"
-                    onClick={() => setExpandedWeekKey((prev) => (prev === week.weekKey ? null : week.weekKey))}
-                    className="group flex h-[64px] w-full items-center justify-center border-0 bg-transparent p-0 cursor-pointer outline-none"
-                  >
-                    <span
-                      className={cn(
-                        "block rounded-full transition-all duration-150",
-                        isWeekExpanded ? "h-10 w-[5px]" : "h-7 w-[4px] group-hover:h-9 group-hover:w-[5px]",
-                      )}
-                      style={{
-                        background: isWeekExpanded
-                          ? "var(--accent)"
-                          : weekHasEnabled
-                            ? "var(--ink-muted)"
-                            : weekHasAny
-                              ? "var(--edge-strong)"
-                              : "var(--edge-hairline)",
-                        opacity: isWeekExpanded ? 1 : weekHasEnabled ? 0.52 : 0.7,
-                      }}
-                    />
-                  </button>
-
-                  {/* 7 Date Cells with Restrained Monochrome Dots, Billing Ring & 180° 3D Flip */}
-                  {week.days.map((day) => {
-                    const key = toDateKey(day);
-                    const inMonth = day.getMonth() === monthCursor.month;
-                    const isToday = key === todayKey;
-                    const isFlipped = flippedDateKey === key;
-                    const dayRoutines = routinesByDate.get(key) ?? [];
-                    const dayBilling = billingEventsByDate.get(key) ?? [];
-                    const enabledRoutines = dayRoutines.filter((r) => r.enabled);
-                    const disabledRoutines = dayRoutines.filter((r) => !r.enabled);
-                    const orderedForDots = [...enabledRoutines, ...disabledRoutines];
-                    const hasRenewal = dayBilling.some((ev) => ev.kind === "renewal");
-                    const hasReset = dayBilling.some((ev) => ev.kind === "quota_reset");
-
-                    const tooltipLines: string[] = [];
-                    for (const r of dayRoutines) {
-                      tooltipLines.push(`${getRoutineTimeLabel(r)} ${r.name}${r.enabled ? "" : "（已停用）"}`);
-                    }
-                    for (const ev of dayBilling) {
-                      tooltipLines.push(ev.amountLabel ? `${ev.title} (${ev.amountLabel})` : ev.title);
-                    }
-
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        title={tooltipLines.length > 0 ? tooltipLines.join("\n") : undefined}
-                        onClick={() => {
-                          setEditingTimeRoutineId(null);
-                          setFlippedDateKey((prev) => (prev === key ? null : key));
-                        }}
-                        className="relative h-[64px] w-full border-0 bg-transparent p-0 text-left cursor-pointer outline-none"
-                        style={{ perspective: "800px" }}
-                      >
-                        <div
-                          className="relative h-full w-full"
-                          style={{
-                            transformStyle: "preserve-3d",
-                            transition: "transform 380ms cubic-bezier(0.22, 1, 0.36, 1)",
-                            transform: isFlipped ? "rotateY(180deg)" : "rotateY(0deg)",
-                          }}
-                        >
-                          {/* Front Face */}
-                          <div
-                            className="absolute inset-0 flex flex-col justify-between rounded-[12px] p-2 transition-colors hover:border-[var(--edge-strong)]"
-                            style={{
-                              backfaceVisibility: "hidden",
-                              WebkitBackfaceVisibility: "hidden",
-                              background: isToday ? "var(--bg-elevated)" : "var(--bg-canvas)",
-                              border: isToday
-                                ? "1px solid var(--ink-primary)"
-                                : "0.5px solid var(--edge-hairline)",
-                              opacity: inMonth ? 1 : 0.36,
-                            }}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className="tp-tabular"
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: isToday ? 500 : 400,
-                                  color: isToday ? "var(--ink-primary)" : "var(--ink-secondary)",
-                                  lineHeight: 1,
-                                }}
-                              >
-                                {day.getDate()}
-                              </span>
-
-                              {/* Subtle monochrome ring for Subscription Renewal / Quota Reset */}
-                              {hasRenewal || hasReset ? (
-                                <span
-                                  className="flex h-[7px] w-[7px] shrink-0 items-center justify-center rounded-full"
-                                  style={{
-                                    border: hasRenewal
-                                      ? "1.4px solid var(--ink-primary)"
-                                      : "1.2px solid var(--ink-tertiary)",
-                                  }}
-                                >
-                                  {hasRenewal ? (
-                                    <span
-                                      className="h-[2.5px] w-[2.5px] rounded-full"
-                                      style={{ background: "var(--ink-primary)" }}
-                                    />
-                                  ) : null}
-                                </span>
-                              ) : null}
-                            </div>
-
-                            {/* Restrained monochrome routine dots */}
-                            <div className="flex items-center gap-1 overflow-hidden">
-                              {orderedForDots.slice(0, 4).map((rt) => {
-                                const tone = routineToneMap.get(rt.id) ?? ROUTINE_DOT_TONES[0];
-                                return (
-                                  <span
-                                    key={rt.id}
-                                    className="h-[5px] w-[5px] shrink-0 rounded-full"
-                                    style={{
-                                      background: tone,
-                                      opacity: rt.enabled ? 0.85 : 0.25,
-                                    }}
-                                  />
-                                );
-                              })}
-                              {orderedForDots.length > 4 ? (
-                                <span
-                                  className="tp-tabular"
-                                  style={{ fontSize: 9.5, fontWeight: 400, color: "var(--ink-muted)" }}
-                                >
-                                  +{orderedForDots.length - 4}
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-
-                          {/* Back Face (180° 3D Flipped Active State) */}
-                          <div
-                            className="absolute inset-0 flex flex-col justify-between rounded-[12px] p-2"
-                            style={{
-                              backfaceVisibility: "hidden",
-                              WebkitBackfaceVisibility: "hidden",
-                              transform: "rotateY(180deg)",
-                              background: "var(--accent)",
-                              color: "var(--accent-ink)",
-                              border: "0.5px solid var(--accent)",
-                            }}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className="tp-tabular"
-                                style={{ fontSize: 12.5, fontWeight: 500, lineHeight: 1 }}
-                              >
-                                {day.getDate()}
-                              </span>
-                              {hasRenewal || hasReset ? (
-                                <span
-                                  className="h-[6px] w-[6px] rounded-full"
-                                  style={{ border: "1.3px solid var(--accent-ink)", opacity: 0.9 }}
-                                />
-                              ) : null}
-                            </div>
-                            <div
-                              className="truncate"
-                              style={{ fontSize: 10, fontWeight: 400, opacity: 0.88, lineHeight: 1.25 }}
-                            >
-                              {enabledRoutines.length > 0
-                                ? `${enabledRoutines.length} 项运行`
-                                : dayBilling.length > 0
-                                  ? `${dayBilling.length} 项节点`
-                                  : dayRoutines.length > 0
-                                    ? `${dayRoutines.length} 项停用`
-                                    : "暂无排期"}
-                            </div>
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Expandable Week Management Panel */}
-                {isWeekExpanded && summary ? (
-                  <div
-                    className="tp-rise ml-[22px] flex flex-col gap-2.5 rounded-[14px] p-3.5"
-                    style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="tp-tabular"
-                          style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                        >
-                          {summary.rangeLabel}
-                        </span>
-                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
-                          本周 {summary.routines.length} 项定时任务
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {summary.enabledIds.length > 0 ? (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={batchUpdatingWeek}
-                            onClick={() => void handleBatchToggleWeek(summary.enabledIds, false)}
-                          >
-                            <PauseCircle size={12} />
-                            {batchUpdatingWeek ? "处理中…" : "一键停用本周"}
-                          </Button>
-                        ) : summary.allIds.length > 0 ? (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={batchUpdatingWeek}
-                            onClick={() => void handleBatchToggleWeek(summary.allIds, true)}
-                          >
-                            <PlayCircle size={12} />
-                            {batchUpdatingWeek ? "处理中…" : "一键启用本周"}
-                          </Button>
-                        ) : null}
-
-                        <button
-                          type="button"
-                          aria-label="关闭本周管理面板"
-                          onClick={() => setExpandedWeekKey(null)}
-                          className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{ color: "var(--ink-muted)" }}
-                        >
-                          <X size={13} />
-                        </button>
-                      </div>
-                    </div>
-
-                    {summary.routines.length === 0 ? (
-                      <div className="py-1.5 text-center" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-                        本周没有排期的定时任务
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-1.5">
-                        {summary.routines.map(({ routine, daysCount }) => {
-                          const bot = botMap.get(routine.botId);
-                          return (
-                            <div
-                              key={routine.id}
-                              className="flex items-center justify-between gap-2.5 rounded-[11px] px-3 py-2"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                opacity: routine.enabled ? 1 : 0.58,
-                              }}
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <BotAvatar bot={bot ?? { id: routine.botId, name: "Bot" }} size={18} />
-                                <span
-                                  className="truncate"
-                                  style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                                >
-                                  {routine.name}
-                                </span>
-                                <span
-                                  className="tp-tabular shrink-0"
-                                  style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
-                                >
-                                  {daysCount}天 · {getRoutineTimeLabel(routine)}
-                                </span>
-                              </div>
-
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  aria-label={`编辑「${routine.name}」`}
-                                  title="编辑定时任务"
-                                  onClick={() => onEditRoutine(routine)}
-                                  className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                                  style={{ color: "var(--ink-tertiary)" }}
-                                >
-                                  <Pencil size={12} />
-                                </button>
-                                <Switch
-                                  checked={routine.enabled}
-                                  onChange={(next) => void onToggleRoutine(routine.id, next)}
-                                />
-                                <button
-                                  type="button"
-                                  aria-label={`删除「${routine.name}」`}
-                                  title="删除定时任务"
-                                  disabled={deletingRoutineId === routine.id}
-                                  onClick={() => void onDeleteRoutine(routine.id)}
-                                  className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                                  style={{ color: "var(--ink-tertiary)" }}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Flipped Day Detail Panel (Routines + Subscription Renewals / Quota Resets) */}
-        {flippedDayInfo ? (
-          <div
-            className="tp-rise mt-1 flex flex-col gap-3 rounded-[14px] p-4"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="tp-tabular" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                  {flippedDayInfo.label}
-                </span>
-                <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  {flippedDayInfo.routines.length} 项定时任务
-                  {flippedDayInfo.billingEvents.length > 0
-                    ? ` · ${flippedDayInfo.billingEvents.length} 项订阅/重置`
-                    : ""}
-                </span>
-              </div>
+            <div className="flex items-center gap-1">
+              {!isCurrentMonth || selectedDateKey !== todayKey ? (
+                <button
+                  type="button"
+                  onClick={goCurrentMonth}
+                  className="rounded-[8px] border-0 bg-transparent px-2.5 py-1 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                >
+                  今天
+                </button>
+              ) : null}
               <button
                 type="button"
-                aria-label="收起当日详情"
-                onClick={() => {
-                  setEditingTimeRoutineId(null);
-                  setFlippedDateKey(null);
-                }}
-                className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--ink-muted)" }}
+                aria-label="上个月"
+                onClick={() => shiftMonth(-1)}
+                className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--ink-secondary)" }}
               >
-                <X size={13} />
+                <ChevronLeft size={15} strokeWidth={1.65} />
+              </button>
+              <button
+                type="button"
+                aria-label="下个月"
+                onClick={() => shiftMonth(1)}
+                className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <ChevronRight size={15} strokeWidth={1.65} />
               </button>
             </div>
+          </div>
 
-            {/* Subscription Renewals & Quota Resets on this day */}
-            {flippedDayInfo.billingEvents.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-                    订阅续费与额度重置
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onOpenBillingTab}
-                    className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                    style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}
-                  >
-                    管理订阅
-                    <ArrowUpRight size={11} />
-                  </button>
+          {/* Weekday Labels */}
+          <div className="grid grid-cols-[14px_repeat(7,minmax(0,1fr))] gap-1 pb-1">
+            <div aria-hidden="true" />
+            {WEEKDAY_LABELS.map((wd) => (
+              <div
+                key={wd}
+                className="flex items-center justify-center py-0.5"
+                style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+              >
+                {wd}
+              </div>
+            ))}
+          </div>
+
+          {/* Natural Hairline Week Rows */}
+          <div className="flex flex-col" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
+            {weeks.map((week) => {
+              const isWeekExpanded = expandedWeekKey === week.weekKey;
+              const weekHasEnabled = week.days.some(
+                (d) => routinesByDate.get(toDateKey(d))?.some((r) => r.enabled) ?? false,
+              );
+              const weekHasAny = week.days.some((d) => (routinesByDate.get(toDateKey(d))?.length ?? 0) > 0);
+              const summary = isWeekExpanded ? getWeekSummary(week) : null;
+
+              return (
+                <div
+                  key={week.weekKey}
+                  className="flex flex-col"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="grid grid-cols-[14px_repeat(7,minmax(0,1fr))] gap-1 py-1.5">
+                    {/* Slim Unobtrusive Left Week Rail */}
+                    <button
+                      type="button"
+                      aria-label="管理本周定时任务"
+                      title="点击批量管理本周定时任务"
+                      onClick={() => setExpandedWeekKey((prev) => (prev === week.weekKey ? null : week.weekKey))}
+                      className="group flex h-[58px] w-full items-center justify-center border-0 bg-transparent p-0 cursor-pointer outline-none"
+                    >
+                      <span
+                        className={cn(
+                          "block rounded-full transition-all duration-150",
+                          isWeekExpanded ? "h-8 w-[3.5px]" : "h-5 w-[2.5px] group-hover:h-7 group-hover:w-[3.5px]",
+                        )}
+                        style={{
+                          background: isWeekExpanded
+                            ? "var(--accent)"
+                            : weekHasEnabled
+                              ? "var(--ink-muted)"
+                              : weekHasAny
+                                ? "var(--edge-strong)"
+                                : "var(--edge-hairline)",
+                          opacity: isWeekExpanded ? 1 : weekHasEnabled ? 0.5 : 0.65,
+                        }}
+                      />
+                    </button>
+
+                    {/* 7 Natural Date Cells (NO 3D flip!) */}
+                    {week.days.map((day) => {
+                      const key = toDateKey(day);
+                      const inMonth = day.getMonth() === monthCursor.month;
+                      const isToday = key === todayKey;
+                      const isSelected = key === selectedDateKey;
+                      const dayRoutines = routinesByDate.get(key) ?? [];
+                      const dayBilling = billingEventsByDate.get(key) ?? [];
+                      const enabledRoutines = dayRoutines.filter((r) => r.enabled);
+                      const disabledRoutines = dayRoutines.filter((r) => !r.enabled);
+                      const orderedForDots = [...enabledRoutines, ...disabledRoutines];
+                      const hasRenewal = dayBilling.some((ev) => ev.kind === "renewal");
+                      const hasPastOnlyRenewal = hasRenewal && dayBilling.every((ev) => ev.isPast);
+                      const hasReset = dayBilling.some((ev) => ev.kind === "quota_reset");
+
+                      const tooltipLines: string[] = [];
+                      for (const r of dayRoutines) {
+                        tooltipLines.push(`${getRoutineTimeLabel(r)} ${r.name}${r.enabled ? "" : "（已停用）"}`);
+                      }
+                      for (const ev of dayBilling) {
+                        tooltipLines.push(`${ev.title}（${ev.subtitle}）`);
+                      }
+
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          title={tooltipLines.length > 0 ? tooltipLines.join("\n") : undefined}
+                          onClick={() => {
+                            setEditingTimeRoutineId(null);
+                            setSelectedDateKey(key);
+                          }}
+                          className={cn(
+                            "flex h-[58px] w-full flex-col items-center justify-between rounded-[11px] border-0 py-1.5 px-1 cursor-pointer transition-colors duration-150 outline-none",
+                            isSelected
+                              ? "bg-[var(--bg-subtle)]"
+                              : "bg-transparent hover:bg-[var(--bg-hover)]/70",
+                          )}
+                          style={{ opacity: inMonth ? 1 : 0.34 }}
+                        >
+                          {/* Date Number Pill */}
+                          <span
+                            className="tp-tabular flex h-7 w-7 items-center justify-center rounded-full transition-colors"
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: isSelected || isToday ? 500 : 400,
+                              background: isSelected
+                                ? "var(--accent)"
+                                : isToday
+                                  ? "var(--bg-elevated)"
+                                  : "transparent",
+                              color: isSelected
+                                ? "var(--accent-ink)"
+                                : isToday
+                                  ? "var(--ink-primary)"
+                                  : "var(--ink-secondary)",
+                              border:
+                                !isSelected && isToday
+                                  ? "0.5px solid var(--edge-strong)"
+                                  : "0.5px solid transparent",
+                            }}
+                          >
+                            {day.getDate()}
+                          </span>
+
+                          {/* Subtle Dots + Renewal/Reset Ring */}
+                          <div className="flex h-2.5 items-center justify-center gap-1">
+                            {orderedForDots.slice(0, 3).map((rt) => {
+                              const tone = routineToneMap.get(rt.id) ?? ROUTINE_DOT_TONES[0];
+                              return (
+                                <span
+                                  key={rt.id}
+                                  className="h-[4.5px] w-[4.5px] shrink-0 rounded-full"
+                                  style={{
+                                    background: tone,
+                                    opacity: rt.enabled ? 0.85 : 0.24,
+                                  }}
+                                />
+                              );
+                            })}
+                            {orderedForDots.length > 3 ? (
+                              <span
+                                className="tp-tabular"
+                                style={{ fontSize: 9, fontWeight: 400, color: "var(--ink-muted)" }}
+                              >
+                                +{orderedForDots.length - 3}
+                              </span>
+                            ) : null}
+                            {hasRenewal || hasReset ? (
+                              <span
+                                className="flex h-[6.5px] w-[6.5px] shrink-0 items-center justify-center rounded-full"
+                                style={{
+                                  border: hasPastOnlyRenewal
+                                    ? "1.2px solid var(--ink-muted)"
+                                    : hasRenewal
+                                      ? "1.35px solid var(--ink-primary)"
+                                      : "1.2px solid var(--ink-tertiary)",
+                                }}
+                              >
+                                {hasRenewal ? (
+                                  <span
+                                    className="h-[2px] w-[2px] rounded-full"
+                                    style={{
+                                      background: hasPastOnlyRenewal ? "var(--ink-muted)" : "var(--ink-primary)",
+                                    }}
+                                  />
+                                ) : null}
+                              </span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Slim Inline Week Batch Drawer */}
+                  {isWeekExpanded && summary ? (
+                    <div
+                      className="tp-rise mb-2.5 ml-[18px] flex flex-col gap-2 rounded-[12px] px-3.5 py-3"
+                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="tp-tabular"
+                            style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {summary.rangeLabel}
+                          </span>
+                          <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                            {summary.routines.length} 项定时任务
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          {summary.enabledIds.length > 0 ? (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={batchUpdatingWeek}
+                              onClick={() => void handleBatchToggleWeek(summary.enabledIds, false)}
+                            >
+                              <PauseCircle size={12} />
+                              {batchUpdatingWeek ? "处理中…" : "一键停用本周"}
+                            </Button>
+                          ) : summary.allIds.length > 0 ? (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={batchUpdatingWeek}
+                              onClick={() => void handleBatchToggleWeek(summary.allIds, true)}
+                            >
+                              <PlayCircle size={12} />
+                              {batchUpdatingWeek ? "处理中…" : "一键启用本周"}
+                            </Button>
+                          ) : null}
+
+                          <button
+                            type="button"
+                            aria-label="收起本周批量管理"
+                            onClick={() => setExpandedWeekKey(null)}
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <X size={12.5} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {summary.routines.length === 0 ? (
+                        <div className="py-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                          本周没有排期的定时任务
+                        </div>
+                      ) : (
+                        <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                          {summary.routines.map(({ routine, daysCount }) => {
+                            const bot = botMap.get(routine.botId);
+                            return (
+                              <div
+                                key={routine.id}
+                                className="flex items-center justify-between gap-2 py-2"
+                                style={{
+                                  borderBottom: "0.5px solid var(--edge-hairline)",
+                                  opacity: routine.enabled ? 1 : 0.56,
+                                }}
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <BotAvatar bot={bot ?? { id: routine.botId, name: "Bot" }} size={17} />
+                                  <span
+                                    className="truncate"
+                                    style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                                  >
+                                    {routine.name}
+                                  </span>
+                                  <span
+                                    className="tp-tabular shrink-0"
+                                    style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
+                                  >
+                                    {daysCount}天 · {getRoutineTimeLabel(routine)}
+                                  </span>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <Switch
+                                    checked={routine.enabled}
+                                    onChange={(next) => void onToggleRoutine(routine.id, next)}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
                 </div>
-                {flippedDayInfo.billingEvents.map((ev) => (
-                  <div
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Right Column: Smooth Crossfading Day Detail Inspector */}
+        <aside
+          key={selectedDateKey}
+          className="tp-rise flex flex-col gap-5 lg:border-l lg:pl-7"
+          style={{ borderColor: "var(--edge-hairline)" }}
+        >
+          {/* Selected Date Header */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3
+                className="tp-tabular"
+                style={{
+                  fontSize: 15,
+                  fontWeight: 500,
+                  color: "var(--ink-primary)",
+                  letterSpacing: "-0.015em",
+                }}
+              >
+                {selectedDayInfo.label}
+              </h3>
+              {selectedDayInfo.isToday ? (
+                <span
+                  className="rounded-full px-2 py-0.5"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 400,
+                    background: "var(--bg-subtle)",
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  今天
+                </span>
+              ) : null}
+            </div>
+            <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+              {selectedDayInfo.routines.length} 定时
+              {selectedDayInfo.billingEvents.length > 0 ? ` · ${selectedDayInfo.billingEvents.length} 订阅` : ""}
+            </span>
+          </div>
+
+          {/* Day's Subscription Renewals (Past + Future) & 7-Day Resets */}
+          {selectedDayInfo.billingEvents.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                  订阅续费与周重置
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onEditSubscription(null)}
+                  className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                  style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                >
+                  编辑
+                </button>
+              </div>
+
+              <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                {selectedDayInfo.billingEvents.map((ev) => (
+                  <button
                     key={ev.id}
-                    className="flex items-center justify-between gap-3 rounded-[11px] px-3 py-2"
-                    style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                    type="button"
+                    onClick={() => onEditSubscription(ev.rowId)}
+                    className="group flex w-full items-center justify-between gap-2.5 border-0 bg-transparent px-1 py-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)]/60"
+                    style={{
+                      borderBottom: "0.5px solid var(--edge-hairline)",
+                      opacity: ev.isPast ? 0.72 : 1,
+                    }}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <BrandLogo slug={ev.brandSlug} name={ev.engineTag} />
+                      <BrandLogo slug={ev.brandSlug} name={ev.engineTag} size={26} />
                       <div className="min-w-0">
-                        <div className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                          {ev.title}
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {ev.title}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5"
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 400,
+                              background: "var(--bg-subtle)",
+                              color: ev.isPast ? "var(--ink-muted)" : "var(--ink-secondary)",
+                            }}
+                          >
+                            {ev.statusLabel}
+                          </span>
                         </div>
-                        <div className="tp-tabular truncate" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                        <div
+                          className="tp-tabular truncate"
+                          style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                        >
                           {ev.subtitle}
                         </div>
                       </div>
                     </div>
-                    {ev.amountLabel ? (
-                      <span className="tp-tabular shrink-0" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-primary)" }}>
-                        {ev.amountLabel}
-                      </span>
-                    ) : ev.timeLabel ? (
-                      <span
-                        className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
-                        style={{ background: "var(--bg-subtle)", fontSize: 11, color: "var(--ink-secondary)" }}
-                      >
-                        {ev.timeLabel}
-                      </span>
-                    ) : null}
-                  </div>
+
+                    <div className="tp-tabular shrink-0 text-right">
+                      {ev.shortAmount ? (
+                        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          {ev.shortAmount}
+                        </span>
+                      ) : ev.timeLabel ? (
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                          {ev.timeLabel}
+                        </span>
+                      ) : null}
+                    </div>
+                  </button>
                 ))}
               </div>
-            ) : null}
+            </div>
+          ) : null}
 
-            {/* Scheduled Routines on this day */}
-            {flippedDayInfo.routines.length === 0 ? (
-              flippedDayInfo.billingEvents.length === 0 ? (
-                <div className="py-2 text-center" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  这一天没有排期的定时任务或订阅节点
-                </div>
-              ) : null
+          {/* Day's Scheduled Routines */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                当日定时任务
+              </span>
+              {hasBots ? (
+                <button
+                  type="button"
+                  onClick={onOpenCreate}
+                  className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                  style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                >
+                  <Plus size={11.5} />
+                  新建
+                </button>
+              ) : null}
+            </div>
+
+            {selectedDayInfo.routines.length === 0 ? (
+              <div
+                className="py-6 text-center"
+                style={{
+                  borderTop: "0.5px solid var(--edge-hairline)",
+                  fontSize: 12.5,
+                  fontWeight: 400,
+                  color: "var(--ink-muted)",
+                }}
+              >
+                {selectedDayInfo.billingEvents.length > 0 ? "当日没有排期的定时任务" : "这一天没有定时任务或订阅节点"}
+              </div>
             ) : (
-              <div className="flex flex-col gap-2">
-                {flippedDayInfo.routines.map((rt) => {
+              <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                {selectedDayInfo.routines.map((rt) => {
                   const bot = botMap.get(rt.botId);
                   const status = rt.lastStatus ? ROUTINE_STATUS[rt.lastStatus] : null;
                   const isEditingTime = editingTimeRoutineId === rt.id;
@@ -776,23 +778,23 @@ export function MonthRoutinesTab({
                   return (
                     <div
                       key={rt.id}
-                      className="flex flex-col gap-2 rounded-[12px] px-3 py-2.5"
+                      className="flex flex-col gap-2 py-2.5"
                       style={{
-                        background: "var(--bg-card)",
-                        border: "0.5px solid var(--edge-hairline)",
-                        opacity: rt.enabled ? 1 : 0.6,
+                        borderBottom: "0.5px solid var(--edge-hairline)",
+                        opacity: rt.enabled ? 1 : 0.56,
                       }}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
                           <button
                             type="button"
-                            title="点击修改执行时间"
-                            onClick={() => startInlineTimeEdit(rt)}
-                            className="tp-tabular shrink-0 rounded-[7px] px-2 py-0.5 cursor-pointer transition-colors hover:border-[var(--edge-strong)]"
+                            title="点击快捷修改执行时间"
+                            onClick={() =>
+                              isEditingTime ? setEditingTimeRoutineId(null) : startInlineTimeEdit(rt)
+                            }
+                            className="tp-tabular shrink-0 rounded-[6px] border-0 px-1.5 py-0.5 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                             style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
+                              background: "var(--bg-subtle)",
                               fontSize: 11.5,
                               fontWeight: 500,
                               color: "var(--ink-primary)",
@@ -800,7 +802,7 @@ export function MonthRoutinesTab({
                           >
                             {getRoutineTimeLabel(rt)}
                           </button>
-                          <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={20} />
+                          <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={18} />
                           <span
                             className="truncate"
                             style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
@@ -816,60 +818,38 @@ export function MonthRoutinesTab({
                           ) : null}
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() =>
-                              isEditingTime ? setEditingTimeRoutineId(null) : startInlineTimeEdit(rt)
-                            }
-                          >
-                            <Clock size={11} />
-                            修改时间
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={runningId === rt.id}
-                            onClick={() => void onRunNow(rt.id)}
-                          >
-                            <Play size={11} />
-                            {runningId === rt.id ? "运行中" : "立即运行"}
-                          </Button>
-                          <Switch checked={rt.enabled} onChange={(next) => void onToggleRoutine(rt.id, next)} />
+                        <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            aria-label={`删除定时任务「${rt.name}」`}
-                            title="删除"
-                            disabled={deletingRoutineId === rt.id}
-                            onClick={() => void onDeleteRoutine(rt.id)}
-                            className="flex h-6 w-6 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                            aria-label={`立即运行「${rt.name}」`}
+                            title="立即运行"
+                            disabled={runningId === rt.id}
+                            onClick={() => void onRunNow(rt.id)}
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                             style={{ color: "var(--ink-tertiary)" }}
                           >
-                            <Trash2 size={12.5} />
+                            <Play size={11.5} />
                           </button>
+                          <Switch checked={rt.enabled} onChange={(next) => void onToggleRoutine(rt.id, next)} />
                         </div>
                       </div>
 
                       {/* Inline Quick Time Editor */}
                       {isEditingTime ? (
                         <div
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-2.5 py-2"
+                          className="flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-2"
                           style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
                         >
                           <div className="flex items-center gap-2">
-                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}>
-                              执行时间
-                            </span>
                             <input
                               type="time"
                               value={editingTimeValue}
                               onChange={(e) => setEditingTimeValue(e.target.value)}
-                              className="tp-tabular rounded-[7px] px-2 py-1 outline-none"
+                              className="tp-tabular rounded-[6px] px-2 py-0.5 outline-none"
                               style={{
                                 background: "var(--bg-elevated)",
                                 border: "0.5px solid var(--edge-strong)",
-                                fontSize: 12.5,
+                                fontSize: 12,
                                 fontWeight: 500,
                                 color: "var(--ink-primary)",
                               }}
@@ -880,14 +860,14 @@ export function MonthRoutinesTab({
                                 setEditingTimeRoutineId(null);
                                 onEditRoutine(rt);
                               }}
-                              className="border-0 bg-transparent px-1 py-0.5 cursor-pointer hover:underline"
-                              style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+                              className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                              style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}
                             >
-                              编辑完整周期
+                              完整设置
                             </button>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1">
                             <Button size="xs" variant="ghost" onClick={() => setEditingTimeRoutineId(null)}>
                               取消
                             </Button>
@@ -898,7 +878,6 @@ export function MonthRoutinesTab({
                               onClick={() => void saveInlineTimeEdit(rt)}
                             >
                               <Check size={11} />
-                              {savingTime ? "保存中…" : "保存"}
                             </Button>
                           </div>
                         </div>
@@ -909,14 +888,14 @@ export function MonthRoutinesTab({
               </div>
             )}
           </div>
-        ) : null}
-      </section>
+        </aside>
+      </div>
 
-      {/* Below Month Calendar: All Scheduled Routines */}
-      <section className="flex flex-col gap-2.5">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>全部定时任务</span>
+      {/* Below Split: All Scheduled Routines (Clean Hairline Editorial List) */}
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between px-0.5 pb-1">
+          <div className="flex items-baseline gap-2">
+            <h2 style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>全部定时任务</h2>
             <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
               {activeRoutineCount} 启用 / 共 {routines.length}
             </span>
@@ -925,7 +904,7 @@ export function MonthRoutinesTab({
 
         {routines.length === 0 ? (
           <EmptyState
-            icon={<Clock size={22} strokeWidth={1.6} />}
+            icon={<Clock size={22} strokeWidth={1.55} />}
             title="还没有定时任务"
             body={
               hasBots
@@ -934,18 +913,18 @@ export function MonthRoutinesTab({
             }
             action={
               hasBots ? (
-                <Button variant="primary" onClick={onOpenCreate}>
+                <Button size="sm" variant="primary" onClick={onOpenCreate}>
                   <Plus size={14} /> 新建定时任务
                 </Button>
               ) : (
-                <Button variant="secondary" onClick={onGoToMessages}>
+                <Button size="sm" variant="secondary" onClick={onGoToMessages}>
                   回到消息
                 </Button>
               )
             }
           />
         ) : (
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
             {routines.map((rt) => {
               const bot = botMap.get(rt.botId);
               const group = rt.targetGroupId ? groupMap.get(rt.targetGroupId) : undefined;
@@ -954,17 +933,15 @@ export function MonthRoutinesTab({
               return (
                 <article
                   key={rt.id}
-                  className={cn(
-                    "tp-rise group flex items-start gap-3.5 rounded-[16px] px-4 py-3.5 transition-all",
-                    "hover:border-[var(--edge-strong)]",
-                  )}
+                  className="group flex items-start gap-3.5 px-2 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/60"
                   style={{
-                    background: "var(--bg-card)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    opacity: rt.enabled ? 1 : 0.6,
+                    borderBottom: "0.5px solid var(--edge-hairline)",
+                    opacity: rt.enabled ? 1 : 0.56,
                   }}
                 >
-                  <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={34} />
+                  <div className="pt-0.5">
+                    <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={30} />
+                  </div>
 
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -981,8 +958,7 @@ export function MonthRoutinesTab({
                       <span
                         className="tp-tabular rounded-full px-2 py-0.5"
                         style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
+                          background: "var(--bg-subtle)",
                           fontSize: 11.5,
                           fontWeight: 400,
                           color: "var(--ink-secondary)",
@@ -990,16 +966,15 @@ export function MonthRoutinesTab({
                       >
                         {rt.scheduleLabel}
                       </span>
-                    </div>
-
-                    <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                      {bot?.name ?? "Bot"} · {group ? `发到「${group.name}」` : CHANNEL_LABEL[rt.channel]}
+                      <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                        {bot?.name ?? "Bot"} · {group ? `发到「${group.name}」` : CHANNEL_LABEL[rt.channel]}
+                      </span>
                     </div>
 
                     {rt.prompt ? (
                       <p
-                        className="mt-1.5 line-clamp-2"
-                        style={{ fontSize: 12.5, fontWeight: 400, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+                        className="mt-1 line-clamp-2"
+                        style={{ fontSize: 12.5, fontWeight: 400, lineHeight: 1.55, color: "var(--ink-tertiary)" }}
                       >
                         {rt.prompt}
                       </p>
@@ -1007,8 +982,8 @@ export function MonthRoutinesTab({
 
                     {status ? (
                       <div
-                        className="mt-2 flex items-center gap-1.5"
-                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                        className="mt-1.5 flex items-center gap-1.5"
+                        style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
                       >
                         <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: status.color }} />
                         <span className="shrink-0">
@@ -1027,7 +1002,7 @@ export function MonthRoutinesTab({
                       title="立即运行"
                       disabled={runningId === rt.id}
                       onClick={() => void onRunNow(rt.id)}
-                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-70 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-hover)]"
                       style={{ color: "var(--ink-secondary)" }}
                     >
                       <Play size={13} />
@@ -1037,7 +1012,7 @@ export function MonthRoutinesTab({
                       aria-label={`编辑定时任务「${rt.name}」`}
                       title="编辑"
                       onClick={() => onEditRoutine(rt)}
-                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-70 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-hover)]"
                       style={{ color: "var(--ink-tertiary)" }}
                     >
                       <Pencil size={13} />
@@ -1049,10 +1024,10 @@ export function MonthRoutinesTab({
                       title="删除"
                       disabled={deletingRoutineId === rt.id}
                       onClick={() => void onDeleteRoutine(rt.id)}
-                      className="flex h-7 w-7 items-center justify-center rounded-[8px] border-0 bg-transparent cursor-pointer opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      className="flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-hover)]"
                       style={{ color: "var(--ink-tertiary)" }}
                     >
-                      <Trash2 size={13.5} />
+                      <Trash2 size={13} />
                     </button>
                   </div>
                 </article>

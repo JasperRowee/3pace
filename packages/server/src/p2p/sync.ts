@@ -1,12 +1,30 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, Project, ProjectNormDoc } from "@3pace/shared";
+import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc } from "@3pace/shared";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
+import {
+  RemoteControlManager,
+  type RemoteControlActionResult,
+  type ScreenCaptureResult,
+} from "../runtime/remote-control.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
+
+const REMOTE_CONTROL_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "scroll",
+  "type",
+  "type_text",
+  "hotkey",
+  "media",
+  "media_toggle",
+]);
 
 const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
@@ -564,6 +582,29 @@ export interface GroupSyncDispatchResult {
   results: PushPeerDeliveryResult[];
 }
 
+export type IncomingRemoteControlSessionStatus = "pending" | "active" | "denied" | "ended";
+
+export interface IncomingRemoteControlSession {
+  sessionId: string;
+  friendId: string;
+  friendName: string;
+  fromNodeId: string;
+  status: IncomingRemoteControlSessionStatus;
+  policy: "ask" | "direct";
+  createdAt: number;
+  approvedAt: number | null;
+  lastActivityAt: number;
+}
+
+export interface RemoteControlExecutorLike {
+  captureScreen: (options?: {
+    display?: number;
+    scale?: number;
+    maxWidth?: number;
+  }) => Promise<ScreenCaptureResult>;
+  executeAction: (body: Record<string, unknown>) => Promise<RemoteControlActionResult>;
+}
+
 function extractHttpUrl(candidate?: string | null): string | null {
   if (!candidate) return null;
   const trimmed = candidate.trim();
@@ -613,6 +654,8 @@ export class P2pSyncCoordinator {
   private readonly avatarCache = new Map<string, BotAvatarPayload>();
   private readonly seenMessageIds = new Set<string>();
   private readonly pendingRequestMeta = new Map<string, { bio?: string; note?: string }>();
+  private readonly incomingRemoteSessions = new Map<string, IncomingRemoteControlSession>();
+  private remoteControlMgr: RemoteControlExecutorLike = new RemoteControlManager();
   private outbox: OutboxEntry[] = [];
   private readonly inFlightOutboxIds = new Set<string>();
   private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1122,6 +1165,32 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/reconcile") {
         return this.handleIncomingReconcile(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/remote-control/request") {
+        return this.handleIncomingRemoteControlRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (
+        reqPath === "/api/p2p/remote-control/session-status" ||
+        reqPath.startsWith("/api/p2p/remote-control/session-status?")
+      ) {
+        let sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+        if (!sessionId && reqPath.includes("?")) {
+          const qs = new URLSearchParams(reqPath.slice(reqPath.indexOf("?") + 1));
+          sessionId = qs.get("sessionId") ?? "";
+        }
+        return this.handleIncomingRemoteControlStatus(
+          { ...body, ...(sessionId ? { sessionId } : {}) },
+          remoteNodeId,
+        ) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/remote-control/screen") {
+        return (await this.handleIncomingRemoteControlScreen(body, remoteNodeId)) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/remote-control/action") {
+        return (await this.handleIncomingRemoteControlAction(body, remoteNodeId)) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/remote-control/end") {
+        return this.handleIncomingRemoteControlEnd(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       const avatarPrefix = "/api/p2p/avatar/";
       if (reqPath.startsWith(avatarPrefix)) {
@@ -5222,6 +5291,511 @@ export class P2pSyncCoordinator {
       outboxCount: this.outbox.length,
       peers: Array.from(peerMap.values()),
     };
+  }
+
+  // ==================== Friend P2P Remote Screen Control ====================
+
+  public setRemoteControlManager(mgr: RemoteControlExecutorLike): void {
+    this.remoteControlMgr = mgr;
+  }
+
+  private pruneExpiredRemoteSessions(now = Date.now()): void {
+    const expiredIds: string[] = [];
+    for (const session of this.incomingRemoteSessions.values()) {
+      if (
+        (session.status === "pending" || session.status === "active") &&
+        now - session.lastActivityAt > REMOTE_CONTROL_IDLE_TIMEOUT_MS
+      ) {
+        session.status = "ended";
+        expiredIds.push(session.sessionId);
+      }
+    }
+    if (expiredIds.length > 0) {
+      const expiredSet = new Set(expiredIds);
+      this.store.mutate("remote_control_session_expired", (draft) => {
+        draft.needsYou = draft.needsYou.filter(
+          (item) => !(item.kind === "remote_control" && item.remoteSessionId && expiredSet.has(item.remoteSessionId)),
+        );
+      });
+    }
+  }
+
+  private findAcceptedFriendByNodeId(nodeId?: string | null): Friend | undefined {
+    const trimmed = (nodeId ?? "").trim();
+    if (!trimmed) return undefined;
+    const raw = normalizeRawNodeId(trimmed);
+    const snap = this.store.getSnapshot();
+    return snap.friends.find((f) => {
+      if (f.removedByPeer) return false;
+      if (f.status === "pending_in" || f.status === "pending_out") return false;
+      if (f.irohNodeId === trimmed) return true;
+      return Boolean(raw && normalizeRawNodeId(f.irohNodeId) === raw);
+    });
+  }
+
+  private matchesRemoteSessionSender(session: IncomingRemoteControlSession, candidateNodeId?: string | null): boolean {
+    const trimmed = (candidateNodeId ?? "").trim();
+    if (!trimmed) return false;
+    if (session.fromNodeId === trimmed) return true;
+    const sessRaw = normalizeRawNodeId(session.fromNodeId);
+    const candRaw = normalizeRawNodeId(trimmed);
+    return Boolean(sessRaw && candRaw && sessRaw === candRaw);
+  }
+
+  public handleIncomingRemoteControlRequest(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status: "disabled" | "pending" | "active" | "unauthorized";
+    sessionId?: string;
+    friendId?: string;
+    friendName?: string;
+    error?: string;
+  } {
+    this.pruneExpiredRemoteSessions();
+    const effectiveNodeId = (remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")).trim();
+    const friend = this.findAcceptedFriendByNodeId(effectiveNodeId);
+    if (!friend) {
+      return {
+        ok: false,
+        status: "unauthorized",
+        error: "仅允许已添加的好友发起远程控制请求",
+      };
+    }
+
+    const policy = friend.remoteControlPolicy ?? "off";
+    if (policy === "off") {
+      return {
+        ok: false,
+        status: "disabled",
+        error: "对方未开启好友远程控制权限",
+      };
+    }
+
+    const now = Date.now();
+    const sessionId = makeId("rcs");
+    const senderNodeId = effectiveNodeId || friend.irohNodeId;
+
+    if (policy === "direct") {
+      const session: IncomingRemoteControlSession = {
+        sessionId,
+        friendId: friend.id,
+        friendName: friend.name,
+        fromNodeId: senderNodeId,
+        status: "active",
+        policy: "direct",
+        createdAt: now,
+        approvedAt: now,
+        lastActivityAt: now,
+      };
+      this.incomingRemoteSessions.set(sessionId, session);
+      this.store.mutate("remote_control_session_started", () => {});
+      return {
+        ok: true,
+        status: "active",
+        sessionId,
+        friendId: friend.id,
+        friendName: friend.name,
+      };
+    }
+
+    // policy === "ask"
+    const session: IncomingRemoteControlSession = {
+      sessionId,
+      friendId: friend.id,
+      friendName: friend.name,
+      fromNodeId: senderNodeId,
+      status: "pending",
+      policy: "ask",
+      createdAt: now,
+      approvedAt: null,
+      lastActivityAt: now,
+    };
+    this.incomingRemoteSessions.set(sessionId, session);
+
+    this.store.mutate("remote_control_request_pending", (draft) => {
+      const nyItem: NeedsYouItem = {
+        id: makeId("ny"),
+        threadId: friend.dmThreadId || `thr_dm_${friend.id}`,
+        threadTitle: friend.name,
+        remoteSessionId: sessionId,
+        kind: "remote_control",
+        summary: `${friend.name} 请求控制你的电脑屏幕`,
+        createdAt: now,
+      };
+      draft.needsYou.unshift(nyItem);
+    });
+
+    void notifyPairedMobiles(
+      {
+        kind: "approval",
+        threadId: friend.dmThreadId,
+        title: "好友远程控制请求",
+        body: `${friend.name} 请求控制你的电脑屏幕`,
+      },
+      { baseDir: this.store.dataDir },
+    ).catch(() => {});
+
+    return {
+      ok: true,
+      status: "pending",
+      sessionId,
+      friendId: friend.id,
+      friendName: friend.name,
+    };
+  }
+
+  public handleIncomingRemoteControlStatus(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    sessionId?: string;
+    status: IncomingRemoteControlSessionStatus;
+    friendId?: string;
+    friendName?: string;
+    policy?: "ask" | "direct";
+    createdAt?: number;
+    approvedAt?: number | null;
+    lastActivityAt?: number;
+    error?: string;
+  } {
+    this.pruneExpiredRemoteSessions();
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return { ok: false, status: "ended", error: "Missing sessionId" };
+    }
+    const session = this.incomingRemoteSessions.get(sessionId);
+    if (!session) {
+      return { ok: false, sessionId, status: "ended", error: "Remote control session not found" };
+    }
+    const effectiveNodeId = (remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")).trim();
+    if (effectiveNodeId && !this.matchesRemoteSessionSender(session, effectiveNodeId)) {
+      return { ok: false, sessionId, status: "ended", error: "Session does not belong to caller" };
+    }
+    return {
+      ok: true,
+      sessionId: session.sessionId,
+      status: session.status,
+      friendId: session.friendId,
+      friendName: session.friendName,
+      policy: session.policy,
+      createdAt: session.createdAt,
+      approvedAt: session.approvedAt,
+      lastActivityAt: session.lastActivityAt,
+    };
+  }
+
+  private validateActiveIncomingSession(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: true; session: IncomingRemoteControlSession } | { ok: false; status: number; error: string } {
+    this.pruneExpiredRemoteSessions();
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return { ok: false, status: 400, error: "Missing sessionId" };
+    }
+    const session = this.incomingRemoteSessions.get(sessionId);
+    if (!session) {
+      return { ok: false, status: 404, error: "Remote control session not found" };
+    }
+    const effectiveNodeId = (remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")).trim();
+    if (!effectiveNodeId || !this.matchesRemoteSessionSender(session, effectiveNodeId)) {
+      return { ok: false, status: 403, error: "Session does not belong to caller" };
+    }
+    if (session.status !== "active") {
+      return {
+        ok: false,
+        status: 403,
+        error: `Remote control session is not active (status: ${session.status})`,
+      };
+    }
+    const friend = this.store.getSnapshot().friends.find((f) => f.id === session.friendId && !f.removedByPeer);
+    if (!friend || (friend.remoteControlPolicy ?? "off") === "off") {
+      session.status = "ended";
+      return { ok: false, status: 403, error: "对方已关闭好友远程控制权限" };
+    }
+    session.lastActivityAt = Date.now();
+    return { ok: true, session };
+  }
+
+  public async handleIncomingRemoteControlScreen(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Promise<Record<string, unknown>> {
+    const check = this.validateActiveIncomingSession(body, remoteNodeId);
+    if (!check.ok) {
+      return { ok: false, error: check.error, statusCode: check.status };
+    }
+
+    const rawWidth = body.width ?? body.maxWidth;
+    const widthNum = typeof rawWidth === "number" ? rawWidth : Number(rawWidth);
+    const scaleNum = typeof body.scale === "number" ? body.scale : Number(body.scale);
+    const displayNum = typeof body.display === "number" ? body.display : Number(body.display);
+
+    try {
+      const shot = await this.remoteControlMgr.captureScreen({
+        maxWidth: Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 960,
+        scale: Number.isFinite(scaleNum) && scaleNum > 0 ? scaleNum : undefined,
+        display: Number.isInteger(displayNum) && displayNum >= 1 ? displayNum : undefined,
+      });
+      return {
+        ok: true,
+        mimeType: shot.mime,
+        base64: shot.buffer.toString("base64"),
+        width: shot.width,
+        height: shot.height,
+        displayWidth: shot.displayWidth ?? shot.width,
+        displayHeight: shot.displayHeight ?? shot.height,
+        capturedAt: shot.capturedAt,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: "screen_capture_failed",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  public async handleIncomingRemoteControlAction(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Promise<Record<string, unknown>> {
+    const check = this.validateActiveIncomingSession(body, remoteNodeId);
+    if (!check.ok) {
+      return { ok: false, error: check.error, statusCode: check.status };
+    }
+
+    const action = typeof body.action === "string" ? body.action.trim() : "";
+    if (!action || !ALLOWED_P2P_REMOTE_CONTROL_ACTIONS.has(action)) {
+      return {
+        ok: false,
+        error: "unsupported_action",
+        message: `好友远程控制不支持该动作: ${action || "(empty)"}`,
+        statusCode: 400,
+      };
+    }
+
+    const res = await this.remoteControlMgr.executeAction(body);
+    return res as unknown as Record<string, unknown>;
+  }
+
+  public handleIncomingRemoteControlEnd(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; sessionId?: string; status: "ended"; error?: string } {
+    this.pruneExpiredRemoteSessions();
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+    if (!sessionId) {
+      return { ok: false, status: "ended", error: "Missing sessionId" };
+    }
+    const session = this.incomingRemoteSessions.get(sessionId);
+    if (!session) {
+      return { ok: true, sessionId, status: "ended" };
+    }
+    const effectiveNodeId = (remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")).trim();
+    if (effectiveNodeId && !this.matchesRemoteSessionSender(session, effectiveNodeId)) {
+      return { ok: false, sessionId, status: "ended", error: "Session does not belong to caller" };
+    }
+    session.status = "ended";
+    session.lastActivityAt = Date.now();
+    this.store.mutate("remote_control_session_ended", (draft) => {
+      draft.needsYou = draft.needsYou.filter(
+        (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
+      );
+    });
+    return { ok: true, sessionId, status: "ended" };
+  }
+
+  public listIncomingRemoteControlSessions(): IncomingRemoteControlSession[] {
+    this.pruneExpiredRemoteSessions();
+    return Array.from(this.incomingRemoteSessions.values())
+      .filter((s) => s.status === "pending" || s.status === "active")
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((s) => ({ ...s }));
+  }
+
+  public respondIncomingRemoteControlSession(
+    sessionId: string,
+    action: "approve" | "deny" | "disconnect",
+  ): { ok: boolean; session?: IncomingRemoteControlSession; error?: string; statusCode?: number } {
+    this.pruneExpiredRemoteSessions();
+    const session = this.incomingRemoteSessions.get(sessionId);
+    if (!session) {
+      return { ok: false, error: `Remote control session not found: ${sessionId}`, statusCode: 404 };
+    }
+
+    const now = Date.now();
+    if (action === "approve") {
+      if (session.status !== "pending" && session.status !== "active") {
+        return {
+          ok: false,
+          error: `Cannot approve session in status: ${session.status}`,
+          statusCode: 400,
+        };
+      }
+      session.status = "active";
+      session.approvedAt = session.approvedAt ?? now;
+      session.lastActivityAt = now;
+      this.store.mutate("remote_control_session_approved", (draft) => {
+        draft.needsYou = draft.needsYou.filter(
+          (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
+        );
+      });
+      return { ok: true, session: { ...session } };
+    }
+
+    if (action === "deny") {
+      session.status = "denied";
+      session.lastActivityAt = now;
+      this.store.mutate("remote_control_session_denied", (draft) => {
+        draft.needsYou = draft.needsYou.filter(
+          (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
+        );
+      });
+      return { ok: true, session: { ...session } };
+    }
+
+    // action === "disconnect"
+    session.status = "ended";
+    session.lastActivityAt = now;
+    this.store.mutate("remote_control_session_disconnected", (draft) => {
+      draft.needsYou = draft.needsYou.filter(
+        (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
+      );
+    });
+    return { ok: true, session: { ...session } };
+  }
+
+  public endIncomingRemoteControlSessionsForFriend(friendId: string): number {
+    const endedIds: string[] = [];
+    const now = Date.now();
+    for (const session of this.incomingRemoteSessions.values()) {
+      if (session.friendId === friendId && (session.status === "pending" || session.status === "active")) {
+        session.status = "ended";
+        session.lastActivityAt = now;
+        endedIds.push(session.sessionId);
+      }
+    }
+    if (endedIds.length > 0) {
+      const endedSet = new Set(endedIds);
+      this.store.mutate("remote_control_session_disconnected", (draft) => {
+        draft.needsYou = draft.needsYou.filter(
+          (item) => !(item.kind === "remote_control" && item.remoteSessionId && endedSet.has(item.remoteSessionId)),
+        );
+      });
+    }
+    return endedIds.length;
+  }
+
+  private resolveFriendForOutboundRemoteControl(friendId: string): {
+    friend?: Friend;
+    myNodeId: string;
+    myName: string;
+    error?: string;
+    statusCode?: number;
+  } {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const myName = snap.me.name || "3Pace User";
+    const friend = snap.friends.find((f) => f.id === friendId && !f.removedByPeer);
+    if (!friend) {
+      return { myNodeId, myName, error: `Friend not found: ${friendId}`, statusCode: 404 };
+    }
+    if (friend.status === "pending_in" || friend.status === "pending_out") {
+      return { myNodeId, myName, error: "对方尚未成为已确认的好友", statusCode: 403 };
+    }
+    return { friend, myNodeId, myName };
+  }
+
+  public async requestPeerRemoteControl(friendId: string): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/request",
+      { fromNodeId: resolved.myNodeId, fromName: resolved.myName },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 8_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, status: "unreachable", error: res.error ?? "好友电脑当前离线或无法连接" };
+  }
+
+  public async getPeerRemoteControlStatus(friendId: string, sessionId: string): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/session-status",
+      { sessionId, fromNodeId: resolved.myNodeId },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 6_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, status: "ended", error: res.error ?? "好友电脑当前离线或无法连接" };
+  }
+
+  public async getPeerRemoteControlScreen(
+    friendId: string,
+    opts: { sessionId: string; width?: number; scale?: number; display?: number },
+  ): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/screen",
+      {
+        sessionId: opts.sessionId,
+        fromNodeId: resolved.myNodeId,
+        ...(typeof opts.width === "number" && Number.isFinite(opts.width) ? { width: opts.width } : {}),
+        ...(typeof opts.scale === "number" && Number.isFinite(opts.scale) ? { scale: opts.scale } : {}),
+        ...(typeof opts.display === "number" && Number.isInteger(opts.display) ? { display: opts.display } : {}),
+      },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 12_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, error: res.error ?? "获取好友屏幕失败" };
+  }
+
+  public async sendPeerRemoteControlAction(
+    friendId: string,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/action",
+      { ...body, fromNodeId: resolved.myNodeId },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 10_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, error: res.error ?? "发送远程控制动作失败" };
+  }
+
+  public async endPeerRemoteControl(friendId: string, sessionId: string): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/end",
+      { sessionId, fromNodeId: resolved.myNodeId },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 6_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, status: "ended", error: res.error ?? "断开远程控制失败" };
   }
 }
 

@@ -350,21 +350,98 @@ export interface ChatMessageItemProps {
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
   onApproveTaskCard?: (taskLineId: string) => Promise<void> | void;
   onCancelTaskCard?: (taskLineId: string) => Promise<void> | void;
+  onStopTaskCard?: (taskLineId: string) => Promise<void> | void;
+  onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
+  onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
   onInstallSkill: (skillId: string) => void;
   onImportSharedSkill?: (skillShare: SkillSharePayload, msg: Message) => Promise<boolean> | void;
   onOpenCapsule: (capsule: FileContextCapsule) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
+  onOpenLocalFileLink?: (filePath: string, label: string) => void;
 }
 
-function renderInlineMarkdown(line: string): React.ReactNode[] {
-  const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+const LOCAL_FILE_HREF_RE = /^(?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|Volumes)\/|~\/)/i;
+const CODE_FILE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|swift|c|cpp|h|hpp|json|yaml|yml|toml|sh|zsh|bash|css|scss|html?|sql)$/i;
+
+function normalizeLocalFilePath(rawHref: string): string {
+  const cleaned = rawHref.trim().replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "");
+  try {
+    return decodeURIComponent(cleaned);
+  } catch {
+    return cleaned;
+  }
+}
+
+function renderInlineMarkdown(
+  line: string,
+  onOpenLocalFileLink?: (filePath: string, label: string) => void,
+): React.ReactNode[] {
+  const tokens = line.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
   return tokens.map((tok, idx) => {
+    const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+    if (linkMatch && linkMatch[1] && linkMatch[2]) {
+      const label = linkMatch[1].trim();
+      const href = linkMatch[2].trim();
+      if (LOCAL_FILE_HREF_RE.test(href)) {
+        const cleanPath = normalizeLocalFilePath(href);
+        const displayName = label || cleanPath.split("/").pop() || cleanPath;
+        const isCode = CODE_FILE_EXT_RE.test(cleanPath) || CODE_FILE_EXT_RE.test(displayName);
+        const Icon = isCode ? FileCode2 : FileText;
+        return (
+          <button
+            key={idx}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenLocalFileLink?.(cleanPath, displayName);
+            }}
+            className="tp-tap"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4.5,
+              verticalAlign: "middle",
+              padding: "2px 8px",
+              margin: "1px 2px",
+              borderRadius: 8,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-card-soft)",
+              color: "var(--m-ink)",
+              fontSize: 12.5,
+              fontWeight: 500,
+              lineHeight: 1.35,
+              maxWidth: "100%",
+              cursor: "pointer",
+            }}
+          >
+            <Icon size={12.5} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {displayName}
+            </span>
+          </button>
+        );
+      }
+      if (/^https?:\/\//i.test(href)) {
+        return (
+          <a
+            key={idx}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--m-ink)", textDecoration: "underline", textUnderlineOffset: 2 }}
+          >
+            {label}
+          </a>
+        );
+      }
+      return <React.Fragment key={idx}>{label}</React.Fragment>;
+    }
     if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
       return <code key={idx}>{tok.slice(1, -1)}</code>;
     }
     if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
       return (
-        <strong key={idx} style={{ fontWeight: 650 }}>
+        <strong key={idx} style={{ fontWeight: 600 }}>
           {tok.slice(2, -2)}
         </strong>
       );
@@ -373,7 +450,10 @@ function renderInlineMarkdown(line: string): React.ReactNode[] {
   });
 }
 
-function renderBotProse(text: string): React.ReactNode {
+function renderBotProse(
+  text: string,
+  onOpenLocalFileLink?: (filePath: string, label: string) => void,
+): React.ReactNode {
   const blocks = text.split(/(```[\s\S]*?```)/g);
   return blocks.map((block, bIdx) => {
     if (block.startsWith("```") && block.endsWith("```")) {
@@ -389,8 +469,8 @@ function renderBotProse(text: string): React.ReactNode {
           const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
           if (headingMatch && headingMatch[2]) {
             return (
-              <div key={lIdx} style={{ fontWeight: 700, fontSize: 15, marginTop: 2 }}>
-                {renderInlineMarkdown(headingMatch[2])}
+              <div key={lIdx} style={{ fontWeight: 500, fontSize: 15, marginTop: 2 }}>
+                {renderInlineMarkdown(headingMatch[2], onOpenLocalFileLink)}
               </div>
             );
           }
@@ -399,11 +479,11 @@ function renderBotProse(text: string): React.ReactNode {
             return (
               <div key={lIdx} style={{ display: "flex", alignItems: "flex-start", gap: 7 }}>
                 <span style={{ color: "var(--m-ink-3)", userSelect: "none" }}>•</span>
-                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1])}</span>
+                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1], onOpenLocalFileLink)}</span>
               </div>
             );
           }
-          return <div key={lIdx}>{renderInlineMarkdown(ln)}</div>;
+          return <div key={lIdx}>{renderInlineMarkdown(ln, onOpenLocalFileLink)}</div>;
         })}
       </div>
     );
@@ -438,10 +518,14 @@ export function ChatMessageItem({
   onResolveCard,
   onApproveTaskCard,
   onCancelTaskCard,
+  onStopTaskCard,
+  onAdoptBlind,
+  onSaveBlindReference,
   onInstallSkill,
   onImportSharedSkill,
   onOpenCapsule,
   onOpenAttachment,
+  onOpenLocalFileLink,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -892,7 +976,7 @@ export function ChatMessageItem({
         {/* Bubble-Free Clean Prose */}
         {presentation.bodyText && (
           <div className="tp-msg-prose-bot">
-            {isRemoteHuman ? presentation.bodyText : renderBotProse(presentation.bodyText)}
+            {isRemoteHuman ? presentation.bodyText : renderBotProse(presentation.bodyText, onOpenLocalFileLink)}
             {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
           </div>
         )}
@@ -980,6 +1064,9 @@ export function ChatMessageItem({
             card={msg.liveTaskCard}
             onApprove={onApproveTaskCard}
             onCancel={onCancelTaskCard}
+            onStop={onStopTaskCard}
+            onAdoptBlind={onAdoptBlind}
+            onSaveBlindReference={onSaveBlindReference}
           />
         )}
 

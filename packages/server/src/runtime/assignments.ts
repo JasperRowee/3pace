@@ -33,9 +33,11 @@ import {
   resolveThreadExecutionWorkspace,
   runSinglePrompt,
   startThreadAiRun,
+  stopAiRunByTaskLineId,
 } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { notifyPairedMobiles } from "./push-notify.ts";
 
 export interface WorkerAssignmentRecord extends AssignmentItem {
   isWorker?: boolean;
@@ -891,6 +893,65 @@ function releaseLeadInDraft(draft: AppBootstrapSnapshot, leadBotId: string): voi
   bot.currentActivity = null;
 }
 
+export function upsertTaskNeedsYouInDraft(
+  draft: AppBootstrapSnapshot,
+  params: {
+    taskLineId: string;
+    kind: "approval" | "blind_pick";
+    threadId: string;
+    botId?: string;
+    botName?: string;
+    title: string;
+    createdAt?: number;
+  },
+): void {
+  const id = `ny_task_${params.taskLineId}`;
+  const thread = draft.threads.find((t) => t.id === params.threadId);
+  const threadTitle = thread?.title ?? "会话";
+  const bot = params.botId ? draft.bots.find((b) => b.id === params.botId) : undefined;
+  const botName = params.botName ?? bot?.name;
+  const summary =
+    params.kind === "approval"
+      ? `待审批：${params.title}`
+      : `待选方案：${params.title}`;
+  const createdAt = params.createdAt ?? Date.now();
+  draft.needsYou ??= [];
+  const existing = draft.needsYou.find((item) => item.id === id);
+  if (existing) {
+    existing.kind = params.kind;
+    existing.threadId = params.threadId;
+    existing.threadTitle = threadTitle;
+    existing.taskLineId = params.taskLineId;
+    existing.botId = params.botId;
+    existing.botName = botName;
+    existing.summary = summary;
+    existing.createdAt = createdAt;
+  } else {
+    draft.needsYou.unshift({
+      id,
+      threadId: params.threadId,
+      threadTitle,
+      taskLineId: params.taskLineId,
+      kind: params.kind,
+      ...(params.botId ? { botId: params.botId } : {}),
+      ...(botName ? { botName } : {}),
+      summary,
+      createdAt,
+    });
+  }
+}
+
+export function removeTaskNeedsYouInDraft(
+  draft: AppBootstrapSnapshot,
+  taskLineId: string,
+): void {
+  if (!Array.isArray(draft.needsYou)) return;
+  const targetId = `ny_task_${taskLineId}`;
+  draft.needsYou = draft.needsYou.filter(
+    (item) => item.id !== targetId && item.taskLineId !== taskLineId,
+  );
+}
+
 function finalizeLiveTaskCardOnLeadComplete(
   store: ThreePaceStore,
   params: {
@@ -926,6 +987,16 @@ function finalizeLiveTaskCardOnLeadComplete(
         [...msgs].reverse().find((m) => m.role === "bot" && m.senderBotId === params.leadBotId && m.kind === "text");
       if (targetMsg) {
         targetMsg.blindResult = structuredClone(params.blindResult);
+      }
+      if (!params.blindResult.winnerWorkerId && !params.aborted) {
+        upsertTaskNeedsYouInDraft(draft, {
+          taskLineId: params.taskLineId,
+          kind: "blind_pick",
+          threadId: params.parentThreadId,
+          botId: params.leadBotId,
+          title: tl?.liveTaskCard?.title ?? tl?.title ?? "盲评方案",
+          createdAt: completedAt,
+        });
       }
     }
     releaseLeadInDraft(draft, params.leadBotId);
@@ -1532,42 +1603,11 @@ function launchWorkersExecutionAsync(
 
       let blindResult: LiveTaskBlindResult | undefined;
       if (mode === "blind") {
-        const labRunId = makeId("lab");
-        const promptForLab = workerDescriptors[0]?.spec.task ?? postTl.title;
-        const arenaResults: ModelLabArenaResultItem[] = settledOutcomes.map((o) => {
-          const inTok = estimateTokenCount(promptForLab);
-          const outTok = estimateTokenCount(o.output);
-          return {
-            id: o.id,
-            engine: o.engine,
-            model: o.model,
-            label: `${o.role} (${o.model})`,
-            skillNames: [],
-            rhythmName: null,
-            output: o.output,
-            durationMs: o.durationMs,
-            charCount: o.output.length,
-            inputTokens: inTok,
-            outputTokens: outTok,
-            totalTokens: inTok + outTok,
-            estimatedCostUsd: Number(((inTok + outTok) * 0.000005).toFixed(6)),
-            metricsEstimated: true,
-            ok: o.status === "done",
-            ...(o.status === "failed" ? { error: o.summary } : {}),
-          };
-        });
-        const record: ModelLabArenaRunRecord = {
-          id: labRunId,
-          createdAt: Date.now(),
-          prompt: promptForLab,
-          results: arenaResults,
-        };
-        saveModelLabRun(store.dataDir, record);
-
         blindResult = {
-          labRunId,
+          labRunId: null,
+          savedAsReference: false,
           summary: `盲评竞速已完成（共 ${settledOutcomes.length} 个候选方案）`,
-          winnerWorkerId: settledOutcomes.find((o) => o.status === "done")?.id ?? null,
+          winnerWorkerId: null,
           rankings: settledOutcomes.map((o) => ({
             workerId: o.id,
             role: o.role,
@@ -1896,9 +1936,28 @@ export function spawnWorkers(
       activeTaskLine.updatedAt = now;
 
       upsertLiveTaskCardMessage(draft, helpers, parentThreadId, effectiveFromBotId, fromBotName, liveCard);
+      upsertTaskNeedsYouInDraft(draft, {
+        taskLineId: activeTaskLine.id,
+        kind: "approval",
+        threadId: parentThreadId,
+        botId: effectiveFromBotId,
+        botName: fromBotName,
+        title: liveCard.title,
+        createdAt: now,
+      });
       releaseLeadInDraft(draft, effectiveFromBotId);
       return { taskLineId: activeTaskLine.id, liveCard };
     });
+
+    void notifyPairedMobiles(
+      {
+        kind: "approval",
+        threadId: parentThreadId,
+        title: "任务待审批",
+        body: gated.liveCard.title,
+      },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
 
     return {
       ok: true,
@@ -2158,6 +2217,7 @@ export function approveLiveTaskCard(
       targetTl.liveTaskCard.phase = "running";
       targetTl.liveTaskCard.updatedAt = now;
       upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+      removeTaskNeedsYouInDraft(draft, taskLineId);
       setLeadOccupiedInDraft(draft, leadBotId, 0, Math.max(1, targetTl.liveTaskCard.steps?.length ?? 1));
       return structuredClone(targetTl.liveTaskCard);
     });
@@ -2311,6 +2371,7 @@ export function approveLiveTaskCard(
     }
 
     upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
+    removeTaskNeedsYouInDraft(draft, taskLineId);
     const totalCount =
       mode === "self_claim"
         ? targetTl.liveTaskCard.claimPool?.tasks.length || workerDescriptors.length
@@ -2355,6 +2416,7 @@ export function cancelLiveTaskCard(
     const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
     if (!tl) return null;
     removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
+    removeTaskNeedsYouInDraft(draft, taskLineId);
     tl.status = "failed";
     tl.completedAt = now;
     tl.updatedAt = now;
@@ -2404,6 +2466,7 @@ export function adoptBlindContender(
     if (blindMsg?.blindResult) {
       blindMsg.blindResult.winnerWorkerId = cleanWorkerId;
     }
+    removeTaskNeedsYouInDraft(draft, taskLineId);
 
     const leadBot = draft.bots.find((b) => b.id === tl.leadBotId) ?? draft.bots[0];
     const adoptionText = `已采用盲评方案：**${matched.role}** (${matched.model})${matched.output ? `\n\n${matched.output.slice(0, 2000)}` : ""}`;
@@ -2439,6 +2502,161 @@ export function adoptBlindContender(
     winnerWorkerId: cleanWorkerId,
     message: res.message,
   };
+}
+
+export function saveBlindReferenceToModelLab(
+  store: ThreePaceStore,
+  taskLineId: string,
+): {
+  ok: boolean;
+  error?: string;
+  taskLineId?: string;
+  labRunId?: string;
+  savedAsReference?: boolean;
+  alreadySaved?: boolean;
+} {
+  const snap = store.getSnapshot();
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl) {
+    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+
+  const msgs = snap.messagesByThread[tl.threadId] ?? [];
+  const tlWorkerIds = new Set((tl.liveTaskCard?.workers ?? []).map((w) => w.id));
+  const matchedMsg = [...msgs].reverse().find((m) => {
+    if (!m.blindResult?.rankings?.length) return false;
+    if (tlWorkerIds.size === 0) return true;
+    return m.blindResult.rankings.some((r) => tlWorkerIds.has(r.workerId));
+  });
+  const blindResult = tl.liveTaskCard?.blindResult ?? matchedMsg?.blindResult;
+  if (!blindResult || !blindResult.rankings?.length) {
+    return { ok: false, error: "该任务没有可保存的盲评结果" };
+  }
+
+  if (blindResult.savedAsReference && blindResult.labRunId) {
+    return {
+      ok: true,
+      taskLineId,
+      labRunId: blindResult.labRunId,
+      savedAsReference: true,
+      alreadySaved: true,
+    };
+  }
+
+  const labRunId = makeId("lab");
+  const promptForLab = tl.liveTaskCard?.workers?.[0]?.task || tl.title;
+  const workerSlotsById = new Map((tl.liveTaskCard?.workers ?? []).map((w) => [w.id, w]));
+  const arenaResults: ModelLabArenaResultItem[] = blindResult.rankings.map((r) => {
+    const slot = workerSlotsById.get(r.workerId);
+    const engine = slot?.engine ?? inferEngineFromModel(r.model);
+    const output = r.output ?? "";
+    const inTok = estimateTokenCount(promptForLab);
+    const outTok = estimateTokenCount(output);
+    return {
+      id: r.workerId,
+      engine,
+      model: r.model,
+      label: `${r.role} (${r.model})`,
+      skillNames: [],
+      rhythmName: null,
+      output,
+      durationMs: r.durationMs ?? 0,
+      charCount: output.length,
+      inputTokens: inTok,
+      outputTokens: outTok,
+      totalTokens: inTok + outTok,
+      estimatedCostUsd: Number(((inTok + outTok) * 0.000005).toFixed(6)),
+      metricsEstimated: true,
+      ok: slot ? slot.status !== "failed" : true,
+    };
+  });
+
+  const record: ModelLabArenaRunRecord = {
+    id: labRunId,
+    createdAt: Date.now(),
+    prompt: promptForLab,
+    results: arenaResults,
+  };
+  saveModelLabRun(store.dataDir, record);
+
+  const now = Date.now();
+  store.mutate("blind_reference_saved", (draft) => {
+    const targetTl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (targetTl?.liveTaskCard?.blindResult) {
+      targetTl.liveTaskCard.blindResult.labRunId = labRunId;
+      targetTl.liveTaskCard.blindResult.savedAsReference = true;
+      targetTl.liveTaskCard.updatedAt = now;
+    }
+    const threadMsgs = draft.messagesByThread[tl.threadId] ?? [];
+    const targetMsg = matchedMsg
+      ? threadMsgs.find((m) => m.id === matchedMsg.id)
+      : [...threadMsgs].reverse().find((m) => m.blindResult?.rankings?.length);
+    if (targetMsg?.blindResult) {
+      targetMsg.blindResult.labRunId = labRunId;
+      targetMsg.blindResult.savedAsReference = true;
+    }
+  });
+
+  return {
+    ok: true,
+    taskLineId,
+    labRunId,
+    savedAsReference: true,
+  };
+}
+
+export function stopTaskLineById(
+  store: ThreePaceStore,
+  taskLineId: string,
+): { ok: boolean; error?: string; taskLineId?: string; stopped?: boolean } {
+  const preSnap = store.getSnapshot();
+  const exists = (preSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!exists) {
+    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+  }
+
+  abortTaskLineWorkers(taskLineId);
+  stopAiRunByTaskLineId(store, taskLineId);
+
+  const now = Date.now();
+  store.mutate("task_line_stopped", (draft) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return;
+    removeLiveTaskCardMessageInDraft(draft, tl.threadId, taskLineId);
+    removeTaskNeedsYouInDraft(draft, taskLineId);
+    tl.status = "failed";
+    tl.completedAt = now;
+    tl.updatedAt = now;
+    for (const st of tl.steps) {
+      if (st.status === "running") st.status = "blocked";
+    }
+    for (const sub of tl.subagents) {
+      if (sub.status === "running") sub.status = "failed";
+    }
+    if (tl.liveTaskCard) {
+      tl.liveTaskCard.phase = "completed";
+      tl.liveTaskCard.updatedAt = now;
+      if (tl.liveTaskCard.workers) {
+        for (const w of tl.liveTaskCard.workers) {
+          if (w.status === "running" || w.status === "pending") {
+            w.status = "failed";
+            w.completedAt = now;
+          }
+        }
+      }
+    }
+    const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
+      (other) =>
+        other.id !== taskLineId &&
+        other.leadBotId === tl.leadBotId &&
+        other.status === "running",
+    );
+    if (!leadHasOtherActiveTask) {
+      releaseLeadInDraft(draft, tl.leadBotId);
+    }
+  });
+
+  return { ok: true, taskLineId, stopped: true };
 }
 
 export function findActiveLiveTaskCardForThread(

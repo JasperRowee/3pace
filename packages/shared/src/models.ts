@@ -18,6 +18,8 @@ export interface UserProfile {
   onboardedAt?: number | null;
 }
 
+export type FriendRemoteControlPolicy = "off" | "ask" | "direct";
+
 export interface Friend {
   id: string;
   name: string;
@@ -26,6 +28,7 @@ export interface Friend {
   irohNodeId: string;
   status: "online" | "offline" | "pending_in" | "pending_out";
   lastSeenAt?: number | null;
+  remoteControlPolicy?: FriendRemoteControlPolicy;
   dmThreadId: string;
   addedAt: number;
 }
@@ -374,6 +377,7 @@ export interface LiveTaskClaimItem {
 export interface LiveTaskBlindResult {
   summary?: string;
   labRunId?: string | null;
+  savedAsReference?: boolean;
   winnerWorkerId?: string | null;
   rankings?: Array<{
     workerId: string;
@@ -554,8 +558,10 @@ export interface NeedsYouItem {
   threadId: string;
   threadTitle: string;
   actionCardId?: string;
+  taskLineId?: string;
   routineId?: string;
-  kind: "permission" | "login" | "routine_error";
+  remoteSessionId?: string;
+  kind: "permission" | "login" | "routine_error" | "approval" | "blind_pick" | "remote_control";
   botId?: string;
   botName?: string;
   summary: string;

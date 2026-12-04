@@ -17,13 +17,14 @@ import {
   isEngineLoggedIn,
   type UnifiedBrandId,
 } from "../lib/brandModels.tsx";
-import { MobileRootHeader } from "../MobileHeader.tsx";
+import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 
 export interface MeTabProps {
   snapshot: AppBootstrapSnapshot;
   api?: MobileApiClient;
+  connectionState?: ConnectionState;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onRefresh: () => Promise<void>;
@@ -185,7 +186,7 @@ function isPushSynced(status: NativePushStatus | null): boolean {
   return Boolean(status.synced || status.apnsSynced || status.registered);
 }
 
-export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabProps) {
+export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, onRefresh }: MeTabProps) {
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [heatmapRefreshSeq, setHeatmapRefreshSeq] = useState(0);
@@ -579,6 +580,7 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
         title="我的"
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
+        connectionState={connectionState}
         rightAction={
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <button
@@ -1435,6 +1437,8 @@ export function MeTab({ snapshot, api, theme, onToggleTheme, onRefresh }: MeTabP
       {remoteControlOpen && (
         <RemoteControlSheet
           apiBase={apiBase}
+          api={api}
+          friends={snapshot.friends}
           onClose={() => {
             setRemoteControlOpen(false);
             void fetchMobileConnectInfo();

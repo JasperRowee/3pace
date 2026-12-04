@@ -1932,6 +1932,19 @@ export function ChatStream({
             onOpenOverview={() => openRoomSection("overview")}
             onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
             onUpdateBot={updateBot}
+            onJumpToActiveTask={() => {
+              const targetMsg = [...messages]
+                .reverse()
+                .find(
+                  (m) =>
+                    (m.liveTaskCard && m.liveTaskCard.phase !== "completed") ||
+                    Boolean(m.blindResult && !m.blindResult.winnerWorkerId) ||
+                    Boolean(m.liveTaskCard),
+                );
+              if (targetMsg) {
+                scrollToMessageById(targetMsg.id, true);
+              }
+            }}
           />
         </div>
 
@@ -2669,23 +2682,6 @@ export function ChatStream({
                   <Mic size={14.5} strokeWidth={1.8} />
                 )}
               </button>
-
-              {isThreadBusy ? (
-                <button
-                  type="button"
-                  aria-label="停止"
-                  title="停止当前回合"
-                  disabled={stopping}
-                  onClick={() => void handleStop()}
-                  className={cn(
-                    "tp-press inline-flex h-8 items-center gap-1.5 rounded-full border border-[#FECACA] bg-[#FEF2F2] px-2.5 text-[12px] font-medium text-[#DC2626] transition-colors hover:bg-[#FEE2E2] cursor-pointer",
-                    stopping && "opacity-60 cursor-wait",
-                  )}
-                >
-                  <Square size={9.5} fill="currentColor" className="shrink-0" />
-                  <span>{stopping ? "停止中…" : "停止"}</span>
-                </button>
-              ) : null}
 
               <button
                 type="button"

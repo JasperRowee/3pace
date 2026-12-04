@@ -12,12 +12,14 @@ import { ArrowRight, Bot as BotIcon, Mail, Plus, Search, UserPlus, Users, X } fr
 import type { MobileApiClient } from "../api.ts";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 import { ChatThreadRow } from "./ChatThreadRow.tsx";
+import { ConnectionStatusDot, type ConnectionState } from "../MobileHeader.tsx";
 import { CreateGroupOrBotSheet, type CreateSheetMode } from "./CreateGroupOrBotSheet.tsx";
 import { InboxSheet } from "./InboxSheet.tsx";
 
 export interface ChatsTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  connectionState?: ConnectionState;
   hiddenOverrides: Record<string, boolean>;
   pinnedOverrides: Record<string, boolean>;
   activeThreadId?: string | null;
@@ -47,6 +49,7 @@ function formatSpotlightPreview(raw?: string | null): string {
 export function ChatsTab({
   snapshot,
   api,
+  connectionState,
   hiddenOverrides,
   pinnedOverrides,
   activeThreadId,
@@ -207,16 +210,8 @@ export function ChatsTab({
                 <path d="M192.86019,184.99025c0.24604,-0.82552 0.53802,-1.64183 1.51439,-1.6559c1.55617,-0.02244 8.39001,-0.10252 11.51554,-0.14758c1.28877,-0.01858 2.1954,-0.80245 2.22794,-2.09094c0.0346,-1.37003 -1.10708,-2.17713 -2.47755,-2.17926c-1.43069,-0.00223 -6.3797,-0.00804 -8.44463,-0.01126c-1.65479,-0.00128 -1.56975,-0.51732 -1.4093,-1.32728c0.23821,-1.20248 0.66684,-1.88092 1.72385,-1.87749c1.14154,0.00369 5.62532,0.01426 7.8797,0.02156c1.2363,0.004 2.29009,-0.61193 2.28028,-1.84819c-0.00628,-0.79104 -0.42237,-1.44504 -1.21344,-1.44503c-1.49624,0.00001 -8.09216,0.00004 -10.98197,0.00005c-0.88854,0.00001 -1.05521,-0.2546 -1.50744,-1.44462c-0.40885,-1.07586 0.30626,-1.69587 1.45719,-1.69587c2.83467,0 8.83794,0 10.96941,0c2.48221,0 4.41836,1.91468 4.44727,4.21032c0.02555,2.02869 -1.43239,3.5153 -1.43239,3.5153c0,0 1.88429,1.15225 1.9471,3.89423c0.07247,3.16365 -1.92313,5.52728 -5.08761,5.52728c-2.37838,0 -9.19052,0 -11.95553,0c-1.67465,0 -1.73173,-0.50953 -1.45282,-1.44532z" />
               </svg>
             </h1>
-            <span
-              title={snapshot.me.p2pOnline ? "P2P 已连接" : "P2P 离线"}
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 999,
-                background: snapshot.me.p2pOnline ? "#16A34A" : "var(--m-ink-3)",
-                opacity: snapshot.me.p2pOnline ? 1 : 0.45,
-                flexShrink: 0,
-              }}
+            <ConnectionStatusDot
+              state={connectionState ?? (snapshot.me.p2pOnline ? "connected" : "offline")}
             />
           </div>
 

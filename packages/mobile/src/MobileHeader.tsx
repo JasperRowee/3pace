@@ -1,6 +1,45 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import { getNativeConfig } from "./api.ts";
+import type { ConnectionState } from "./useStandaloneBridge.ts";
+
+export type { ConnectionState };
+
+export function ConnectionStatusDot({ state }: { state: ConnectionState }) {
+  const title =
+    state === "connected"
+      ? "已连接到电脑"
+      : state === "reconnecting"
+        ? "重连中…"
+        : "未连接（离线）";
+  const background =
+    state === "connected"
+      ? "#16A34A"
+      : state === "reconnecting"
+        ? "#D97706"
+        : "var(--m-ink-3)";
+  const boxShadow =
+    state === "connected"
+      ? "0 0 0 2px rgba(22, 163, 74, 0.16)"
+      : state === "reconnecting"
+        ? "0 0 0 2px rgba(217, 119, 6, 0.18)"
+        : "none";
+
+  return (
+    <span
+      title={title}
+      style={{
+        width: 6,
+        height: 6,
+        borderRadius: 999,
+        background,
+        boxShadow,
+        opacity: state === "offline" ? 0.45 : 1,
+        flexShrink: 0,
+        transition: "background-color 220ms ease, box-shadow 220ms ease, opacity 220ms ease",
+      }}
+    />
+  );
+}
 
 export interface CapsuleOption {
   value: string;
@@ -12,6 +51,7 @@ export interface MobileRootHeaderProps {
   title: string;
   userName: string;
   p2pOnline?: boolean;
+  connectionState?: ConnectionState;
   capsuleLabel?: string;
   capsuleOptions?: CapsuleOption[];
   capsuleValue?: string;
@@ -23,6 +63,7 @@ export interface MobileRootHeaderProps {
 export function MobileRootHeader({
   title,
   p2pOnline = true,
+  connectionState,
   capsuleLabel,
   capsuleOptions,
   capsuleValue,
@@ -31,20 +72,13 @@ export function MobileRootHeader({
   onPressAvatar,
 }: MobileRootHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const [nativeConnected, setNativeConnected] = useState<boolean | undefined>(
-    () => getNativeConfig()?.isConnected,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onCfg = () => {
-      setNativeConnected(getNativeConfig()?.isConnected);
-    };
-    window.addEventListener("3pace:native-config", onCfg);
-    return () => window.removeEventListener("3pace:native-config", onCfg);
-  }, []);
-
-  const isLiveOnline = nativeConnected !== undefined ? nativeConnected : p2pOnline;
+  const resolvedState: ConnectionState = connectionState ?? (p2pOnline ? "connected" : "offline");
+  const statusAria =
+    resolvedState === "connected"
+      ? "（已连接）"
+      : resolvedState === "reconnecting"
+        ? "（重连中）"
+        : "（离线）";
 
   return (
     <div className="tp-safe-top" style={{ background: "var(--m-canvas)", position: "relative", zIndex: 20 }}>
@@ -52,7 +86,7 @@ export function MobileRootHeader({
         <button
           type="button"
           onClick={onPressAvatar}
-          aria-label={`3pace · ${title}${isLiveOnline ? "（已连接）" : "（重连中）"}`}
+          aria-label={`3pace · ${title}${statusAria}`}
           style={{
             border: "none",
             background: "transparent",
@@ -80,18 +114,7 @@ export function MobileRootHeader({
             <path d="M231.94221,180.17415c-0.05767,-4.10572 2.63584,-6.89891 6.14288,-6.90808c1.34327,-0.00351 3.55409,-0.00929 5.6934,-0.01489c3.62503,-0.00948 5.69791,2.57661 6.34253,6.14387c0.40772,2.25627 1.80562,7.08341 1.80562,7.08341c0,0 -2.17643,-0.03332 -2.78424,-0.04262c-0.49143,-0.00753 -0.74032,-0.34118 -0.8542,-0.8193c-0.29001,-1.21767 -0.83884,-3.55815 -1.1819,-5.24638c-0.48142,-2.36907 -1.80347,-4.0493 -3.62779,-4.04055c-1.42035,0.00681 -3.18603,0.01528 -4.73298,0.0227c-2.12324,0.01018 -3.66798,1.35772 -3.64018,3.48072c0.02796,2.13475 1.47062,3.59526 3.60556,3.57211c2.05567,-0.02228 4.57261,-0.04768 5.41887,-0.05685c0.81991,-0.00888 1.72731,0.02947 1.63637,1.4314c0.03094,0.9922 -0.94978,1.65396 -1.94254,1.65656c-1.71619,0.00449 -4.49032,0.01129 -5.96323,0.01514c-2.53337,0.00663 -5.85416,-1.7214 -5.91814,-6.27723z" />
             <path d="M192.86019,184.99025c0.24604,-0.82552 0.53802,-1.64183 1.51439,-1.6559c1.55617,-0.02244 8.39001,-0.10252 11.51554,-0.14758c1.28877,-0.01858 2.1954,-0.80245 2.22794,-2.09094c0.0346,-1.37003 -1.10708,-2.17713 -2.47755,-2.17926c-1.43069,-0.00223 -6.3797,-0.00804 -8.44463,-0.01126c-1.65479,-0.00128 -1.56975,-0.51732 -1.4093,-1.32728c0.23821,-1.20248 0.66684,-1.88092 1.72385,-1.87749c1.14154,0.00369 5.62532,0.01426 7.8797,0.02156c1.2363,0.004 2.29009,-0.61193 2.28028,-1.84819c-0.00628,-0.79104 -0.42237,-1.44504 -1.21344,-1.44503c-1.49624,0.00001 -8.09216,0.00004 -10.98197,0.00005c-0.88854,0.00001 -1.05521,-0.2546 -1.50744,-1.44462c-0.40885,-1.07586 0.30626,-1.69587 1.45719,-1.69587c2.83467,0 8.83794,0 10.96941,0c2.48221,0 4.41836,1.91468 4.44727,4.21032c0.02555,2.02869 -1.43239,3.5153 -1.43239,3.5153c0,0 1.88429,1.15225 1.9471,3.89423c0.07247,3.16365 -1.92313,5.52728 -5.08761,5.52728c-2.37838,0 -9.19052,0 -11.95553,0c-1.67465,0 -1.73173,-0.50953 -1.45282,-1.44532z" />
           </svg>
-          <span
-            title={isLiveOnline ? "已连接到电脑" : "未连接 · 正在自动重连"}
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              background: isLiveOnline ? "#16A34A" : "#D97706",
-              boxShadow: isLiveOnline ? "0 0 0 2.5px rgba(22, 163, 74, 0.16)" : "0 0 0 2.5px rgba(217, 119, 6, 0.18)",
-              flexShrink: 0,
-              transition: "background-color 220ms ease, box-shadow 220ms ease",
-            }}
-          />
+          <ConnectionStatusDot state={resolvedState} />
         </button>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>

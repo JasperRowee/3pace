@@ -235,6 +235,31 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       return events;
     }
 
+    if (engine === "grok") {
+      if (typeof evt.delta === "string") {
+        pushText(evt.delta);
+        return events;
+      }
+      if (typeof evt.text === "string") {
+        pushText(evt.text);
+        return events;
+      }
+      if (typeof evt.result === "string") {
+        pushText(evt.result);
+        return events;
+      }
+      if (typeof evt.content === "string") {
+        pushText(evt.content);
+        return events;
+      }
+      const topStatus = extractBlockStatus(evt);
+      if (topStatus) {
+        pushStatus(topStatus);
+        return events;
+      }
+      return events;
+    }
+
     if (engine === "antigravity-acp" || engine === "antigravity") {
       // Native agy CLI stream-json schema:
       // {"event":"init","conversation_id":"...","init":{...}}
@@ -463,7 +488,7 @@ export function parseCliLine(engine: AiEngineId, line: string): string {
     .join("");
 }
 
-export type CliEngineId = "codex" | "claude" | "gemini" | "antigravity-acp" | "antigravity";
+export type CliEngineId = "codex" | "claude" | "gemini" | "antigravity-acp" | "antigravity" | "grok";
 
 export type OpenAiCompatEngineId = "openai" | "grok" | "deepseek" | "kimi" | "qwen" | "glm";
 
@@ -584,6 +609,13 @@ export function buildCliEngineArgs(
       ...(validEffort ? ["--effort", validEffort] : []),
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
+      ...(options?.model ? ["--model", options.model] : []),
+    ];
+  }
+  if (engine === "grok") {
+    return [
+      "-p",
+      prompt,
       ...(options?.model ? ["--model", options.model] : []),
     ];
   }

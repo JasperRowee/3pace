@@ -1,6 +1,18 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type { LiveTaskCardPayload, WorkflowExecutionMode } from "@3pace/shared";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Circle, Loader2 } from "lucide-react";
+import {
+  AlertCircle,
+  Bookmark,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Eye,
+  Loader2,
+  Square,
+  X,
+} from "lucide-react";
 
 const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
   solo: "自己做",
@@ -47,21 +59,79 @@ function StatusGlyph({ status }: { status: "pending" | "running" | "claimed" | "
   return <Circle size={12} strokeWidth={1.7} style={{ color: "var(--m-ink-muted)", flexShrink: 0 }} />;
 }
 
+interface BlindContenderView {
+  workerId: string;
+  anonLabel: string;
+  role: string;
+  model: string;
+  score?: number;
+  comment?: string;
+  output: string;
+  durationMs?: number;
+}
+
 export interface MobileLiveTaskCardProps {
   card: LiveTaskCardPayload;
   onApprove?: (taskLineId: string) => Promise<void> | void;
   onCancel?: (taskLineId: string) => Promise<void> | void;
+  onStop?: (taskLineId: string) => Promise<void> | void;
+  onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
+  onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
 }
 
-export function MobileLiveTaskCard({ card, onApprove, onCancel }: MobileLiveTaskCardProps) {
-  const [busyAction, setBusyAction] = useState<"approve" | "cancel" | null>(null);
-  const [localResolved, setLocalResolved] = useState<"approved" | "cancelled" | null>(null);
+export function MobileLiveTaskCard({
+  card,
+  onApprove,
+  onCancel,
+  onStop,
+  onAdoptBlind,
+  onSaveBlindReference,
+}: MobileLiveTaskCardProps) {
+  const [busyAction, setBusyAction] = useState<"approve" | "cancel" | "stop" | "adopt" | "save_ref" | null>(null);
+  const [localResolved, setLocalResolved] = useState<"approved" | "cancelled" | "stopped" | null>(null);
+  const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
+  const [localSavedRef, setLocalSavedRef] = useState<boolean>(false);
   const [expanded, setExpanded] = useState(card.phase !== "completed");
+  const [blindSheetOpen, setBlindSheetOpen] = useState(false);
+  const [activeContenderIdx, setActiveContenderIdx] = useState(0);
 
   const steps = card.steps ?? [];
   const workers = card.workers ?? [];
   const claimTasks = card.claimPool?.tasks ?? [];
   const rankings = card.blindResult?.rankings ?? [];
+
+  const blindContenders = useMemo<BlindContenderView[]>(() => {
+    if (card.mode !== "blind" && rankings.length === 0) return [];
+    const workerMap = new Map(workers.map((w) => [w.id, w]));
+    if (rankings.length > 0) {
+      return rankings.map((r, idx) => {
+        const w = workerMap.get(r.workerId);
+        return {
+          workerId: r.workerId,
+          anonLabel: `方案 ${String.fromCharCode(65 + idx)}`,
+          role: r.role || w?.role || `候选 ${idx + 1}`,
+          model: r.model || w?.model || "",
+          score: r.score,
+          comment: r.comment,
+          output: (r.output || w?.output || w?.summary || "").trim(),
+          durationMs: r.durationMs,
+        };
+      });
+    }
+    return workers
+      .filter((w) => Boolean(w.output || w.summary || w.status === "done"))
+      .map((w, idx) => ({
+        workerId: w.id,
+        anonLabel: `方案 ${String.fromCharCode(65 + idx)}`,
+        role: w.role,
+        model: w.model,
+        output: (w.output || w.summary || "").trim(),
+      }));
+  }, [card.mode, rankings, workers]);
+
+  const effectiveWinnerId = localWinnerId ?? card.blindResult?.winnerWorkerId ?? null;
+  const isSavedReference = localSavedRef || Boolean(card.blindResult?.savedAsReference);
+  const isRevealed = Boolean(effectiveWinnerId);
 
   const doneCount =
     steps.length > 0
@@ -72,7 +142,10 @@ export function MobileLiveTaskCard({ card, onApprove, onCancel }: MobileLiveTask
   const totalCount = steps.length || workers.length || claimTasks.length;
 
   const isAwaiting = card.phase === "awaiting_approval" && localResolved === null;
-  const isActive = card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing";
+  const isActive =
+    (card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing") &&
+    localResolved !== "stopped" &&
+    localResolved !== "cancelled";
 
   const handleApprove = async () => {
     if (!onApprove || busyAction) return;
@@ -96,189 +169,281 @@ export function MobileLiveTaskCard({ card, onApprove, onCancel }: MobileLiveTask
     }
   };
 
+  const handleStop = async () => {
+    if (!onStop || busyAction) return;
+    setBusyAction("stop");
+    try {
+      await onStop(card.taskLineId);
+      setLocalResolved("stopped");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAdopt = async (workerId: string) => {
+    if (!onAdoptBlind || busyAction) return;
+    setBusyAction("adopt");
+    try {
+      const ok = await onAdoptBlind(card.taskLineId, workerId);
+      if (ok !== false) {
+        setLocalWinnerId(workerId);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveReference = async () => {
+    if (!onSaveBlindReference || busyAction || isSavedReference) return;
+    setBusyAction("save_ref");
+    try {
+      const res = await onSaveBlindReference(card.taskLineId);
+      if (res === true || (res && typeof res === "object" && res.ok)) {
+        setLocalSavedRef(true);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const phaseText =
     localResolved === "cancelled"
       ? "已取消"
-      : localResolved === "approved" && card.phase === "awaiting_approval"
-        ? "已确认，准备执行"
-        : PHASE_LABELS[card.phase];
+      : localResolved === "stopped"
+        ? "已停止"
+        : localResolved === "approved" && card.phase === "awaiting_approval"
+          ? "已确认，准备执行"
+          : PHASE_LABELS[card.phase];
+
+  const activeContender = blindContenders[activeContenderIdx] ?? blindContenders[0] ?? null;
 
   return (
-    <div
-      className="tp-action-card"
-      style={{
-        width: "100%",
-        padding: "11px 12px",
-        borderRadius: 14,
-        border: "0.5px solid var(--m-border)",
-        background: "var(--m-surface)",
-        display: "flex",
-        flexDirection: "column",
-        gap: 9,
-      }}
-    >
-      {/* Header Row */}
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
+    <>
+      <div
+        className="tp-action-card"
         style={{
           width: "100%",
-          border: "none",
-          background: "transparent",
-          padding: 0,
+          padding: "10px 12px",
+          borderRadius: 14,
+          border: "0.5px solid var(--m-border)",
+          background: "var(--m-surface)",
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
+          flexDirection: "column",
           gap: 8,
-          textAlign: "left",
-          cursor: "pointer",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-          {card.phase === "completed" ? (
-            <CheckCircle2 size={14} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />
-          ) : isActive ? (
-            <Loader2 size={14} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink)", flexShrink: 0 }} />
-          ) : (
+        {/* Header Row */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              border: "none",
+              background: "transparent",
+              padding: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              textAlign: "left",
+              cursor: "pointer",
+            }}
+          >
+            {card.phase === "completed" ? (
+              <CheckCircle2 size={14} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />
+            ) : isActive ? (
+              <Loader2 size={14} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink)", flexShrink: 0 }} />
+            ) : (
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  background: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
+                  flexShrink: 0,
+                }}
+              />
+            )}
             <span
               style={{
-                width: 7,
-                height: 7,
-                borderRadius: 999,
-                background: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
-                flexShrink: 0,
-              }}
-            />
-          )}
-          <span
-            style={{
-              fontSize: 13.5,
-              fontWeight: 500,
-              color: "var(--m-ink)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {card.title || "执行任务"}
-          </span>
-        </div>
-
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <span
-            style={{
-              fontSize: 10.5,
-              fontWeight: 500,
-              padding: "1.5px 7px",
-              borderRadius: 999,
-              background: "var(--m-subtle)",
-              color: "var(--m-ink-2)",
-            }}
-          >
-            {MODE_LABELS[card.mode] ?? card.mode}
-          </span>
-          <span
-            className="tp-tabular"
-            style={{
-              fontSize: 11,
-              fontWeight: 500,
-              color: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
-            }}
-          >
-            {totalCount > 0 ? `${doneCount}/${totalCount}` : phaseText}
-          </span>
-          {expanded ? (
-            <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
-          ) : (
-            <ChevronRight size={13} style={{ color: "var(--m-ink-3)" }} />
-          )}
-        </div>
-      </button>
-
-      {/* Progress Hairline */}
-      {totalCount > 0 && (
-        <div
-          style={{
-            height: 2.5,
-            borderRadius: 999,
-            background: "var(--m-subtle)",
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              width: `${Math.round((doneCount / totalCount) * 100)}%`,
-              height: "100%",
-              borderRadius: 999,
-              background: "var(--m-ink)",
-              transition: "width 240ms ease",
-            }}
-          />
-        </div>
-      )}
-
-      {/* Body Details */}
-      {expanded && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {steps.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 5,
-                padding: "8px 10px",
-                borderRadius: 10,
-                background: "var(--m-card-soft)",
-                border: "0.5px solid var(--m-hairline)",
+                fontSize: 13.5,
+                fontWeight: 500,
+                color: "var(--m-ink)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
               }}
             >
-              {steps.map((step, idx) => (
-                <div
-                  key={step.id || `${idx}`}
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 7,
-                    fontSize: 12.5,
-                    lineHeight: 1.45,
-                    color: step.status === "done" ? "var(--m-ink-2)" : "var(--m-ink)",
-                  }}
-                >
-                  <span style={{ paddingTop: 2.5, display: "inline-flex" }}>
-                    <StatusGlyph status={step.status} />
-                  </span>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: step.status === "running" ? 500 : 400, wordBreak: "break-word" }}>
-                      {step.title}
+              {card.title || "执行任务"}
+            </span>
+          </button>
+
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {isActive && onStop && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleStop()}
+                className="tp-tap"
+                style={{
+                  height: 24,
+                  minHeight: 24,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "0.5px solid rgba(220, 38, 38, 0.28)",
+                  background: "rgba(220, 38, 38, 0.08)",
+                  color: "#DC2626",
+                  fontSize: 11,
+                  fontWeight: 500,
+                  gap: 4,
+                }}
+              >
+                <Square size={8.5} fill="currentColor" />
+                <span>{busyAction === "stop" ? "停止中" : "停止"}</span>
+              </button>
+            )}
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 400,
+                padding: "1.5px 7px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-2)",
+              }}
+            >
+              {MODE_LABELS[card.mode] ?? card.mode}
+            </span>
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                cursor: "pointer",
+              }}
+            >
+              <span
+                className="tp-tabular"
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  color: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
+                }}
+              >
+                {totalCount > 0 ? `${doneCount}/${totalCount}` : phaseText}
+              </span>
+              {expanded ? (
+                <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
+              ) : (
+                <ChevronRight size={13} style={{ color: "var(--m-ink-3)" }} />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Progress Hairline */}
+        {totalCount > 0 && (
+          <div
+            style={{
+              height: 2,
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${Math.round((doneCount / totalCount) * 100)}%`,
+                height: "100%",
+                borderRadius: 999,
+                background: "var(--m-ink)",
+                transition: "width 240ms ease",
+              }}
+            />
+          </div>
+        )}
+
+        {/* Body Details — Compact Single-Row Items */}
+        {expanded && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            {steps.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  borderRadius: 10,
+                  background: "var(--m-card-soft)",
+                  border: "0.5px solid var(--m-hairline)",
+                  overflow: "hidden",
+                }}
+              >
+                {steps.map((step, idx) => (
+                  <div
+                    key={step.id || `${idx}`}
+                    className={idx > 0 ? "tp-hairline-t" : undefined}
+                    style={{
+                      padding: "7px 10px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      fontSize: 12.5,
+                      color: step.status === "done" ? "var(--m-ink-2)" : "var(--m-ink)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                      <StatusGlyph status={step.status} />
+                      <span
+                        style={{
+                          fontWeight: step.status === "running" ? 500 : 400,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {step.title}
+                      </span>
                     </div>
                     {step.toolCalls && step.toolCalls.length > 0 && (
-                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
-                        工具调用 {step.toolCalls.length} 次
-                      </div>
+                      <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                        {step.toolCalls.length} 次工具
+                      </span>
                     )}
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
 
-          {workers.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              {workers.map((w) => (
-                <div
-                  key={w.id}
-                  style={{
-                    padding: "7px 9px",
-                    borderRadius: 10,
-                    background: "var(--m-card-soft)",
-                    border: "0.5px solid var(--m-hairline)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 3,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            {workers.length > 0 && card.mode !== "blind" && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  borderRadius: 10,
+                  background: "var(--m-card-soft)",
+                  border: "0.5px solid var(--m-hairline)",
+                  overflow: "hidden",
+                }}
+              >
+                {workers.map((w, idx) => (
+                  <div
+                    key={w.id}
+                    className={idx > 0 ? "tp-hairline-t" : undefined}
+                    style={{
+                      padding: "7px 10px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                       <StatusGlyph status={w.status} />
                       <span
                         style={{
@@ -292,6 +457,19 @@ export function MobileLiveTaskCard({ card, onApprove, onCancel }: MobileLiveTask
                       >
                         {w.role}
                       </span>
+                      {(w.summary || w.task) && (
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--m-ink-3)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          · {w.summary || w.task}
+                        </span>
+                      )}
                     </div>
                     <span
                       style={{
@@ -304,155 +482,422 @@ export function MobileLiveTaskCard({ card, onApprove, onCancel }: MobileLiveTask
                       {w.model}
                     </span>
                   </div>
-                  {(w.summary || w.task) && (
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: "var(--m-ink-2)",
-                        lineHeight: 1.45,
-                        wordBreak: "break-word",
-                      }}
-                    >
-                      {w.summary || w.task}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
 
-          {claimTasks.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {claimTasks.map((ct) => (
-                <div
-                  key={ct.id}
+            {claimTasks.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  borderRadius: 10,
+                  background: "var(--m-card-soft)",
+                  border: "0.5px solid var(--m-hairline)",
+                  overflow: "hidden",
+                }}
+              >
+                {claimTasks.map((ct, idx) => (
+                  <div
+                    key={ct.id}
+                    className={idx > 0 ? "tp-hairline-t" : undefined}
+                    style={{
+                      padding: "7px 10px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <StatusGlyph status={ct.status} />
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {ct.title}
+                      </span>
+                    </div>
+                    {ct.claimedByLabel && (
+                      <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                        {ct.claimedByLabel}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Blind Comparison Compact Preview Entry */}
+            {blindContenders.length > 0 && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "var(--m-card-soft)",
+                  border: "0.5px solid var(--m-hairline)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                    {isRevealed
+                      ? `已采用 ${blindContenders.find((c) => c.workerId === effectiveWinnerId)?.model || "优选方案"}`
+                      : `盲选对比 · ${blindContenders.length} 个匿名方案已就绪`}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                    {isRevealed
+                      ? isSavedReference
+                        ? "已保存为参考样本"
+                        : "可点击查看完整对比或保存为参考"
+                      : "点击对比内容并一键采用，不跳转外部页面"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveContenderIdx(0);
+                    setBlindSheetOpen(true);
+                  }}
+                  className="tp-tap"
                   style={{
-                    padding: "6px 9px",
-                    borderRadius: 9,
-                    background: "var(--m-card-soft)",
-                    border: "0.5px solid var(--m-hairline)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    gap: 4.5,
+                    flexShrink: 0,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <StatusGlyph status={ct.status} />
-                    <span
-                      style={{
-                        fontSize: 12.5,
-                        color: "var(--m-ink)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {ct.title}
-                    </span>
-                  </div>
-                  {ct.claimedByLabel && (
-                    <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
-                      {ct.claimedByLabel}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+                  <Eye size={12.5} />
+                  <span>{isRevealed ? "查看对比" : "盲选预览"}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
-          {rankings.length > 0 && (
-            <div
-              style={{
-                padding: "7px 9px",
-                borderRadius: 10,
-                background: "var(--m-card-soft)",
-                border: "0.5px solid var(--m-hairline)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-              }}
-            >
-              <div style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>盲选评审排序</div>
-              {rankings.map((r, i) => (
-                <div
-                  key={r.workerId}
-                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}
+        {/* Slim Approval / Cancel Footer */}
+        {isAwaiting && (onApprove || onCancel) && (
+          <div
+            className="tp-hairline-t"
+            style={{
+              paddingTop: 8,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>确认方案后开始执行</span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {onCancel && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleCancel()}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 12px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                  }}
                 >
-                  <span style={{ color: "var(--m-ink)", fontWeight: i === 0 ? 500 : 400 }}>
-                    #{i + 1} {r.role} · {r.model}
-                  </span>
-                  {typeof r.score === "number" && (
-                    <span className="tp-tabular" style={{ color: "var(--m-ink-2)", fontWeight: 500 }}>
-                      {r.score} 分
-                    </span>
-                  )}
-                </div>
-              ))}
+                  {busyAction === "cancel" ? "取消中…" : "取消"}
+                </button>
+              )}
+              {onApprove && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleApprove()}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 14px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                  }}
+                >
+                  {busyAction === "approve" ? "启动中…" : "确认开工"}
+                </button>
+              )}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
 
-      {/* Approval / Cancel Actions */}
-      {isAwaiting && (onApprove || onCancel) && (
+      {/* Inline Blind Comparison Preview Sheet */}
+      {blindSheetOpen && blindContenders.length > 0 && (
         <div
-          className="tp-hairline-t"
+          onClick={() => setBlindSheetOpen(false)}
           style={{
-            paddingTop: 9,
+            position: "fixed",
+            inset: 0,
+            zIndex: 95,
+            background: "rgba(0, 0, 0, 0.42)",
+            backdropFilter: "blur(3px)",
+            WebkitBackdropFilter: "blur(3px)",
             display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
+            flexDirection: "column",
+            justifyContent: "flex-end",
           }}
         >
-          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>确认方案后开始执行</span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            {onCancel && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: "var(--m-canvas)",
+              borderTopLeftRadius: 22,
+              borderTopRightRadius: 22,
+              borderTop: "0.5px solid var(--m-border)",
+              maxHeight: "84vh",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              paddingBottom: "max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 14px)",
+            }}
+          >
+            {/* Sheet Header */}
+            <div
+              className="tp-hairline-b"
+              style={{
+                padding: "13px 16px 11px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 15.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                  盲选对比预览
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                  {isRevealed ? "已揭晓模型归属 · 可随时保存为参考" : "匿名对比各方案输出，采用后揭晓模型"}
+                </div>
+              </div>
               <button
                 type="button"
-                disabled={busyAction !== null}
-                onClick={() => void handleCancel()}
+                aria-label="关闭"
+                onClick={() => setBlindSheetOpen(false)}
                 className="tp-tap"
                 style={{
-                  height: 32,
-                  minHeight: 32,
-                  padding: "0 13px",
-                  borderRadius: 9,
-                  border: "0.5px solid var(--m-border)",
-                  background: "var(--m-surface)",
-                  color: "var(--m-ink-2)",
-                  fontSize: 12.5,
-                  fontWeight: 500,
-                }}
-              >
-                {busyAction === "cancel" ? "取消中…" : "取消"}
-              </button>
-            )}
-            {onApprove && (
-              <button
-                type="button"
-                disabled={busyAction !== null}
-                onClick={() => void handleApprove()}
-                className="tp-tap"
-                style={{
-                  height: 32,
-                  minHeight: 32,
-                  padding: "0 15px",
-                  borderRadius: 9,
+                  width: 30,
+                  minWidth: 30,
+                  height: 30,
+                  minHeight: 30,
+                  borderRadius: 999,
                   border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 12.5,
-                  fontWeight: 500,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
                 }}
               >
-                {busyAction === "approve" ? "启动中…" : "确认开工"}
+                <X size={15} />
               </button>
+            </div>
+
+            {/* Anonymous Contender Tabs */}
+            <div
+              className="tp-no-scrollbar tp-hairline-b"
+              style={{
+                padding: "9px 14px",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                overflowX: "auto",
+                flexShrink: 0,
+              }}
+            >
+              {blindContenders.map((c, idx) => {
+                const selected = idx === activeContenderIdx;
+                const isWinner = effectiveWinnerId === c.workerId;
+                return (
+                  <button
+                    key={c.workerId}
+                    type="button"
+                    onClick={() => setActiveContenderIdx(idx)}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: selected ? "0.5px solid var(--m-capsule-bg)" : "0.5px solid var(--m-border)",
+                      background: selected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                      color: selected ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      gap: 5,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span>{isRevealed ? `${c.anonLabel} · ${c.model}` : c.anonLabel}</span>
+                    {typeof c.score === "number" && (
+                      <span className="tp-tabular" style={{ fontSize: 11, opacity: 0.78 }}>
+                        {c.score}分
+                      </span>
+                    )}
+                    {isWinner && <Check size={12} strokeWidth={2.4} />}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Contender Output Body */}
+            <div
+              className="tp-scroll-y"
+              style={{
+                flex: 1,
+                minHeight: 160,
+                padding: "14px 16px",
+              }}
+            >
+              {activeContender && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {activeContender.comment && (
+                    <div
+                      style={{
+                        padding: "9px 11px",
+                        borderRadius: 12,
+                        background: "var(--m-card-soft)",
+                        border: "0.5px solid var(--m-hairline)",
+                        fontSize: 12,
+                        color: "var(--m-ink-2)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      评审备注：{activeContender.comment}
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: 14,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid var(--m-border)",
+                      fontSize: 13.5,
+                      lineHeight: 1.65,
+                      color: "var(--m-ink)",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {activeContender.output || "该方案暂无可预览正文"}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Sheet Footer Actions: 一键采用 + 保存为参考 */}
+            {activeContender && (
+              <div
+                className="tp-hairline-t"
+                style={{
+                  padding: "10px 16px 4px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                {onSaveBlindReference ? (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || isSavedReference}
+                    onClick={() => void handleSaveReference()}
+                    className="tp-tap"
+                    style={{
+                      height: 36,
+                      minHeight: 36,
+                      padding: "0 13px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: isSavedReference ? "var(--m-ink-3)" : "var(--m-ink-2)",
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      gap: 5,
+                    }}
+                  >
+                    <Bookmark size={13} />
+                    <span>
+                      {isSavedReference
+                        ? "已保存为参考"
+                        : busyAction === "save_ref"
+                          ? "保存中…"
+                          : "保存为参考"}
+                    </span>
+                  </button>
+                ) : (
+                  <div />
+                )}
+
+                {onAdoptBlind && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || effectiveWinnerId === activeContender.workerId}
+                    onClick={() => void handleAdopt(activeContender.workerId)}
+                    className="tp-tap"
+                    style={{
+                      height: 36,
+                      minHeight: 36,
+                      padding: "0 18px",
+                      borderRadius: 999,
+                      border: "none",
+                      background:
+                        effectiveWinnerId === activeContender.workerId
+                          ? "var(--m-subtle)"
+                          : "var(--m-capsule-bg)",
+                      color:
+                        effectiveWinnerId === activeContender.workerId
+                          ? "var(--m-ink-2)"
+                          : "var(--m-capsule-ink)",
+                      fontSize: 13,
+                      fontWeight: 500,
+                      gap: 5,
+                    }}
+                  >
+                    <Check size={14} strokeWidth={2.2} />
+                    <span>
+                      {effectiveWinnerId === activeContender.workerId
+                        ? "已采用此方案"
+                        : busyAction === "adopt"
+                          ? "采用中…"
+                          : `一键采用 ${activeContender.anonLabel}`}
+                    </span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

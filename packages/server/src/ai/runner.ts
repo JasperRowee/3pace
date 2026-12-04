@@ -30,7 +30,9 @@ import { makeId } from "../permissions.ts";
 import {
   type WorkerCustomRunner,
   abortTaskLineWorkers,
+  removeTaskNeedsYouInDraft,
   spawnWorkers,
+  upsertTaskNeedsYouInDraft,
 } from "../runtime/assignments.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
@@ -46,6 +48,7 @@ import {
   resolveAntigravityAcpBinary,
   resolveApiCredentials,
   resolveCliBinary,
+  resolveGrokCliBinary,
 } from "./engines.ts";
 import {
   type CliEngineId,
@@ -1511,6 +1514,8 @@ export async function runSinglePrompt(
     cliCandidates.push(opts.bot.engine);
   } else if (opts.bot.engine === "antigravity") {
     cliCandidates.push("antigravity-acp");
+  } else if (opts.bot.engine === "grok") {
+    cliCandidates.push("grok");
   }
   if (fallbackSpec.cliEngine && !cliCandidates.includes(fallbackSpec.cliEngine)) {
     cliCandidates.push(fallbackSpec.cliEngine);
@@ -1568,9 +1573,12 @@ export async function runSinglePrompt(
   for (let idx = 0; idx < cliCandidates.length; idx++) {
     const eng = cliCandidates[idx]!;
     if (run.controller.signal.aborted) return "";
-    const bin = eng === "antigravity-acp" || eng === "antigravity"
-      ? resolveAntigravityAcpBinary()
-      : resolveCliBinary(eng);
+    const bin =
+      eng === "antigravity-acp" || eng === "antigravity"
+        ? resolveAntigravityAcpBinary()
+        : eng === "grok"
+          ? resolveGrokCliBinary()
+          : resolveCliBinary(eng);
     if (!bin) continue;
 
     const baseCliEnv =
@@ -1738,6 +1746,59 @@ export async function runSinglePrompt(
   return `当前未能连接到 ${opts.bot.engine} 引擎${errors.length ? `（${errors[0]}）` : ""}。请前往「设置 → AI 引擎账号」检查本地 CLI（agy / codex / claude / gemini）登录状态或配置 API Key。`;
 }
 
+export function stopAiRunByTaskLineId(
+  store: ThreePaceStore,
+  taskLineId: string,
+): boolean {
+  const matchingEntries: Array<[string, ActiveRun]> = [];
+  for (const [key, run] of activeRuns.entries()) {
+    if (run.taskLineId === taskLineId) {
+      matchingEntries.push([key, run]);
+    }
+  }
+  if (matchingEntries.length === 0) return false;
+
+  const now = Date.now();
+  for (const [key, existing] of matchingEntries) {
+    activeRuns.delete(key);
+    terminateRunGracefully(existing);
+
+    const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
+    let finalText = "";
+    store.mutate("ai_run_task_stopped", (snap) => {
+      const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === existing.messageId);
+      if (msg) {
+        markRunningToolCallsDone(existing.toolCalls);
+        attachToolCallsSnapshot(msg, existing.toolCalls);
+        if (!msg.text.trim()) {
+          msg.text = existing.streamedText.trim()
+            ? `${existing.streamedText.trim()}\n\n（已手动停止该任务）`
+            : "（已手动停止该任务）";
+        }
+        finalText = msg.text;
+      }
+      updateTaskLineOnCompletion(snap, existing.taskLineId, existing.taskStepId, existing.botId, "failed", now, true);
+    });
+    store.broadcast({
+      type: "stream_done",
+      threadId,
+      messageId: existing.messageId,
+      botId: existing.botId,
+      text: finalText,
+      at: now,
+    });
+    emitTurnCompleteOnce(existing, {
+      threadId,
+      bot: existing.bot,
+      finalText,
+      botMessageId: existing.messageId,
+      aborted: true,
+      taskLineId: existing.taskLineId ?? null,
+    });
+  }
+  return true;
+}
+
 export function stopThreadAiRun(
   store: ThreePaceStore,
   threadId: string,
@@ -1832,6 +1893,7 @@ export function stopThreadAiRun(
       if (targetBotId && tl.leadBotId !== targetBotId) continue;
       if (tl.status === "running" || tl.status === "waiting_user") {
         abortTaskLineWorkers(tl.id);
+        removeTaskNeedsYouInDraft(snap, tl.id);
         tl.status = "failed";
         tl.completedAt = now;
         tl.updatedAt = now;
@@ -2735,6 +2797,15 @@ export function startThreadAiRun(
                 threadMsgs.push(newCard);
                 helpers.emitMessage(newCard);
               }
+              upsertTaskNeedsYouInDraft(draft, {
+                taskLineId: tl.id,
+                kind: "approval",
+                threadId: params.threadId,
+                botId: params.bot.id,
+                botName: params.bot.name,
+                title: liveCard.title,
+                createdAt: finishedAt,
+              });
             }
             const b = draft.bots.find((item) => item.id === params.bot.id);
             if (b) {
@@ -2744,6 +2815,15 @@ export function startThreadAiRun(
               b.currentActivity = null;
             }
           });
+          void notifyPairedMobiles(
+            {
+              kind: "approval",
+              threadId: params.threadId,
+              title: "任务待审批",
+              body: parsedPlan.title,
+            },
+            { baseDir: store.dataDir },
+          ).catch(() => {});
           emitTurnCompleteOnce(run, {
             threadId: params.threadId,
             bot: params.bot,
@@ -2800,6 +2880,17 @@ export function startThreadAiRun(
             ownTl.liveTaskCard.updatedAt = finishedAt;
             if (params.blindResult) {
               ownTl.liveTaskCard.blindResult = structuredClone(params.blindResult);
+              if (!params.blindResult.winnerWorkerId && !isFailure) {
+                upsertTaskNeedsYouInDraft(snap, {
+                  taskLineId: ownTl.id,
+                  kind: "blind_pick",
+                  threadId: params.threadId,
+                  botId: params.bot.id,
+                  botName: params.bot.name,
+                  title: ownTl.liveTaskCard.title || ownTl.title,
+                  createdAt: finishedAt,
+                });
+              }
             }
             if (ownTl.liveTaskCard.steps) {
               for (const st of ownTl.liveTaskCard.steps) {

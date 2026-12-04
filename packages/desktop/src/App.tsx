@@ -1,14 +1,19 @@
 import { MobileApp } from "@3pace/mobile";
 import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
-import { PanelLeft } from "lucide-react";
+import { Monitor, PanelLeft, ShieldAlert } from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { AppSidebar } from "./components/AppSidebar.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
 import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
+import { desktopApi } from "./lib/api.ts";
 import { useAppState } from "./state/AppStateContext.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
+import {
+  RemoteScreenControlModal,
+  type RemoteScreenControlTarget,
+} from "./views/RemoteScreenControlModal.tsx";
 
 const InboxView = lazy(() => import("./views/InboxView.tsx").then((m) => ({ default: m.InboxView })));
 const ContactsView = lazy(() => import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })));
@@ -35,6 +40,7 @@ export function App() {
     setSidebarCollapsed,
     loading,
     serverConnected,
+    refreshSnapshot,
   } = useAppState();
 
   const [profileModal, setProfileModal] = useState<{
@@ -47,6 +53,21 @@ export function App() {
     runId: string | null;
     nonce: number;
   } | null>(null);
+
+  const [localScreenControlTarget, setLocalScreenControlTarget] =
+    useState<RemoteScreenControlTarget | null>(null);
+
+  const [incomingRemoteSessions, setIncomingRemoteSessions] = useState<
+    Array<{
+      sessionId: string;
+      friendId: string;
+      friendName: string;
+      status: "pending" | "active" | "denied" | "ended";
+      policy: "ask" | "direct";
+      createdAt: number;
+    }>
+  >([]);
+  const [respondingSessionId, setRespondingSessionId] = useState<string | null>(null);
 
   const isStandaloneMobile = useMemo(() => {
     if (typeof window === "undefined") return false;
@@ -129,6 +150,12 @@ export function App() {
         onSelect: () => setActiveSection("studio"),
       },
       {
+        id: "act-remote-local",
+        group: "快捷操作",
+        title: "远程控制我的电脑",
+        onSelect: () => setLocalScreenControlTarget({ mode: "local" }),
+      },
+      {
         id: "act-settings",
         group: "快捷操作",
         title: "打开设置",
@@ -187,6 +214,44 @@ export function App() {
     window.addEventListener("3pace:open-model-lab-run", onOpenModelLabRun);
     return () => window.removeEventListener("3pace:open-model-lab-run", onOpenModelLabRun);
   }, [setActiveSection]);
+
+  const pollIncomingRemoteSessions = useCallback(async () => {
+    if (!serverConnected || isStandaloneMobile) return;
+    const sessions = await desktopApi.fetchIncomingRemoteSessions();
+    setIncomingRemoteSessions(sessions);
+  }, [serverConnected, isStandaloneMobile]);
+
+  useEffect(() => {
+    if (!serverConnected || isStandaloneMobile) return;
+    void pollIncomingRemoteSessions();
+    const timer = window.setInterval(() => {
+      void pollIncomingRemoteSessions();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [serverConnected, isStandaloneMobile, pollIncomingRemoteSessions, snapshot.needsYou]);
+
+  const handleRespondIncomingSession = async (
+    sessionId: string,
+    action: "approve" | "deny" | "disconnect",
+  ) => {
+    if (respondingSessionId) return;
+    setRespondingSessionId(sessionId);
+    try {
+      await desktopApi.respondIncomingRemoteSession(sessionId, action);
+      await Promise.all([pollIncomingRemoteSessions(), refreshSnapshot()]);
+    } finally {
+      setRespondingSessionId(null);
+    }
+  };
+
+  const activeIncomingSession = useMemo(
+    () => incomingRemoteSessions.find((s) => s.status === "active") ?? null,
+    [incomingRemoteSessions],
+  );
+  const pendingIncomingSession = useMemo(
+    () => incomingRemoteSessions.find((s) => s.status === "pending") ?? null,
+    [incomingRemoteSessions],
+  );
 
   if (isStandaloneMobile) {
     return (
@@ -256,6 +321,90 @@ export function App() {
         friendId={profileModal.friendId}
         onClose={() => setProfileModal((prev) => ({ ...prev, open: false }))}
       />
+
+      <RemoteScreenControlModal
+        target={localScreenControlTarget}
+        onClose={() => setLocalScreenControlTarget(null)}
+      />
+
+      {/* Active Remote Control Safety Bar */}
+      {activeIncomingSession ? (
+        <div
+          role="alert"
+          className="app-no-drag fixed top-3 left-1/2 z-[9800] flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--status-danger)",
+            boxShadow: "var(--shadow-popover)",
+          }}
+        >
+          <span className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--ink-primary)]">
+            <ShieldAlert size={14} style={{ color: "var(--status-danger)" }} className="shrink-0" />
+            <span>正在被 {activeIncomingSession.friendName || "好友"} 远程控制屏幕</span>
+          </span>
+          <button
+            type="button"
+            disabled={respondingSessionId === activeIncomingSession.sessionId}
+            onClick={() =>
+              void handleRespondIncomingSession(activeIncomingSession.sessionId, "disconnect")
+            }
+            className="tp-press inline-flex h-[26px] shrink-0 items-center rounded-full border-0 px-3 text-[12px] font-medium text-white cursor-pointer disabled:opacity-55"
+            style={{ background: "var(--status-danger)" }}
+          >
+            {respondingSessionId === activeIncomingSession.sessionId ? "断开中…" : "一键断开"}
+          </button>
+        </div>
+      ) : null}
+
+      {/* Pending Remote Control Approval Toast */}
+      {pendingIncomingSession ? (
+        <div
+          role="dialog"
+          aria-label="远程屏幕控制请求"
+          className="app-no-drag fixed left-1/2 z-[9790] flex -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2"
+          style={{
+            top: activeIncomingSession ? 60 : 12,
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-strong)",
+            boxShadow: "var(--shadow-popover)",
+          }}
+        >
+          <span className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--ink-primary)]">
+            <Monitor size={14} className="shrink-0 text-[var(--ink-secondary)]" />
+            <span>{pendingIncomingSession.friendName || "好友"} 请求控制你的电脑屏幕</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={respondingSessionId === pendingIncomingSession.sessionId}
+              onClick={() =>
+                void handleRespondIncomingSession(pendingIncomingSession.sessionId, "deny")
+              }
+              className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+              style={{
+                background: "transparent",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              拒绝
+            </button>
+            <button
+              type="button"
+              disabled={respondingSessionId === pendingIncomingSession.sessionId}
+              onClick={() =>
+                void handleRespondIncomingSession(pendingIncomingSession.sessionId, "approve")
+              }
+              className="tp-press inline-flex h-[26px] items-center rounded-full border-0 px-3 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+              style={{
+                background: "var(--ink-primary)",
+                color: "var(--bg-canvas)",
+              }}
+            >
+              同意
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

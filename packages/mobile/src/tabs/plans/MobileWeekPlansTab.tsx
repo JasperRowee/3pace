@@ -8,9 +8,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  CreditCard,
   ListChecks,
   Pencil,
   Plus,
+  RefreshCw,
   Repeat,
   Send,
   SlidersHorizontal,
@@ -21,6 +23,7 @@ import {
   REPEAT_LABEL,
   WEEKDAY_LABELS,
   addDays,
+  buildCalendarBillingMarkers,
   doesPlanMatchDate,
   formatDueAt,
   formatRemindBefore,
@@ -28,7 +31,7 @@ import {
   getWeekDays,
   startOfDay,
   toDateKey,
-  type CalendarQuotaMarker,
+  type QuotaResetCardRow,
 } from "./types.ts";
 
 interface MobileWeekPlansTabProps {
@@ -39,13 +42,14 @@ interface MobileWeekPlansTabProps {
   defaultBotId: string;
   dispatchingId: string | null;
   submittingQuick: boolean;
-  calendarMarkers?: Map<string, CalendarQuotaMarker[]>;
+  quotaCards?: QuotaResetCardRow[];
   onQuickAdd: (title: string, selectedDateKey: string | null) => Promise<void>;
   onOpenNewSheet: (prefillTitle?: string, prefillDateKey?: string | null) => void;
   onOpenEditSheet: (plan: MobilePlanItem) => void;
   onTogglePlan: (plan: MobilePlanItem) => Promise<void>;
   onDeletePlan: (planId: string) => Promise<void>;
   onDispatchPlan: (plan: MobilePlanItem) => Promise<void>;
+  onOpenSubscriptionSheet?: (accountId?: string | null) => void;
 }
 
 export function MobileWeekPlansTab({
@@ -56,13 +60,14 @@ export function MobileWeekPlansTab({
   defaultBotId,
   dispatchingId,
   submittingQuick,
-  calendarMarkers,
+  quotaCards = [],
   onQuickAdd,
   onOpenNewSheet,
   onOpenEditSheet,
   onTogglePlan,
   onDeletePlan,
   onDispatchPlan,
+  onOpenSubscriptionSheet,
 }: MobileWeekPlansTabProps) {
   const today = useMemo(() => startOfDay(new Date(nowMs)), [Math.floor(nowMs / 60_000)]);
   const todayKey = useMemo(() => toDateKey(today), [today]);
@@ -76,12 +81,21 @@ export function MobileWeekPlansTab({
   const botMap = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const weekDays = useMemo(() => getWeekDays(weekAnchor), [weekAnchor]);
 
+  const calendarMarkers = useMemo(
+    () => buildCalendarBillingMarkers(quotaCards, nowMs, weekAnchor.getFullYear(), weekAnchor.getMonth()),
+    [quotaCards, nowMs, weekAnchor],
+  );
+
   const selectedDateObj = useMemo(() => fromDateKey(selectedDateKey), [selectedDateKey]);
   const selectedHeaderDate = useMemo(() => {
     const wd = WEEKDAY_LABELS[(selectedDateObj.getDay() + 6) % 7];
     const base = `${selectedDateObj.getMonth() + 1}月${selectedDateObj.getDate()}日`;
     return selectedDateKey === todayKey ? `${base} · 今天` : `${base} · 周${wd}`;
   }, [selectedDateObj, selectedDateKey, todayKey]);
+  const selectedMarkers = useMemo(
+    () => calendarMarkers.get(selectedDateKey) ?? [],
+    [calendarMarkers, selectedDateKey],
+  );
 
   const allTodoPlans = useMemo(() => {
     const priorityRank: Record<MobilePlanPriority, number> = { high: 0, normal: 1, low: 2 };
@@ -130,98 +144,118 @@ export function MobileWeekPlansTab({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Clean Date Header: <  Selected Date  > */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "2px 4px 0",
-        }}
-      >
-        <button
-          type="button"
-          aria-label="上一周"
-          onClick={() => shiftWeek(-7)}
-          className="tp-tap"
-          style={{
-            width: 34,
-            minWidth: 34,
-            height: 34,
-            minHeight: 34,
-            borderRadius: 999,
-            border: "0.5px solid var(--m-border)",
-            background: "var(--m-surface)",
-            color: "var(--m-ink-2)",
-          }}
-        >
-          <ChevronLeft size={16} strokeWidth={2} />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setWeekAnchor(today);
-            setSelectedDateKey(todayKey);
-          }}
-          style={{
-            border: "none",
-            background: "transparent",
-            padding: "4px 10px",
-            borderRadius: 999,
-            cursor: "pointer",
-          }}
-        >
-          <span
-            className="tp-tabular"
-            style={{
-              fontSize: 16,
-              fontWeight: 700,
-              letterSpacing: "-0.02em",
-              color: "var(--m-ink)",
-            }}
-          >
-            {selectedHeaderDate}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          aria-label="下一周"
-          onClick={() => shiftWeek(7)}
-          className="tp-tap"
-          style={{
-            width: 34,
-            minWidth: 34,
-            height: 34,
-            minHeight: 34,
-            borderRadius: 999,
-            border: "0.5px solid var(--m-border)",
-            background: "var(--m-surface)",
-            color: "var(--m-ink-2)",
-          }}
-        >
-          <ChevronRight size={16} strokeWidth={2} />
-        </button>
-      </div>
-
-      {/* 7-Day Week Calendar Card */}
+      {/* Unified Apple-Calendar-Style Week Card */}
       <section
         style={{
-          padding: "10px 8px",
           borderRadius: 18,
           background: "var(--m-surface)",
           border: "0.5px solid var(--m-border)",
-          boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
+          overflow: "hidden",
         }}
       >
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4 }}>
+        {/* Week Header */}
+        <div
+          style={{
+            padding: "11px 12px 8px 14px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              className="tp-tabular"
+              style={{
+                fontSize: 15,
+                fontWeight: 500,
+                letterSpacing: "-0.015em",
+                color: "var(--m-ink)",
+              }}
+            >
+              {selectedHeaderDate}
+            </span>
+            {selectedDateKey !== todayKey && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWeekAnchor(today);
+                  setSelectedDateKey(todayKey);
+                }}
+                className="tp-tap"
+                style={{
+                  height: 24,
+                  minHeight: 24,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-card-soft)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 11,
+                  fontWeight: 500,
+                }}
+              >
+                今天
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              aria-label="上一周"
+              onClick={() => shiftWeek(-7)}
+              className="tp-tap"
+              style={{
+                width: 32,
+                minWidth: 32,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-card-soft)",
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <ChevronLeft size={15} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              aria-label="下一周"
+              onClick={() => shiftWeek(7)}
+              className="tp-tap"
+              style={{
+                width: 32,
+                minWidth: 32,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-card-soft)",
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <ChevronRight size={15} strokeWidth={1.9} />
+            </button>
+          </div>
+        </div>
+
+        {/* 7-Day Strip */}
+        <div
+          className="tp-hairline-t"
+          style={{
+            padding: "8px 8px 9px",
+            display: "grid",
+            gridTemplateColumns: "repeat(7, minmax(0, 1fr))",
+            gap: 2,
+          }}
+        >
           {weekDays.map((day, idx) => {
             const key = toDateKey(day);
             const isToday = key === todayKey;
             const isSelected = key === selectedDateKey;
             const dayCount = allTodoPlans.filter((p) => doesPlanMatchDate(p, key)).length;
-            const markers = calendarMarkers?.get(key) ?? [];
+            const markers = calendarMarkers.get(key) ?? [];
             const hasRenewal = markers.some((m) => m.kind === "renewal");
             const hasReset = markers.some((m) => m.kind === "reset");
 
@@ -243,19 +277,12 @@ export function MobileWeekPlansTab({
                   alignItems: "center",
                   justifyContent: "center",
                   gap: 4,
-                  padding: "8px 2px 7px",
-                  borderRadius: 13,
-                  border: isSelected
-                    ? "0.5px solid var(--m-capsule-bg)"
-                    : isToday
-                      ? "1px solid var(--m-border)"
-                      : "0.5px solid transparent",
-                  background: isSelected
-                    ? "var(--m-capsule-bg)"
-                    : isToday
-                      ? "var(--m-card-soft)"
-                      : "transparent",
-                  color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                  padding: "4px 0",
+                  minHeight: 58,
+                  borderRadius: 12,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
                   cursor: "pointer",
                   WebkitTapHighlightColor: "transparent",
                 }}
@@ -263,8 +290,8 @@ export function MobileWeekPlansTab({
                 <span
                   style={{
                     fontSize: 10.5,
-                    color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                    opacity: isSelected ? 0.78 : 1,
+                    fontWeight: 400,
+                    color: isSelected ? "var(--m-ink)" : "var(--m-ink-3)",
                   }}
                 >
                   {WEEKDAY_LABELS[idx]}
@@ -272,9 +299,18 @@ export function MobileWeekPlansTab({
                 <span
                   className="tp-tabular"
                   style={{
-                    fontSize: 15,
-                    fontWeight: isSelected || isToday ? 680 : 520,
-                    lineHeight: 1.1,
+                    width: 30,
+                    height: 30,
+                    borderRadius: 999,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 14,
+                    fontWeight: isSelected || isToday ? 500 : 400,
+                    background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                    color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                    border: !isSelected && isToday ? "1px solid var(--m-ink)" : "1px solid transparent",
+                    transition: "background-color 140ms ease, color 140ms ease",
                   }}
                 >
                   {day.getDate()}
@@ -291,11 +327,11 @@ export function MobileWeekPlansTab({
                   {dayCount > 0 && (
                     <span
                       style={{
-                        width: 4.5,
-                        height: 4.5,
+                        width: 4,
+                        height: 4,
                         borderRadius: 999,
-                        background: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                        opacity: 0.85,
+                        background: "var(--m-ink)",
+                        opacity: 0.78,
                       }}
                     />
                   )}
@@ -306,20 +342,20 @@ export function MobileWeekPlansTab({
                         width: 4.5,
                         height: 4.5,
                         borderRadius: 999,
-                        border: isSelected ? "1.2px solid var(--m-capsule-ink)" : "1.2px solid var(--m-ink-2)",
+                        border: "1.2px solid var(--m-ink)",
                         background: "transparent",
                       }}
                     />
                   )}
                   {hasReset && (
                     <span
-                      title="额度重置日"
+                      title="7天额度重置"
                       style={{
-                        width: 4.5,
-                        height: 4.5,
+                        width: 4,
+                        height: 4,
                         borderRadius: 999,
-                        background: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                        opacity: 0.65,
+                        background: "var(--m-ink-3)",
+                        opacity: 0.7,
                       }}
                     />
                   )}
@@ -328,33 +364,73 @@ export function MobileWeekPlansTab({
             );
           })}
         </div>
-      </section>
 
-      {/* Selected Day Renewal / Quota Reset Markers */}
-      {(() => {
-        const selectedMarkers = calendarMarkers?.get(selectedDateKey) ?? [];
-        if (selectedMarkers.length === 0) return null;
-        return (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0 2px" }}>
+        {/* Inline Selected-Day Renewal & 7d Reset Drawer */}
+        {selectedMarkers.length > 0 && (
+          <div
+            className="tp-hairline-t"
+            style={{
+              background: "var(--m-card-soft)",
+              padding: "8px 12px 9px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
             {selectedMarkers.map((mk, idx) => (
-              <span
+              <button
                 key={`${mk.kind}-${mk.accountName}-${idx}`}
+                type="button"
+                onClick={() => onOpenSubscriptionSheet?.(mk.accountId ?? null)}
+                className="tp-tap"
                 style={{
-                  fontSize: 11.5,
-                  fontWeight: 500,
-                  padding: "3px 9px",
-                  borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink-2)",
-                  border: "0.5px solid var(--m-hairline)",
+                  width: "100%",
+                  padding: "7px 10px",
+                  borderRadius: 10,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  textAlign: "left",
                 }}
               >
-                {mk.label}
-              </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                  {mk.kind === "renewal" ? (
+                    <CreditCard size={12.5} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                  ) : (
+                    <RefreshCw size={12.5} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                  )}
+                  <span
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {mk.accountName}
+                  </span>
+                </span>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 400,
+                    color: mk.isPast ? "var(--m-ink-3)" : "var(--m-ink-2)",
+                    flexShrink: 0,
+                  }}
+                >
+                  {mk.shortStatus || mk.label}
+                </span>
+              </button>
             ))}
           </div>
-        );
-      })()}
+        )}
+      </section>
 
       {/* Quick Add Input */}
       <div
@@ -431,9 +507,9 @@ export function MobileWeekPlansTab({
 
       {/* Recorded Items List Header */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
-        <span style={{ fontSize: 12.5, fontWeight: 620, color: "var(--m-ink-2)" }}>
+        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--m-ink-2)" }}>
           {filterBySelectedDay ? `${selectedDateObj.getMonth() + 1}月${selectedDateObj.getDate()}日项目` : "全部记录项目"}
-          <span className="tp-tabular" style={{ marginLeft: 5, color: "var(--m-ink-3)", fontWeight: 500 }}>
+          <span className="tp-tabular" style={{ marginLeft: 5, color: "var(--m-ink-3)", fontWeight: 400 }}>
             {visibleTodos.length}
           </span>
         </span>
@@ -446,7 +522,7 @@ export function MobileWeekPlansTab({
               background: "transparent",
               color: "var(--m-ink-2)",
               fontSize: 12,
-              fontWeight: 560,
+              fontWeight: 500,
               cursor: "pointer",
               padding: "2px 4px",
             }}
@@ -535,8 +611,8 @@ export function MobileWeekPlansTab({
                 >
                   <div
                     style={{
-                      fontSize: 14.5,
-                      fontWeight: 600,
+                      fontSize: 14,
+                      fontWeight: 500,
                       color: "var(--m-ink)",
                       lineHeight: 1.38,
                       wordBreak: "break-word",

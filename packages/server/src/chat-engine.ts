@@ -374,6 +374,37 @@ export function extractPerBotTaskInstructions(
   return out;
 }
 
+export function isBotOccupiedForAutoRoute(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot: Bot,
+): boolean {
+  if (bot.busy === true) return true;
+  const taskLines = snap.taskLines ?? [];
+  for (const tl of taskLines) {
+    if (tl.threadId !== threadId || tl.leadBotId !== bot.id) continue;
+    if (tl.status === "running" || tl.status === "waiting_user") return true;
+    const phase = tl.liveTaskCard?.phase;
+    if (
+      phase === "awaiting_approval" ||
+      phase === "dispatching" ||
+      phase === "running" ||
+      phase === "summarizing"
+    ) {
+      return true;
+    }
+    if (
+      tl.status !== "failed" &&
+      tl.liveTaskCard?.mode === "blind" &&
+      tl.liveTaskCard.blindResult &&
+      !tl.liveTaskCard.blindResult.winnerWorkerId
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface PickRespondingBotOptions {
   explicitBotId?: string;
   replyToId?: string | null;
@@ -443,7 +474,7 @@ export function pickRespondingBot(
     return null;
   }
 
-  const idleGroupBots = groupBots.filter((b) => !b.busy);
+  const idleGroupBots = groupBots.filter((b) => !isBotOccupiedForAutoRoute(snap, threadId, b));
   const effectiveRouting: GroupRecipientRouting =
     opts?.recipientRouting ??
     group.recipientRouting ??
@@ -506,10 +537,14 @@ export function pickRespondingBot(
     return null;
   }
 
-  // Priority 5 (Smart domain/module auto routing): prefer idle group bots (single-human AI groups only)
-  const domainPreferred = pickBotByDomainPrefs(snap, group, text);
+  // Priority 5 (Smart domain/module auto routing): prefer truly idle group bots (single-human AI groups only)
+  const candidateGroup: Group =
+    idleGroupBots.length > 0
+      ? { ...group, memberBotIds: idleGroupBots.map((b) => b.id) }
+      : group;
+  const domainPreferred = pickBotByDomainPrefs(snap, candidateGroup, text);
   if (domainPreferred) return domainPreferred;
-  const routed = pickBotByModuleRouting(snap, group, text);
+  const routed = pickBotByModuleRouting(snap, candidateGroup, text);
   if (routed) return routed;
   return idleGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
 }

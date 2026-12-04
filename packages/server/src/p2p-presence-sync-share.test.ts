@@ -7,6 +7,7 @@ import { saveUploadedAttachment } from "./attachments.ts";
 import { ThreePaceStore } from "./db.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
 import { P2pSyncCoordinator, getP2pSyncCoordinator } from "./p2p/sync.ts";
+import { registerP2pAndMiniAppRoutes } from "./routes-p2p-miniapp.ts";
 
 async function jsonApi<T = Record<string, unknown>>(
   baseUrl: string,
@@ -627,5 +628,191 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
     expect(bobPreview.status).toBe(200);
     expect(bobPreview.body.ok).toBe(true);
     expect(bobPreview.body.textContent).toContain("All P2P systems nominal.");
+  });
+
+  it("enforces per-friend P2P remote control policy (off / ask / direct) and host one-click disconnect", async () => {
+    const syncA = getP2pSyncCoordinator(srvA.store);
+    const syncB = getP2pSyncCoordinator(srvB.store);
+    const routesA = registerP2pAndMiniAppRoutes(null, { store: srvA.store, sync: syncA });
+    const routesB = registerP2pAndMiniAppRoutes(null, { store: srvB.store, sync: syncB });
+
+    // Stub RemoteControlManager on Host B so tests never touch the real screen or mouse
+    const executedActions: Array<Record<string, unknown>> = [];
+    syncB.setRemoteControlManager({
+      captureScreen: async (opts) => ({
+        buffer: Buffer.from("fake-jpeg-bytes"),
+        mime: "image/jpeg",
+        width: opts?.maxWidth ?? 960,
+        height: 540,
+        displayWidth: 1920,
+        displayHeight: 1080,
+        capturedAt: Date.now(),
+      }),
+      executeAction: async (body) => {
+        executedActions.push(body);
+        return { ok: true, action: String(body.action ?? ""), detail: "stubbed_ok" };
+      },
+    });
+
+    // 1. Default policy is "off" -> rejects request from Alice (Peer A) to Bob (Peer B)
+    const offReq = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/request");
+    expect(offReq.handled).toBe(true);
+    expect(offReq.payload).toMatchObject({
+      ok: false,
+      status: "disabled",
+      error: "对方未开启好友远程控制权限",
+    });
+
+    // 2. Host B sets Alice's policy to "ask" via HTTP PATCH /api/friends/:friendId/remote-control-policy
+    const patchAsk = await jsonApi<{ ok: boolean; policy: string; friend: Friend }>(
+      srvB.baseUrl,
+      "/api/friends/fr_alpha/remote-control-policy",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ policy: "ask" }),
+      },
+    );
+    expect(patchAsk.status).toBe(200);
+    expect(patchAsk.body.ok).toBe(true);
+    expect(patchAsk.body.policy).toBe("ask");
+    expect(srvB.store.getSnapshot().friends.find((f) => f.id === "fr_alpha")?.remoteControlPolicy).toBe("ask");
+
+    // Alice requests remote control -> pending + NeedsYou item on Host B
+    const askReq = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/request");
+    expect(askReq.payload).toMatchObject({ ok: true, status: "pending" });
+    const askSessionId = String((askReq.payload as Record<string, unknown>).sessionId ?? "");
+    expect(askSessionId).toBeTruthy();
+
+    const nyBefore = srvB.store.getSnapshot().needsYou.find(
+      (n) => n.kind === "remote_control" && n.remoteSessionId === askSessionId,
+    );
+    expect(nyBefore).toBeDefined();
+    expect(nyBefore?.summary).toContain("Alice");
+
+    // Host B sees pending session in GET /api/remote-control/incoming
+    const incomingBefore = await routesB.handleRequest("GET", "/api/remote-control/incoming");
+    expect((incomingBefore.payload as { sessions: Array<{ sessionId: string; status: string }> }).sessions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ sessionId: askSessionId, status: "pending" })]),
+    );
+
+    // While pending, actions & screen capture are blocked
+    const pendingAct = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/action", {
+      sessionId: askSessionId,
+      action: "click",
+      x: 100,
+      y: 200,
+    });
+    expect((pendingAct.payload as Record<string, unknown>).ok).toBe(false);
+    expect(executedActions).toHaveLength(0);
+
+    // Host B approves the session -> becomes active and clears NeedsYou item
+    const approveRes = await routesB.handleRequest(
+      "POST",
+      `/api/remote-control/incoming/${encodeURIComponent(askSessionId)}/respond`,
+      { action: "approve" },
+    );
+    expect((approveRes.payload as Record<string, unknown>).ok).toBe(true);
+    expect(
+      srvB.store.getSnapshot().needsYou.some((n) => n.kind === "remote_control" && n.remoteSessionId === askSessionId),
+    ).toBe(false);
+
+    // Alice polls status -> sees active
+    const pollActive = await routesA.handleRequest(
+      "GET",
+      "/api/remote-control/peers/fr_beta/status",
+      {},
+      new URLSearchParams({ sessionId: askSessionId }),
+    );
+    expect(pollActive.payload).toMatchObject({ ok: true, sessionId: askSessionId, status: "active" });
+
+    // Alice fetches screen & executes click action -> both succeed
+    const screenRes = await routesA.handleRequest(
+      "GET",
+      "/api/remote-control/peers/fr_beta/screen",
+      {},
+      new URLSearchParams({ sessionId: askSessionId, width: "800" }),
+    );
+    expect(screenRes.payload).toMatchObject({
+      ok: true,
+      mimeType: "image/jpeg",
+      width: 800,
+      displayWidth: 1920,
+      displayHeight: 1080,
+    });
+    expect(typeof (screenRes.payload as Record<string, unknown>).base64).toBe("string");
+
+    const actRes = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/action", {
+      sessionId: askSessionId,
+      action: "click",
+      x: 120,
+      y: 240,
+    });
+    expect(actRes.payload).toMatchObject({ ok: true, action: "click" });
+    expect(executedActions).toHaveLength(1);
+
+    // Host B one-click disconnects -> immediately blocks further actions & screen capture
+    const discRes = await routesB.handleRequest(
+      "POST",
+      `/api/remote-control/incoming/${encodeURIComponent(askSessionId)}/respond`,
+      { action: "disconnect" },
+    );
+    expect((discRes.payload as Record<string, unknown>).ok).toBe(true);
+
+    const blockedAfterDisc = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/action", {
+      sessionId: askSessionId,
+      action: "click",
+      x: 120,
+      y: 240,
+    });
+    expect((blockedAfterDisc.payload as Record<string, unknown>).ok).toBe(false);
+    expect(executedActions).toHaveLength(1);
+
+    // 3. Host B sets policy to "direct" -> activates immediately & emits snapshot_updated
+    const eventsB: string[] = [];
+    const unsubB = srvB.store.subscribe((evt) => {
+      if (evt.type === "snapshot_updated") eventsB.push(evt.reason);
+    });
+
+    const patchDirect = await jsonApi<{ ok: boolean; policy: string }>(
+      srvB.baseUrl,
+      "/api/friends/fr_alpha/remote-control-policy",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ policy: "direct" }),
+      },
+    );
+    expect(patchDirect.status).toBe(200);
+    expect(patchDirect.body.policy).toBe("direct");
+
+    const directReq = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/request");
+    expect(directReq.payload).toMatchObject({ ok: true, status: "active" });
+    const directSessionId = String((directReq.payload as Record<string, unknown>).sessionId ?? "");
+    expect(directSessionId).toBeTruthy();
+    expect(eventsB).toContain("remote_control_session_started");
+
+    // Direct session immediately allows action without manual approval
+    const directAct = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/action", {
+      sessionId: directSessionId,
+      action: "type_text",
+      text: "hello",
+    });
+    expect(directAct.payload).toMatchObject({ ok: true, action: "type_text" });
+    expect(executedActions).toHaveLength(2);
+
+    // Controller ends session cleanly
+    const endRes = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/end", {
+      sessionId: directSessionId,
+    });
+    expect(endRes.payload).toMatchObject({ ok: true, status: "ended" });
+
+    const blockedAfterEnd = await routesA.handleRequest("POST", "/api/remote-control/peers/fr_beta/action", {
+      sessionId: directSessionId,
+      action: "hotkey",
+      keys: "cmd+c",
+    });
+    expect((blockedAfterEnd.payload as Record<string, unknown>).ok).toBe(false);
+    expect(executedActions).toHaveLength(2);
+
+    unsubB();
   });
 });

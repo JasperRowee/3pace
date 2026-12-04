@@ -2,15 +2,16 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
 import { CalendarClock, CreditCard, ListChecks, Plus } from "lucide-react";
 import type { MobileApiClient, MobilePlanItem, MobilePlanStatus } from "../api.ts";
-import { MobileRootHeader } from "../MobileHeader.tsx";
-import { MobileBillingSummaryCard, MobileBillingTab } from "./plans/MobileBillingTab.tsx";
+import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileSubscriptionSheet } from "./plans/MobileBillingTab.tsx";
 import { MobileMonthRoutinesTab } from "./plans/MobileMonthRoutinesTab.tsx";
 import { MobilePlanEditorSheet } from "./plans/MobilePlanEditorSheet.tsx";
 import { MobileWeekPlansTab } from "./plans/MobileWeekPlansTab.tsx";
 import {
-  buildCalendarBillingMarkers,
   buildConnectedQuotaCards,
+  formatUsd,
   fromDateKey,
+  getEffectiveMonthlyUsd,
   type MobilePlanDraft,
   type PlansSubTab,
 } from "./plans/types.ts";
@@ -18,6 +19,7 @@ import {
 export interface PlansTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  connectionState?: ConnectionState;
   routineEnabledOverrides: Record<string, boolean>;
   routineLastRunOverrides: Record<string, number>;
   onToggleRoutineLocal: (routineId: string, enabled: boolean) => void;
@@ -32,6 +34,7 @@ const TAB_SCROLL_PAD =
 export function PlansTab({
   snapshot,
   api,
+  connectionState,
   routineEnabledOverrides,
   routineLastRunOverrides,
   onToggleRoutineLocal,
@@ -41,6 +44,8 @@ export function PlansTab({
 }: PlansTabProps) {
   const [subTab, setSubTab] = useState<PlansSubTab>("plans");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [subscriptionSheetOpen, setSubscriptionSheetOpen] = useState(false);
+  const [subscriptionEditAccountId, setSubscriptionEditAccountId] = useState<string | null>(null);
 
   const [plans, setPlans] = useState<MobilePlanItem[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
@@ -144,16 +149,20 @@ export function PlansTab({
   useEffect(() => {
     if (subTab === "plans") {
       void loadPlans();
-    } else if (subTab === "billing") {
-      void loadEngines();
     }
-  }, [subTab, loadPlans, loadEngines]);
+  }, [subTab, loadPlans]);
 
   const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
-  const calendarBillingMarkers = useMemo(
-    () => buildCalendarBillingMarkers(quotaCards, nowMs),
-    [quotaCards, nowMs],
+  const totalMonthlyUsd = useMemo(
+    () => quotaCards.reduce((sum, row) => sum + getEffectiveMonthlyUsd(row), 0),
+    [quotaCards],
   );
+
+  const openSubscriptionSheet = (accountId?: string | null) => {
+    setSubscriptionEditAccountId(accountId ?? null);
+    setSubscriptionSheetOpen(true);
+    void loadEngines();
+  };
 
   const handleSaveAccountBilling = async (
     accountId: string,
@@ -366,7 +375,6 @@ export function PlansTab({
   const segments: Array<{ id: PlansSubTab; label: string; Icon: typeof ListChecks; count?: number }> = [
     { id: "plans", label: "待办", Icon: ListChecks, count: todoCount },
     { id: "routines", label: "定时", Icon: CalendarClock, count: visibleRoutines.length },
-    { id: "billing", label: "订阅与重置", Icon: CreditCard, count: quotaCards.length },
   ];
 
   return (
@@ -375,41 +383,68 @@ export function PlansTab({
         title="计划"
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
+        connectionState={connectionState}
         onPressAvatar={onOpenMe}
         rightAction={
-          subTab === "plans" ? (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
-              onClick={() => openNewSheet()}
+              onClick={() => openSubscriptionSheet(null)}
               className="tp-tap"
               style={{
                 height: 30,
                 minHeight: 30,
-                padding: "0 11px",
+                padding: "0 10px",
                 borderRadius: 999,
-                border: "none",
-                background: "var(--m-capsule-bg)",
-                color: "var(--m-capsule-ink)",
-                fontSize: 12,
-                fontWeight: 600,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 500,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 4,
+                gap: 4.5,
               }}
             >
-              <Plus size={13} strokeWidth={2.3} />
-              <span>新建</span>
+              <CreditCard size={12} strokeWidth={1.85} />
+              <span className="tp-tabular">
+                {totalMonthlyUsd > 0 ? `本月订阅 ${formatUsd(totalMonthlyUsd)}` : "订阅管理"}
+              </span>
             </button>
-          ) : undefined
+            {subTab === "plans" && (
+              <button
+                type="button"
+                onClick={() => openNewSheet()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 11px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12,
+                  fontWeight: 500,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <Plus size={13} strokeWidth={2.2} />
+                <span>新建</span>
+              </button>
+            )}
+          </div>
         }
       />
 
-      {/* 3-Tab Segmented Pill: 待办 | 定时 | 订阅与重置 */}
+      {/* 2-Tab Segmented Pill: 待办 | 定时 */}
       <div className="tp-duo-plans-bar" style={{ padding: "2px 16px 10px", flexShrink: 0 }}>
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
             gap: 4,
             padding: 3,
             borderRadius: 999,
@@ -476,31 +511,24 @@ export function PlansTab({
         }}
       >
         {subTab === "plans" ? (
-          <>
-            <MobileBillingSummaryCard
-              quotaCards={quotaCards}
-              nowMs={nowMs}
-              loading={enginesLoading}
-              onOpenBillingTab={() => setSubTab("billing")}
-            />
-            <MobileWeekPlansTab
-              plans={plans}
-              plansLoading={plansLoading}
-              nowMs={nowMs}
-              bots={snapshot.bots}
-              defaultBotId={defaultBotId}
-              dispatchingId={dispatchingId}
-              submittingQuick={submittingQuick}
-              calendarMarkers={calendarBillingMarkers}
-              onQuickAdd={handleQuickAdd}
-              onOpenNewSheet={openNewSheet}
-              onOpenEditSheet={openEditSheet}
-              onTogglePlan={handleTogglePlan}
-              onDeletePlan={handleDeletePlan}
-              onDispatchPlan={handleDispatchPlan}
-            />
-          </>
-        ) : subTab === "routines" ? (
+          <MobileWeekPlansTab
+            plans={plans}
+            plansLoading={plansLoading}
+            nowMs={nowMs}
+            bots={snapshot.bots}
+            defaultBotId={defaultBotId}
+            dispatchingId={dispatchingId}
+            submittingQuick={submittingQuick}
+            quotaCards={quotaCards}
+            onQuickAdd={handleQuickAdd}
+            onOpenNewSheet={openNewSheet}
+            onOpenEditSheet={openEditSheet}
+            onTogglePlan={handleTogglePlan}
+            onDeletePlan={handleDeletePlan}
+            onDispatchPlan={handleDispatchPlan}
+            onOpenSubscriptionSheet={openSubscriptionSheet}
+          />
+        ) : (
           <MobileMonthRoutinesTab
             routines={visibleRoutines}
             bots={snapshot.bots}
@@ -513,14 +541,7 @@ export function PlansTab({
             onToggleRoutine={handleToggleRoutine}
             onUpdateRoutineSchedule={handleUpdateRoutineSchedule}
             onDeleteRoutine={handleDeleteRoutine}
-          />
-        ) : (
-          <MobileBillingTab
-            quotaCards={quotaCards}
-            nowMs={nowMs}
-            loading={enginesLoading}
-            onRefresh={() => void loadEngines()}
-            onSaveAccountBilling={handleSaveAccountBilling}
+            onOpenSubscriptionSheet={openSubscriptionSheet}
           />
         )}
       </div>
@@ -533,6 +554,18 @@ export function PlansTab({
         bots={snapshot.bots}
         saving={savingDraft}
         onSave={handleSaveDraft}
+      />
+
+      {/* Bottom-Sheet Subscription & Renewal Editor */}
+      <MobileSubscriptionSheet
+        open={subscriptionSheetOpen}
+        onClose={() => setSubscriptionSheetOpen(false)}
+        quotaCards={quotaCards}
+        nowMs={nowMs}
+        loading={enginesLoading}
+        initialEditAccountId={subscriptionEditAccountId}
+        onRefresh={() => void loadEngines()}
+        onSaveAccountBilling={handleSaveAccountBilling}
       />
     </div>
   );

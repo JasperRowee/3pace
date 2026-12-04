@@ -36,6 +36,7 @@ export interface EngineMeta {
   label: string;
   cliName: string | null;
   cliAliases?: string[];
+  cliBinaries?: string[];
   defaultModel: string;
   defaultBaseUrl: string | null;
 }
@@ -47,7 +48,7 @@ export const ENGINE_META: EngineMeta[] = [
   { engine: "openai", label: "OpenAI API", cliName: null, defaultModel: "gpt-6.2-sol", defaultBaseUrl: "https://api.openai.com/v1" },
   { engine: "antigravity", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
   { engine: "antigravity-acp", label: "Gemini", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null },
-  { engine: "grok", label: "Grok (xAI)", cliName: null, defaultModel: "grok-4-7", defaultBaseUrl: "https://api.x.ai/v1" },
+  { engine: "grok", label: "Grok (xAI)", cliName: "grok", cliAliases: ["grok-build", "grok-cli"], cliBinaries: ["grok", "grok-build", "grok-cli"], defaultModel: "grok-4-7", defaultBaseUrl: "https://api.x.ai/v1" },
   { engine: "deepseek", label: "DeepSeek", cliName: null, defaultModel: "deepseek-v4-pro", defaultBaseUrl: "https://api.deepseek.com/v1" },
   { engine: "kimi", label: "Kimi (Moonshot)", cliName: null, defaultModel: "kimi-k3-1-pro", defaultBaseUrl: "https://api.moonshot.cn/v1" },
   { engine: "qwen", label: "Qwen (通义千问)", cliName: null, defaultModel: "qwen4-max", defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
@@ -317,13 +318,25 @@ export function resolveCliBinary(cliName: string): string | null {
   return null;
 }
 
-export function resolveEngineCliBinary(meta: Pick<EngineMeta, "cliName" | "cliAliases">): string | null {
-  const names = [meta.cliName, ...(meta.cliAliases ?? [])].filter((n): n is string => Boolean(n));
+export function resolveEngineCliBinary(
+  meta: Pick<EngineMeta, "cliName" | "cliAliases" | "cliBinaries">,
+): string | null {
+  const names = Array.from(
+    new Set(
+      [meta.cliName, ...(meta.cliAliases ?? []), ...(meta.cliBinaries ?? [])].filter(
+        (n): n is string => Boolean(n),
+      ),
+    ),
+  );
   for (const name of names) {
     const found = resolveCliBinary(name);
     if (found) return found;
   }
   return null;
+}
+
+export function resolveGrokCliBinary(): string | null {
+  return resolveCliBinary("grok") ?? resolveCliBinary("grok-build") ?? resolveCliBinary("grok-cli");
 }
 
 export function resolveAntigravityAcpBinary(): string | null {
@@ -1184,6 +1197,12 @@ export function inferPlanMonthlyCostUsd(engine: AiEngineId, planLabel?: string |
   if (engine === "gemini" || engine === "antigravity" || engine === "antigravity-acp") {
     if (label.includes("ultra")) return 249.99;
     if (label.includes("pro") || label.includes("antigravity") || label.includes("one")) return 19.99;
+    return null;
+  }
+  if (engine === "grok") {
+    if (label.includes("heavy")) return 300;
+    if (label.includes("supergrok")) return 30;
+    if (label.includes("grok")) return 30;
     return null;
   }
   return null;

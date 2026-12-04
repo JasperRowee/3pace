@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
-import { MobileRootHeader } from "../MobileHeader.tsx";
+import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { AddFriendSheet, type LookedUpPeerProfile } from "./AddFriendSheet.tsx";
 import { ContactsBotsSection } from "./ContactsBotsSection.tsx";
@@ -29,6 +29,7 @@ import { ContactsBotsSection } from "./ContactsBotsSection.tsx";
 export interface ContactsTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  connectionState?: ConnectionState;
   projectPolicyOverrides: Record<string, ProjectContentPolicy>;
   projectMdOverrides: Record<string, string>;
   botPolicyOverrides: Record<string, BotCallPolicy>;
@@ -108,6 +109,7 @@ function getFriendStatusMeta(friend: Friend): {
 export function ContactsTab({
   snapshot,
   api,
+  connectionState,
   projectPolicyOverrides,
   projectMdOverrides,
   botPolicyOverrides,
@@ -349,6 +351,7 @@ export function ContactsTab({
         title="通讯录"
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
+        connectionState={connectionState}
         onPressAvatar={onOpenMe}
         rightAction={
           <button

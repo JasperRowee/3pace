@@ -7,7 +7,7 @@ import type {
   RoutineItem,
 } from "@3pace/shared";
 
-export type PlansTab = "plans" | "routines" | "billing";
+export type PlansTab = "plans" | "routines";
 export type PlanRepeatRule = "none" | "daily" | "weekdays" | "weekly";
 export type PlanPriority = "low" | "normal" | "high";
 export type PlanStatus = "todo" | "done";
@@ -86,6 +86,7 @@ export interface QuotaMilestone {
 
 export interface CalendarBillingEvent {
   id: string;
+  rowId: string;
   kind: "renewal" | "quota_reset";
   dateKey: string;
   timestamp: number;
@@ -95,7 +96,10 @@ export interface CalendarBillingEvent {
   accountName: string;
   title: string;
   subtitle: string;
+  statusLabel: string;
+  isPast: boolean;
   amountLabel: string | null;
+  shortAmount: string | null;
   leftPct?: number | null;
 }
 
@@ -377,17 +381,26 @@ export function getRoutineTimeLabel(routine: RoutineItem): string {
 
 // ── Quota & Subscription Helpers ─────────────────────────────────────────────
 
+/** Only subscription-capable CLI / plan engines belong in Plans calendar & billing. */
+const SUBSCRIPTION_ELIGIBLE_ENGINES: ReadonlySet<AiEngineId> = new Set<AiEngineId>([
+  "claude",
+  "codex",
+  "antigravity",
+  "antigravity-acp",
+  "gemini",
+  "grok",
+]);
+
+export function isSubscriptionEngine(engine: AiEngineId): boolean {
+  return SUBSCRIPTION_ELIGIBLE_ENGINES.has(engine);
+}
+
 const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "claude",
   "codex",
   "antigravity",
   "gemini",
-  "openai",
   "grok",
-  "deepseek",
-  "kimi",
-  "qwen",
-  "glm",
   "antigravity-acp",
 ];
 
@@ -407,13 +420,13 @@ function getBrandSlugForEngine(engine: AiEngineId): string {
     case "gemini":
       return "googlegemini";
     case "grok":
-      return "x";
+      return "grok";
     case "deepseek":
       return "deepseek";
     case "kimi":
       return "kimi";
     case "qwen":
-      return "alibabacloud";
+      return "qwen";
     case "glm":
       return "glm";
     default:
@@ -624,6 +637,7 @@ export function summarizeBillingTotals(rows: QuotaResetCardRow[]): {
   let totalUsd = 0;
   let configuredCount = 0;
   for (const row of rows) {
+    if (row.billingCycle === "payg") continue;
     const usd = getRowMonthlyUsd(row);
     if (usd > 0) {
       totalUsd += usd;
@@ -687,6 +701,8 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
   }
 
   for (const eng of orderedEngines) {
+    // Exclude pure pay-as-you-go API engines (openai, deepseek, kimi, qwen, glm)
+    if (!isSubscriptionEngine(eng.engine)) continue;
     if (hasAntigravityConnected && eng.engine === "antigravity-acp") continue;
 
     const rawAccounts: EngineAccountProfile[] =
@@ -827,27 +843,11 @@ export function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number;
   return { leftPct: minLeftPct, resetsAt: earliestResetsAt };
 }
 
-/** Extracts concrete upcoming quota reset timestamps to plot onto calendars and top summary. */
+/** Extracts concrete upcoming 7-day weekly quota reset timestamps (omits noisy 5h resets). */
 export function extractQuotaMilestones(quotaCards: QuotaResetCardRow[], nowMs: number): QuotaMilestone[] {
   const milestones: QuotaMilestone[] = [];
   for (const row of quotaCards) {
-    const fiveTs = parseResetTimestamp(row.fiveHourResetsAt);
-    if (fiveTs && fiveTs > nowMs - 60_000) {
-      const disp = formatResetDisplay(fiveTs, nowMs, false);
-      milestones.push({
-        id: `${row.id}:5h`,
-        dateKey: toDateKey(new Date(fiveTs)),
-        timestamp: fiveTs,
-        timeLabel: formatTimeHHMM(fiveTs),
-        engineTag: row.engineTag,
-        brandSlug: row.brandSlug,
-        accountName: row.accountName,
-        family: row.family,
-        windowLabel: "5h 额度重置",
-        leftPct: row.fiveHourLeft,
-        countdown: disp?.countdown ?? "",
-      });
-    }
+    if (row.billingCycle === "payg") continue;
 
     const sevenTs = parseResetTimestamp(row.sevenDayResetsAt);
     if (sevenTs && sevenTs > nowMs - 60_000) {
@@ -866,46 +866,27 @@ export function extractQuotaMilestones(quotaCards: QuotaResetCardRow[], nowMs: n
         countdown: disp?.countdown ?? "",
       });
     }
-
-    if (!sevenTs && !fiveTs && row.modelQuotas.length > 0) {
-      const unified = getUnifiedModelQuota(row);
-      const earliestTs = parseResetTimestamp(unified?.resetsAt);
-      if (earliestTs !== null && earliestTs > nowMs - 60_000) {
-        const disp = formatResetDisplay(earliestTs, nowMs, false);
-        milestones.push({
-          id: `${row.id}:unified`,
-          dateKey: toDateKey(new Date(earliestTs)),
-          timestamp: earliestTs,
-          timeLabel: formatTimeHHMM(earliestTs),
-          engineTag: row.engineTag,
-          brandSlug: row.brandSlug,
-          accountName: row.accountName,
-          family: row.family,
-          windowLabel: "额度池重置",
-          leftPct: unified?.leftPct ?? null,
-          countdown: disp?.countdown ?? "",
-        });
-      }
-    }
   }
 
   return milestones.sort((a, b) => a.timestamp - b.timestamp);
 }
 
-/** Builds calendar events (subscription renewals + quota resets) across a set of visible dates. */
+/** Builds calendar events (past + future subscription renewals & 7-day weekly resets) across visible dates. */
 export function buildCalendarBillingEvents(
   quotaCards: QuotaResetCardRow[],
   visibleDates: Date[],
   nowMs: number,
 ): Map<string, CalendarBillingEvent[]> {
   const byDate = new Map<string, CalendarBillingEvent[]>();
+  const todayKey = toDateKey(startOfDay(new Date(nowMs)));
+
   const push = (ev: CalendarBillingEvent) => {
     const list = byDate.get(ev.dateKey);
     if (list) list.push(ev);
     else byDate.set(ev.dateKey, [ev]);
   };
 
-  // Collect unique (year, month) pairs visible in the calendar
+  // Collect unique (year, month) pairs visible in the calendar (supports past, current & future months)
   const monthsSeen = new Set<string>();
   const monthPairs: Array<{ year: number; month: number }> = [];
   for (const d of visibleDates) {
@@ -916,15 +897,28 @@ export function buildCalendarBillingEvents(
     }
   }
 
-  // 1. Subscription renewal markers
+  // 1. Subscription renewal markers (past + today + future)
   for (const row of quotaCards) {
     if (!row.renewalDay || row.billingCycle === "payg") continue;
     const costLabel = formatAccountCostLabel(row);
+    const shortAmount =
+      row.monthlyCostUsd !== null && row.monthlyCostUsd !== undefined && Number.isFinite(row.monthlyCostUsd) && row.monthlyCostUsd > 0
+        ? formatMoneyAmount(row.monthlyCostUsd, row.currency)
+        : null;
+
     for (const { year, month } of monthPairs) {
       const renewDate = getRenewalDateForMonth(year, month, row.renewalDay);
       const dateKey = toDateKey(renewDate);
+      const isPast = dateKey < todayKey;
+      const isToday = dateKey === todayKey;
+      const statusLabel = isPast ? "已续费" : isToday ? "今日续费" : "即将续费";
+      const subtitle = shortAmount
+        ? `${statusLabel} · ${shortAmount}`
+        : `${statusLabel} · 每月 ${row.renewalDay} 日`;
+
       push({
         id: `renew:${row.id}:${dateKey}`,
+        rowId: row.id,
         kind: "renewal",
         dateKey,
         timestamp: renewDate.getTime(),
@@ -933,17 +927,22 @@ export function buildCalendarBillingEvents(
         brandSlug: row.brandSlug,
         accountName: row.accountName,
         title: `${row.accountName} 订阅续费`,
-        subtitle: `每月 ${row.renewalDay} 日自动续费`,
+        subtitle,
+        statusLabel,
+        isPast,
         amountLabel: costLabel,
+        shortAmount,
       });
     }
   }
 
-  // 2. Quota reset milestones
+  // 2. 7-day weekly quota reset milestones only (omit noisy 5h resets)
   const milestones = extractQuotaMilestones(quotaCards, nowMs);
   for (const m of milestones) {
+    const matchedRow = quotaCards.find((r) => m.id.startsWith(`${r.id}:`));
     push({
       id: `reset:${m.id}`,
+      rowId: matchedRow?.id ?? m.id,
       kind: "quota_reset",
       dateKey: m.dateKey,
       timestamp: m.timestamp,
@@ -951,12 +950,15 @@ export function buildCalendarBillingEvents(
       engineTag: m.engineTag,
       brandSlug: m.brandSlug,
       accountName: m.accountName,
-      title: `${m.accountName} ${m.windowLabel}`,
+      title: `${m.accountName} 周额度重置`,
       subtitle:
         m.leftPct !== null
-          ? `当前剩余 ${m.leftPct}% · ${m.timeLabel} 重置`
-          : `${m.timeLabel} 重置`,
+          ? `7天额度剩余 ${m.leftPct}% · ${m.timeLabel} 重置`
+          : `7天额度 · ${m.timeLabel} 重置`,
+      statusLabel: "周重置",
+      isPast: m.dateKey < todayKey,
       amountLabel: null,
+      shortAmount: null,
       leftPct: m.leftPct,
     });
   }

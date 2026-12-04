@@ -56,7 +56,11 @@ import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
-import { StreamingMarkdown } from "./StreamingMarkdown.tsx";
+import {
+  StreamingMarkdown,
+  renderTextWithInlineMembers,
+  type InlineMemberEntity,
+} from "./StreamingMarkdown.tsx";
 
 export interface MessageBubbleRowProps {
   msg: Message;
@@ -64,6 +68,7 @@ export interface MessageBubbleRowProps {
   bot?: Bot;
   friends?: Friend[];
   groupBots?: Bot[];
+  inlineMembers?: InlineMemberEntity[];
   skills: SkillItem[];
   reviewDiffs?: ReviewDiffItem[];
   modelOptions?: QuickModelOption[];
@@ -76,6 +81,7 @@ export interface MessageBubbleRowProps {
   onReply: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
   onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
+  onMentionBot?: (name: string) => void;
   onResolveCard: (
     cardId: string,
     decision: "approved_once" | "approved_always" | "denied" | "signed_in",
@@ -1261,6 +1267,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   bot,
   friends,
   groupBots,
+  inlineMembers,
   skills,
   reviewDiffs,
   modelOptions,
@@ -1273,6 +1280,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onReply,
   onTogglePin,
   onPickBot,
+  onMentionBot,
   onResolveCard,
   onResolveReview,
   onPreviewDiff,
@@ -1417,6 +1425,39 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       return false;
     });
   }, [reviewDiffs, msg.role, isRemoteHuman, msg.reviewDiffIds, msg.senderBotId, msg.createdAt]);
+
+  const effectiveInlineMembers = useMemo<InlineMemberEntity[]>(() => {
+    if (inlineMembers && inlineMembers.length > 0) return inlineMembers;
+    const items: InlineMemberEntity[] = [];
+    const seen = new Set<string>();
+    const add = (item: InlineMemberEntity) => {
+      const key = item.name.trim().toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      items.push(item);
+    };
+    if (groupBots) {
+      for (const gb of groupBots) {
+        add({ id: gb.id, name: gb.name, kind: "bot", bot: gb });
+      }
+    } else if (resolvedBot) {
+      add({ id: resolvedBot.id, name: resolvedBot.name, kind: "bot", bot: resolvedBot });
+    }
+    if (friends) {
+      for (const f of friends) {
+        add({ id: f.id, name: f.name, kind: "human", avatarUrl: f.avatarUrl });
+      }
+    }
+    if (snapshot.me?.name?.trim()) {
+      add({
+        id: snapshot.me.id || "me",
+        name: snapshot.me.name,
+        kind: "human",
+        avatarUrl: snapshot.me.avatarUrl,
+      });
+    }
+    return items;
+  }, [inlineMembers, groupBots, resolvedBot, friends, snapshot.me]);
 
   if (msg.role === "system") {
     return (
@@ -1792,7 +1833,15 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 lineHeight: 1.6,
               }}
             >
-              {msg.text}
+              {effectiveInlineMembers.length > 0
+                ? renderTextWithInlineMembers(
+                    msg.text,
+                    `user-${msg.id}`,
+                    effectiveInlineMembers,
+                    onMentionBot,
+                    "on-user-bubble",
+                  )
+                : msg.text}
             </div>
           </div>
         ) : null}
@@ -1936,6 +1985,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 <StreamingMarkdown
                   text={bodyText}
                   isStreaming={isStreaming}
+                  inlineMembers={effectiveInlineMembers}
+                  onMentionBot={onMentionBot}
                   onPreviewLocalFile={handlePreviewLocalFile}
                   onForwardLocalFile={handleForwardLocalFile}
                   onSendToTerminal={onSendToTerminal}

@@ -43,6 +43,7 @@ import {
   useState,
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
@@ -62,6 +63,7 @@ import {
 import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
 import { buildLiveModelOptions, formatModelLabel, resolveAutoMatchedBot } from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
+import type { InlineMemberEntity } from "./StreamingMarkdown.tsx";
 import { TopRoomPill } from "./TopRoomPill.tsx";
 
 export interface ChatStreamProps {
@@ -109,6 +111,75 @@ interface MentionCandidateItem {
   subtitle: string;
   bot?: Bot;
   friend?: Friend;
+}
+
+interface ComposerMentionAtom {
+  start: number;
+  end: number;
+  raw: string;
+  candidate: MentionCandidateItem;
+}
+
+const COMPOSER_MIRROR_LAYOUT_PROPS = [
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "font-stretch",
+  "font-feature-settings",
+  "font-variation-settings",
+  "letter-spacing",
+  "word-spacing",
+  "line-height",
+  "text-indent",
+  "tab-size",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+] as const;
+
+function findComposerMentionAtoms(
+  text: string,
+  candidates: readonly MentionCandidateItem[],
+): ComposerMentionAtom[] {
+  if (!text || !text.includes("@") || candidates.length === 0) return [];
+  const byLower = new Map<string, MentionCandidateItem>();
+  for (const c of candidates) {
+    const clean = c.name.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!byLower.has(key)) byLower.set(key, c);
+  }
+  if (byLower.size === 0) return [];
+
+  const sortedNames = Array.from(byLower.values())
+    .map((c) => c.name.trim())
+    .sort((a, b) => b.length - a.length);
+  const pattern = `@(${sortedNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`;
+  const re = new RegExp(pattern, "gi");
+  const atoms: ComposerMentionAtom[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const matchedName = m[1] ?? "";
+    const candidate = byLower.get(matchedName.toLowerCase());
+    if (!candidate) continue;
+    const prevChar = start > 0 ? text[start - 1]! : "";
+    const nextChar = end < text.length ? text[end]! : "";
+    const endsAsciiWord = /[A-Za-z0-9_]$/.test(candidate.name.trim());
+    if (prevChar && /[A-Za-z0-9_.]/.test(prevChar)) {
+      re.lastIndex = start + 1;
+      continue;
+    }
+    if (endsAsciiWord && nextChar && /[A-Za-z0-9_-]/.test(nextChar)) {
+      re.lastIndex = start + 1;
+      continue;
+    }
+    atoms.push({ start, end, raw: m[0], candidate });
+  }
+  return atoms;
 }
 
 interface QueuedChatItem {
@@ -393,6 +464,7 @@ export function ChatStream({
   const prevLastMsgLenRef = useRef<number>(0);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerMirrorRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
@@ -1011,13 +1083,44 @@ export function ChatStream({
     isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 160;
   }, []);
 
-  // Auto-grow composer textarea
+  const syncComposerMirror = useCallback(() => {
+    const input = inputRef.current;
+    const mirror = composerMirrorRef.current;
+    if (!input || !mirror) return;
+    const style = window.getComputedStyle(input);
+    for (const prop of COMPOSER_MIRROR_LAYOUT_PROPS) {
+      mirror.style.setProperty(prop, style.getPropertyValue(prop));
+    }
+    mirror.style.width = `${input.clientWidth}px`;
+    mirror.scrollTop = input.scrollTop;
+    mirror.scrollLeft = input.scrollLeft;
+  }, []);
+
+  // Auto-grow composer textarea & sync @mention mirror overlay
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = "0px";
     el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
-  }, [draft]);
+    syncComposerMirror();
+  }, [draft, syncComposerMirror]);
+
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let prevWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth !== prevWidth) {
+        prevWidth = nextWidth;
+        el.style.height = "0px";
+        el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
+      }
+      syncComposerMirror();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncComposerMirror]);
 
   // Mention candidates for @ autocomplete & + menu (Humans ALWAYS first)
   const mentionCandidates = useMemo<MentionCandidateItem[]>(() => {
@@ -1053,6 +1156,86 @@ export function ChatStream({
       })),
     ];
   }, [group, memberBots, snapshot.bots, snapshot.friends]);
+
+  // Current room member entities for inline [Avatar] Name chips in message bubbles
+  const roomInlineMembers = useMemo<InlineMemberEntity[]>(() => {
+    const list: InlineMemberEntity[] = [];
+    const seen = new Set<string>();
+    const add = (item: InlineMemberEntity) => {
+      const key = item.name.trim().toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      list.push(item);
+    };
+    if (group) {
+      for (const b of memberBots) {
+        add({ id: b.id, name: b.name, kind: "bot", bot: b });
+      }
+      for (const f of groupFriends) {
+        add({ id: f.id, name: f.name, kind: "human", avatarUrl: f.avatarUrl });
+      }
+    } else if (dmBot) {
+      add({ id: dmBot.id, name: dmBot.name, kind: "bot", bot: dmBot });
+    } else if (dmFriend) {
+      add({ id: dmFriend.id, name: dmFriend.name, kind: "human", avatarUrl: dmFriend.avatarUrl });
+    }
+    if (snapshot.me?.name?.trim()) {
+      add({
+        id: snapshot.me.id || "me",
+        name: snapshot.me.name,
+        kind: "human",
+        avatarUrl: snapshot.me.avatarUrl,
+      });
+    }
+    return list;
+  }, [group, memberBots, groupFriends, dmBot, dmFriend, snapshot.me]);
+
+  const composerMentionAtoms = useMemo(
+    () => findComposerMentionAtoms(draft, mentionCandidates),
+    [draft, mentionCandidates],
+  );
+
+  const composerMirrorNodes = useMemo(() => {
+    if (!draft) return null;
+    if (composerMentionAtoms.length === 0) return draft;
+    const nodes: ReactNode[] = [];
+    let cursor = 0;
+    for (const atom of composerMentionAtoms) {
+      if (atom.start > cursor) {
+        nodes.push(draft.slice(cursor, atom.start));
+      }
+      nodes.push(
+        <span key={`cm-${atom.start}`} className="tp-mention-editor-chip">
+          <span className="tp-mention-editor-chip-at">
+            {atom.raw[0]}
+            <span className="tp-mention-editor-chip-face">
+              {atom.candidate.bot ? (
+                <BotAvatar
+                  bot={atom.candidate.bot}
+                  size={15}
+                  staticOnly
+                  bleed={false}
+                  title={null}
+                />
+              ) : (
+                <PersonAvatar
+                  name={atom.candidate.name}
+                  avatarUrl={atom.candidate.friend?.avatarUrl}
+                  size={15}
+                />
+              )}
+            </span>
+          </span>
+          <span>{atom.raw.slice(1)}</span>
+        </span>,
+      );
+      cursor = atom.end;
+    }
+    if (cursor < draft.length) {
+      nodes.push(draft.slice(cursor));
+    }
+    return nodes;
+  }, [draft, composerMentionAtoms]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
     if (!draft || slashDismissedDraft === draft) return [];
@@ -2142,6 +2325,7 @@ export function ChatStream({
               bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
               friends={snapshot.friends}
               groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+              inlineMembers={roomInlineMembers}
               skills={snapshot.skills}
               reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
               modelOptions={modelOptions}
@@ -2154,6 +2338,7 @@ export function ChatStream({
               onReply={handleReplyMessage}
               onTogglePin={handleTogglePinMessage}
               onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
+              onMentionBot={insertMentionAtCaret}
               onResolveCard={handleResolveCardCallback}
               onResolveReview={handleResolveReviewCallback}
               onPreviewDiff={handlePreviewDiffCallback}
@@ -2492,117 +2677,163 @@ export function ChatStream({
               }
             />
 
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={draft}
-              onFocus={() => setComposerFocused(true)}
-              onBlur={() => setComposerFocused(false)}
-              onPaste={handleTextareaPaste}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                setCaretIndex(e.target.selectionStart ?? e.target.value.length);
-                setSlashDismissedDraft(null);
-                setMentionDismissedDraft(null);
-              }}
-              onSelect={(e) => {
-                setCaretIndex(e.currentTarget.selectionStart ?? 0);
-              }}
-              onClick={(e) => {
-                setCaretIndex(e.currentTarget.selectionStart ?? 0);
-              }}
-              onKeyUp={(e) => {
-                setCaretIndex(e.currentTarget.selectionStart ?? 0);
-              }}
-              onKeyDown={(e) => {
-                if (slashSuggestions.length > 0 && !e.nativeEvent.isComposing) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setSlashIndex((i) => (i + 1) % slashSuggestions.length);
-                    return;
+            <div className="tp-mention-editor">
+              <div
+                ref={composerMirrorRef}
+                aria-hidden="true"
+                className="tp-mention-editor-mirror"
+              >
+                {composerMirrorNodes}
+                {"\n"}
+              </div>
+              <textarea
+                ref={inputRef}
+                rows={1}
+                value={draft}
+                onFocus={() => setComposerFocused(true)}
+                onBlur={() => setComposerFocused(false)}
+                onScroll={syncComposerMirror}
+                onPaste={handleTextareaPaste}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  setCaretIndex(e.target.selectionStart ?? e.target.value.length);
+                  setSlashDismissedDraft(null);
+                  setMentionDismissedDraft(null);
+                }}
+                onSelect={(e) => {
+                  setCaretIndex(e.currentTarget.selectionStart ?? 0);
+                }}
+                onClick={(e) => {
+                  setCaretIndex(e.currentTarget.selectionStart ?? 0);
+                }}
+                onKeyUp={(e) => {
+                  setCaretIndex(e.currentTarget.selectionStart ?? 0);
+                }}
+                onKeyDown={(e) => {
+                  if (slashSuggestions.length > 0 && !e.nativeEvent.isComposing) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSlashIndex((i) => (i + 1) % slashSuggestions.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSlashIndex(
+                        (i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length,
+                      );
+                      return;
+                    }
+                    if (
+                      e.key === "Tab" ||
+                      (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
+                    ) {
+                      e.preventDefault();
+                      const picked = slashSuggestions[activeSlashIndex];
+                      if (picked) applySlashSuggestion(picked);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setSlashDismissedDraft(draft);
+                      return;
+                    }
                   }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setSlashIndex(
-                      (i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length,
-                    );
-                    return;
-                  }
-                  if (
-                    e.key === "Tab" ||
-                    (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
-                  ) {
-                    e.preventDefault();
-                    const picked = slashSuggestions[activeSlashIndex];
-                    if (picked) applySlashSuggestion(picked);
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setSlashDismissedDraft(draft);
-                    return;
-                  }
-                }
 
-                if (
-                  mentionQueryState &&
-                  mentionQueryState.items.length > 0 &&
-                  !e.nativeEvent.isComposing
-                ) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setMentionIndex((i) => (i + 1) % mentionQueryState.items.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setMentionIndex(
-                      (i) =>
-                        (i - 1 + mentionQueryState.items.length) %
-                        mentionQueryState.items.length,
-                    );
-                    return;
-                  }
                   if (
-                    e.key === "Tab" ||
-                    (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
+                    mentionQueryState &&
+                    mentionQueryState.items.length > 0 &&
+                    !e.nativeEvent.isComposing
                   ) {
-                    e.preventDefault();
-                    const picked = mentionQueryState.items[activeMentionIndex];
-                    if (picked) applyMentionCandidate(picked);
-                    return;
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setMentionIndex((i) => (i + 1) % mentionQueryState.items.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setMentionIndex(
+                        (i) =>
+                          (i - 1 + mentionQueryState.items.length) %
+                          mentionQueryState.items.length,
+                      );
+                      return;
+                    }
+                    if (
+                      e.key === "Tab" ||
+                      (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
+                    ) {
+                      e.preventDefault();
+                      const picked = mentionQueryState.items[activeMentionIndex];
+                      if (picked) applyMentionCandidate(picked);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setMentionDismissedDraft(draft);
+                      return;
+                    }
                   }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setMentionDismissedDraft(draft);
-                    return;
-                  }
-                }
 
-                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-                const mode =
-                  typeof window !== "undefined"
-                    ? window.localStorage.getItem("3pace-send-key")
-                    : "enter";
-                const shouldSend =
-                  mode === "cmd_enter" ? e.metaKey || e.ctrlKey : !e.shiftKey;
-                if (shouldSend) {
-                  e.preventDefault();
-                  void handleSend();
+                  // Atomic Backspace / Delete for @MemberName tokens
+                  if (
+                    !e.nativeEvent.isComposing &&
+                    !e.shiftKey &&
+                    !e.altKey &&
+                    !e.metaKey &&
+                    !e.ctrlKey &&
+                    (e.key === "Backspace" || e.key === "Delete") &&
+                    composerMentionAtoms.length > 0
+                  ) {
+                    const selStart = e.currentTarget.selectionStart ?? 0;
+                    const selEnd = e.currentTarget.selectionEnd ?? 0;
+                    if (selStart === selEnd) {
+                      const atom =
+                        e.key === "Backspace"
+                          ? composerMentionAtoms.find(
+                              (a) => selStart > a.start && selStart <= a.end,
+                            )
+                          : composerMentionAtoms.find(
+                              (a) => selStart >= a.start && selStart < a.end,
+                            );
+                      if (atom) {
+                        e.preventDefault();
+                        const nextDraft = draft.slice(0, atom.start) + draft.slice(atom.end);
+                        draftRef.current = nextDraft;
+                        setDraft(nextDraft);
+                        setCaretIndex(atom.start);
+                        window.requestAnimationFrame(() => {
+                          inputRef.current?.setSelectionRange(atom.start, atom.start);
+                        });
+                        return;
+                      }
+                    }
+                  }
+
+                  if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                  const mode =
+                    typeof window !== "undefined"
+                      ? window.localStorage.getItem("3pace-send-key")
+                      : "enter";
+                  const shouldSend =
+                    mode === "cmd_enter" ? e.metaKey || e.ctrlKey : !e.shiftKey;
+                  if (shouldSend) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder={
+                  isRecipientBusy
+                    ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
+                    : activeDiscussion.enabled
+                      ? "只读讨论模式：只分析讨论，不改动任何文件…"
+                      : group
+                        ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
+                        : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
                 }
-              }}
-              placeholder={
-                isRecipientBusy
-                  ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
-                  : activeDiscussion.enabled
-                    ? "只读讨论模式：只分析讨论，不改动任何文件…"
-                    : group
-                      ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
-                      : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
-              }
-              className="w-full resize-none border-0 bg-transparent px-1.5 outline-none"
-              style={{ fontSize: 14.5, lineHeight: "24px", color: "var(--ink-primary)" }}
-            />
+                className="block w-full resize-none border-0 bg-transparent px-1.5 outline-none"
+                style={{ fontSize: 14.5, lineHeight: "24px" }}
+              />
+            </div>
 
             {/* Bottom Toolbar: + | Borderless H3 Controls | Mic | Stop | Send */}
             <div className="flex flex-wrap items-center gap-1">

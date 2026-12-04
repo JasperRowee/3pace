@@ -1,6 +1,192 @@
+import type { Bot } from "@3pace/shared";
+import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Terminal } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
+
+export interface InlineMemberEntity {
+  id: string;
+  name: string;
+  kind: "bot" | "human";
+  bot?: Bot;
+  avatarUrl?: string | null;
+}
+
+interface CompiledInlineMemberMatcher {
+  regex: RegExp;
+  byLowerName: Map<string, InlineMemberEntity>;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compileInlineMemberMatcher(
+  members?: InlineMemberEntity[],
+): CompiledInlineMemberMatcher | null {
+  if (!members || members.length === 0) return null;
+  const byLowerName = new Map<string, InlineMemberEntity>();
+  for (const raw of members) {
+    const cleanName = raw.name.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (!byLowerName.has(key)) {
+      byLowerName.set(key, { ...raw, name: cleanName });
+    }
+  }
+  if (byLowerName.size === 0) return null;
+  const sortedNames = Array.from(byLowerName.values())
+    .map((m) => m.name)
+    .sort((a, b) => b.length - a.length);
+  const pattern = `(@?)(${sortedNames.map(escapeRegExp).join("|")})`;
+  return {
+    regex: new RegExp(pattern, "gi"),
+    byLowerName,
+  };
+}
+
+function isValidInlineMemberMatch(
+  text: string,
+  start: number,
+  end: number,
+  hasAt: boolean,
+  matchedName: string,
+  member: InlineMemberEntity,
+): boolean {
+  const prevChar = start > 0 ? text[start - 1]! : "";
+  const nextChar = end < text.length ? text[end]! : "";
+  const isAsciiOnly = /^[\x00-\x7F]+$/.test(member.name);
+  const startsAsciiWord = /^[A-Za-z0-9_]/.test(member.name);
+  const endsAsciiWord = /[A-Za-z0-9_]$/.test(member.name);
+
+  if (hasAt) {
+    if (prevChar && /[A-Za-z0-9_.]/.test(prevChar)) return false;
+    if (endsAsciiWord && nextChar && /[A-Za-z0-9_-]/.test(nextChar)) return false;
+    return true;
+  }
+
+  if (isAsciiOnly && member.name.length < 2) return false;
+  if (isAsciiOnly && matchedName !== member.name) return false;
+  if (startsAsciiWord && prevChar && /[A-Za-z0-9_./-]/.test(prevChar)) return false;
+  if (endsAsciiWord && nextChar && /[A-Za-z0-9_./-]/.test(nextChar)) return false;
+  return true;
+}
+
+function InlineMemberChip({
+  member,
+  onMentionBot,
+  variant = "default",
+}: {
+  member: InlineMemberEntity;
+  onMentionBot?: (name: string) => void;
+  variant?: "default" | "on-user-bubble";
+}) {
+  const baseClassName =
+    "inline-flex items-center gap-1 align-baseline rounded-full px-1.5 py-[1px] mx-[1px] text-[13px] font-medium leading-[1.35] text-[var(--ink-primary)] transition-colors";
+  const surfaceStyle = {
+    background: variant === "on-user-bubble" ? "var(--bg-elevated)" : "var(--bg-subtle)",
+    border: "0.5px solid var(--edge-hairline)",
+  };
+
+  const inner = (
+    <>
+      <span className="inline-flex shrink-0 items-center justify-center self-center">
+        {member.kind === "bot" ? (
+          <BotAvatar
+            bot={member.bot ?? { id: member.id, name: member.name }}
+            size={14}
+            staticOnly
+            bleed={false}
+            title={null}
+          />
+        ) : (
+          <PersonAvatar
+            name={member.name}
+            avatarUrl={member.avatarUrl ?? undefined}
+            size={14}
+          />
+        )}
+      </span>
+      <span>{member.name}</span>
+    </>
+  );
+
+  if (onMentionBot) {
+    return (
+      <button
+        type="button"
+        title={`提及 @${member.name}`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onMentionBot(member.name);
+        }}
+        className={`${baseClassName} border-0 hover:bg-[var(--bg-hover)] cursor-pointer`}
+        style={surfaceStyle}
+      >
+        {inner}
+      </button>
+    );
+  }
+
+  return (
+    <span className={baseClassName} style={surfaceStyle}>
+      {inner}
+    </span>
+  );
+}
+
+function renderTextWithMatcher(
+  text: string,
+  keyBase: string,
+  matcher: CompiledInlineMemberMatcher | null,
+  onMentionBot?: (name: string) => void,
+  variant: "default" | "on-user-bubble" = "default",
+): ReactNode[] {
+  if (!text || !matcher) return text ? [text] : [];
+  const out: ReactNode[] = [];
+  const re = new RegExp(matcher.regex.source, matcher.regex.flags);
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let idx = 0;
+  while ((m = re.exec(text))) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const hasAt = m[1] === "@";
+    const matchedName = m[2] ?? "";
+    const member = matcher.byLowerName.get(matchedName.toLowerCase());
+    if (!member || !isValidInlineMemberMatch(text, start, end, hasAt, matchedName, member)) {
+      re.lastIndex = start + 1;
+      continue;
+    }
+    if (start > last) {
+      out.push(text.slice(last, start));
+    }
+    out.push(
+      <InlineMemberChip
+        key={`${keyBase}-m-${idx++}`}
+        member={member}
+        onMentionBot={onMentionBot}
+        variant={variant}
+      />,
+    );
+    last = end;
+  }
+  if (last === 0) return [text];
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+export function renderTextWithInlineMembers(
+  text: string,
+  keyBase: string,
+  inlineMembers?: InlineMemberEntity[],
+  onMentionBot?: (name: string) => void,
+  variant: "default" | "on-user-bubble" = "default",
+): ReactNode[] {
+  const matcher = compileInlineMemberMatcher(inlineMembers);
+  return renderTextWithMatcher(text, keyBase, matcher, onMentionBot, variant);
+}
 
 const LOCAL_FILE_EXT_RE =
   /\.(pdf|png|jpe?g|webp|gif|svg|md|markdown|html?|csv|tsv|json|tsx?|jsx?|py|txt|docx?|xlsx?|pptx?|zip|tar|gz|log|yaml|yml|xml|sql|sh)$/i;
@@ -53,6 +239,8 @@ interface LocalFileHandlers {
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
   onSendToTerminal?: (command: string) => void;
+  memberMatcher?: CompiledInlineMemberMatcher | null;
+  onMentionBot?: (name: string) => void;
 }
 
 const RUNNABLE_TERMINAL_LANG_RE =
@@ -256,7 +444,16 @@ function renderInlineWithFiles(
   let m: RegExpExecArray | null;
   let i = 0;
   while ((m = re.exec(text))) {
-    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m.index > last) {
+      out.push(
+        ...renderTextWithMatcher(
+          text.slice(last, m.index),
+          `${keyBase}-t-${i++}`,
+          handlers.memberMatcher ?? null,
+          handlers.onMentionBot,
+        ),
+      );
+    }
     const key = `${keyBase}-${i++}`;
     const tok = m[0];
     if (m[1]) {
@@ -288,7 +485,7 @@ function renderInlineWithFiles(
         </del>,
       );
     } else if (m[4]) {
-      out.push(<em key={key}>{tok.slice(1, -1)}</em>);
+      out.push(<em key={key}>{renderInlineWithFiles(tok.slice(1, -1), key, handlers)}</em>);
     } else if (m[5]) {
       const label = m[6] ?? "";
       const href = m[7] ?? "";
@@ -363,7 +560,16 @@ function renderInlineWithFiles(
     }
     last = m.index + tok.length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) {
+    out.push(
+      ...renderTextWithMatcher(
+        text.slice(last),
+        `${keyBase}-tail`,
+        handlers.memberMatcher ?? null,
+        handlers.onMentionBot,
+      ),
+    );
+  }
   return out;
 }
 
@@ -411,8 +617,16 @@ function RichMarkdownWithLocalFiles({
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
+  memberMatcher,
+  onMentionBot,
 }: { text: string } & LocalFileHandlers) {
-  const handlers: LocalFileHandlers = { onPreviewLocalFile, onForwardLocalFile, onSendToTerminal };
+  const handlers: LocalFileHandlers = {
+    onPreviewLocalFile,
+    onForwardLocalFile,
+    onSendToTerminal,
+    memberMatcher,
+    onMentionBot,
+  };
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let para: string[] = [];
@@ -610,14 +824,18 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
+  memberMatcher,
+  onMentionBot,
 }: { text: string } & LocalFileHandlers) {
-  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal) {
+  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal || memberMatcher) {
     return (
       <RichMarkdownWithLocalFiles
         text={text}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}
+        memberMatcher={memberMatcher}
+        onMentionBot={onMentionBot}
       />
     );
   }
@@ -701,6 +919,8 @@ function advanceToWordBoundary(text: string, fromLen: number, rawNextLen: number
 export interface StreamingMarkdownProps {
   text: string;
   isStreaming?: boolean;
+  inlineMembers?: InlineMemberEntity[];
+  onMentionBot?: (name: string) => void;
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
   onSendToTerminal?: (command: string) => void;
@@ -709,10 +929,16 @@ export interface StreamingMarkdownProps {
 export function StreamingMarkdown({
   text,
   isStreaming = false,
+  inlineMembers,
+  onMentionBot,
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
 }: StreamingMarkdownProps) {
+  const memberMatcher = useMemo(
+    () => compileInlineMemberMatcher(inlineMembers),
+    [inlineMembers],
+  );
   const [revealState, setRevealState] = useState<{
     displayedLen: number;
     prevLen: number;
@@ -817,13 +1043,25 @@ export function StreamingMarkdown({
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}
+        memberMatcher={memberMatcher}
+        onMentionBot={onMentionBot}
       />
     );
   }
 
   const freshChunkLen = Math.max(0, revealState.displayedLen - revealState.prevLen);
+  const activeHasMemberToken = Boolean(
+    memberMatcher &&
+      (() => {
+        const probe = new RegExp(memberMatcher.regex.source, memberMatcher.regex.flags);
+        return probe.test(active);
+      })(),
+  );
   const canFadeInlineTail =
-    freshChunkLen > 0 && freshChunkLen < active.length && isPlainProseBlock(active);
+    freshChunkLen > 0 &&
+    freshChunkLen < active.length &&
+    isPlainProseBlock(active) &&
+    !activeHasMemberToken;
 
   return (
     <div className="tp-stream-md">
@@ -834,6 +1072,8 @@ export function StreamingMarkdown({
           onPreviewLocalFile={onPreviewLocalFile}
           onForwardLocalFile={onForwardLocalFile}
           onSendToTerminal={onSendToTerminal}
+          memberMatcher={memberMatcher}
+          onMentionBot={onMentionBot}
         />
       ))}
       {active ? (
@@ -853,6 +1093,8 @@ export function StreamingMarkdown({
               onPreviewLocalFile={onPreviewLocalFile}
               onForwardLocalFile={onForwardLocalFile}
               onSendToTerminal={onSendToTerminal}
+              memberMatcher={memberMatcher}
+              onMentionBot={onMentionBot}
             />
           </div>
         )

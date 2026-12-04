@@ -29,10 +29,11 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
 import { desktopApi } from "../../lib/api.ts";
+import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
   formatEffortLabel,
   formatModelLabel,
@@ -519,30 +520,14 @@ export function ModelFamilyIcon({
   size?: number;
   className?: string;
 }) {
-  const gradId = `tp-gem-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
-
   if (family === "gemini") {
     return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
+      <span
         aria-hidden="true"
-        className={cn("shrink-0", className)}
+        className={cn("inline-flex shrink-0 items-center justify-center", className)}
       >
-        <defs>
-          <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="52%" stopColor="#9B72CB" />
-            <stop offset="100%" stopColor="#D96570" />
-          </linearGradient>
-        </defs>
-        <path
-          d="M12 2.2c.55 5.25 4.55 9.25 9.8 9.8-5.25.55-9.25 4.55-9.8 9.8-.55-5.25-4.55-9.25-9.8-9.8 5.25-.55 9.25-4.55 9.8-9.8Z"
-          fill={`url(#${gradId})`}
-        />
-      </svg>
+        <BrandLogo slug="gemini" name="Gemini" iconSize={size} bare />
+      </span>
     );
   }
 

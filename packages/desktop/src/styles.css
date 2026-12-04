@@ -59,3 +59,74 @@ body,
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+
+/* Composer synchronized @mention mirror & inline chip (zero horizontal metric shift) */
+.tp-mention-editor {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+}
+
+.tp-mention-editor-mirror {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  unicode-bidi: plaintext;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: var(--ink-primary);
+}
+
+.tp-mention-editor-chip {
+  --tp-chip-fill: var(--bg-subtle);
+  color: var(--ink-primary);
+  background: var(--tp-chip-fill);
+  box-shadow: 0 0 0 2px var(--tp-chip-fill), 0 0 0 2.5px var(--edge-hairline);
+  border-radius: 6px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.tp-mention-editor-chip-at {
+  position: relative;
+  color: transparent;
+}
+
+.tp-mention-editor-chip-face {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  line-height: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tp-mention-editor textarea {
+  position: relative;
+  color: transparent;
+  caret-color: var(--ink-primary);
+  background: transparent;
+}
+
+.tp-mention-editor textarea::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
+.tp-mention-editor textarea::selection {
+  color: var(--ink-primary);
+  background: var(--bg-hover);
+}
+
+@media (forced-colors: active) {
+  .tp-mention-editor-mirror {
+    display: none;
+  }
+  .tp-mention-editor textarea {
+    color: CanvasText;
+    caret-color: CanvasText;
+  }
+}

@@ -843,6 +843,7 @@ function runQueuedBotAiTurn(
         ...params,
         onTurnComplete: (info) => {
           try {
+            pushCompletedBotMessageToP2p(store, info);
             origOnTurnComplete?.(info);
           } finally {
             finish();
@@ -1020,6 +1021,201 @@ const p2pMessagePushers = new WeakMap<ThreePaceStore, P2pMessagePusher>();
 
 export function registerP2pMessagePusher(store: ThreePaceStore, pusher: P2pMessagePusher): void {
   p2pMessagePushers.set(store, pusher);
+}
+
+function pushCompletedBotMessageToP2p(store: ThreePaceStore, info: TurnCompleteInfo): void {
+  const pusher = p2pMessagePushers.get(store);
+  if (!pusher) return;
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === info.threadId);
+  if (!thread || thread.kind !== "group") return;
+  const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+  if (!group || group.memberFriendIds.length === 0) return;
+  const botMsg = (snap.messagesByThread[info.threadId] ?? []).find((m) => m.id === info.botMessageId);
+  if (!botMsg || botMsg.role !== "bot" || !botMsg.senderBotId || botMsg.isRemoteFriend) return;
+  const hasContent = Boolean(
+    botMsg.text?.trim() || botMsg.attachments?.length || botMsg.liveTaskCard || botMsg.actionCard,
+  );
+  if (!hasContent) return;
+  void pusher(info.threadId, botMsg).catch(() => {});
+}
+
+export interface DispatchIncomingPeerBotsResult {
+  dispatchedBotIds: string[];
+  dispatchedBotNames: string[];
+  botMessages: Message[];
+}
+
+export function dispatchIncomingPeerMessageToLocalBots(
+  store: ThreePaceStore,
+  threadId: string,
+  incomingMsg: Message,
+  execOpts?: PostThreadExecOptions,
+): DispatchIncomingPeerBotsResult {
+  // Never trigger on bot-authored or system messages to prevent P2P bot loops.
+  const isHumanAuthor =
+    !incomingMsg.senderBotId &&
+    incomingMsg.role !== "system" &&
+    (incomingMsg.isRemoteFriend === true || incomingMsg.role === "user");
+  if (!isHumanAuthor) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread || thread.kind !== "group") {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+  const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+  if (!group || group.removedByPeer) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
+  const allGroupBots = snap.bots.filter((b) => group.memberBotIds.includes(b.id));
+  const localGroupBots = allGroupBots.filter((b) => b.isRemoteFriendBot !== true);
+  if (localGroupBots.length === 0) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
+  const matchedBots: Bot[] = [];
+  const matchedIds = new Set<string>();
+  const addMatched = (bot: Bot | undefined | null) => {
+    if (!bot || bot.isRemoteFriendBot === true || matchedIds.has(bot.id)) return;
+    matchedIds.add(bot.id);
+    matchedBots.push(bot);
+  };
+
+  const rawText = incomingMsg.text ?? "";
+  const normalizedText = normalizeRepeatedMentions(rawText);
+  if (normalizedText.includes("@")) {
+    // Match against all group bots first so longer remote bot names claim their spans
+    // and cannot falsely match shorter local bot names.
+    const spans = findBotMentionSpans(allGroupBots, normalizedText);
+    for (const span of spans) {
+      if (span.bot.isRemoteFriendBot !== true) {
+        addMatched(span.bot);
+      }
+    }
+  }
+
+  if (incomingMsg.replyToId) {
+    const repliedMsg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === incomingMsg.replyToId);
+    if (repliedMsg && repliedMsg.role === "bot" && repliedMsg.senderBotId) {
+      const repliedBot = localGroupBots.find((b) => b.id === repliedMsg.senderBotId);
+      addMatched(repliedBot);
+    }
+  }
+
+  if (matchedBots.length === 0) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
+  const settings = loadUserSettings(store);
+  const callerUserId = incomingMsg.senderFriendId || incomingMsg.senderUserId || "remote_friend";
+  const allowedBots = matchedBots.filter((bot) => {
+    const perm = checkBotCallPermission({
+      bot,
+      callerUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: true,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+    return perm.allowed;
+  });
+
+  if (allowedBots.length === 0) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
+  const slashInv = parseSlashCommandInvocation(snap, threadId, rawText);
+  const invokedSkills = extractInvokedSkills(snap, rawText);
+  const discussionDirective = group.discussionState?.enabled
+    ? buildDiscussionDirective(group.discussionState)
+    : "";
+  const useRealAsyncRun = Boolean(execOpts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
+
+  const dispatchedBotIds = allowedBots.map((b) => b.id);
+  const dispatchedBotNames = allowedBots.map((b) => b.name);
+  const botMessages: Message[] = [];
+
+  if (useRealAsyncRun) {
+    const initialVisited = new Set(dispatchedBotIds);
+    const leadBotId = allowedBots[0]!.id;
+    for (const bot of allowedBots) {
+      const matchedSlash = slashInv && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
+      let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : rawText;
+      const skillPrefix = invokedSkills.skills.length > 0 ? buildInvokedSkillsPromptPrefix(invokedSkills.skills, bot) : "";
+      const prefixParts = [discussionDirective, skillPrefix].filter(Boolean);
+      if (prefixParts.length > 0) {
+        effectivePrompt = `${prefixParts.join("\n\n")}\n\n${effectivePrompt}`;
+      }
+      const placeholder = scheduleBotTurnWithHandoff(
+        store,
+        threadId,
+        structuredClone(bot),
+        structuredClone(incomingMsg),
+        {
+          isGroup: true,
+          allowConcurrentInThread: true,
+          promptText: effectivePrompt,
+        },
+        {
+          handoffDepth: 0,
+          visitedBotIds: new Set(initialVisited),
+          senderUserId: callerUserId,
+          contextCapsule: incomingMsg.contextCapsule ?? null,
+          isDispatchMode: false,
+          dispatchStrategy: "auto",
+          leadBotId,
+          parentTaskLineId: null,
+          customRunner: execOpts?.customRunner,
+        },
+      );
+      if (placeholder) {
+        botMessages.push(placeholder);
+      }
+    }
+    return { dispatchedBotIds, dispatchedBotNames, botMessages };
+  }
+
+  // Test mode (THREE_PACE_TEST_MODE === "1" without customRunner): generate deterministic replies and push via P2P.
+  const createdReplies = store.mutate("p2p_peer_mention_bot_reply", (draft, helpers) => {
+    const targetThread = draft.threads.find((t) => t.id === threadId);
+    if (!targetThread) return [] as Message[];
+    const replies: Message[] = [];
+    for (const bot of allowedBots) {
+      const replyText = `${bot.name} 收到来自 ${incomingMsg.senderName || "好友"} 的消息（${rawText.slice(0, 60)}），已完成回复。`;
+      const replyMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "bot",
+        senderBotId: bot.id,
+        senderName: bot.name,
+        kind: "text",
+        text: replyText,
+        replyToId: incomingMsg.id,
+        contextCapsule: incomingMsg.contextCapsule ?? null,
+        createdAt: Date.now(),
+      };
+      (draft.messagesByThread[threadId] ??= []).push(replyMsg);
+      targetThread.hidden = false;
+      targetThread.lastMessagePreview = replyText.slice(0, 120);
+      targetThread.lastMessageAt = replyMsg.createdAt;
+      helpers.emitMessage(replyMsg);
+      replies.push(replyMsg);
+    }
+    return replies;
+  });
+
+  const pusher = p2pMessagePushers.get(store);
+  if (pusher && group.memberFriendIds.length > 0) {
+    for (const replyMsg of createdReplies) {
+      void pusher(threadId, replyMsg).catch(() => {});
+    }
+  }
+
+  return { dispatchedBotIds, dispatchedBotNames, botMessages: createdReplies };
 }
 
 export interface CrossGroupDirective {

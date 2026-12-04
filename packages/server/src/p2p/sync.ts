@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc } from "@3pace/shared";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
+import { dispatchIncomingPeerMessageToLocalBots } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
@@ -4572,6 +4573,13 @@ export class P2pSyncCoordinator {
       this.persistCursors();
       if (result.threadId && result.message) {
         this.enqueueMissingAttachmentsForMessage(fromNodeId, result.threadId, result.message);
+        const incomingThreadId = result.threadId;
+        const incomingMessage = result.message;
+        void Promise.resolve()
+          .then(() => {
+            dispatchIncomingPeerMessageToLocalBots(this.store, incomingThreadId, incomingMessage);
+          })
+          .catch(() => {});
       }
       const myName = this.store.getSnapshot().me.name;
       void notifyPairedMobiles(

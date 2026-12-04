@@ -328,6 +328,14 @@ function InlineBotPickerStrip({
   );
 }
 
+export interface InlineMentionMember {
+  id: string;
+  kind: "bot" | "human";
+  name: string;
+  bot?: Bot;
+  avatarUrl?: string | null;
+}
+
 export interface ChatMessageItemProps {
   msg: Message;
   quotedMsg?: Message;
@@ -336,6 +344,7 @@ export interface ChatMessageItemProps {
   friends?: Friend[];
   groupBots?: Bot[];
   fallbackBot?: Bot;
+  conversationMembers?: InlineMentionMember[];
   skills: SkillItem[];
   cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
   localActorIds?: Set<string>;
@@ -363,6 +372,205 @@ export interface ChatMessageItemProps {
 
 const LOCAL_FILE_HREF_RE = /^(?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|Volumes)\/|~\/)/i;
 const CODE_FILE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|swift|c|cpp|h|hpp|json|yaml|yml|toml|sh|zsh|bash|css|scss|html?|sql)$/i;
+const SKIP_URL_OR_EMAIL_RE = /(https?:\/\/[^\s<>()]+|www\.[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi;
+const PLAIN_CODE_SPLIT_RE = /(```[\s\S]*?```|`[^`\n]+`)/g;
+const GENERIC_STANDALONE_NAMES = new Set(["me", "you", "i", "ai", "我", "你"]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isAsciiWordChar(ch: string): boolean {
+  return ch.length > 0 && /^[A-Za-z0-9_]$/.test(ch);
+}
+
+interface CompiledMemberMatcher {
+  re: RegExp;
+  byLower: Map<string, InlineMentionMember>;
+}
+
+function compileMemberMatcher(members: InlineMentionMember[]): CompiledMemberMatcher | null {
+  const byLower = new Map<string, InlineMentionMember>();
+  const unique: InlineMentionMember[] = [];
+  for (const raw of members) {
+    const trimmed = raw.name.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (byLower.has(lower)) continue;
+    const normalized: InlineMentionMember = { ...raw, name: trimmed };
+    byLower.set(lower, normalized);
+    unique.push(normalized);
+  }
+  if (unique.length === 0) return null;
+  unique.sort((a, b) => b.name.length - a.name.length);
+  const pattern = unique.map((m) => escapeRegExp(m.name)).join("|");
+  return {
+    re: new RegExp(`(@?)(${pattern})`, "gi"),
+    byLower,
+  };
+}
+
+function InlineMemberChip({
+  member,
+  inUserBubble = false,
+}: {
+  member: InlineMentionMember;
+  inUserBubble?: boolean;
+}) {
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 4,
+        verticalAlign: "-0.14em",
+        padding: "1px 6.5px 1px 2.5px",
+        margin: "0 1.5px",
+        borderRadius: 999,
+        border: "0.5px solid var(--m-border)",
+        background: inUserBubble ? "var(--m-surface)" : "var(--m-subtle)",
+        color: "var(--m-ink)",
+        fontSize: "0.86em",
+        fontWeight: 500,
+        lineHeight: 1.35,
+        whiteSpace: "nowrap",
+        maxWidth: "100%",
+      }}
+    >
+      <span
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        {member.kind === "bot" ? (
+          <BotAvatar
+            bot={member.bot ?? { id: member.id, name: member.name }}
+            size={14}
+            staticOnly
+          />
+        ) : (
+          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={14} />
+        )}
+      </span>
+      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{member.name}</span>
+    </span>
+  );
+}
+
+function renderTextSegmentWithMentions(
+  segment: string,
+  matcher: CompiledMemberMatcher | null,
+  keyPrefix: string,
+  inUserBubble = false,
+): React.ReactNode {
+  if (!matcher || !segment) return segment;
+  const urlParts = segment.split(SKIP_URL_OR_EMAIL_RE);
+  const out: React.ReactNode[] = [];
+  let matchedAny = false;
+
+  for (let pIdx = 0; pIdx < urlParts.length; pIdx++) {
+    const part = urlParts[pIdx] ?? "";
+    if (!part) continue;
+    // Odd indices are matched URLs or email addresses — keep verbatim
+    if (pIdx % 2 === 1) {
+      out.push(part);
+      continue;
+    }
+
+    const re = new RegExp(matcher.re.source, matcher.re.flags);
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(part)) !== null) {
+      const fullMatch = m[0];
+      const hasAt = m[1] === "@";
+      const matchedName = m[2] ?? "";
+      const member = matcher.byLower.get(matchedName.toLowerCase());
+      if (!member) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
+
+      if (!hasAt) {
+        if (
+          member.name.length < 2 ||
+          GENERIC_STANDALONE_NAMES.has(member.name.toLowerCase()) ||
+          (/[A-Za-z]/.test(member.name) && matchedName !== member.name)
+        ) {
+          re.lastIndex = m.index + 1;
+          continue;
+        }
+      }
+
+      const charBefore = m.index > 0 ? part[m.index - 1] ?? "" : "";
+      const charAfter = m.index + fullMatch.length < part.length ? part[m.index + fullMatch.length] ?? "" : "";
+      const startsAscii = /^[A-Za-z0-9_]/.test(member.name);
+      const endsAscii = /[A-Za-z0-9_]$/.test(member.name);
+
+      if (hasAt) {
+        if (isAsciiWordChar(charBefore)) {
+          re.lastIndex = m.index + 1;
+          continue;
+        }
+      } else if (startsAscii && isAsciiWordChar(charBefore)) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
+
+      if (endsAscii && isAsciiWordChar(charAfter)) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
+
+      if (m.index > cursor) {
+        out.push(part.slice(cursor, m.index));
+      }
+      matchedAny = true;
+      out.push(
+        <InlineMemberChip
+          key={`${keyPrefix}-${pIdx}-${m.index}`}
+          member={member}
+          inUserBubble={inUserBubble}
+        />,
+      );
+      cursor = m.index + fullMatch.length;
+    }
+
+    if (cursor < part.length) {
+      out.push(part.slice(cursor));
+    }
+  }
+
+  return matchedAny ? out : segment;
+}
+
+function renderPlainTextWithMentions(
+  text: string,
+  matcher: CompiledMemberMatcher | null,
+  inUserBubble = false,
+): React.ReactNode {
+  if (!matcher || !text) return text;
+  const parts = text.split(PLAIN_CODE_SPLIT_RE);
+  if (parts.length === 1) {
+    return renderTextSegmentWithMentions(text, matcher, "plain", inUserBubble);
+  }
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (
+      (part.startsWith("```") && part.endsWith("```")) ||
+      (part.startsWith("`") && part.endsWith("`") && part.length >= 2)
+    ) {
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    }
+    return (
+      <React.Fragment key={idx}>
+        {renderTextSegmentWithMentions(part, matcher, `plain-${idx}`, inUserBubble)}
+      </React.Fragment>
+    );
+  });
+}
 
 function normalizeLocalFilePath(rawHref: string): string {
   const cleaned = rawHref.trim().replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "");
@@ -376,6 +584,7 @@ function normalizeLocalFilePath(rawHref: string): string {
 function renderInlineMarkdown(
   line: string,
   onOpenLocalFileLink?: (filePath: string, label: string) => void,
+  matcher: CompiledMemberMatcher | null = null,
 ): React.ReactNode[] {
   const tokens = line.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
   return tokens.map((tok, idx) => {
@@ -442,18 +651,23 @@ function renderInlineMarkdown(
     }
     if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
       return (
-        <strong key={idx} style={{ fontWeight: 600 }}>
-          {tok.slice(2, -2)}
+        <strong key={idx} style={{ fontWeight: 500 }}>
+          {renderTextSegmentWithMentions(tok.slice(2, -2), matcher, `strong-${idx}`, false)}
         </strong>
       );
     }
-    return <React.Fragment key={idx}>{tok}</React.Fragment>;
+    return (
+      <React.Fragment key={idx}>
+        {renderTextSegmentWithMentions(tok, matcher, `tok-${idx}`, false)}
+      </React.Fragment>
+    );
   });
 }
 
 function renderBotProse(
   text: string,
   onOpenLocalFileLink?: (filePath: string, label: string) => void,
+  matcher: CompiledMemberMatcher | null = null,
 ): React.ReactNode {
   const blocks = text.split(/(```[\s\S]*?```)/g);
   return blocks.map((block, bIdx) => {
@@ -471,7 +685,7 @@ function renderBotProse(
           if (headingMatch && headingMatch[2]) {
             return (
               <div key={lIdx} style={{ fontWeight: 500, fontSize: 15, marginTop: 2 }}>
-                {renderInlineMarkdown(headingMatch[2], onOpenLocalFileLink)}
+                {renderInlineMarkdown(headingMatch[2], onOpenLocalFileLink, matcher)}
               </div>
             );
           }
@@ -480,11 +694,11 @@ function renderBotProse(
             return (
               <div key={lIdx} style={{ display: "flex", alignItems: "flex-start", gap: 7 }}>
                 <span style={{ color: "var(--m-ink-3)", userSelect: "none" }}>•</span>
-                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1], onOpenLocalFileLink)}</span>
+                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1], onOpenLocalFileLink, matcher)}</span>
               </div>
             );
           }
-          return <div key={lIdx}>{renderInlineMarkdown(ln, onOpenLocalFileLink)}</div>;
+          return <div key={lIdx}>{renderInlineMarkdown(ln, onOpenLocalFileLink, matcher)}</div>;
         })}
       </div>
     );
@@ -505,6 +719,7 @@ export function ChatMessageItem({
   friends = [],
   groupBots = [],
   fallbackBot,
+  conversationMembers,
   skills,
   cardStatusOverrides,
   localActorIds,
@@ -535,6 +750,23 @@ export function ChatMessageItem({
   const [pickedHint, setPickedHint] = useState<string | null>(null);
   const [installingSkill, setInstallingSkill] = useState(false);
   const [skillInstallError, setSkillInstallError] = useState<string | null>(null);
+
+  const memberMatcher = useMemo(() => {
+    if (conversationMembers) {
+      return compileMemberMatcher(conversationMembers);
+    }
+    const fallbackMembers: InlineMentionMember[] = [];
+    for (const b of groupBots) {
+      fallbackMembers.push({ id: `bot-${b.id}`, kind: "bot", name: b.name, bot: b });
+    }
+    if (fallbackBot && !groupBots.some((b) => b.id === fallbackBot.id)) {
+      fallbackMembers.push({ id: `bot-${fallbackBot.id}`, kind: "bot", name: fallbackBot.name, bot: fallbackBot });
+    }
+    for (const f of friends) {
+      fallbackMembers.push({ id: `friend-${f.id}`, kind: "human", name: f.name, avatarUrl: f.avatarUrl });
+    }
+    return compileMemberMatcher(fallbackMembers);
+  }, [conversationMembers, groupBots, fallbackBot, friends]);
 
   const isRemoteHuman = Boolean(
     msg.isRemoteFriend ||
@@ -772,7 +1004,11 @@ export function ChatMessageItem({
         {msg.kind === "skill_share" && skill ? (
           renderSkillShareCard()
         ) : (
-          msg.text && <div className="tp-msg-bubble-user">{msg.text}</div>
+          msg.text && (
+            <div className="tp-msg-bubble-user">
+              {renderPlainTextWithMentions(msg.text, memberMatcher, true)}
+            </div>
+          )
         )}
 
         {(onReply || onForward || canPickBot || msg.text) && (
@@ -1036,7 +1272,9 @@ export function ChatMessageItem({
         {/* Bubble-Free Clean Prose */}
         {presentation.bodyText && (
           <div className="tp-msg-prose-bot">
-            {isRemoteHuman ? presentation.bodyText : renderBotProse(presentation.bodyText, onOpenLocalFileLink)}
+            {isRemoteHuman
+              ? renderPlainTextWithMentions(presentation.bodyText, memberMatcher, false)
+              : renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
             {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
           </div>
         )}

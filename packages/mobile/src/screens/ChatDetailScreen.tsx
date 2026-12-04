@@ -32,7 +32,7 @@ import {
   type MobileComposerWorkMode,
 } from "./ChatComposerBar.tsx";
 import { ChatInspectorSheet } from "./ChatInspectorSheet.tsx";
-import { ChatMessageItem } from "./ChatMessageItem.tsx";
+import { ChatMessageItem, type InlineMentionMember } from "./ChatMessageItem.tsx";
 import { MobileFilePreviewSheet, type MobileFilePreviewTarget } from "./MobileFilePreviewSheet.tsx";
 import {
   buildMessageForwardSource,
@@ -536,6 +536,53 @@ export function ChatDetailScreen({
     }));
     return [...bots, ...friends];
   }, [targetGroup, groupBots, targetBot, snapshot.friends, targetFriend]);
+
+  const conversationMembers = useMemo<InlineMentionMember[]>(() => {
+    const base = api.baseUrl.replace(/\/+$/, "");
+    const resolveAvatar = (raw?: string | null) => {
+      const trimmed = raw?.trim() || null;
+      return trimmed && trimmed.startsWith("/") ? `${base}${trimmed}` : trimmed;
+    };
+    const members: InlineMentionMember[] = [];
+    const seen = new Set<string>();
+    const pushMember = (member: InlineMentionMember) => {
+      const trimmed = member.name.trim();
+      const key = trimmed.toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      members.push({ ...member, name: trimmed });
+    };
+
+    const bots = targetGroup ? groupBots : targetBot ? [targetBot] : [];
+    for (const b of bots) {
+      pushMember({ id: `bot-${b.id}`, kind: "bot", name: b.name, bot: b });
+    }
+
+    const threadFriends = targetGroup
+      ? snapshot.friends.filter((f) => targetGroup.memberFriendIds.includes(f.id))
+      : targetFriend
+        ? [targetFriend]
+        : [];
+    for (const f of threadFriends) {
+      pushMember({
+        id: `friend-${f.id}`,
+        kind: "human",
+        name: f.name,
+        avatarUrl: resolveAvatar(f.avatarUrl),
+      });
+    }
+
+    if (snapshot.me.name?.trim()) {
+      pushMember({
+        id: `me-${snapshot.me.id}`,
+        kind: "human",
+        name: snapshot.me.name,
+        avatarUrl: resolveAvatar(snapshot.me.avatarUrl),
+      });
+    }
+
+    return members;
+  }, [api.baseUrl, targetGroup, groupBots, targetBot, snapshot.friends, targetFriend, snapshot.me]);
 
   const handleResolveCard = async (
     cardId: string,
@@ -1314,6 +1361,7 @@ export function ChatDetailScreen({
               friends={snapshot.friends}
               groupBots={targetGroup ? groupBots : []}
               fallbackBot={targetBot}
+              conversationMembers={conversationMembers}
               localActorIds={localActorIds}
               skills={snapshot.skills}
               cardStatusOverrides={cardStatusOverrides}

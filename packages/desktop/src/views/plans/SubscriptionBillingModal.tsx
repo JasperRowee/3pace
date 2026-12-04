@@ -4,13 +4,11 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
-  BILLING_CYCLE_LABEL,
   computeNextRenewal,
   formatAccountCostLabel,
   formatMoneyAmount,
   formatResetDisplay,
   summarizeBillingTotals,
-  type BillingCycle,
   type QuotaResetCardRow,
 } from "./types.ts";
 
@@ -25,7 +23,6 @@ interface SubscriptionBillingModalProps {
 }
 
 interface BillingEditDraft {
-  billingCycle: BillingCycle;
   renewalDay: string;
   monthlyCost: string;
   currency: "USD" | "CNY";
@@ -42,7 +39,6 @@ export function SubscriptionBillingModal({
 }: SubscriptionBillingModalProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<BillingEditDraft>({
-    billingCycle: "monthly",
     renewalDay: "",
     monthlyCost: "",
     currency: "USD",
@@ -56,7 +52,6 @@ export function SubscriptionBillingModal({
     setSaveError(null);
     setEditingId(row.id);
     setDraft({
-      billingCycle: row.billingCycle ?? "monthly",
       renewalDay: row.renewalDay ? String(row.renewalDay) : "",
       monthlyCost:
         row.monthlyCostUsd !== null && row.monthlyCostUsd !== undefined ? String(row.monthlyCostUsd) : "",
@@ -83,7 +78,7 @@ export function SubscriptionBillingModal({
     setSaveError(null);
 
     let renewalDay: number | null = null;
-    if (draft.billingCycle !== "payg" && draft.renewalDay.trim() !== "") {
+    if (draft.renewalDay.trim() !== "") {
       const parsedDay = Number(draft.renewalDay.trim());
       if (!Number.isFinite(parsedDay) || parsedDay < 1 || parsedDay > 31) {
         setSaveError("续费日请填写 1 到 31 之间的数字");
@@ -109,7 +104,7 @@ export function SubscriptionBillingModal({
         renewalDay,
         monthlyCostUsd,
         currency: draft.currency,
-        billingCycle: draft.billingCycle,
+        billingCycle: "monthly",
       });
       if (!res.ok) {
         setSaveError(res.error || "保存失败，请重试");
@@ -301,69 +296,76 @@ export function SubscriptionBillingModal({
                     </button>
                   </div>
 
-                  {/* Inline Editor Drawer */}
+                  {/* Inline Editor Drawer: Amount-First Compact Editor */}
                   {isEditing ? (
                     <div
                       className="flex flex-col gap-3 px-4 pt-1 pb-3.5"
                       style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                     >
-                      <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                      <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1.4fr)_auto_minmax(0,1fr)]">
                         <label className="flex flex-col gap-1">
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>计费方式</span>
-                          <select
-                            value={draft.billingCycle}
-                            onChange={(e) =>
-                              setDraft((d) => ({ ...d, billingCycle: e.target.value as BillingCycle }))
-                            }
-                            className="tp-input h-8 px-2"
-                            style={{ fontSize: 12 }}
-                          >
-                            <option value="monthly">{BILLING_CYCLE_LABEL.monthly}</option>
-                            <option value="yearly">{BILLING_CYCLE_LABEL.yearly}</option>
-                            <option value="payg">按量 / 不显示</option>
-                          </select>
-                        </label>
-
-                        <label className="flex flex-col gap-1">
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>每月续费日</span>
+                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>金额</span>
                           <input
-                            type="number"
-                            min={1}
-                            max={31}
-                            disabled={draft.billingCycle === "payg"}
-                            placeholder="1-31"
-                            value={draft.renewalDay}
-                            onChange={(e) => setDraft((d) => ({ ...d, renewalDay: e.target.value }))}
-                            className="tp-input tp-tabular h-8 px-2"
-                            style={{ fontSize: 12, opacity: draft.billingCycle === "payg" ? 0.5 : 1 }}
-                          />
-                        </label>
-
-                        <label className="flex flex-col gap-1">
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>币种</span>
-                          <select
-                            value={draft.currency}
-                            onChange={(e) =>
-                              setDraft((d) => ({ ...d, currency: e.target.value as "USD" | "CNY" }))
-                            }
-                            className="tp-input h-8 px-2"
-                            style={{ fontSize: 12 }}
-                          >
-                            <option value="USD">USD ($)</option>
-                            <option value="CNY">CNY (¥)</option>
-                          </select>
-                        </label>
-
-                        <label className="flex flex-col gap-1">
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>月均费用</span>
-                          <input
+                            autoFocus
                             type="number"
                             min={0}
                             step="0.01"
                             placeholder="如 200"
                             value={draft.monthlyCost}
                             onChange={(e) => setDraft((d) => ({ ...d, monthlyCost: e.target.value }))}
-                            className="tp-input tp-tabular h-8 px-2"
+                            className="tp-input tp-tabular h-8 px-2.5"
+                            style={{ fontSize: 12.5 }}
+                          />
+                        </label>
+
+                        <div className="flex flex-col gap-1">
+                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>币种</span>
+                          <div
+                            className="inline-flex h-8 items-center rounded-[8px] p-0.5"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {(
+                              [
+                                { value: "USD", label: "USD $" },
+                                { value: "CNY", label: "CNY ¥" },
+                              ] as const
+                            ).map((opt) => {
+                              const active = draft.currency === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  onClick={() => setDraft((d) => ({ ...d, currency: opt.value }))}
+                                  className="h-full rounded-[6px] border-0 px-2.5 cursor-pointer transition-colors"
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: active ? 500 : 400,
+                                    background: active ? "var(--ink-primary)" : "transparent",
+                                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <label className="flex flex-col gap-1">
+                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                            每月续费日（可选）
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={31}
+                            placeholder="1-31"
+                            value={draft.renewalDay}
+                            onChange={(e) => setDraft((d) => ({ ...d, renewalDay: e.target.value }))}
+                            className="tp-input tp-tabular h-8 px-2.5"
                             style={{ fontSize: 12 }}
                           />
                         </label>

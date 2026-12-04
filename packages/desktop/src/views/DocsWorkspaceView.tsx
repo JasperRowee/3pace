@@ -19,7 +19,7 @@ import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
-import { DocsLeftTree, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
+import { DocsLeftTree, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 
 const KIND_LABEL: Record<string, string> = {
@@ -61,6 +61,7 @@ export function DocsWorkspaceView() {
 
   const [inWall, setInWall] = useState(!activeLocalFile);
   const [navFilter, setNavFilter] = useState<DocsNavFilter>({ kind: "all" });
+  const [sharedQuery, setSharedQuery] = useState("");
   const [openedFolderId, setOpenedFolderId] = useState<string | null>(activeLocalFile?.folderId ?? null);
   const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
   const [aiWidth, setAiWidth] = useState(344);
@@ -169,6 +170,22 @@ export function DocsWorkspaceView() {
     [openDocInWorkspace],
   );
 
+  const localNodeId = (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
+  const sharedWithMeDocs = useMemo(() => {
+    const q = sharedQuery.trim().toLowerCase();
+    return snapshot.docs
+      .filter((d) => {
+        if (!isDocSharedWithMe(d, localNodeId)) return false;
+        if (!q) return true;
+        return (
+          d.title.toLowerCase().includes(q) ||
+          d.content.toLowerCase().includes(q) ||
+          (d.ownerName ?? "").toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [snapshot.docs, localNodeId, sharedQuery]);
+
   if (inWall) {
     return (
       <div className="flex h-full w-full overflow-hidden">
@@ -180,18 +197,120 @@ export function DocsWorkspaceView() {
           onOpenFolder={(folder) => void handleOpenFolderFromWall(folder)}
           onDocCreated={handleOpenDocFromSidebar}
         />
-        <DocsCardWall
-          navFilter={navFilter}
-          onOpenDoc={(doc) => {
-            setOpenedFolderId(null);
-            setLeftTreeVisible(true);
-            openDocInWorkspace(doc.id);
-            setInWall(false);
-          }}
-          onOpenFolder={(folder) => {
-            void handleOpenFolderFromWall(folder);
-          }}
-        />
+        {navFilter.kind === "shared" ? (
+          <div
+            className="flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+            style={{ background: "var(--bg-canvas)" }}
+          >
+            <header
+              className="app-drag-region shrink-0 px-8 pt-6 pb-4"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="mx-auto flex w-full max-w-[1040px] flex-wrap items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 500, lineHeight: 1.2 }}>
+                    共享给我
+                  </h1>
+                  <p className="mt-1 m-0" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                    仅显示好友或协作者主动共享给你的文档，不包含本地创建的文档。
+                  </p>
+                </div>
+                <input
+                  type="text"
+                  value={sharedQuery}
+                  onChange={(e) => setSharedQuery(e.target.value)}
+                  placeholder="搜索共享给我的文档…"
+                  className="app-no-drag tp-input h-8 w-[220px] px-3"
+                  style={{ fontSize: 12 }}
+                />
+              </div>
+            </header>
+
+            <div className="flex-1 overflow-y-auto px-8 py-6">
+              <div className="mx-auto w-full max-w-[1040px]">
+                {sharedWithMeDocs.length === 0 ? (
+                  <EmptyState
+                    icon={<Globe size={24} strokeWidth={1.6} />}
+                    title="暂无共享给我的文档"
+                    body="当好友或团队成员通过 P2P 向你共享文档、表格或白板时，会显示在这里。"
+                  />
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {sharedWithMeDocs.map((doc) => (
+                      <button
+                        key={doc.id}
+                        type="button"
+                        onClick={() => {
+                          setOpenedFolderId(null);
+                          setLeftTreeVisible(true);
+                          openDocInWorkspace(doc.id);
+                          setInWall(false);
+                        }}
+                        className="tp-press flex flex-col justify-between gap-3 rounded-[14px] p-4 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="truncate"
+                              style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                            >
+                              {doc.title}
+                            </span>
+                            <span
+                              className="shrink-0 rounded-full px-2 py-0.5"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 400,
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {KIND_LABEL[doc.kind] ?? doc.kind}
+                            </span>
+                          </div>
+                          {doc.content ? (
+                            <p
+                              className="m-0 line-clamp-2"
+                              style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
+                            >
+                              {doc.content.slice(0, 140)}
+                            </p>
+                          ) : null}
+                        </div>
+                        <div
+                          className="flex items-center justify-between gap-2 pt-2"
+                          style={{ borderTop: "0.5px solid var(--edge-hairline)", fontSize: 11, color: "var(--ink-muted)" }}
+                        >
+                          <span className="truncate">来自 {doc.ownerName || "协作者"}</span>
+                          <span className="tp-tabular shrink-0">
+                            {new Date(doc.updatedAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <DocsCardWall
+            navFilter={navFilter}
+            onOpenDoc={(doc) => {
+              setOpenedFolderId(null);
+              setLeftTreeVisible(true);
+              openDocInWorkspace(doc.id);
+              setInWall(false);
+            }}
+            onOpenFolder={(folder) => {
+              void handleOpenFolderFromWall(folder);
+            }}
+          />
+        )}
       </div>
     );
   }

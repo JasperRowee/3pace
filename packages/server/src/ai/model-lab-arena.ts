@@ -2784,78 +2784,262 @@ export const ARENA_PROMPT_BANK_FILENAME = "arena-prompt-bank.json";
 
 const BUILTIN_PROMPT_BASE_TS = 1_700_000_000_000;
 
+export type ArenaPromptDifficulty = "beginner" | "intermediate" | "hard" | "expert";
+
+function normalizeArenaPromptDifficulty(raw: unknown): ArenaPromptDifficulty {
+  if (raw === "beginner" || raw === "intermediate" || raw === "hard" || raw === "expert") {
+    return raw;
+  }
+  return "intermediate";
+}
+
 export const BUILTIN_ARENA_PROMPT_BANK: ReadonlyArray<ArenaPromptBankItem> = [
+  // ── 入门 (beginner, 6 题) ──────────────────────────────────────────────────
   {
-    id: "pb_builtin_pomodoro",
-    title: "极简番茄钟 Web 应用",
-    category: "前端交互",
+    id: "pb_builtin_beg_onepager",
+    title: "简明产品一页纸",
+    category: "产品写作",
+    difficulty: "beginner",
     prompt:
-      "使用单个自包含 HTML 文件（内联 CSS 与原生 JS）实现一个极简高质感番茄钟 Web 应用：支持 25/5/15 分钟模式切换、SVG 圆形倒计时进度环、开始/暂停/重置、今日完成番茄数统计与轻量化任务清单（支持 localStorage 持久化）、以及计时结束时的 Web Audio 柔和提示音。界面采用克制的黑白灰瑞士排版风格，并适配移动端。",
+      "为一款面向远程自由职业者的「AI 智能发票与收款提醒助手」撰写一份简明的产品一页纸（One-Pager）。请包含：1）一句话产品定位；2）目标用户与 3 个核心痛点；3）MVP 核心功能清单（不超过 5 项）；4）核心体验闭环（从创建发票到自动催款）；5）首月验证成功指标（3 个可量化 KPI）。要求结构清晰、克制务实、拒绝空洞套话。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 1,
   },
   {
-    id: "pb_builtin_prd_arch",
-    title: "产品需求拆解与架构评审",
-    category: "架构设计",
+    id: "pb_builtin_beg_todo_html",
+    title: "极简待办清单 HTML",
+    category: "前端交互",
+    difficulty: "beginner",
     prompt:
-      "我们要为一款面向中小团队的多人实时协作文档产品上线「离线编辑 + 断网重连自动合并 + 细粒度权限审计」能力。请作为首席架构师输出完整的评审方案：1）拆解核心产品需求与非功能指标（延迟、冲突率、合规审计）；2）对比 CRDT 与 OT 的选型权衡；3）给出客户端本地存储、同步协议、权限校验与灰度回滚的分层架构；4）列出 5 个最容易踩坑的边界场景及应对策略。",
+      "使用单个自包含 HTML 文件（内联 CSS 与原生 JS）实现一个极简高质感待办清单应用：支持回车新增任务、点击勾选完成（带柔和划线动效）、删除任务、按「全部 / 待办 / 已完成」筛选、一键清除已完成项、底部显示剩余待办计数，并通过 localStorage 持久化。界面采用温暖纸张质感与克制留白，支持移动端适配。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 2,
   },
   {
-    id: "pb_builtin_algo_edge",
-    title: "复杂算法与边界排查",
-    category: "算法工程",
+    id: "pb_builtin_beg_biz_email",
+    title: "英文商务邮件润色",
+    category: "职场沟通",
+    difficulty: "beginner",
     prompt:
-      "请用 TypeScript 实现一个支持「滑动时间窗口 + 令牌桶突发 + 动态权重降级」的分布式限流器核心引擎（单机内存版，接口可无缝对接 Redis Lua）。要求：1）提供完整可运行的类与类型定义；2）严格处理时钟回拨、并发抢占、零配额、超大突发流量与冷启动边界；3）给出时间与空间复杂度分析；4）编写覆盖 8 个关键边界用例的自验证测试脚本。",
+      "请帮我把下面这段中文想法润色成一封专业、礼貌、不卑不亢的英文商务邮件，发给美国企业客户的项目负责人：\n「上周我们演示了新版本的数据看板，但因为第三方接口限流，导出功能临时推迟了 3 天。现在已经修复并通过压测，我们周四上午可以安排 20 分钟复测，如果没问题就可以按原计划下周一正式上线。顺便附上了更新后的验收清单。」\n请输出：1）推荐邮件主题（Subject）与正文（美式商务简洁风）；2）更正式/更轻松两个备选语气版本；3）关键地道表达亮点解析。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 3,
   },
   {
-    id: "pb_builtin_biz_onepager",
-    title: "商业策略与一页纸提案",
-    category: "深度写作",
+    id: "pb_builtin_beg_data_summary",
+    title: "数据摘要提炼",
+    category: "数据分析",
+    difficulty: "beginner",
     prompt:
-      "假设你是一家 AI 开发者工具公司的战略负责人，需要向 CEO 与董事会提交一份一页纸（One-Pager）商业提案：如何从当前「个人免费 + 月度订阅」模式，平滑切入「中大型研发团队 Seat + 用量混合定价」并实现 12 个月内 ARR 翻倍。请包含：核心痛点与市场定位、三档定价矩阵与毛利测算假设、冷启动标杆客户打法、渠道与 PLG 转化漏斗、以及前 90 天里程碑与关键风险对冲。",
+      "以下是一份 SaaS 产品 Q1 运营周报片段：\n「1月新增注册 4,200，付费转化率 3.1%，客单价 $29，月流失率 4.8%；2月新增注册 5,800（主要来自 Product Hunt 发布），付费转化率 2.2%，客单价 $31，月流失率 5.6%；3月新增注册 4,900，付费转化率 3.8%，客单价 $35，月流失率 3.9%，其中团队版占比从 18% 提升至 31%。」\n请提炼：1）3 条核心业务结论（给管理层 30 秒看完）；2）用 Markdown 表格对比 1–3 月关键指标与估算新增 MRR；3）指出 2 月转化下滑与 3 月质量回升的可能原因，并给出 Q2 最优先的 2 项增长动作。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 4,
   },
   {
-    id: "pb_builtin_saas_landing",
-    title: "跨国 SaaS 落地页设计",
-    category: "视觉代码",
+    id: "pb_builtin_beg_science_story",
+    title: "趣味科普故事",
+    category: "创意写作",
+    difficulty: "beginner",
     prompt:
-      "用单个完整可预览的 HTML 文件设计一款面向全球研发团队的 AI Workflow 跨国 SaaS 官网落地页（英文主文案 + 中英切换按钮）。包含：极简导航栏、具备视觉冲击力的 Hero 区（带交互式产品工作流预览卡片）、客户信任 Logo 墙、3 大核心能力 Bento Grid、透明三档定价卡片（支持月付/年付切换动画）、FAQ 折叠区与页脚。拒绝模板感，追求 Linear / Stripe 级别的留白、层次与微交互细节。",
+      "用一段 600–800 字的趣味故事，向一位 12 岁好奇少年解释「为什么光速不可超越，以及如果坐着接近光速的飞船去旅行，回到地球时同学已经变老了（时间膨胀）」。要求：1）全程不出现复杂数学公式，用生动可感的日常类比；2）有完整的故事开头、奇遇转折与温暖收尾；3）科学原理准确无硬伤，并在文末附 3 个能激发继续思考的趣味问题。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 5,
   },
   {
-    id: "pb_builtin_incident_rca",
-    title: "故障根因定位与止血方案",
-    category: "排障推演",
+    id: "pb_builtin_beg_clock_html",
+    title: "单文件极简时钟 / 倒计时",
+    category: "前端交互",
+    difficulty: "beginner",
     prompt:
-      "生产环境告警：某电商核心结算服务在晚高峰 20:05 突现 P99 延迟从 120ms 飙升至 6.8s，数据库连接池打满，同时 Redis 命中率从 98% 跌至 61%，但 CPU 仅 35%、近期无结算代码发布（仅 19:50 上线了一项营销活动缓存预热脚本）。请按一线 SRE 应急视角给出：1）5 分钟内紧急止血动作（按优先级排序）；2）最可能的 3 个根因假设与逐条验证命令/指标；3）长期架构防呆改造与复盘 Action Items。",
+      "使用单个自包含 HTML 文件实现一款 Dieter Rams 工业设计风格的极简数字/模拟双模时钟与倒计时工具：支持「当前时间 / 倒计时」切换、12/24 小时制切换、深浅色主题切换、预设 1/5/10/25 分钟快捷倒计时与自定义分钟输入、平滑秒针或进度条动效，以及倒计时归零时的视觉脉冲与 Web Audio 轻音提示。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 6,
   },
+
+  // ── 进阶 (intermediate, 6 题) ──────────────────────────────────────────────
   {
-    id: "pb_builtin_tech_poster",
-    title: "科技感海报 / 概念图生成",
-    category: "视觉创作",
+    id: "pb_builtin_pomodoro",
+    title: "瑞士极简黑白番茄钟 Web 应用",
+    category: "前端交互",
+    difficulty: "intermediate",
     prompt:
-      "生成一张极简未来主义科技感主视觉海报概念图：主题为「多智能体协作中枢（Multi-Agent Workspace）」，画面中央是一枚悬浮的磨砂玻璃与深空钛金属构成的多面体光棱核心，周围环绕纤细的银白与冰蓝色光线轨迹，在深邃雾面炭黑背景上呈现出苹果发布会级别的克制光影、微距景深与超精细工业设计质感，构图留白充足，无杂乱文字。",
+      "使用单个自包含 HTML 文件（内联 CSS 与原生 JS）实现一个极简高质感番茄钟 Web 应用：支持 25/5/15 分钟模式切换、SVG 圆形倒计时进度环、开始/暂停/重置、今日完成番茄数统计与轻量化任务清单（支持 localStorage 持久化）、以及计时结束时的 Web Audio 柔和提示音。界面采用克制的黑白灰瑞士排版风格，并适配移动端。",
     isBuiltin: true,
     createdAt: BUILTIN_PROMPT_BASE_TS + 7,
   },
   {
+    id: "pb_builtin_int_sql_tuning",
+    title: "SQL 慢查询诊断与索引优化",
+    category: "数据库",
+    difficulty: "intermediate",
+    prompt:
+      "某 PostgreSQL 15 订单表 `orders` 已有 4,800 万行，字段包含 `(id, tenant_id, user_id, status, amount_cents, created_at, updated_at, metadata jsonb)`。核心列表接口执行以下查询耗时 4.2s：\n```sql\nSELECT id, user_id, status, amount_cents, created_at\nFROM orders\nWHERE tenant_id = $1 AND status IN ('paid', 'shipped') AND created_at >= now() - interval '30 days'\nORDER BY created_at DESC\nLIMIT 20 OFFSET 20000;\n```\n请给出：1）逐步剖析该查询变慢的 3 个关键根因（索引失效/回表、深分页 OFFSET、热点租户数据倾斜）；2）具体的联合索引与部分索引设计（含列顺序依据）；3）改写为 Keyset 游标分页的完整 SQL 与 API 参数约定；4）线上无锁创建索引（CONCURRENTLY）与 EXPLAIN ANALYZE 验证指标清单。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 8,
+  },
+  {
+    id: "pb_builtin_saas_landing",
+    title: "跨境 SaaS 落地页设计",
+    category: "视觉代码",
+    difficulty: "intermediate",
+    prompt:
+      "用单个完整可预览的 HTML 文件设计一款面向全球研发团队的 AI Workflow 跨境 SaaS 官网落地页（英文主文案 + 中英切换按钮）。包含：极简导航栏、具备视觉冲击力的 Hero 区（带交互式产品工作流预览卡片）、客户信任 Logo 墙、3 大核心能力 Bento Grid、透明三档定价卡片（支持月付/年付切换动画）、FAQ 折叠区与页脚。拒绝模板感，追求 Linear / Stripe 级别的留白、层次与微交互细节。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 9,
+  },
+  {
+    id: "pb_builtin_prd_arch",
+    title: "多人协作需求拆解与边界评审",
+    category: "架构设计",
+    difficulty: "intermediate",
+    prompt:
+      "我们要为一款面向中小团队的多人实时协作文档产品上线「离线编辑 + 断网重连自动合并 + 细粒度权限审计」能力。请作为首席架构师输出完整的评审方案：1）拆解核心产品需求与非功能指标（延迟、冲突率、合规审计）；2）对比 CRDT 与 OT 的选型权衡；3）给出客户端本地存储、同步协议、权限校验与灰度回滚的分层架构；4）列出 5 个最容易踩坑的边界场景及应对策略。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 10,
+  },
+  {
+    id: "pb_builtin_int_react_fsm",
+    title: "React 状态机与防抖表单",
+    category: "前端工程",
+    difficulty: "intermediate",
+    prompt:
+      "请使用 TypeScript + React 18 设计并实现一个无第三方状态库依赖的「显式有限状态机（useReducer FSM）+ 异步防抖校验表单」组件，用于企业级域名/工作区 Slug 注册流程。要求：1）覆盖 `idle | editing | validating | valid | invalid | submitting | submitted | error` 状态与严格合法迁移表；2）处理 350ms 防抖远端查重、竞态请求丢弃（AbortController / sequence id）、提交中禁用重复提交与失败保留用户输入；3）给出核心代码与 6 个关键交互边界测试用例。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 11,
+  },
+  {
     id: "pb_builtin_promo_video",
-    title: "产品 10 秒宣传短片脚本与分镜",
+    title: "产品 10 秒宣传分镜脚本",
     category: "视频创意",
+    difficulty: "intermediate",
     prompt:
       "为一款主打「一人指挥一支 AI 专家团队」的桌面端协作产品，撰写一支 10 秒高密度产品宣传短片脚本与逐秒分镜表（0–2s 钩子、2–5s 多模型并行协作爆发、5–8s 实时审阅与一键交付、8–10s 品牌定帧与 Slogan）。每个镜头需明确：画面构图与运镜、屏幕 UI 动效细节、音效/BGM 节拍点、精炼中英双语字幕，以及可直接喂给视频生成模型的英文 Prompt。",
     isBuiltin: true,
-    createdAt: BUILTIN_PROMPT_BASE_TS + 8,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 12,
+  },
+
+  // ── 困难 (hard, 6 题) ──────────────────────────────────────────────────────
+  {
+    id: "pb_builtin_hard_order_idempotency",
+    title: "分布式订单幂等与防重扣架构设计",
+    category: "分布式架构",
+    difficulty: "hard",
+    prompt:
+      "设计一套支撑峰值 20,000 TPS 的电商「下单 + 扣库存 + 余额/渠道支付」分布式幂等与防重扣架构。要求：1）端到端幂等键（Idempotency-Key）生成、状态机（PROCESSING / SUCCEEDED / FAILED）与并发重入处理；2）支付渠道超时未知状态下的主动查单与异步回调防重；3）基于 Outbox + 本地消息表或 TCC 的最终一致性方案与对账补偿设计；4）重点推演 4 种极端故障（客户端弱网连点、网关重试触发双活机房、MQ 重复投递、回调乱序到达）下如何保证 0 资损。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 13,
+  },
+  {
+    id: "pb_builtin_hard_crdt_proto",
+    title: "实时协同编辑 CRDT/OT 冲突解决原型",
+    category: "协同算法",
+    difficulty: "hard",
+    prompt:
+      "用单个自包含可运行的 HTML 文件实现一个直观的「双端实时协同编辑 CRDT（如 RGA / LSEQ / Lamport 字符序列）冲突解决可视化原型」。页面左右并排两个独立编辑器（Client A 与 Client B），内置「网络延迟滑块（0–2000ms）」、「一键断网/重连」与「操作日志/因果时钟时间线」面板。支持两端断网期间同时在相同位置插入、删除文字，重连后自动交换 Op 并收敛到完全一致的文档状态，同时高亮展示收敛过程与一致性校验结果。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 14,
+  },
+  {
+    id: "pb_builtin_incident_rca",
+    title: "线上 P99 延迟飙升根因排查与止血方案",
+    category: "排障推演",
+    difficulty: "hard",
+    prompt:
+      "生产环境告警：某电商核心结算服务在晚高峰 20:05 突现 P99 延迟从 120ms 飙升至 6.8s，数据库连接池打满，同时 Redis 命中率从 98% 跌至 61%，但 CPU 仅 35%、近期无结算代码发布（仅 19:50 上线了一项营销活动缓存预热脚本）。请按一线 SRE 应急视角给出：1）5 分钟内紧急止血动作（按优先级排序）；2）最可能的 3 个根因假设与逐条验证命令/指标；3）长期架构防呆改造与复盘 Action Items。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 15,
+  },
+  {
+    id: "pb_builtin_hard_matching_engine",
+    title: "高频撮合引擎内存与锁竞争优化",
+    category: "系统性能",
+    difficulty: "hard",
+    prompt:
+      "某数字资产现货撮合引擎在行情剧烈波动时出现撮合延迟抖动（P99.9 从 80μs 升至 14ms）。现有实现使用多线程共享订单簿（红黑树 + 互斥锁）并频繁动态分配 Order 对象。请作为底层系统架构师给出重构方案：1）单线程核心撮合循环（Disruptor / RingBuffer）与无锁 I/O 线程分离模型；2）缓存行对齐、对象池（Slab/Arena）与价格档位扁平化数据结构选型；3）CPU 亲和性绑核、NUMA 避坑与零拷贝行情广播；4）如何通过压测火焰图与 `perf stat` 验证优化收益。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 16,
+  },
+  {
+    id: "pb_builtin_hard_fin_dashboard",
+    title: "复杂可视化财务仪表盘",
+    category: "数据可视化",
+    difficulty: "hard",
+    prompt:
+      "使用单个自包含 HTML 文件（不依赖外网 CDN，纯原生 SVG/Canvas + JS）打造一款专业级 SaaS 财务与现金流分析仪表盘。包含：1）顶部 KPI 卡片（ARR、净留存 NDR、Burn Multiple、现金跑道月数）及环比趋势微图；2）可交互切换时间范围（季度/年度）的收入与支出双轴柱线组合图（带精准 Hover Tooltip）；3）部门成本结构环形图与可筛选、可排序、支持 CSV 导出的明细账单表；4）实时「增长假设模拟器」滑块（调整流失率与获客成本，动态重算未来 12 个月现金流预测曲线）。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 17,
+  },
+  {
+    id: "pb_builtin_hard_rbac_multisig",
+    title: "多端权限矩阵与多签审批系统设计",
+    category: "安全架构",
+    difficulty: "hard",
+    prompt:
+      "为一款跨桌面端、移动端与 AI Agent 协同的企业资金/生产变更平台，设计一套「RBAC + ABAC 混合权限矩阵与 M-of-N 多签审批系统」。请详细设计：1）数据模型与策略求值引擎（含显式拒绝优先、资源继承与临时提权 TTL）；2）高危动作的多签审批工作流（支持串行/并行会签、金额阶梯阈值、防审批人自审）；3）审批快照签名与防篡改审计链（确保执行时的参数与审批时完全一致）；4）AI Agent 代理执行时的最小权限沙箱与撤销即时生效机制。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 18,
+  },
+
+  // ── 专家 (expert, 6 题) ────────────────────────────────────────────────────
+  {
+    id: "pb_builtin_exp_reactive_vdom",
+    title: "零依赖手写轻量 TypeScript 反应式框架与虚拟 DOM",
+    category: "底层框架",
+    difficulty: "expert",
+    prompt:
+      "请用零依赖 TypeScript 从零实现一个紧凑但完备的反应式前端微框架（约 250–400 行核心代码），包含：1）基于 Proxy 的细粒度响应式系统（`signal` / `computed` / `effect`，需正确处理依赖清理、菱形依赖防重复计算与微任务批量调度 `batch`）；2）轻量 Virtual DOM（`h()`、Keyed Diff 最小化 DOM 变更、事件委托与组件生命周期清理）；3）用该框架编写一个带列表重排、派生汇总与嵌套组件的完整示例；4）分析其时间复杂度与已知局限。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 19,
+  },
+  {
+    id: "pb_builtin_exp_e2ee_p2p_sync",
+    title: "端到端加密 P2P 离线优先同步协议设计",
+    category: "密码与协议",
+    difficulty: "expert",
+    prompt:
+      "从零设计一套面向多设备 + 多人群组的「端到端加密（E2EE）P2P 离线优先同步协议」（仅借助不可信中继节点做盲转发与离线暂存）。请严格给出：1）密钥体系与群组成员变更协议（对比 Sender Keys 与 MLS，说明前向保密 FS 与后向保密 PCS 如何保证）；2）基于 Merkle Clock / Hash DAG 的增量差量同步与弱网断点续传帧格式；3）设备吊销、历史消息授权回溯与密钥恢复机制；4）针对重放攻击、中继恶意丢包/分叉视图（Equivocation）与元数据泄露的威胁模型与防御措施。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 20,
+  },
+  {
+    id: "pb_builtin_exp_particle_audio",
+    title: "浏览器端物理粒子与音画互动实验",
+    category: "图形音频",
+    difficulty: "expert",
+    prompt:
+      "用单个自包含 HTML 文件（Canvas 2D / WebGL + 原生 Web Audio API，零外部资源）创作一个可玩且极具美学的「物理引力粒子 + 实时合成音画互动实验」。要求：1）2,000+ 粒子基于空间网格/四叉树优化的高帧率物理模拟（支持鼠标左键引力井、右键斥力波、拖拽发射星尘轨道、粒子碰撞火花）；2）将粒子速度、聚集密度与碰撞事件实时映射为五声音阶 Web Audio 合成器（带低通滤波与卷积混响质感，可一键静音）；3）提供精致的悬浮参数控制面板（重力、阻尼、拖尾、配色主题、预设场景切换与 FPS 监控）。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 21,
+  },
+  {
+    id: "pb_builtin_exp_kv_cache",
+    title: "大模型推理 KV-Cache 显存预算与调度算法推导",
+    category: "AI 系统",
+    difficulty: "expert",
+    prompt:
+      "针对一个 70B 参数量（GQA: 64 query heads, 8 KV heads, head_dim=128, 80 layers, FP16/FP8）的大语言模型推理集群（8×H100 80GB，TP=8），请完成系统的理论推导与调度算法设计：1）精确推导单 token 与不同上下文长度下的 KV-Cache 显存占用公式，并计算留出模型权重与激活后的最大并发 token 池容量；2）设计支持 Continuous Batching + PagedAttention + Prefix Caching（Radix Tree）的内存块分配与驱逐策略；3）推导 Prefill 与 Decode 阶段（PD 分离 vs Chunked Prefill）在 TTFT 与 TPOT SLA 约束下的调度决策模型；4）给出核心调度器伪代码与抢占（Preemption / Swap vs Recompute）代价阈值分析。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 22,
+  },
+  {
+    id: "pb_builtin_exp_fin_clearing",
+    title: "金融级双花防护与跨币种清算对账系统设计",
+    category: "金融架构",
+    difficulty: "expert",
+    prompt:
+      "设计一套面向全球跨境支付平台的「金融级复式记账、双花防护与多币种实时清算对账系统」。要求：1）复式记账核心账本 Schema（不可变分录、会计恒等式校验、多币种精确最小单位与汇兑损益科目）；2）热点账户（如平台备付金总户）在高并发下的防双花与热点行锁拆分（子户缓冲 + 定时汇总）方案；3）T+0 / T+1 跨通道三方对账引擎（内部账 vs 银行/卡组织清分文件 vs 路由流水）与自动挂账、长短款差异分诊流程；4）满足审计可追溯与灾难恢复 RPO=0 的存储与一致性保障架构。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 23,
+  },
+  {
+    id: "pb_builtin_exp_gateway_resilience",
+    title: "高并发网关熔断限流与灰度发布全景方案",
+    category: "高可用架构",
+    difficulty: "expert",
+    prompt:
+      "设计一套支撑百万 QPS、多区域多活的「核心 API 网关熔断限流、自适应过载保护与全链路灰度发布全景方案」。请包含：1）多维度分级限流架构（本地令牌桶 + Redis 异步配额协同 + 自适应 BBR/Little's Law 过载保护）；2）基于滑动错误率与慢调用比例的三态熔断器及防雪崩隔离舱设计；3）基于流量染色（Header/Baggage）贯穿网关、RPC、MQ 与缓存的全链路灰度路由与影子压测机制；4）自动化金丝雀指标门禁（误差预算消耗速率）与秒级无损回滚预案。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 24,
   },
 ];
 
@@ -2889,6 +3073,7 @@ function readCustomArenaPromptBank(dataDir: string): ArenaPromptBankItem[] {
         title: item.title.trim(),
         prompt: item.prompt.trim(),
         category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "自定义",
+        difficulty: normalizeArenaPromptDifficulty(item.difficulty),
         isBuiltin: false,
         createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
       }))
@@ -2930,11 +3115,12 @@ export function listArenaPromptBank(dataDir: string): ArenaPromptBankItem[] {
 
 export function addArenaPromptBankItem(
   dataDir: string,
-  input: { title: string; prompt: string; category?: string },
+  input: { title: string; prompt: string; category?: string; difficulty?: ArenaPromptDifficulty },
 ): ArenaPromptBankItem {
   const title = String(input.title ?? "").trim();
   const prompt = String(input.prompt ?? "").trim();
   const category = typeof input.category === "string" && input.category.trim() ? input.category.trim() : "自定义";
+  const difficulty = normalizeArenaPromptDifficulty(input.difficulty);
 
   if (!title) {
     throw new Error("题目名称 (title) 不能为空");
@@ -2948,6 +3134,7 @@ export function addArenaPromptBankItem(
     title: title.slice(0, 120),
     prompt: prompt.slice(0, 8000),
     category: category.slice(0, 40),
+    difficulty,
     isBuiltin: false,
     createdAt: Date.now(),
   };

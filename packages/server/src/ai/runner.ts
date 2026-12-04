@@ -24,6 +24,8 @@ import {
   SERVER_PORT,
   type ScoreboardDomainId,
   type TaskLineItem,
+  type TeamPermissionDomain,
+  type TeamPermissionsConfig,
   type WorkflowDefinition,
   type WorkflowExecutionMode,
   compileSkillForModel,
@@ -1080,6 +1082,53 @@ export function getActiveTurnWorkflowSnapshot(
   return undefined;
 }
 
+const TEAM_PERMISSION_DOMAIN_LABELS: Array<{ domain: TeamPermissionDomain; label: string }> = [
+  { domain: "read_chat", label: "对话只读" },
+  { domain: "edit_content", label: "文档/表格/文件编辑" },
+  { domain: "code_system", label: "代码/终端/系统操作" },
+  { domain: "external_comms", label: "对外通信（邮件/IM）" },
+  { domain: "finance_trade", label: "资金/交易/支付" },
+  { domain: "sensitive_admin", label: "敏感管理（删除/密钥/权限）" },
+];
+
+function formatTeamPermissionsPromptSummary(
+  projectName: string,
+  perms: TeamPermissionsConfig,
+  snap: AppBootstrapSnapshot,
+): string {
+  const resolveMemberLabel = (key: string): string => {
+    if (key === "me" || key === snap.me.id) return snap.me.name || "主人";
+    const friend = snap.friends.find((f) => f.id === key);
+    return friend?.name ?? key;
+  };
+  const grants = perms.memberGrants ?? {};
+  const multisig = perms.multisigRules ?? {};
+  const domainLines = TEAM_PERMISSION_DOMAIN_LABELS.map(({ domain, label }) => {
+    if (domain === "read_chat") {
+      return `- ${domain}（${label}）: 全员直接允许`;
+    }
+    const ms = multisig[domain];
+    if (ms && ms.requiredApprovals >= 2) {
+      return `- ${domain}（${label}）: 多签审批（需 ${ms.requiredApprovals} 人同意，含主人在内执行前必须先发审批卡片）`;
+    }
+    const granted = Object.entries(grants)
+      .filter(([, ds]) => Array.isArray(ds) && ds.includes(domain))
+      .map(([k]) => resolveMemberLabel(k));
+    if (granted.length > 0) {
+      return `- ${domain}（${label}）: 直接允许 [${granted.join("、")}]；其余成员需先发审批卡片`;
+    }
+    return `- ${domain}（${label}）: 全员执行前需先发审批卡片`;
+  });
+  const lines = [`[团队「${projectName}」权限策略 — 涉及未授权或多签领域时必须先发起 ActionCard 审批]`, ...domainLines];
+  if (Array.isArray(perms.customRules) && perms.customRules.length > 0) {
+    const customSummary = perms.customRules
+      .map((r) => `${r.text}（需 ${r.requiredApprovals} 人审批）`)
+      .join("；");
+    lines.push(`- 自定义规则: ${customSummary}`);
+  }
+  return lines.join("\n");
+}
+
 export function buildSystemContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -1414,6 +1463,9 @@ export function buildSystemContext(
       }
     } else if (project.sharedMarkdown?.trim()) {
       parts.push(`[Project: ${project.name}]\n${project.sharedMarkdown.trim()}`);
+    }
+    if (project.permissions) {
+      parts.push(formatTeamPermissionsPromptSummary(project.name, project.permissions, snap));
     }
   } else if (group?.normDocs?.length) {
     const groupNorms = group.normDocs

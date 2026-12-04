@@ -14,6 +14,7 @@ import {
   isImPluginId,
   listImPlugins,
   queryImPluginMessages,
+  startImPluginLogin,
   toggleImPlugin,
   updateImPluginAuth,
 } from "./runtime/im-plugins.ts";
@@ -99,6 +100,22 @@ export async function handlePluginsI18nMutationRoute(
       handled: true,
       status: 200,
       payload: { ok: true, plugin, plugins: listImPlugins(store.dataDir) },
+    };
+  }
+
+  if (method === "POST" && (params = matchPath(pathname, "/api/im-plugins/:id/login"))) {
+    const pluginId = params.id!;
+    if (!isImPluginId(pluginId)) {
+      return { handled: true, status: 404, payload: { ok: false, error: `IM plugin not found: ${pluginId}` } };
+    }
+    const accountLabel = typeof body.accountLabel === "string" ? body.accountLabel : undefined;
+    const credential = typeof body.credential === "string" ? body.credential : undefined;
+    const res = await startImPluginLogin(store.dataDir, pluginId, { accountLabel, credential });
+    store.mutate("im_plugin_login_started", () => null);
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: { ...res, plugins: listImPlugins(store.dataDir) },
     };
   }
 

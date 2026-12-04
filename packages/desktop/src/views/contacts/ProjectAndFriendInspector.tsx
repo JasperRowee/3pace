@@ -1,4 +1,13 @@
-import type { Friend, FriendRemoteControlPolicy, Project } from "@3pace/shared";
+import type {
+  Bot,
+  Friend,
+  FriendRemoteControlPolicy,
+  Project,
+  TeamCustomPermissionRule,
+  TeamPermissionDomain,
+  TeamPermissionsConfig,
+  TeamRole,
+} from "@3pace/shared";
 import {
   Badge,
   BotAvatar,
@@ -26,12 +35,14 @@ import {
   RefreshCw,
   Save,
   Search,
+  Shield,
   ShieldAlert,
   Trash2,
   Unlock,
   UserMinus,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
@@ -43,6 +54,47 @@ import {
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
 import { applyBotExclusiveAffiliation } from "./botAffiliation.ts";
+
+const TEAM_ROLE_LABEL: Record<TeamRole, string> = {
+  owner: "主人",
+  admin: "管理员",
+  member: "成员",
+};
+
+const TEAM_PERMISSION_DOMAINS: ReadonlyArray<{
+  key: TeamPermissionDomain;
+  label: string;
+  shortLabel: string;
+  locked?: boolean;
+}> = [
+  { key: "read_chat", label: "对话与只读", shortLabel: "对话只读", locked: true },
+  { key: "edit_content", label: "文件与内容编辑", shortLabel: "文件编辑" },
+  { key: "code_system", label: "代码与系统执行", shortLabel: "代码系统" },
+  { key: "external_comms", label: "对外沟通与发布", shortLabel: "对外发布" },
+  { key: "finance_trade", label: "资金与交易执行", shortLabel: "资金交易" },
+  { key: "sensitive_admin", label: "敏感删除与配置", shortLabel: "敏感配置" },
+];
+
+const ACTIONABLE_DOMAINS = TEAM_PERMISSION_DOMAINS.filter((d) => !d.locked);
+
+function isPersonalAssistantBot(bot: Bot, assistantBotId?: string | null): boolean {
+  return (
+    bot.id === "bot_assistant" ||
+    Boolean(assistantBotId && bot.id === assistantBotId) ||
+    Boolean((bot as Bot & { isPersonalAssistant?: boolean }).isPersonalAssistant)
+  );
+}
+
+function buildNormalizedPermissions(project: Project): TeamPermissionsConfig {
+  const existing = project.permissions;
+  return {
+    memberRoles: { ...(existing?.memberRoles ?? {}) },
+    memberGrants: { ...(existing?.memberGrants ?? {}) },
+    multisigRules: { ...(existing?.multisigRules ?? {}) },
+    customRules: [...(existing?.customRules ?? [])],
+    updatedAt: existing?.updatedAt,
+  };
+}
 
 function SimpleMarkdownPreview({ markdown }: { markdown: string }) {
   const lines = (markdown ?? "").split(/\r?\n/);
@@ -120,6 +172,7 @@ export function ProjectInspector({
   onDeleted?: () => void;
 }) {
   const { snapshot, updateProject, updateBot, updateGroup, openThread, refreshSnapshot } = useAppState();
+  const [projectTab, setProjectTab] = useState<"overview" | "permissions">("overview");
   const [projMd, setProjMd] = useState(project.sharedMarkdown ?? "");
   const [mdExpanded, setMdExpanded] = useState(false);
   const [mdMode, setMdMode] = useState<"preview" | "edit">("preview");
@@ -128,6 +181,14 @@ export function ProjectInspector({
   const [affiliationBusyId, setAffiliationBusyId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // Team permissions state
+  const [permSaving, setPermSaving] = useState(false);
+  const [roleBusyKey, setRoleBusyKey] = useState<string | null>(null);
+  const [permError, setPermError] = useState<string | null>(null);
+  const [addingCustomRule, setAddingCustomRule] = useState(false);
+  const [customRuleText, setCustomRuleText] = useState("");
+  const [customRuleApprovals, setCustomRuleApprovals] = useState<number>(2);
 
   // New project group modal state
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -146,6 +207,7 @@ export function ProjectInspector({
   const [removeFriendBusy, setRemoveFriendBusy] = useState(false);
 
   useEffect(() => {
+    setProjectTab("overview");
     setProjMd(project.sharedMarkdown ?? "");
     setMdSaved(false);
     setMdExpanded(false);
@@ -156,6 +218,10 @@ export function ProjectInspector({
     setInviteFriendsOpen(false);
     setSelectedInviteIds([]);
     setRemoveFriendTarget(null);
+    setPermError(null);
+    setAddingCustomRule(false);
+    setCustomRuleText("");
+    setCustomRuleApprovals(2);
   }, [project.id, project.sharedMarkdown]);
 
   const projectGroups = useMemo(
@@ -237,6 +303,10 @@ export function ProjectInspector({
   };
 
   const handleSetExclusive = async (botId: string, exclusiveProjectId: string | null) => {
+    const targetBot = snapshot.bots.find((b) => b.id === botId);
+    if (exclusiveProjectId && targetBot && isPersonalAssistantBot(targetBot, snapshot.me.assistantBotId)) {
+      return;
+    }
     setAffiliationBusyId(botId);
     try {
       await applyBotExclusiveAffiliation({
@@ -251,6 +321,138 @@ export function ProjectInspector({
     } finally {
       setAffiliationBusyId(null);
     }
+  };
+
+  // Team members & permissions calculations
+  const normalizedPerms = useMemo(() => buildNormalizedPermissions(project), [project]);
+
+  const teamMembers = useMemo(() => {
+    const list: Array<{
+      key: string;
+      name: string;
+      avatarUrl?: string | null;
+      isMe: boolean;
+      role: TeamRole;
+    }> = [];
+    const rolesMap = normalizedPerms.memberRoles;
+    const isLocalOwnerDefault = !project.ownerNodeId || project.ownerNodeId === snapshot.me.id;
+    const myRole: TeamRole =
+      rolesMap["me"] ??
+      (snapshot.me.id ? rolesMap[snapshot.me.id] : undefined) ??
+      (isLocalOwnerDefault ? "owner" : "member");
+
+    list.push({
+      key: "me",
+      name: snapshot.me.name || "我",
+      avatarUrl: snapshot.me.avatarUrl,
+      isMe: true,
+      role: myRole,
+    });
+
+    for (const fr of projectFriends) {
+      const friendRole: TeamRole =
+        rolesMap[fr.id] ??
+        (fr.irohNodeId ? rolesMap[fr.irohNodeId] : undefined) ??
+        (project.ownerNodeId && fr.irohNodeId && project.ownerNodeId === fr.irohNodeId ? "owner" : "member");
+      list.push({
+        key: fr.id,
+        name: fr.name,
+        avatarUrl: fr.avatarUrl,
+        isMe: false,
+        role: friendRole,
+      });
+    }
+    return list;
+  }, [normalizedPerms.memberRoles, project.ownerNodeId, projectFriends, snapshot.me]);
+
+  const localRole: TeamRole = teamMembers[0]?.role ?? "owner";
+  const isOwner = localRole === "owner";
+  const canEditPermissions = localRole === "owner" || localRole === "admin";
+
+  const handleUpdateMemberRole = async (memberKey: string, nextRole: TeamRole) => {
+    if (!isOwner || roleBusyKey) return;
+    setRoleBusyKey(memberKey);
+    setPermError(null);
+    try {
+      const res = await desktopApi.updateProjectMemberRole(project.id, memberKey, nextRole);
+      if (!res.ok) {
+        setPermError(res.error || "更新成员角色失败");
+      } else {
+        await refreshSnapshot();
+      }
+    } finally {
+      setRoleBusyKey(null);
+    }
+  };
+
+  const savePermissionsConfig = async (nextConfig: TeamPermissionsConfig) => {
+    if (!canEditPermissions || permSaving) return;
+    setPermSaving(true);
+    setPermError(null);
+    try {
+      const res = await desktopApi.updateProjectPermissions(project.id, {
+        ...nextConfig,
+        updatedAt: Date.now(),
+      });
+      if (!res.ok) {
+        setPermError(res.error || "保存团队权限失败");
+      } else {
+        await refreshSnapshot();
+      }
+    } finally {
+      setPermSaving(false);
+    }
+  };
+
+  const handleToggleMemberGrant = (memberKey: string, domain: TeamPermissionDomain) => {
+    if (!canEditPermissions || domain === "read_chat") return;
+    const next = buildNormalizedPermissions(project);
+    const current = new Set<TeamPermissionDomain>(next.memberGrants[memberKey] ?? []);
+    if (current.has(domain)) {
+      current.delete(domain);
+    } else {
+      current.add(domain);
+    }
+    current.add("read_chat");
+    next.memberGrants[memberKey] = Array.from(current);
+    void savePermissionsConfig(next);
+  };
+
+  const handleChangeMultisig = (domain: TeamPermissionDomain, requiredApprovals: number) => {
+    if (!canEditPermissions) return;
+    const next = buildNormalizedPermissions(project);
+    if (requiredApprovals <= 1) {
+      delete next.multisigRules[domain];
+    } else {
+      next.multisigRules[domain] = {
+        ...(next.multisigRules[domain] ?? {}),
+        requiredApprovals,
+      };
+    }
+    void savePermissionsConfig(next);
+  };
+
+  const handleAddCustomRule = () => {
+    const cleanText = customRuleText.trim();
+    if (!canEditPermissions || !cleanText) return;
+    const next = buildNormalizedPermissions(project);
+    const newRule: TeamCustomPermissionRule = {
+      id: `rule_${Date.now().toString(36)}`,
+      text: cleanText,
+      requiredApprovals: Math.max(2, customRuleApprovals),
+    };
+    next.customRules = [...(next.customRules ?? []), newRule];
+    setCustomRuleText("");
+    setCustomRuleApprovals(2);
+    setAddingCustomRule(false);
+    void savePermissionsConfig(next);
+  };
+
+  const handleDeleteCustomRule = (ruleId: string) => {
+    if (!canEditPermissions) return;
+    const next = buildNormalizedPermissions(project);
+    next.customRules = (next.customRules ?? []).filter((r) => r.id !== ruleId);
+    void savePermissionsConfig(next);
   };
 
   const handleConfirmInviteFriends = async () => {
@@ -360,21 +562,32 @@ export function ProjectInspector({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {confirmDelete ? (
-              <>
-                <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
-                  取消
+            <SegmentedControl
+              size="sm"
+              value={projectTab}
+              onChange={setProjectTab}
+              options={[
+                { value: "overview", label: "概览" },
+                { value: "permissions", label: "权限" },
+              ]}
+            />
+            {isOwner ? (
+              confirmDelete ? (
+                <>
+                  <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
+                    取消
+                  </Button>
+                  <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteProject()}>
+                    <Trash2 size={13} />
+                    {deleting ? "解散中…" : "确认解散"}
+                  </Button>
+                </>
+              ) : (
+                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
+                  <Trash2 size={13} /> 解散团队
                 </Button>
-                <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteProject()}>
-                  <Trash2 size={13} />
-                  {deleting ? "删除中…" : "确认删除"}
-                </Button>
-              </>
-            ) : (
-              <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
-                <Trash2 size={13} /> 删除项目
-              </Button>
-            )}
+              )
+            ) : null}
             <Button
               size="sm"
               variant="primary"
@@ -441,6 +654,8 @@ export function ProjectInspector({
         </div>
       </div>
 
+      {projectTab === "overview" ? (
+        <>
       {/* Borderless / Subtle-Fill Member Selection Card (Zero heavy black borders!) */}
       <div
         className="flex flex-col gap-4 rounded-[16px] p-5"
@@ -659,27 +874,29 @@ export function ProjectInspector({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleSetExclusive(bot.id, project.id);
-                        }}
-                        onKeyDown={(e) => e.stopPropagation()}
-                        title="设为仅属于本项目的专属成员，并自动从其他项目中移出"
-                        className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                        style={{
-                          background: "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          fontSize: 10.5,
-                          fontWeight: 520,
-                          color: "var(--ink-secondary)",
-                        }}
-                      >
-                        <Lock size={10} />
-                        <span>设为本项目专属</span>
-                      </button>
+                      {!isPersonalAssistantBot(bot, snapshot.me.assistantBotId) ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleSetExclusive(bot.id, project.id);
+                          }}
+                          onKeyDown={(e) => e.stopPropagation()}
+                          title="设为仅属于本项目的专属成员，并自动从其他项目中移出"
+                          className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          style={{
+                            background: "var(--bg-card)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <Lock size={10} />
+                          <span>设为本项目专属</span>
+                        </button>
+                      ) : null}
 
                       <span
                         className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
@@ -952,59 +1169,467 @@ export function ProjectInspector({
         )}
       </div>
 
-      {/* Calm Hairline Content Policy Switches */}
-      <div
-        className="flex flex-col gap-3 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-      >
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2">
-              <ShieldAlert size={14.5} style={{ color: "var(--ink-secondary)" }} />
-              <span style={{ fontSize: 14, fontWeight: 600 }}>项目共享内容权限</span>
+        </>
+      ) : (
+        /* Unified 「权限」 Panel */
+        <div className="flex flex-col gap-5">
+          {permError ? (
+            <div
+              className="flex items-center justify-between gap-2 rounded-[12px] px-4 py-2.5"
+              style={{
+                background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                border: "0.5px solid color-mix(in srgb, var(--status-danger) 24%, transparent)",
+                fontSize: 12,
+                color: "var(--status-danger)",
+              }}
+            >
+              <span>{permError}</span>
+              <button
+                type="button"
+                onClick={() => setPermError(null)}
+                className="border-0 bg-transparent p-0 text-current cursor-pointer"
+              >
+                <X size={13} />
+              </button>
             </div>
-            <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-              对全体项目成员生效，成员调用各自电脑上的 Bot 时同样受服务端强校验约束。
+          ) : null}
+
+          {/* 1. 成员角色 */}
+          <div
+            className="flex flex-col gap-3.5 rounded-[16px] p-5"
+            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Shield size={14.5} style={{ color: "var(--ink-secondary)" }} />
+                  <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>成员角色</span>
+                </div>
+                <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  主人可解散/管管理员；管理员可拉人/踢成员/配权限；所有人仅管自己名下机器人
+                </div>
+              </div>
+              <span
+                className="rounded-full px-2.5 py-0.5"
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                我的角色：{TEAM_ROLE_LABEL[localRole]}
+              </span>
+            </div>
+
+            <div
+              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {teamMembers.map((member) => {
+                const isMemberOwner = member.role === "owner";
+                const canChangeRole = isOwner && !member.isMe && !isMemberOwner;
+                const isBusy = roleBusyKey === member.key;
+
+                return (
+                  <div
+                    key={member.key}
+                    className="flex items-center justify-between gap-3 px-4 py-2.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={28} />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {member.name}
+                          </span>
+                          {member.isMe ? (
+                            <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>（我）</span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      {canChangeRole ? (
+                        <div
+                          className="inline-flex items-center rounded-full p-0.5"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          {(["admin", "member"] as const).map((roleOpt) => {
+                            const active = member.role === roleOpt;
+                            return (
+                              <button
+                                key={roleOpt}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  if (!active) void handleUpdateMemberRole(member.key, roleOpt);
+                                }}
+                                className="rounded-full border-0 px-2.5 py-0.5 cursor-pointer transition-colors disabled:opacity-50"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: active ? 500 : 400,
+                                  background: active ? "var(--ink-primary)" : "transparent",
+                                  color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                }}
+                              >
+                                {TEAM_ROLE_LABEL[roleOpt]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span
+                          className="rounded-full px-2.5 py-0.5"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 500,
+                            background: isMemberOwner ? "var(--ink-primary)" : "var(--bg-subtle)",
+                            color: isMemberOwner ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                            border: isMemberOwner ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          {TEAM_ROLE_LABEL[member.role]}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
-          <Badge tone="neutral">服务端强校验</Badge>
-        </div>
 
-        <div
-          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-          style={{
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-            borderColor: "var(--edge-hairline)",
-          }}
-        >
-          {(
-            [
-              ["allowMemberDocEdit", "允许成员改写文档"],
-              ["allowMemberSheetWrite", "允许成员写入表格"],
-              ["allowMemberMiniAppWrite", "允许成员操作小程序"],
-              ["allowMemberExport", "允许导出数据与 CSV"],
-              ["allowExternalShare", "允许向项目外分享内容"],
-            ] as const
-          ).map(([key, label]) => (
-            <div
-              key={key}
-              className="flex items-center justify-between gap-3 px-4 py-2.5"
-              style={{ borderColor: "var(--edge-hairline)" }}
-            >
-              <span style={{ fontSize: 13, color: "var(--ink-primary)" }}>{label}</span>
-              <Switch
-                checked={Boolean(project.contentPolicy?.[key])}
-                onChange={(next) =>
-                  void updateProject(project.id, {
-                    contentPolicy: { ...project.contentPolicy, [key]: next },
-                  })
-                }
-              />
+          {/* 2. 6 大业务直通权限矩阵 */}
+          <div
+            className="flex flex-col gap-3.5 rounded-[16px] p-5"
+            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldAlert size={14.5} style={{ color: "var(--ink-secondary)" }} />
+                  <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    6 大业务直通权限矩阵
+                  </span>
+                </div>
+                <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  勾选 = 免审批直通（主人也需勾选）；未勾选 = Bot 自动发确认卡给有该权限的人，1 人同意即执行
+                </div>
+              </div>
+              <Badge tone="neutral">{canEditPermissions ? (permSaving ? "保存中…" : "可编辑") : "仅只读"}</Badge>
             </div>
-          ))}
+
+            <div
+              className="overflow-x-auto rounded-[12px]"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
+                    <th
+                      className="px-3.5 py-2.5"
+                      style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)", minWidth: 128 }}
+                    >
+                      成员
+                    </th>
+                    {TEAM_PERMISSION_DOMAINS.map((domain) => (
+                      <th
+                        key={domain.key}
+                        title={domain.label}
+                        className="px-2 py-2.5 text-center"
+                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", minWidth: 82 }}
+                      >
+                        <div>{domain.shortLabel}</div>
+                        {domain.locked ? (
+                          <div style={{ fontSize: 10, fontWeight: 400, color: "var(--ink-muted)" }}>默认直通</div>
+                        ) : null}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {teamMembers.map((member, rowIdx) => {
+                    const grants = new Set<TeamPermissionDomain>(normalizedPerms.memberGrants[member.key] ?? []);
+                    return (
+                      <tr
+                        key={member.key}
+                        style={{
+                          borderTop: rowIdx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                        }}
+                      >
+                        <td className="px-3.5 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={22} />
+                            <div className="min-w-0">
+                              <div
+                                className="truncate"
+                                style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)", maxWidth: 110 }}
+                              >
+                                {member.name}
+                              </div>
+                              <div style={{ fontSize: 10.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                {TEAM_ROLE_LABEL[member.role]}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        {TEAM_PERMISSION_DOMAINS.map((domain) => {
+                          const checked = domain.locked ? true : grants.has(domain.key);
+                          const disabled = Boolean(domain.locked) || !canEditPermissions || permSaving;
+                          return (
+                            <td key={domain.key} className="px-2 py-2.5 text-center">
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={checked}
+                                aria-label={`${member.name} - ${domain.label}`}
+                                disabled={disabled}
+                                onClick={() => handleToggleMemberGrant(member.key, domain.key)}
+                                className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-[5px] transition-colors disabled:cursor-not-allowed"
+                                style={{
+                                  background: checked ? "var(--ink-primary)" : "var(--bg-card)",
+                                  border: checked
+                                    ? "0.5px solid var(--ink-primary)"
+                                    : "0.5px solid var(--edge-strong)",
+                                  color: checked ? "var(--bg-canvas)" : "transparent",
+                                  opacity: domain.locked ? 0.5 : !canEditPermissions ? 0.65 : 1,
+                                  cursor: disabled ? "not-allowed" : "pointer",
+                                }}
+                              >
+                                {checked ? <Check size={11} strokeWidth={2.4} /> : null}
+                              </button>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 3. 多人审批（多签）规则 + 自定义规则 */}
+          <div
+            className="flex flex-col gap-4 rounded-[16px] p-5"
+            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                  多人审批（多签）规则
+                </div>
+                <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  设为 2 人及以上时，所有人（含主人）均不可绕过，需达到对应人数同意方可执行
+                </div>
+              </div>
+              <Badge tone="neutral">服务端强校验</Badge>
+            </div>
+
+            <div
+              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {ACTIONABLE_DOMAINS.map((domain) => {
+                const reqCount = normalizedPerms.multisigRules[domain.key]?.requiredApprovals ?? 1;
+                return (
+                  <div
+                    key={domain.key}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-primary)" }}>
+                      {domain.label}
+                    </span>
+
+                    <div
+                      className="inline-flex items-center rounded-full p-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {(
+                        [
+                          { val: 1, label: "单签 (默认)" },
+                          { val: 2, label: "需 2 人" },
+                          { val: 3, label: "需 3 人" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = reqCount === opt.val;
+                        return (
+                          <button
+                            key={opt.val}
+                            type="button"
+                            disabled={!canEditPermissions || permSaving}
+                            onClick={() => {
+                              if (!active) handleChangeMultisig(domain.key, opt.val);
+                            }}
+                            className="rounded-full border-0 px-2.5 py-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? 500 : 400,
+                              background: active ? "var(--ink-primary)" : "transparent",
+                              color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                              cursor: !canEditPermissions ? "not-allowed" : "pointer",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Compact Custom Rules List */}
+            <div className="flex flex-col gap-2.5 pt-2" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  自定义规则 ({(normalizedPerms.customRules ?? []).length})
+                </span>
+                {canEditPermissions ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setAddingCustomRule((v) => !v)}
+                  >
+                    <Plus size={11.5} />
+                    <span>添加规则</span>
+                  </Button>
+                ) : null}
+              </div>
+
+              {addingCustomRule && canEditPermissions ? (
+                <div
+                  className="flex flex-wrap items-center gap-2 rounded-[10px] p-2.5"
+                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    value={customRuleText}
+                    onChange={(e) => setCustomRuleText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddCustomRule();
+                      } else if (e.key === "Escape") {
+                        setAddingCustomRule(false);
+                      }
+                    }}
+                    placeholder="例如：单笔超过 $10,000 需 2 人审批"
+                    className="tp-input h-8 min-w-[200px] flex-1 px-2.5"
+                    style={{ fontSize: 12 }}
+                  />
+                  <select
+                    value={customRuleApprovals}
+                    onChange={(e) => setCustomRuleApprovals(Number(e.target.value))}
+                    className="tp-input h-8 px-2"
+                    style={{ fontSize: 12 }}
+                  >
+                    <option value={2}>需 2 人审批</option>
+                    <option value={3}>需 3 人审批</option>
+                  </select>
+                  <Button size="xs" variant="ghost" onClick={() => setAddingCustomRule(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={!customRuleText.trim() || permSaving}
+                    onClick={handleAddCustomRule}
+                  >
+                    保存
+                  </Button>
+                </div>
+              ) : null}
+
+              {(normalizedPerms.customRules ?? []).length === 0 ? (
+                <div
+                  className="rounded-[10px] px-3.5 py-2.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px dashed var(--edge-hairline)",
+                    fontSize: 12,
+                    fontWeight: 400,
+                    color: "var(--ink-muted)",
+                  }}
+                >
+                  暂无自定义规则，例如「单笔超过 $10,000 需 2 人审批」或「向生产环境发版需 2 人确认」。
+                </div>
+              ) : (
+                <div
+                  className="flex flex-col divide-y overflow-hidden rounded-[10px]"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    borderColor: "var(--edge-hairline)",
+                  }}
+                >
+                  {(normalizedPerms.customRules ?? []).map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <span style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-primary)" }}>
+                        {rule.text}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span
+                          className="tp-tabular rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 500,
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          需 {rule.requiredApprovals} 人
+                        </span>
+                        {canEditPermissions ? (
+                          <button
+                            type="button"
+                            aria-label="删除规则"
+                            onClick={() => handleDeleteCustomRule(rule.id)}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Create Project Group Modal */}
       <Modal

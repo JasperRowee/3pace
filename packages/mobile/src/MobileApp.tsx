@@ -60,6 +60,11 @@ export function MobileApp({
   const { isDuoWide, isSplitWide, railEdge } = useDuoLayout({ embeddedPreview });
 
   const [activeTab, setActiveTab] = useState<MobileTabId>("chats");
+  const [contactsTarget, setContactsTarget] = useState<{
+    section: "friends" | "bots" | "projects";
+    projectId?: string | null;
+    nonce: number;
+  } | null>(null);
   const [stack, setStack] = useState<StackScreenState[]>([]);
   const [selectedSplitThreadId, setSelectedSplitThreadId] = useState<string | null>(null);
 
@@ -96,6 +101,11 @@ export function MobileApp({
   const openMeTab = () => {
     setStack([]);
     setActiveTab("me");
+  };
+  const openTeam = (projectId?: string | null) => {
+    setStack([]);
+    setContactsTarget({ section: "projects", projectId: projectId ?? null, nonce: Date.now() });
+    setActiveTab("contacts");
   };
 
   // Seamlessly promote a pushed chat screen into inline split view when unfolding on iPhone Duo
@@ -292,6 +302,7 @@ export function MobileApp({
                     onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
                     onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
                     onOpenThread={openThread}
+                    onOpenTeam={openTeam}
                     onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
                     onOpenMe={openMeTab}
                     onRefresh={onRefresh}
@@ -371,6 +382,7 @@ export function MobileApp({
                 onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
                 onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
                 onOpenThread={openThread}
+                onOpenTeam={openTeam}
                 onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
                 onOpenMe={openMeTab}
                 onRefresh={onRefresh}
@@ -394,6 +406,9 @@ export function MobileApp({
             snapshot={snapshot}
             api={api}
             connectionState={connectionState}
+            initialSection={contactsTarget?.section}
+            initialProjectId={contactsTarget?.projectId}
+            initialTargetNonce={contactsTarget?.nonce}
             projectPolicyOverrides={projectPolicyOverrides}
             projectMdOverrides={projectMdOverrides}
             botPolicyOverrides={botPolicyOverrides}

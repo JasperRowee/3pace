@@ -41,7 +41,6 @@ export function MobileSubscriptionSheet({
   const [editingId, setEditingId] = useState<string | null>(initialEditAccountId ?? null);
   const [renewalDayDraft, setRenewalDayDraft] = useState("");
   const [costDraft, setCostDraft] = useState("");
-  const [cycleDraft, setCycleDraft] = useState<"monthly" | "yearly">("monthly");
   const [saving, setSaving] = useState(false);
 
   const totalMonthlyUsd = useMemo(
@@ -53,7 +52,6 @@ export function MobileSubscriptionSheet({
     setEditingId(row.accountId);
     setRenewalDayDraft(row.renewalDay ? String(row.renewalDay) : "");
     setCostDraft(typeof row.monthlyCostUsd === "number" ? String(row.monthlyCostUsd) : "");
-    setCycleDraft(row.billingCycle === "yearly" ? "yearly" : "monthly");
   };
 
   React.useEffect(() => {
@@ -84,7 +82,7 @@ export function MobileSubscriptionSheet({
         engine: row.engine,
         renewalDay: validDay,
         monthlyCostUsd: validCost,
-        billingCycle: cycleDraft,
+        billingCycle: row.billingCycle ?? "monthly",
       });
       if (ok) {
         setEditingId(null);
@@ -397,39 +395,7 @@ export function MobileSubscriptionSheet({
                         </label>
                       </div>
 
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div style={{ display: "inline-flex", gap: 6 }}>
-                          {(
-                            [
-                              { id: "monthly", label: "月付" },
-                              { id: "yearly", label: "年付" },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setCycleDraft(opt.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 30,
-                                minHeight: 30,
-                                padding: "0 11px",
-                                borderRadius: 999,
-                                border:
-                                  cycleDraft === opt.id
-                                    ? "0.5px solid var(--m-capsule-bg)"
-                                    : "0.5px solid var(--m-border)",
-                                background: cycleDraft === opt.id ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                                color: cycleDraft === opt.id ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                                fontSize: 12,
-                                fontWeight: 500,
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
-
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
                         <button
                           type="button"
                           disabled={saving}

@@ -248,6 +248,23 @@ export function ChatInspectorSheet({
     }
   };
 
+  const handleHeartbeatQuietHours = async (patch: { quietHoursStart?: string; quietHoursEnd?: string }) => {
+    if (heartbeatSaving) return;
+    const nextStart = patch.quietHoursStart ?? heartbeat.quietHoursStart ?? "23:00";
+    const nextEnd = patch.quietHoursEnd ?? heartbeat.quietHoursEnd ?? "08:00";
+    setHeartbeat((prev) => ({ ...prev, quietHoursStart: nextStart, quietHoursEnd: nextEnd }));
+    setHeartbeatSaving(true);
+    try {
+      const updated = await api.updateAssistantHeartbeat({
+        quietHoursStart: nextStart,
+        quietHoursEnd: nextEnd,
+      });
+      if (updated) setHeartbeat(updated);
+    } finally {
+      setHeartbeatSaving(false);
+    }
+  };
+
   const handleRunHeartbeatNow = async () => {
     if (heartbeatRunning) return;
     setHeartbeatRunning(true);
@@ -389,6 +406,10 @@ export function ChatInspectorSheet({
     group?.defaultResponder.kind === "bot"
       ? group.defaultResponder.botId
       : (group?.defaultResponder.kind ?? "auto");
+
+  const isGroupOwner = Boolean(
+    group && (!group.ownerNodeId || !snapshot.me.irohNodeId || group.ownerNodeId === snapshot.me.irohNodeId),
+  );
 
   const activeFriends = snapshot.friends.filter((f) => !f.removedByPeer);
   const dmCandidateFriends = activeFriends.filter((f) => f.id !== targetDmFriend?.id);
@@ -1336,14 +1357,50 @@ export function ChatInspectorSheet({
                     </div>
                   </div>
 
-                  {heartbeat.quietHoursStart && heartbeat.quietHoursEnd && (
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, color: "var(--m-ink-3)" }}>
-                      <span>{t("settings.quiet_hours", "免打扰时段")}</span>
-                      <span className="tp-tabular">
-                        {heartbeat.quietHoursStart}–{heartbeat.quietHoursEnd}
-                      </span>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, color: "var(--m-ink-2)" }}>
+                    <span>{t("settings.quiet_hours", "免打扰时段")}</span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <input
+                        type="time"
+                        aria-label="免打扰开始时间"
+                        disabled={heartbeatSaving}
+                        value={heartbeat.quietHoursStart || "23:00"}
+                        onChange={(e) => void handleHeartbeatQuietHours({ quietHoursStart: e.target.value })}
+                        className="tp-tabular"
+                        style={{
+                          height: 26,
+                          padding: "0 7px",
+                          borderRadius: 8,
+                          border: "1px solid var(--m-border)",
+                          background: "var(--m-card-soft)",
+                          color: "var(--m-ink)",
+                          fontSize: 11.5,
+                          fontWeight: 400,
+                          outline: "none",
+                        }}
+                      />
+                      <span style={{ color: "var(--m-ink-3)" }}>–</span>
+                      <input
+                        type="time"
+                        aria-label="免打扰结束时间"
+                        disabled={heartbeatSaving}
+                        value={heartbeat.quietHoursEnd || "08:00"}
+                        onChange={(e) => void handleHeartbeatQuietHours({ quietHoursEnd: e.target.value })}
+                        className="tp-tabular"
+                        style={{
+                          height: 26,
+                          padding: "0 7px",
+                          borderRadius: 8,
+                          border: "1px solid var(--m-border)",
+                          background: "var(--m-card-soft)",
+                          color: "var(--m-ink)",
+                          fontSize: 11.5,
+                          fontWeight: 400,
+                          outline: "none",
+                        }}
+                      />
                     </div>
-                  )}
+                  </div>
 
                   {/* Run Heartbeat Now trigger */}
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
@@ -1512,8 +1569,8 @@ export function ChatInspectorSheet({
                 )}
               </div>
 
-              {/* Dissolve / Leave Group (Inline 2-step confirmation) */}
-              {group && (
+              {/* Dissolve Group (Owner only, Inline 2-step confirmation) */}
+              {group && isGroupOwner && (
                 <div
                   style={{
                     borderRadius: 13,
@@ -1536,16 +1593,16 @@ export function ChatInspectorSheet({
                         background: "transparent",
                         color: "#DC2626",
                         fontSize: 13.5,
-                        fontWeight: 650,
+                        fontWeight: 500,
                         textAlign: "center",
                         cursor: "pointer",
                       }}
                     >
-                      解散 / 退出群聊
+                      解散群聊
                     </button>
                   ) : (
                     <div style={{ padding: "11px 12px", display: "flex", flexDirection: "column", gap: 9 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600, color: "#DC2626" }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 500, color: "#DC2626" }}>
                         确认解散并删除「{group.name}」？此操作不可撤销。
                       </div>
                       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -1562,7 +1619,7 @@ export function ChatInspectorSheet({
                             background: "#FFFFFF",
                             color: "#4A4F57",
                             fontSize: 12,
-                            fontWeight: 550,
+                            fontWeight: 500,
                           }}
                         >
                           取消
@@ -1581,7 +1638,7 @@ export function ChatInspectorSheet({
                             background: "#DC2626",
                             color: "#FFFFFF",
                             fontSize: 12,
-                            fontWeight: 650,
+                            fontWeight: 500,
                             opacity: deleting ? 0.6 : 1,
                           }}
                         >

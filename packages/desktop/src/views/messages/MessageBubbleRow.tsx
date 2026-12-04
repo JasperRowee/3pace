@@ -1,4 +1,5 @@
 import type {
+  ActionCardPayload,
   Bot,
   ChatAttachment,
   Friend,
@@ -7,11 +8,12 @@ import type {
   SkillItem,
   SkillSharePayload,
 } from "@3pace/shared";
-import { ActionCardView, BotAvatar, Button, ContextCapsuleChip, PersonAvatar, cn } from "@3pace/ui";
+import { Badge, BotAvatar, Button, ContextCapsuleChip, PersonAvatar, cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   Copy,
   CornerUpLeft,
   Download,
@@ -20,14 +22,21 @@ import {
   FileText,
   FolderOpen,
   Forward,
+  Globe,
+  KeyRound,
+  LayoutGrid,
   Loader2,
+  Monitor,
   Pencil,
   Pin,
   PinOff,
   RefreshCw,
   RotateCcw,
+  Share2,
+  ShieldAlert,
   Sparkles,
   Square,
+  Terminal,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -38,6 +47,7 @@ import {
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   formatFileSize,
   resolveAttachmentUrl,
@@ -1007,6 +1017,244 @@ function InlineChangeCard({
   );
 }
 
+const ACTION_SURFACE_META: Record<
+  ActionCardPayload["surface"],
+  { label: string; Icon: typeof Terminal }
+> = {
+  shell: { label: "终端", Icon: Terminal },
+  browser: { label: "浏览器", Icon: Globe },
+  mini_app: { label: "小程序", Icon: LayoutGrid },
+  file_share: { label: "文件共享", Icon: Share2 },
+  os_control: { label: "操作系统", Icon: Monitor },
+};
+
+const ACTION_STATUS_META: Record<
+  ActionCardPayload["status"],
+  { label: string; tone: "neutral" | "online" | "warning" | "danger" }
+> = {
+  pending: { label: "等你确认", tone: "warning" },
+  approved_once: { label: "已允许一次", tone: "online" },
+  approved_session: { label: "本会话已允许", tone: "online" },
+  approved_always: { label: "已一直允许", tone: "online" },
+  signed_in: { label: "已登录", tone: "online" },
+  denied: { label: "已拒绝", tone: "danger" },
+};
+
+function MessageActionCard({
+  card,
+  cardBot,
+  localActorIds,
+  onResolve,
+}: {
+  card: ActionCardPayload;
+  cardBot?: Bot;
+  localActorIds: ReadonlySet<string>;
+  onResolve: (decision: "approved_once" | "approved_always" | "denied" | "signed_in") => void;
+}) {
+  const isExecutionPlan = card.kind === "execution_plan";
+  const surface = ACTION_SURFACE_META[card.surface] ?? ACTION_SURFACE_META.shell;
+  const SurfaceIcon = isExecutionPlan ? ClipboardList : surface.Icon;
+  const statusInfo = isExecutionPlan
+    ? card.status === "pending"
+      ? { label: "待确认", tone: "warning" as const }
+      : card.status === "denied"
+        ? { label: "已取消", tone: "neutral" as const }
+        : { label: "已确认开工", tone: "online" as const }
+    : ACTION_STATUS_META[card.status];
+  const KindIcon = isExecutionPlan
+    ? ClipboardList
+    : card.kind === "login_required"
+      ? KeyRound
+      : ShieldAlert;
+
+  const requiredApprovals = card.requiredApprovals ?? 0;
+  const isMultisig = requiredApprovals > 1;
+  const currentApprovals = card.approvals?.length ?? 0;
+  const isEligibleApprover =
+    !card.eligibleApproverIds ||
+    card.eligibleApproverIds.length === 0 ||
+    card.eligibleApproverIds.some((id) => localActorIds.has(id));
+  const hasLocalApproved = Boolean(
+    card.approvals?.some((a) => localActorIds.has(a.actorId)),
+  );
+
+  return (
+    <div
+      className="tp-surface flex w-full min-w-0 flex-col gap-2.5 rounded-[16px] px-3.5 py-3"
+      style={{
+        maxWidth: isExecutionPlan ? "min(500px, 100%)" : "min(440px, 100%)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="inline-flex min-w-0 items-center gap-1.5">
+          <BotAvatar
+            bot={cardBot ?? { id: card.botId, name: card.botName }}
+            size={20}
+            staticOnly={card.status !== "pending"}
+          />
+          <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+            {cardBot?.name ?? card.botName}
+          </span>
+          <span className="text-[11px] text-[var(--ink-muted)]">·</span>
+          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-tertiary)]">
+            <SurfaceIcon size={11.5} />
+            <span>{isExecutionPlan ? "执行方案待确认" : surface.label}</span>
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isMultisig ? (
+            <span
+              className="tp-tabular rounded-full px-2 py-[1px] text-[10.5px] font-normal text-[var(--ink-secondary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              已同意 {currentApprovals} / {requiredApprovals}
+            </span>
+          ) : null}
+          <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+        </div>
+      </div>
+
+      <div className="flex items-start gap-2">
+        <span
+          className="mt-0.5 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] text-[var(--ink-secondary)]"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <KindIcon size={12.5} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[12.5px] font-medium leading-[1.35] text-[var(--ink-primary)]">
+            {card.kind === "login_required" ? `需要登录 · ${card.targetName}` : card.targetName}
+          </div>
+          {card.actionSummary ? (
+            <div className="mt-0.5 text-[12px] leading-[1.45] text-[var(--ink-secondary)]">
+              {card.actionSummary}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {isExecutionPlan && card.planSteps && card.planSteps.length > 0 ? (
+        <div
+          className="flex flex-col gap-1.5 rounded-[10px] px-2.5 py-2"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {card.planSteps.map((step, idx) => (
+            <div
+              key={`${idx}-${step.slice(0, 24)}`}
+              className="flex items-start gap-1.5 text-[12px] leading-[1.45] text-[var(--ink-primary)]"
+            >
+              <span className="tp-tabular min-w-[16px] shrink-0 pt-[1px] text-[11px] font-medium text-[var(--ink-tertiary)]">
+                {idx + 1}.
+              </span>
+              <span className="min-w-0 flex-1 break-words">{step}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {isExecutionPlan && card.planDispatches && card.planDispatches.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="text-[11px] font-medium text-[var(--ink-tertiary)]">预计派单分工</div>
+          <div className="flex flex-col gap-1">
+            {card.planDispatches.map((dispatch, idx) => (
+              <div
+                key={`${idx}-${dispatch.botName}`}
+                className="flex items-start gap-1.5 rounded-[8px] px-2 py-1.5"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span className="inline-flex shrink-0 items-center gap-1 pt-[1px]">
+                  <span
+                    className="inline-flex h-[18px] items-center rounded-[5px] px-1.5 text-[11px] font-medium text-[var(--ink-primary)]"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {dispatch.botName}
+                  </span>
+                  {dispatch.model ? (
+                    <span
+                      className="font-mono-code inline-flex h-[18px] items-center rounded-[5px] px-1.5 text-[10px] text-[var(--ink-tertiary)]"
+                      style={{
+                        background: "var(--bg-canvas)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {dispatch.model}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="min-w-0 flex-1 break-words text-[11.5px] leading-[1.45] text-[var(--ink-secondary)]">
+                  {dispatch.task}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {card.status === "pending" ? (
+        <div
+          className="flex flex-wrap items-center gap-1.5 pt-2"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          {!isEligibleApprover ? (
+            <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
+              等待有权限成员审批
+            </span>
+          ) : isMultisig && hasLocalApproved ? (
+            <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
+              你已同意（{currentApprovals} / {requiredApprovals}），等待其他有权限成员审批
+            </span>
+          ) : isExecutionPlan ? (
+            <>
+              <Button variant="primary" size="xs" onClick={() => onResolve("approved_once")}>
+                确认开工
+              </Button>
+              <Button variant="secondary" size="xs" onClick={() => onResolve("denied")}>
+                取消
+              </Button>
+            </>
+          ) : card.kind === "login_required" ? (
+            <>
+              <Button variant="primary" size="xs" onClick={() => onResolve("signed_in")}>
+                已登录，继续
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => onResolve("denied")}>
+                取消
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="primary" size="xs" onClick={() => onResolve("approved_once")}>
+                允许这一次
+              </Button>
+              <Button variant="secondary" size="xs" onClick={() => onResolve("approved_always")}>
+                一直允许
+              </Button>
+              <Button variant="danger" size="xs" onClick={() => onResolve("denied")}>
+                拒绝
+              </Button>
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export const MessageBubbleRow = memo(function MessageBubbleRow({
   msg,
   quoted,
@@ -1033,6 +1281,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
+  const { snapshot } = useAppState();
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(msg.text);
@@ -1082,12 +1331,65 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     isRemoteFriend?: boolean;
     senderFriendId?: string | null;
     senderAvatarUrl?: string | null;
+    senderId?: string | null;
+    botId?: string | null;
+    senderAvatarShape?: Bot["avatarShape"] | null;
+    senderAvatarColor?: string | null;
   };
+
+  const resolvedBot = useMemo(() => {
+    const allBots = snapshot.bots;
+    const candidateIds = [
+      bot?.id,
+      msg.senderBotId,
+      rawMsg.senderId,
+      rawMsg.botId,
+      msg.actionCard?.botId,
+    ].filter((id): id is string => Boolean(id && id.trim()));
+
+    for (const id of candidateIds) {
+      const found = allBots.find((b) => b.id === id);
+      if (found) return found;
+    }
+
+    const candidateNames = [bot?.name, msg.senderName, msg.actionCard?.botName]
+      .map((n) => n?.trim().toLowerCase())
+      .filter((n): n is string => Boolean(n));
+
+    for (const needle of candidateNames) {
+      const matches = allBots.filter((b) => b.name.trim().toLowerCase() === needle);
+      if (matches.length > 0) {
+        return matches.find((b) => Boolean(b.avatarShape || b.avatarColor)) ?? matches[0];
+      }
+    }
+
+    return bot;
+  }, [
+    snapshot.bots,
+    bot,
+    msg.senderBotId,
+    msg.senderName,
+    msg.actionCard?.botId,
+    msg.actionCard?.botName,
+    rawMsg.senderId,
+    rawMsg.botId,
+  ]);
+
+  const localActorIds = useMemo(() => {
+    const ids = new Set<string>(["me"]);
+    if (snapshot.me?.id) ids.add(snapshot.me.id);
+    if (snapshot.me?.irohNodeId) ids.add(snapshot.me.irohNodeId);
+    return ids;
+  }, [snapshot.me?.id, snapshot.me?.irohNodeId]);
 
   const isRemoteHuman = Boolean(
     rawMsg.isRemoteFriend ||
       rawMsg.senderFriendId ||
-      (!msg.senderBotId && msg.role !== "user" && msg.role !== "system"),
+      (!msg.senderBotId &&
+        !rawMsg.botId &&
+        !msg.actionCard?.botId &&
+        msg.role !== "user" &&
+        msg.role !== "system"),
   );
 
   const matchedFriend = useMemo(() => {
@@ -1541,7 +1843,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   }
 
   const name =
-    msg.senderName ?? (isRemoteHuman ? matchedFriend?.name ?? "好友" : bot?.name ?? "AI");
+    msg.senderName ?? (isRemoteHuman ? matchedFriend?.name ?? "好友" : resolvedBot?.name ?? bot?.name ?? "AI");
   const remoteAvatarUrl = rawMsg.senderAvatarUrl || matchedFriend?.avatarUrl || undefined;
   const remoteFriendId = matchedFriend?.id ?? rawMsg.senderFriendId ?? null;
   const { toolCalls, bodyText, isStopped } = parseBotMessagePresentation(msg);
@@ -1596,7 +1898,17 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={AVATAR} />
             )
           ) : (
-            <BotAvatar bot={bot ?? { id: msg.senderBotId ?? msg.id, name }} size={AVATAR} />
+            <BotAvatar
+              bot={
+                resolvedBot ?? {
+                  id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
+                  name,
+                  avatarShape: rawMsg.senderAvatarShape ?? undefined,
+                  avatarColor: rawMsg.senderAvatarColor ?? undefined,
+                }
+              }
+              size={AVATAR}
+            />
           )}
         </div>
         <div className="flex min-w-0 max-w-[calc(100%-36px)] flex-col items-start gap-2">
@@ -1714,8 +2026,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           ) : null}
 
           {msg.actionCard ? (
-            <ActionCardView
+            <MessageActionCard
               card={msg.actionCard}
+              cardBot={
+                snapshot.bots.find((b) => b.id === msg.actionCard!.botId) ??
+                snapshot.bots.find(
+                  (b) => b.name.trim().toLowerCase() === msg.actionCard!.botName.trim().toLowerCase(),
+                ) ??
+                resolvedBot
+              }
+              localActorIds={localActorIds}
               onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
             />
           ) : null}

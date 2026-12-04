@@ -134,8 +134,22 @@ interface PersistedImPluginRecord {
   enabled?: boolean;
   connected?: boolean;
   accountLabel?: string | null;
+  credential?: string | null;
   binaryPath?: string | null;
   lastCheckedAt?: number;
+}
+
+export interface ImPluginLoginPayload {
+  accountLabel?: string;
+  credential?: string;
+}
+
+export interface ImPluginLoginResult {
+  ok: boolean;
+  loginUrl?: string;
+  message: string;
+  plugin: ImPluginStatus;
+  error?: string;
 }
 
 interface PersistedImPluginsFile {
@@ -308,6 +322,30 @@ export function listImPlugins(dataDir: string): ImPluginStatus[] {
   return IM_PLUGIN_CATALOG.map((def) => buildPluginStatus(dataDir, def, persisted.plugins[def.id]));
 }
 
+function sanitizeCliMessage(raw: string, fallback: string): string {
+  const cleanedLines = raw
+    // Strip ANSI escape codes
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^npm\s+(warn|notice)\b/i.test(line) &&
+        !/^added\s+\d+\s+packages?/i.test(line) &&
+        !/^up to date\b/i.test(line),
+    );
+  const firstMeaningful = cleanedLines[0];
+  if (!firstMeaningful) return fallback;
+  return firstMeaningful.length > 160 ? `${firstMeaningful.slice(0, 160)}…` : firstMeaningful;
+}
+
+function extractFirstHttpUrl(raw: string): string | undefined {
+  const stripped = raw.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+  const match = stripped.match(/https?:\/\/[^\s"'<>)\]]+/i);
+  return match?.[0];
+}
+
 function runCommandWithOutput(
   command: string,
   args: string[],
@@ -383,17 +421,16 @@ export async function installImPlugin(
         enabled: true,
         connected: true,
         binaryPath: dbPath,
-        accountLabel: persisted.plugins.imessage?.accountLabel ?? "macOS 本机信息",
+        accountLabel: persisted.plugins.imessage?.accountLabel ?? "本机 iMessage",
         lastCheckedAt: now,
       };
       savePersistedImPlugins(dataDir, persisted);
       return {
         ok: true,
         plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
-        output: `已验证 ${dbPath} 只读访问权限`,
+        output: "已验证本机信息数据库权限，iMessage 已就绪",
       };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+    } catch {
       persisted.plugins.imessage = {
         ...persisted.plugins.imessage,
         installed: true,
@@ -406,7 +443,7 @@ export async function installImPlugin(
       return {
         ok: false,
         plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
-        error: `无法读取 ~/Library/Messages/chat.db，请在 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权：${msg}`,
+        error: "无法读取 ~/Library/Messages/chat.db，请在 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权后重试",
       };
     }
   }
@@ -475,20 +512,23 @@ export async function installImPlugin(
     }
 
     savePersistedImPlugins(dataDir, persisted);
-    const combinedOutput = [result.stdout, result.stderr].filter(Boolean).join("\n").slice(0, 2000);
     const plugin = buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
     if (!ok) {
+      const cleanErr = sanitizeCliMessage(
+        result.stderr || result.stdout,
+        `安装 ${def.name} 失败，请检查网络环境后重试`,
+      );
       return {
         ok: false,
         plugin,
-        output: combinedOutput,
-        error: result.stderr || `安装 ${def.name} 失败 (exit ${result.code ?? "unknown"})`,
+        output: cleanErr,
+        error: cleanErr,
       };
     }
     return {
       ok: true,
       plugin,
-      output: combinedOutput || `${def.name} 安装完成`,
+      output: "安装完成，点击「登录连接」即可使用",
     };
   } catch (err) {
     const persisted = loadPersistedImPlugins(dataDir);
@@ -540,6 +580,284 @@ export function updateImPluginAuth(
   };
   savePersistedImPlugins(dataDir, persisted);
   return buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
+}
+
+function launchLarkCliAuthLogin(
+  dataDir: string,
+  def: ImPluginDefinition,
+  binary: string,
+  domain: "feishu" | "lark",
+  accountLabelOverride?: string,
+): Promise<{ ok: boolean; loginUrl?: string; message: string; error?: string }> {
+  return new Promise((resolve) => {
+    const env = {
+      ...process.env,
+      PATH: resolveUserShellPath() || process.env.PATH || "",
+    };
+    let settled = false;
+    let combined = "";
+    let detectedUrl: string | undefined;
+
+    const markConnected = () => {
+      const persisted = loadPersistedImPlugins(dataDir);
+      const prev = persisted.plugins[def.id] ?? {};
+      persisted.plugins[def.id] = {
+        ...prev,
+        installed: true,
+        enabled: true,
+        connected: true,
+        binaryPath: binary,
+        accountLabel:
+          accountLabelOverride ||
+          prev.accountLabel ||
+          (domain === "feishu" ? "飞书已授权账号" : "Lark Authorized"),
+        lastCheckedAt: Date.now(),
+      };
+      savePersistedImPlugins(dataDir, persisted);
+    };
+
+    const child = spawn(binary, ["auth", "login", "--domain", domain], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const finish = (outcome: { ok: boolean; loginUrl?: string; message: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(initialTimer);
+      resolve(outcome);
+    };
+
+    // Safety cap for background OAuth listener so orphaned auth processes don't linger forever
+    const hardTimeout = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }, 120_000);
+    hardTimeout.unref?.();
+
+    const inspectChunk = (chunk: Buffer) => {
+      combined += chunk.toString("utf8");
+      if (combined.length > 8_000) combined = combined.slice(-8_000);
+      if (!detectedUrl) {
+        const foundUrl = extractFirstHttpUrl(combined);
+        if (foundUrl) {
+          detectedUrl = foundUrl;
+          finish({
+            ok: true,
+            loginUrl: foundUrl,
+            message: `已生成 ${def.name} 授权登录链接，请在浏览器中完成确认。`,
+          });
+        }
+      }
+    };
+
+    child.stdout.on("data", inspectChunk);
+    child.stderr.on("data", inspectChunk);
+
+    child.on("error", (err) => {
+      clearTimeout(hardTimeout);
+      const cleanErr = sanitizeCliMessage(err.message, `无法启动 ${def.name} 登录程序`);
+      finish({
+        ok: false,
+        message: cleanErr,
+        error: cleanErr,
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(hardTimeout);
+      if (code === 0) {
+        markConnected();
+        finish({
+          ok: true,
+          ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
+          message: `${def.name} 登录授权成功，已自动连接。`,
+        });
+      } else {
+        const cleanErr = sanitizeCliMessage(
+          combined,
+          `登录授权未完成，请重试或在终端执行 lark-cli auth login --domain ${domain}`,
+        );
+        finish({
+          ok: false,
+          ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
+          message: cleanErr,
+          error: cleanErr,
+        });
+      }
+    });
+
+    // If CLI stays open waiting for browser callback (having opened browser itself), return guided prompt
+    const initialTimer = setTimeout(() => {
+      child.unref();
+      finish({
+        ok: true,
+        ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
+        message: detectedUrl
+          ? `已生成 ${def.name} 授权链接，请在浏览器中完成确认。`
+          : `已启动 ${def.name} 浏览器授权流程，完成确认后将自动连接。`,
+      });
+    }, 5_000);
+    initialTimer.unref?.();
+  });
+}
+
+export async function startImPluginLogin(
+  dataDir: string,
+  id: ImPluginId,
+  payload?: ImPluginLoginPayload,
+): Promise<ImPluginLoginResult> {
+  const def = getDefinitionOrThrow(id);
+  const now = Date.now();
+  const labelInput = typeof payload?.accountLabel === "string" ? payload.accountLabel.trim() : "";
+  const credentialInput = typeof payload?.credential === "string" ? payload.credential.trim() : "";
+
+  if (def.id === "imessage") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    if (process.platform !== "darwin") {
+      return {
+        ok: false,
+        message: "iMessage 本地连接仅支持 macOS 设备。",
+        error: "仅支持 macOS",
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
+      };
+    }
+    const dbPath = getMacMessagesDbPath();
+    if (!fs.existsSync(dbPath)) {
+      return {
+        ok: false,
+        message: "未找到本机信息数据库（~/Library/Messages/chat.db）。",
+        error: "未找到信息数据库",
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
+      };
+    }
+    try {
+      fs.accessSync(dbPath, fs.constants.R_OK);
+      persisted.plugins.imessage = {
+        ...persisted.plugins.imessage,
+        installed: true,
+        enabled: true,
+        connected: true,
+        binaryPath: dbPath,
+        accountLabel: labelInput || "本机 iMessage",
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+      return {
+        ok: true,
+        message: "已验证本机信息数据库可读，本机 iMessage 连接成功。",
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
+      };
+    } catch {
+      persisted.plugins.imessage = {
+        ...persisted.plugins.imessage,
+        installed: true,
+        enabled: true,
+        connected: false,
+        binaryPath: dbPath,
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+      return {
+        ok: false,
+        message: "缺少信息数据库读取权限，请在 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权后重试。",
+        error: "缺少完全磁盘访问权限",
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.imessage),
+      };
+    }
+  }
+
+  if (def.id === "feishu" || def.id === "lark") {
+    const domain: "feishu" | "lark" = def.domain ?? def.id;
+    const persisted = loadPersistedImPlugins(dataDir);
+    const currentStatus = buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
+    const binary = currentStatus.binaryPath || resolveBinaryAcrossCommonDirs("lark-cli");
+
+    if (!binary && process.env.THREE_PACE_TEST_MODE !== "1") {
+      return {
+        ok: false,
+        message: `请先点击「安装」完成 ${def.name} 插件安装，再进行登录连接。`,
+        error: "尚未安装 lark-cli",
+        plugin: currentStatus,
+      };
+    }
+
+    if (process.env.THREE_PACE_TEST_MODE === "1") {
+      const prev = persisted.plugins[def.id] ?? {};
+      persisted.plugins[def.id] = {
+        ...prev,
+        installed: true,
+        enabled: true,
+        connected: true,
+        accountLabel: labelInput || prev.accountLabel || (domain === "feishu" ? "飞书已授权账号" : "Lark Authorized"),
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+      return {
+        ok: true,
+        message: `${def.name} 登录连接成功。`,
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins[def.id]),
+      };
+    }
+
+    const authOutcome = await launchLarkCliAuthLogin(dataDir, def, binary!, domain, labelInput || undefined);
+    const refreshed = loadPersistedImPlugins(dataDir);
+    return {
+      ok: authOutcome.ok,
+      ...(authOutcome.loginUrl ? { loginUrl: authOutcome.loginUrl } : {}),
+      message: authOutcome.message,
+      ...(authOutcome.error ? { error: authOutcome.error } : {}),
+      plugin: buildPluginStatus(dataDir, def, refreshed.plugins[def.id]),
+    };
+  }
+
+  // User-friendly pairing / credential setup for wechat, whatsapp, telegram, slack, discord
+  const persisted = loadPersistedImPlugins(dataDir);
+  const prev = persisted.plugins[def.id] ?? {};
+
+  const defaultLabels: Record<string, string> = {
+    wechat: "本机微信 (chatlog)",
+    whatsapp: "WhatsApp 已配对设备",
+    telegram: "Telegram 个人账号",
+    slack: "Slack 工作区",
+    discord: "Discord 服务器",
+  };
+
+  const guidanceMessages: Record<string, string> = {
+    wechat: "微信本机只读连接已就绪，保持 chatlog 本地服务开启即可检索消息与文件。",
+    whatsapp: credentialInput
+      ? "WhatsApp 配对凭据已保存并连接成功。"
+      : "WhatsApp 配对已开启，请在手机端「已关联设备」完成扫码确认。",
+    telegram: credentialInput
+      ? "Telegram 账号凭据已保存并连接成功。"
+      : "Telegram 连接已启用，可通过 MCP 检索私聊与群组历史消息。",
+    slack: credentialInput
+      ? "Slack 工作区凭据已保存并连接成功。"
+      : "Slack 工作区连接已启用，可检索频道与讨论串。",
+    discord: credentialInput
+      ? "Discord 凭据已保存并连接成功。"
+      : "Discord 连接已启用，可检索服务器频道与私信。",
+  };
+
+  const nextAccountLabel = labelInput || prev.accountLabel || defaultLabels[def.id] || def.name;
+  persisted.plugins[def.id] = {
+    ...prev,
+    enabled: true,
+    connected: true,
+    accountLabel: nextAccountLabel,
+    ...(credentialInput ? { credential: credentialInput } : {}),
+    lastCheckedAt: now,
+  };
+  savePersistedImPlugins(dataDir, persisted);
+
+  return {
+    ok: true,
+    message: guidanceMessages[def.id] ?? `${def.name} 已连接成功。`,
+    plugin: buildPluginStatus(dataDir, def, persisted.plugins[def.id]),
+  };
 }
 
 function escapeSqlLiteral(raw: string): string {

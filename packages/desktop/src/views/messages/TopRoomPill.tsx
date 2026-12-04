@@ -10,7 +10,7 @@ import {
   type ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
-import { AtSign, Check, ChevronDown, MonitorPlay, Square } from "lucide-react";
+import { AtSign, Check, MonitorPlay, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
@@ -625,13 +625,41 @@ export function TopRoomPill({
           <>
             {renderBotAvatarUnit(dmBot, false)}
             <span className="h-4 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
-            <div className="flex min-w-0 shrink items-center gap-2">
-              <span
-                className="max-w-[140px] truncate"
+            <div
+              className="flex min-w-0 shrink items-center gap-2"
+              onMouseEnter={(e) => scheduleOpenHoverCardFor(dmBot, e.currentTarget)}
+              onMouseLeave={scheduleCloseHoverCard}
+              onContextMenu={(e) => handleBotAvatarContextMenu(e, dmBot)}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (hoverCard?.botId === dmBot.id) {
+                    closeHoverCardImmediately();
+                    return;
+                  }
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const pad = 10;
+                  const rawLeft = r.left + r.width / 2 - HOVER_CARD_WIDTH / 2;
+                  const clampedLeft =
+                    typeof window !== "undefined"
+                      ? Math.min(Math.max(pad, rawLeft), Math.max(pad, window.innerWidth - HOVER_CARD_WIDTH - pad))
+                      : rawLeft;
+                  clearHoverOpenTimer();
+                  clearHoverCloseTimer();
+                  setHoverPlatformTab(resolveQuickPlatformId(dmBot.model, dmBot.engine));
+                  setHoverCard({
+                    botId: dmBot.id,
+                    left: clampedLeft,
+                    top: r.bottom + 6,
+                  });
+                }}
+                className="max-w-[160px] cursor-pointer truncate border-0 bg-transparent p-0 text-left outline-none"
                 style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
               >
                 {dmBot.name}
-              </span>
+              </button>
               {dmBot.isRemoteFriendBot ? (
                 <span
                   className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-normal text-[var(--ink-secondary)]"
@@ -642,28 +670,7 @@ export function TopRoomPill({
                 >
                   来自 {dmBot.ownerName || "好友"}
                 </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setContextModelBot({
-                      bot: dmBot,
-                      anchor: { x: rect.left, y: rect.bottom + 6 },
-                    });
-                  }}
-                  title="切换当前机器人模型"
-                  className="tp-press inline-flex h-[24px] max-w-[160px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11.5px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <BrandLogo slug={resolveQuickPlatformId(dmBot.model, dmBot.engine)} iconSize={11} bare />
-                  <span className="truncate">{formatModelLabel(dmBot.model)}</span>
-                  <ChevronDown size={10.5} className="shrink-0 text-[var(--ink-muted)]" />
-                </button>
-              )}
+              ) : null}
             </div>
           </>
         ) : (

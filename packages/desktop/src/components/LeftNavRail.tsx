@@ -80,6 +80,9 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "openai",
 ];
 
+const UPDATER_SNOOZE_KEY = "3pace.updater.snoozeUntil";
+const UPDATER_SNOOZE_MS = 4 * 3600 * 1000;
+
 type UpdaterStatusWithReady = NonNullable<Awaited<ReturnType<typeof desktopApi.fetchUpdaterStatus>>> & {
   readyToRestart?: boolean;
   readyVersion?: string | null;
@@ -286,6 +289,16 @@ export function LeftNavRail() {
   const [readyUpdateVersion, setReadyUpdateVersion] = useState<string | null>(null);
   const [readyToRestart, setReadyToRestart] = useState(false);
   const [restartingUpdate, setRestartingUpdate] = useState(false);
+  const [updaterSnoozeUntil, setUpdaterSnoozeUntil] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem(UPDATER_SNOOZE_KEY);
+      const parsed = raw ? Number(raw) : 0;
+      return Number.isFinite(parsed) ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [updaterNowMs, setUpdaterNowMs] = useState(() => Date.now());
   const [p2pStatus, setP2pStatus] = useState<{ online?: boolean; nodeId?: string; shareCard?: string } | null>(null);
 
   const avatarBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -391,6 +404,31 @@ export function LeftNavRail() {
       window.clearInterval(pollInterval);
     };
   }, []);
+
+  const handleSnoozeUpdater = useCallback(() => {
+    const until = Date.now() + UPDATER_SNOOZE_MS;
+    setUpdaterSnoozeUntil(until);
+    setUpdaterNowMs(Date.now());
+    try {
+      window.localStorage.setItem(UPDATER_SNOOZE_KEY, String(until));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!readyToRestart || !readyUpdateVersion) return;
+    const remaining = updaterSnoozeUntil - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => {
+      setUpdaterNowMs(Date.now());
+    }, Math.min(remaining + 500, 60 * 60 * 1000));
+    return () => window.clearTimeout(timer);
+  }, [readyToRestart, readyUpdateVersion, updaterSnoozeUntil, updaterNowMs]);
+
+  const showUpdaterReminderPopup = Boolean(
+    readyToRestart && readyUpdateVersion && updaterNowMs >= updaterSnoozeUntil,
+  );
 
   const handleInstallAndRestart = useCallback(async () => {
     if (restartingUpdate) return;
@@ -1071,6 +1109,71 @@ export function LeftNavRail() {
         onClose={() => setDetailTarget(null)}
         onUpdated={refreshQuotas}
       />
+
+      {/* Non-Blocking Timed Floating Auto-Updater Reminder Popup */}
+      {showUpdaterReminderPopup && readyUpdateVersion && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="status"
+              aria-live="polite"
+              className="app-no-drag fixed right-5 bottom-5 z-[9990] flex w-[320px] flex-col gap-3 rounded-[14px] p-4"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="flex items-start gap-2.5">
+                <div
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <ArrowUpCircle size={16} strokeWidth={1.7} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className="tp-tabular"
+                    style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)", lineHeight: 1.35 }}
+                  >
+                    新版本 v{readyUpdateVersion.replace(/^v/i, "")} 已在后台下载就绪
+                  </div>
+                  <div
+                    className="mt-1"
+                    style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.45 }}
+                  >
+                    重启应用即可完成更新，当前会话与数据会自动保留。
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={restartingUpdate}
+                  onClick={handleSnoozeUpdater}
+                  className="tp-btn tp-btn-ghost tp-btn-xs"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  稍后提醒
+                </button>
+                <button
+                  type="button"
+                  disabled={restartingUpdate}
+                  onClick={() => void handleInstallAndRestart()}
+                  className="tp-btn tp-btn-primary tp-btn-xs"
+                >
+                  <RotateCw size={11.5} className={restartingUpdate ? "animate-spin" : ""} />
+                  <span>{restartingUpdate ? "正在重启…" : "立即重启更新"}</span>
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </nav>
   );
 }

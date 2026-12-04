@@ -1,7 +1,7 @@
 import type { Bot } from "@3pace/shared";
 import { BotAvatar, Button, PersonAvatar, cn } from "@3pace/ui";
 import { Bot as BotIcon, FolderKanban, MessageSquare, Plus, Search, Users, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ProjectLogo } from "../components/ProjectLogo.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreateModal.tsx";
@@ -41,6 +41,23 @@ export function ContactsView() {
   const [selectedId, setSelectedId] = useState<string>("");
   const [query, setQuery] = useState("");
   const [createMode, setCreateMode] = useState<QuickCreateMode | null>(null);
+
+  useEffect(() => {
+    const consumeFocus = (projectId?: string | null) => {
+      const target = projectId || window.sessionStorage.getItem("3pace.contacts.focusProjectId");
+      if (!target) return;
+      window.sessionStorage.removeItem("3pace.contacts.focusProjectId");
+      setSection("projects");
+      setSelectedId(target);
+    };
+    consumeFocus();
+    const onFocusProject = (e: Event) => {
+      const detail = (e as CustomEvent<{ projectId?: string } | undefined>).detail;
+      consumeFocus(detail?.projectId);
+    };
+    window.addEventListener("3pace:focus-project", onFocusProject);
+    return () => window.removeEventListener("3pace:focus-project", onFocusProject);
+  }, []);
 
   const q = query.trim().toLowerCase();
 

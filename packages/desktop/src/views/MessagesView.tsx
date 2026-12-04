@@ -12,8 +12,6 @@ import {
   type InlineFileItem,
 } from "./messages/RightFloatingDock.tsx";
 import {
-  FloatingScreenWindow,
-  FullscreenScreenOverlay,
   StandaloneScreenSidebar,
   type ScreenDisplayMode,
 } from "./messages/SharedScreenSurface.tsx";
@@ -414,6 +412,7 @@ export function MessagesView() {
               ) : standaloneSidebarKind === "file" && expandedFile ? (
                 <StandaloneFileSidebar
                   item={expandedFile}
+                  onItemUpdated={(next) => setExpandedFile(next)}
                   onClose={() => setExpandedFile(null)}
                 />
               ) : null}
@@ -421,29 +420,6 @@ export function MessagesView() {
           </SplitPane>
         ) : null}
       </div>
-
-      {/* Draggable Floating Screen Window (when screenDisplayMode === "floating") */}
-      {activeScreenKind && screenDisplayMode === "floating" ? (
-        <FloatingScreenWindow
-          kind={activeScreenKind}
-          sharedScreen={effectiveSharedScreen}
-          memberBots={memberBots}
-          onUpdateSharedScreen={handleUpdateSharedScreen}
-          onSwitchMode={handleChangeScreenDisplayMode}
-          onCloseScreen={() => handleSelectScreenKind(null)}
-        />
-      ) : null}
-
-      {/* Pure Fullscreen Screen Overlay (when screenDisplayMode === "fullscreen") */}
-      {activeScreenKind && screenDisplayMode === "fullscreen" ? (
-        <FullscreenScreenOverlay
-          kind={activeScreenKind}
-          sharedScreen={effectiveSharedScreen}
-          memberBots={memberBots}
-          onUpdateSharedScreen={handleUpdateSharedScreen}
-          onExitFullscreen={() => setScreenDisplayMode("dock")}
-        />
-      ) : null}
     </div>
   );
 }

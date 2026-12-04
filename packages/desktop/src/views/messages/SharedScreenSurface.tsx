@@ -14,12 +14,9 @@ import {
   Globe,
   Laptop,
   Loader2,
-  Maximize2,
   Minimize2,
   Monitor,
-  PanelRight,
   Pause,
-  PictureInPicture2,
   Play,
   RefreshCw,
   RotateCw,
@@ -31,16 +28,14 @@ import {
   useMemo,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { extractHostname, MiniAppIcon } from "../miniapps/MiniAppIcon.tsx";
 
-export type ScreenDisplayMode = "dock" | "floating" | "sidebar" | "fullscreen";
+export type ScreenDisplayMode = "dock" | "sidebar";
 
 export const SHARED_SCREEN_OPTIONS: ReadonlyArray<{
   kind: SharedScreenKind;
@@ -1325,8 +1320,8 @@ export function StandaloneScreenSidebar({
       >
         <button
           type="button"
-          title="收回到卡片"
-          aria-label="收回到卡片"
+          title="收起"
+          aria-label="收起"
           onClick={onReturnToDock}
           className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-white/85 transition-colors hover:bg-white/15 hover:text-white"
         >
@@ -1343,254 +1338,5 @@ export function StandaloneScreenSidebar({
         </button>
       </div>
     </div>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* Draggable & Resizable Floating Screen Window (fixed z-50)                  */
-/* -------------------------------------------------------------------------- */
-
-export function FloatingScreenWindow({
-  kind,
-  sharedScreen,
-  memberBots,
-  onUpdateSharedScreen,
-  onSwitchMode,
-  onCloseScreen,
-}: {
-  kind: SharedScreenKind;
-  sharedScreen?: GroupSharedScreenState | null;
-  memberBots: Bot[];
-  onUpdateSharedScreen: SharedScreenSurfaceProps["onUpdateSharedScreen"];
-  onSwitchMode: (mode: ScreenDisplayMode) => void;
-  onCloseScreen: () => void;
-}) {
-  const [rect, setRect] = useState(() => ({
-    x: typeof window !== "undefined" ? Math.max(48, window.innerWidth - 620) : 180,
-    y: 72,
-    w: 560,
-    h: 380,
-  }));
-  const dragStateRef = useRef<{
-    type: "move" | "resize";
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    origW: number;
-    origH: number;
-  } | null>(null);
-
-  const onHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button")) return;
-    e.preventDefault();
-    dragStateRef.current = {
-      type: "move",
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: rect.x,
-      origY: rect.y,
-      origW: rect.w,
-      origH: rect.h,
-    };
-  };
-
-  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragStateRef.current = {
-      type: "resize",
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: rect.x,
-      origY: rect.y,
-      origW: rect.w,
-      origH: rect.h,
-    };
-  };
-
-  useEffect(() => {
-    const onPointerMove = (e: PointerEvent) => {
-      const st = dragStateRef.current;
-      if (!st) return;
-      const dx = e.clientX - st.startX;
-      const dy = e.clientY - st.startY;
-      if (st.type === "move") {
-        const maxX = Math.max(0, window.innerWidth - 160);
-        const maxY = Math.max(0, window.innerHeight - 80);
-        setRect((prev) => ({
-          ...prev,
-          x: Math.max(0, Math.min(maxX, st.origX + dx)),
-          y: Math.max(0, Math.min(maxY, st.origY + dy)),
-        }));
-      } else {
-        setRect((prev) => ({
-          ...prev,
-          w: Math.max(320, Math.min(window.innerWidth - 40, st.origW + dx)),
-          h: Math.max(220, Math.min(window.innerHeight - 60, st.origH + dy)),
-        }));
-      }
-    };
-    const onPointerUp = () => {
-      dragStateRef.current = null;
-    };
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    return () => {
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-    };
-  }, []);
-
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <div
-      className="fixed z-50 flex flex-col overflow-hidden rounded-[14px]"
-      style={{
-        left: rect.x,
-        top: rect.y,
-        width: rect.w,
-        height: rect.h,
-        background: "var(--bg-elevated)",
-        border: "0.5px solid var(--edge-strong)",
-        boxShadow: "var(--shadow-popover)",
-      }}
-    >
-      {/* Draggable minimal monochrome header */}
-      <div
-        onPointerDown={onHeaderPointerDown}
-        className="flex h-[32px] shrink-0 cursor-grab items-center justify-between gap-2 px-2.5 select-none active:cursor-grabbing"
-        style={{
-          background: "var(--bg-panel)",
-          borderBottom: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        <div className="flex min-w-0 items-center gap-1.5">
-          <PictureInPicture2 size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
-          <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
-            {getSharedScreenLabel(kind)}
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title="在侧边栏展开"
-            onClick={() => onSwitchMode("sidebar")}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <PanelRight size={11.5} />
-          </button>
-          <button
-            type="button"
-            title="全屏"
-            onClick={() => onSwitchMode("fullscreen")}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <Maximize2 size={11.5} />
-          </button>
-          <button
-            type="button"
-            title="收回到卡片"
-            onClick={() => onSwitchMode("dock")}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <Minimize2 size={11.5} />
-          </button>
-          <button
-            type="button"
-            title="关闭共享屏幕"
-            onClick={onCloseScreen}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      </div>
-
-      {/* Screen Content */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        <SharedScreenSurface
-          kind={kind}
-          sharedScreen={sharedScreen}
-          memberBots={memberBots}
-          compact={false}
-          onUpdateSharedScreen={onUpdateSharedScreen}
-        />
-      </div>
-
-      {/* Bottom-Right Resize Handle */}
-      <div
-        onPointerDown={onResizePointerDown}
-        title="拖拽调整尺寸"
-        className="absolute right-0 bottom-0 z-20 h-3.5 w-3.5 cursor-nwse-resize"
-      />
-    </div>,
-    document.body,
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* Pure Fullscreen Overlay (fixed inset-0 z-50, single screen + tiny exit)    */
-/* -------------------------------------------------------------------------- */
-
-export function FullscreenScreenOverlay({
-  kind,
-  sharedScreen,
-  memberBots,
-  onUpdateSharedScreen,
-  onExitFullscreen,
-}: {
-  kind: SharedScreenKind;
-  sharedScreen?: GroupSharedScreenState | null;
-  memberBots: Bot[];
-  onUpdateSharedScreen: SharedScreenSurfaceProps["onUpdateSharedScreen"];
-  onExitFullscreen: () => void;
-}) {
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onExitFullscreen();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onExitFullscreen]);
-
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <div
-      className="app-no-drag fixed inset-0 z-[9999] flex flex-col overflow-hidden"
-      style={{ background: "var(--bg-canvas)" }}
-    >
-      <SharedScreenSurface
-        kind={kind}
-        sharedScreen={sharedScreen}
-        memberBots={memberBots}
-        compact={false}
-        onUpdateSharedScreen={onUpdateSharedScreen}
-      />
-
-      {/* Tiny exit button */}
-      <button
-        type="button"
-        title="退出全屏 (Esc)"
-        aria-label="退出全屏"
-        onClick={onExitFullscreen}
-        className="app-no-drag fixed top-4 right-4 z-[10000] inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[11.5px] font-medium backdrop-blur-md transition-opacity opacity-85 hover:opacity-100"
-        style={{
-          background: "rgba(18, 18, 20, 0.78)",
-          border: "0.5px solid rgba(255, 255, 255, 0.18)",
-          color: "#ffffff",
-        }}
-      >
-        <Minimize2 size={12} />
-        <span>退出全屏</span>
-      </button>
-    </div>,
-    document.body,
   );
 }

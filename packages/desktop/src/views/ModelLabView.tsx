@@ -1487,7 +1487,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   }, [aaModels, engineStatuses]);
 
   const selectableModels = useMemo<SelectableModelOption[]>(() => {
-    const byCanonicalId = new Map<string, SelectableModelOption>();
+    const byCanonicalKey = new Map<string, SelectableModelOption>();
+    const byFamilyLabel = new Map<string, string>();
 
     const findMatchedBench = (modelId: string) => {
       const lower = modelId.trim().toLowerCase();
@@ -1499,23 +1500,35 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       );
     };
 
+    const normalizeModelKey = (modelId: string, familyBucket: SupportedPlatformBucket): string => {
+      const stripped = modelId.trim().toLowerCase().replace(/^models\//, "");
+      const stem = normalizeModelStem(stripped);
+      return `${familyBucket}::${stem || stripped}`;
+    };
+
+    const shouldReplace = (incoming: SelectableModelOption, existing: SelectableModelOption): boolean => {
+      if (incoming.available !== existing.available) return incoming.available;
+      return getEnginePriority(incoming.engine) > getEnginePriority(existing.engine);
+    };
+
     const upsertModel = (candidate: SelectableModelOption) => {
-      const canonicalId = candidate.model.trim().toLowerCase();
-      if (!canonicalId) return;
-      const existing = byCanonicalId.get(canonicalId);
+      const rawId = candidate.model.trim().toLowerCase();
+      if (!rawId) return;
+      const canonicalKey = normalizeModelKey(candidate.model, candidate.familyBucket);
+      const labelKey = `${candidate.familyBucket}::${candidate.label.trim().toLowerCase()}`;
+
+      const existingKeyByLabel = byFamilyLabel.get(labelKey);
+      const targetKey = existingKeyByLabel ?? canonicalKey;
+      const existing = byCanonicalKey.get(targetKey);
+
       if (!existing) {
-        byCanonicalId.set(canonicalId, candidate);
+        byCanonicalKey.set(canonicalKey, { ...candidate, canonicalKey });
+        byFamilyLabel.set(labelKey, canonicalKey);
         return;
       }
-      if (candidate.available && !existing.available) {
-        byCanonicalId.set(canonicalId, candidate);
-        return;
-      }
-      if (
-        candidate.available === existing.available &&
-        getEnginePriority(candidate.engine) > getEnginePriority(existing.engine)
-      ) {
-        byCanonicalId.set(canonicalId, candidate);
+      if (shouldReplace(candidate, existing)) {
+        byCanonicalKey.set(targetKey, { ...candidate, canonicalKey: targetKey });
+        byFamilyLabel.set(labelKey, targetKey);
       }
     };
 
@@ -1535,7 +1548,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         const pricePer1MUsd = matchedBench?.pricePer1MUsd ?? null;
         const priceTier = deriveClientModelPriceTier(m.id, pricePer1MUsd, matchedBench?.priceTier ?? null);
         upsertModel({
-          id: `cand_${canonicalId}`,
+          id: `cand_${familyBucket}_${canonicalId}`,
           engine: eng.engine,
           model: m.id,
           label: formatCleanModelLabel(m.id, m.label),
@@ -1562,20 +1575,17 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         bench.engine,
       );
       if (!familyBucket) continue;
-      if (byCanonicalId.has(canonicalId)) continue;
-      const benchStem = normalizeModelStem(bench.model || bench.displayName);
-      const existingByStem =
-        benchStem &&
-        Array.from(byCanonicalId.values()).some((x) => normalizeModelStem(x.model) === benchStem);
-      if (existingByStem) continue;
+      const key = normalizeModelKey(bench.model, familyBucket);
+      if (byCanonicalKey.has(key)) continue;
       const cleanLabel = stripEffortSuffixFromLabel(
         formatCleanModelLabel(bench.model, bench.displayName),
         resolveEntryEffortTier(bench),
       );
+      if (byFamilyLabel.has(`${familyBucket}::${cleanLabel.trim().toLowerCase()}`)) continue;
       const pricePer1MUsd = bench.pricePer1MUsd ?? null;
       const priceTier = deriveClientModelPriceTier(bench.model, pricePer1MUsd, bench.priceTier ?? null);
       upsertModel({
-        id: `cand_${canonicalId}`,
+        id: `cand_${familyBucket}_${canonicalId}`,
         engine: bench.engine,
         model: bench.model,
         label: cleanLabel,
@@ -1584,19 +1594,19 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         familyBucket,
         available: bench.connected,
         vendor: bench.vendor ?? resolveAiBrandIdentity(bench.model, bench.vendor, bench.engine).vendorLabel,
-        canonicalKey: canonicalId,
+        canonicalKey: key,
         pricePer1MUsd,
         priceTier,
       });
     }
 
-    if (byCanonicalId.size === 0 && engineStatuses.length === 0 && unifiedScoreboardEntries.length === 0) {
+    if (byCanonicalKey.size === 0 && engineStatuses.length === 0 && unifiedScoreboardEntries.length === 0) {
       for (const fb of FALLBACK_LOCAL_MODELS) {
         const canonicalId = fb.model.trim().toLowerCase();
         const familyBucket = resolveSupportedPlatformBucket(fb.model, fb.vendor, fb.engine);
         if (!familyBucket) continue;
         upsertModel({
-          id: `cand_${canonicalId}`,
+          id: `cand_${familyBucket}_${canonicalId}`,
           engine: fb.engine,
           model: fb.model,
           label: fb.label,
@@ -1612,7 +1622,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       }
     }
 
-    return Array.from(byCanonicalId.values()).sort((a, b) => {
+    return Array.from(byCanonicalKey.values()).sort((a, b) => {
       if (a.available !== b.available) return a.available ? -1 : 1;
       return a.label.localeCompare(b.label);
     });
@@ -2064,13 +2074,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         ? "本机缓存"
         : "内置基准";
 
-  const contentMaxWidthClass =
-    tab === "blind_arena" ? "max-w-[1440px]" : "max-w-[1040px]";
+  const contentMaxWidthClass = "max-w-[1080px]";
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       {/* Clean Swiss Monochrome Header (No Assistant Badge) */}
-      <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
+      <header className="app-drag-region shrink-0 px-8 pt-7 pb-3" style={{ scrollbarGutter: "stable" }}>
         <div className={`mx-auto flex w-full flex-col ${contentMaxWidthClass}`}>
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -2087,7 +2096,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 <span
                   className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-3"
                   style={{
-                    background: "var(--bg-card)",
+                    background: "var(--bg-elevated)",
                     border: "0.5px solid var(--edge-hairline)",
                     fontSize: 11.5,
                     fontWeight: 500,
@@ -2132,8 +2141,11 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         </div>
       </header>
 
-      <div className="w-full flex-1 overflow-y-auto px-8 pb-12">
-        <div className={`mx-auto flex w-full flex-col gap-5 pt-3 ${contentMaxWidthClass}`}>
+      <div
+        className="w-full flex-1 overflow-y-auto px-8 pb-12"
+        style={{ scrollbarGutter: "stable" }}
+      >
+        <div className={`mx-auto flex w-full flex-col gap-5 pt-4 ${contentMaxWidthClass}`}>
           {tab === "domain_scoreboard" ? (
             /* ============================================================= */
             /* TAB 1: PURE READ-ONLY LEADERBOARD                             */
@@ -2274,7 +2286,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               <div
                 className="overflow-x-auto rounded-[15px]"
                 style={{
-                  background: "var(--bg-card)",
+                  background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
@@ -2558,7 +2570,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                       style={{
                         fontSize: 11,
                         fontWeight: 500,
-                        background: activeRoutingDomainHasOverride ? "var(--bg-subtle)" : "var(--bg-card)",
+                        background: activeRoutingDomainHasOverride ? "var(--bg-subtle)" : "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                         color: activeRoutingDomainHasOverride ? "var(--ink-primary)" : "var(--ink-tertiary)",
                       }}
@@ -2571,9 +2583,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
               {/* Global Fallback Threshold Bar */}
               <div
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-5 py-3.5"
                 style={{
-                  background: "var(--bg-card)",
+                  background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
@@ -2656,7 +2668,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               </div>
 
               {/* 4 Tier Cards */}
-              <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-4">
                 {ROUTING_TIERS.map((tier) => {
                   const { slots, inherited } = getEffectiveTierSlots(
                     tierRouting,
@@ -2672,12 +2684,12 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                       key={tier.id}
                       className="flex flex-col rounded-[15px]"
                       style={{
-                        background: "var(--bg-card)",
+                        background: "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
                       <div
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                        className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                         style={{
                           borderBottom: slots.length > 0 ? "0.5px solid var(--edge-hairline)" : "none",
                         }}
@@ -2805,7 +2817,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                         onClick={() => setTierPickerFamily(fam.id)}
                                         className="tp-press inline-flex h-[22px] items-center rounded-full px-2 transition-colors"
                                         style={{
-                                          background: famActive ? "var(--ink-primary)" : "var(--bg-card)",
+                                          background: famActive ? "var(--ink-primary)" : "var(--bg-elevated)",
                                           color: famActive ? "var(--bg-canvas)" : "var(--ink-secondary)",
                                           border: famActive
                                             ? "0.5px solid var(--ink-primary)"
@@ -2885,7 +2897,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                                     fontSize: 9.5,
                                                     fontWeight: 400,
                                                     lineHeight: 1.1,
-                                                    background: "var(--bg-card)",
+                                                    background: "var(--bg-elevated)",
                                                     border: "0.5px solid var(--edge-hairline)",
                                                     color: "var(--ink-tertiary)",
                                                   }}

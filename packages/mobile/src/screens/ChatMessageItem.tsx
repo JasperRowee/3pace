@@ -868,10 +868,68 @@ export function ChatMessageItem({
   }
 
   const presentation = parseBotMessagePresentation(msg);
-  const senderBot = !isRemoteHuman ? (msg.senderBotId ? botMap.get(msg.senderBotId) : fallbackBot) : undefined;
+  const rawSenderBot = useMemo<Bot | undefined>(() => {
+    if (isRemoteHuman) return undefined;
+    if (msg.senderBotId) {
+      const exact = botMap.get(msg.senderBotId);
+      if (exact) return exact;
+      // Match remote bot IDs where local copy may carry a remote prefix/suffix
+      for (const candidate of botMap.values()) {
+        if (candidate.id.endsWith(`:${msg.senderBotId}`) || msg.senderBotId.endsWith(`:${candidate.id}`)) {
+          return candidate;
+        }
+      }
+    }
+    if (msg.senderName) {
+      const normalizedName = msg.senderName.trim().toLowerCase();
+      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
+      if (fromGroup) return fromGroup;
+      for (const candidate of botMap.values()) {
+        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
+      }
+    }
+    return fallbackBot;
+  }, [isRemoteHuman, msg.senderBotId, msg.senderName, botMap, groupBots, fallbackBot]);
+
+  const msgMeta = msg as Message & {
+    senderAvatarShape?: string | null;
+    senderAvatarColor?: string | null;
+    avatarShape?: string | null;
+    avatarColor?: string | null;
+  };
+  const senderBot = useMemo(() => {
+    if (isRemoteHuman) return undefined;
+    const syncedShape =
+      rawSenderBot?.avatarShape?.trim() ||
+      msgMeta.senderAvatarShape?.trim() ||
+      msgMeta.avatarShape?.trim() ||
+      undefined;
+    const syncedColor =
+      rawSenderBot?.avatarColor?.trim() ||
+      msgMeta.senderAvatarColor?.trim() ||
+      msgMeta.avatarColor?.trim() ||
+      undefined;
+    if (rawSenderBot) {
+      return {
+        ...rawSenderBot,
+        avatarShape: syncedShape,
+        avatarColor: syncedColor,
+      };
+    }
+    if (syncedShape || syncedColor || msg.senderBotId || msg.senderName) {
+      return {
+        id: msg.senderBotId || msg.senderName || "remote-bot",
+        name: msg.senderName || "AI",
+        avatarShape: syncedShape,
+        avatarColor: syncedColor,
+      };
+    }
+    return undefined;
+  }, [isRemoteHuman, rawSenderBot, msgMeta.senderAvatarShape, msgMeta.avatarShape, msgMeta.senderAvatarColor, msgMeta.avatarColor, msg.senderBotId, msg.senderName]);
+
   const senderDisplayName = isRemoteHuman
     ? (matchedFriend?.name ?? msg.senderName ?? "好友")
-    : (msg.senderName ?? senderBot?.name ?? "AI");
+    : (msg.senderName ?? rawSenderBot?.name ?? "AI");
   const remoteAvatarUrl = msg.senderAvatarUrl ?? matchedFriend?.avatarUrl ?? null;
 
   const card: ActionCardPayload | null = msg.actionCard
@@ -924,18 +982,18 @@ export function ChatMessageItem({
           <span style={{ fontSize: 14, fontWeight: 700, color: "var(--m-ink)", letterSpacing: "-0.01em" }}>
             {senderDisplayName}
           </span>
-          {!isRemoteHuman && senderBot?.engine && (
+          {!isRemoteHuman && rawSenderBot?.engine && (
             <span
               style={{
                 fontSize: 10.5,
-                fontWeight: 550,
+                fontWeight: 500,
                 color: "var(--m-ink-3)",
                 background: "var(--m-subtle)",
                 padding: "1.5px 7px",
                 borderRadius: 999,
               }}
             >
-              {isStreaming ? "实时输出中" : senderBot.engine}
+              {isStreaming ? "实时输出中" : rawSenderBot.engine}
             </span>
           )}
           <span style={{ fontSize: 11, color: "var(--m-ink-3)" }}>{formatShortTime(msg.createdAt)}</span>

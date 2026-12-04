@@ -245,6 +245,26 @@ function resolveSimpleIcon(rawSlug: string): SimpleIcon | null {
  * Includes authentic multi-color Google Workspace suite marks and official AI lab marks.
  */
 function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): ReactNode | null {
+  // Official Apple iMessage green rounded icon with white speech bubble
+  if (norm === "imessage" || norm === "applemessages") {
+    const gradId = `${uid}-imessage-bg`;
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id={gradId} x1="12" y1="2" x2="12" y2="22" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#65F27B" />
+            <stop offset="100%" stopColor="#14C93B" />
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="20" height="20" rx="5.2" fill={`url(#${gradId})`} />
+        <path
+          fill="#FFFFFF"
+          d="M12 6.2c-3.87 0-7 2.48-7 5.55 0 1.66.91 3.15 2.36 4.17-.12.79-.52 1.62-1.1 2.15-.12.11-.04.31.12.29 1.24-.14 2.44-.63 3.24-1.22.74.22 1.54.34 2.38.34 3.87 0 7-2.48 7-5.55S15.87 6.2 12 6.2Z"
+        />
+      </svg>
+    );
+  }
+
   // Official 4-Color Gmail M
   if (norm === "gmail") {
     return (

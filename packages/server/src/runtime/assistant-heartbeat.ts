@@ -1,51 +1,38 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type { AssistantHeartbeatConfig, InboxItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 
 const HEARTBEAT_TICK_INTERVAL_MS = 60_000;
-const SIGNAL_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 const MAX_INBOX_ITEMS = 200;
-const APPLE_EPOCH_OFFSET_SEC = 978_307_200;
 
 export const DEFAULT_ASSISTANT_HEARTBEAT_CONFIG: AssistantHeartbeatConfig = {
   enabled: false,
   intervalMinutes: 30,
   quietHoursStart: "23:00",
   quietHoursEnd: "08:00",
-  includeRules: ["审批待办", "客户/财务紧急消息", "系统与任务异常"],
-  excludeRules: ["广告促销", "常规订阅简报"],
+  includeRules: [],
+  excludeRules: [],
   lastRunAt: null,
   lastSummary: null,
 };
 
+/** Strictly actionable reminder kinds (approvals, friend requests, team/group invites) */
 const REMINDER_KINDS = new Set<string>([
   "approval",
   "action_card",
   "friend_request",
   "group_invite",
   "project_invite",
-  "friend_removed",
-  "group_removed",
-  "quota_alert",
-  "system_alert",
-  "routine_error",
 ]);
 
-const EXTERNAL_MAILBOX_CHANNELS = new Set<string>([
+/** Strictly real email channels eligible for the mailbox bucket */
+const EMAIL_MAILBOX_CHANNELS = new Set<string>([
   "gmail",
   "feishu",
   "lark",
-  "wechat",
-  "whatsapp",
-  "telegram",
-  "imessage",
-  "slack",
-  "discord",
 ]);
 
 type InboxSourceChannel = NonNullable<InboxItem["sourceChannel"]>;
@@ -269,16 +256,14 @@ export function normalizeInboxItemBucket(item: InboxItem): InboxItem {
     : "internal";
 
   let bucket: "reminders" | "mailbox";
-  if (REMINDER_KINDS.has(kindStr)) {
+  if (
+    REMINDER_KINDS.has(kindStr) ||
+    item.id.startsWith("hb_rem_card_") ||
+    item.id.startsWith("hb_rem_friend_")
+  ) {
     bucket = "reminders";
-  } else if (item.bucket === "reminders" || item.bucket === "mailbox") {
-    bucket = item.bucket;
-  } else if (EXTERNAL_MAILBOX_CHANNELS.has(sourceChannel)) {
-    bucket = "mailbox";
   } else if (
-    item.id.startsWith("hb_imsg_") ||
-    item.id.startsWith("hb_ext_") ||
-    item.id.startsWith("hb_grp_") ||
+    EMAIL_MAILBOX_CHANNELS.has(sourceChannel) ||
     item.id.startsWith("hb_mail_")
   ) {
     bucket = "mailbox";
@@ -292,6 +277,40 @@ export function normalizeInboxItemBucket(item: InboxItem): InboxItem {
     sourceChannel,
     ...(item.summary !== undefined ? { summary: item.summary } : {}),
   };
+}
+
+/** Identify legacy noisy heartbeat items (fake task failures, internal group chats in mailbox) to prune */
+function isLegacyPollutedHeartbeatItem(item: InboxItem): boolean {
+  const id = String(item.id ?? "");
+  if (
+    id.startsWith("hb_rem_task_") ||
+    id.startsWith("hb_rem_routine_") ||
+    id.startsWith("hb_grp_") ||
+    id.startsWith("hb_imsg_") ||
+    id.startsWith("hb_ext_internal_")
+  ) {
+    return true;
+  }
+
+  const title = String(item.title ?? "");
+  const summary = String(item.summary ?? "");
+  const body = String(item.body ?? "");
+  if (
+    item.kind === "resource_shared" &&
+    item.fromNodeId === "local_assistant" &&
+    (/任务执行异常|任务「.*」执行失败|定时巡检异常/.test(title) ||
+      /任务「.*」执行失败/.test(summary) ||
+      /任务线执行失败/.test(body))
+  ) {
+    return true;
+  }
+
+  const rawChannel = typeof item.sourceChannel === "string" ? item.sourceChannel.toLowerCase() : "";
+  if (item.bucket === "mailbox" && (!rawChannel || rawChannel === "internal")) {
+    return true;
+  }
+
+  return false;
 }
 
 function extractRuleTokens(rule: string): string[] {
@@ -314,10 +333,9 @@ function matchesRuleList(haystackLower: string, rules: string[]): string | null 
   return null;
 }
 
-function evaluateExternalSignal(
+function evaluateExternalEmailSignal(
   text: string,
   config: AssistantHeartbeatConfig,
-  opts?: { directPersonal?: boolean },
 ): { keep: boolean; matchedRule?: string } {
   const cleaned = text.trim();
   if (!cleaned) return { keep: false };
@@ -339,7 +357,8 @@ function evaluateExternalSignal(
     return { keep: true, matchedRule: "高优先级关键词" };
   }
 
-  if (opts?.directPersonal && cleaned.length >= 4) {
+  // When no custom includeRules are configured, keep legitimate unread non-spam emails
+  if (config.includeRules.length === 0 && cleaned.length >= 4) {
     return { keep: true };
   }
 
@@ -355,70 +374,6 @@ interface CuratedSignalCandidate {
   summary: string;
   createdAt: number;
   groupId?: string | null;
-}
-
-function scanMacOsIMessageSignals(config: AssistantHeartbeatConfig, nowMs: number): CuratedSignalCandidate[] {
-  if (process.platform !== "darwin") return [];
-  if (process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST)) return [];
-
-  const chatDbPath = path.join(os.homedir(), "Library", "Messages", "chat.db");
-  try {
-    fs.accessSync(chatDbPath, fs.constants.R_OK);
-  } catch {
-    return [];
-  }
-
-  let db: DatabaseSync | null = null;
-  try {
-    db = new DatabaseSync(chatDbPath, { readOnly: true });
-    const rows = db
-      .prepare(
-        `SELECT m.ROWID AS rowid, m.text AS text, m.date AS date_raw, COALESCE(h.id, '未知联系人') AS sender
-         FROM message m
-         LEFT JOIN handle h ON m.handle_id = h.ROWID
-         WHERE m.is_from_me = 0
-           AND m.text IS NOT NULL
-           AND length(trim(m.text)) > 0
-         ORDER BY m.date DESC
-         LIMIT 20`,
-      )
-      .all() as Array<{ rowid: number; text: string; date_raw: number; sender: string }>;
-
-    const out: CuratedSignalCandidate[] = [];
-    const cutoffMs = nowMs - SIGNAL_LOOKBACK_MS;
-
-    for (const row of rows) {
-      const rawDate = Number(row.date_raw ?? 0);
-      const unixSec = rawDate > 1e12 ? rawDate / 1e9 + APPLE_EPOCH_OFFSET_SEC : rawDate + APPLE_EPOCH_OFFSET_SEC;
-      const createdAt = Number.isFinite(unixSec) && unixSec > 1_500_000_000 ? Math.round(unixSec * 1000) : nowMs;
-      if (createdAt < cutoffMs) continue;
-
-      const text = String(row.text ?? "").replace(/\s+/g, " ").trim();
-      const sender = String(row.sender ?? "iMessage 联系人").trim();
-      const verdict = evaluateExternalSignal(`${sender} ${text}`, config, { directPersonal: true });
-      if (!verdict.keep) continue;
-
-      const summary = text.length > 140 ? `${text.slice(0, 140)}…` : text;
-      out.push({
-        id: `hb_imsg_${row.rowid}`,
-        sourceChannel: "imessage",
-        fromName: sender,
-        title: `iMessage · ${sender}`,
-        body: text.slice(0, 400),
-        summary,
-        createdAt,
-      });
-    }
-    return out.slice(0, 6);
-  } catch {
-    return [];
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore close errors
-    }
-  }
 }
 
 interface CachedExternalMessage {
@@ -438,7 +393,7 @@ interface CachedExternalMessage {
   at?: number;
 }
 
-function scanLocalExternalSignalCaches(
+function scanLocalEmailCaches(
   dataDir: string,
   config: AssistantHeartbeatConfig,
   nowMs: number,
@@ -446,9 +401,11 @@ function scanLocalExternalSignalCaches(
   const candidates: Array<{ filename: string; defaultChannel: InboxSourceChannel }> = [
     { filename: "gmail-cache.json", defaultChannel: "gmail" },
     { filename: "mail-cache.json", defaultChannel: "gmail" },
+    { filename: "composio-mail-cache.json", defaultChannel: "gmail" },
+    { filename: "feishu-mail-cache.json", defaultChannel: "feishu" },
+    { filename: "lark-mail-cache.json", defaultChannel: "lark" },
     { filename: "feishu-cache.json", defaultChannel: "feishu" },
     { filename: "lark-cache.json", defaultChannel: "lark" },
-    { filename: "im-signals-cache.json", defaultChannel: "internal" },
   ];
 
   const out: CuratedSignalCandidate[] = [];
@@ -474,9 +431,10 @@ function scanLocalExternalSignalCaches(
         if (entry.unread === false) continue;
 
         const rawChan = String(entry.sourceChannel ?? entry.channel ?? spec.defaultChannel).toLowerCase();
-        const sourceChannel: InboxSourceChannel = VALID_SOURCE_CHANNELS.has(rawChan as InboxSourceChannel)
+        const sourceChannel: InboxSourceChannel = EMAIL_MAILBOX_CHANNELS.has(rawChan)
           ? (rawChan as InboxSourceChannel)
           : spec.defaultChannel;
+        if (!EMAIL_MAILBOX_CHANNELS.has(sourceChannel)) continue;
 
         const sender = String(entry.fromName ?? entry.sender ?? entry.from ?? sourceChannel.toUpperCase()).trim();
         const subject = String(entry.title ?? entry.subject ?? "").trim();
@@ -484,7 +442,7 @@ function scanLocalExternalSignalCaches(
         const combined = `${sender} ${subject} ${body}`.trim();
         if (!combined) continue;
 
-        const verdict = evaluateExternalSignal(combined, config, { directPersonal: false });
+        const verdict = evaluateExternalEmailSignal(combined, config);
         if (!verdict.keep) continue;
 
         const rawId = String(entry.id ?? `${idx}_${subject.slice(0, 16)}`).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -496,7 +454,7 @@ function scanLocalExternalSignalCaches(
               : nowMs;
         const summary = (body || subject).slice(0, 140);
         out.push({
-          id: `hb_ext_${sourceChannel}_${rawId}`,
+          id: `hb_mail_${sourceChannel}_${rawId}`,
           sourceChannel,
           fromName: sender,
           title: subject || `${sourceChannel.toUpperCase()} · ${sender}`,
@@ -565,17 +523,18 @@ export async function runAssistantHeartbeatOnce(
     }
   }
 
-  // Collect external signals outside store.mutate lock
-  const externalSignals: CuratedSignalCandidate[] = [
-    ...scanMacOsIMessageSignals(config, nowMs),
-    ...scanLocalExternalSignalCaches(dataDir, config, nowMs),
-  ];
+  // Collect real email signals outside store.mutate lock (Gmail / Composio / Feishu Mail / Lark Mail)
+  const externalEmailSignals: CuratedSignalCandidate[] = scanLocalEmailCaches(dataDir, config, nowMs);
 
   const runOutcome = store.mutate("assistant_heartbeat_ran", (snap) => {
-    const inbox = (snap.inbox ??= []);
-    for (let i = 0; i < inbox.length; i += 1) {
-      inbox[i] = normalizeInboxItemBucket(inbox[i]!);
+    const rawInbox = snap.inbox ?? [];
+    const cleanedInbox: InboxItem[] = [];
+    for (const item of rawInbox) {
+      if (!item || isLegacyPollutedHeartbeatItem(item)) continue;
+      cleanedInbox.push(normalizeInboxItemBucket(item));
     }
+    snap.inbox = cleanedInbox;
+    const inbox = snap.inbox;
 
     const existingIds = new Set(inbox.map((i) => i.id));
     let createdReminders = 0;
@@ -584,13 +543,14 @@ export async function runAssistantHeartbeatOnce(
     const pushUnique = (item: InboxItem) => {
       if (existingIds.has(item.id)) return false;
       existingIds.add(item.id);
-      inbox.unshift(normalizeInboxItemBucket(item));
-      if (item.bucket === "mailbox") createdMailbox += 1;
+      const normalized = normalizeInboxItemBucket(item);
+      inbox.unshift(normalized);
+      if (normalized.bucket === "mailbox") createdMailbox += 1;
       else createdReminders += 1;
       return true;
     };
 
-    // 1. Reminders: pending approval ActionCards across all threads
+    // 1. Reminders: strictly actionable pending approval ActionCards across all threads
     const activePendingCardIds = new Set<string>();
     const threadTitleById = new Map(snap.threads.map((t) => [t.id, t.title]));
     for (const [threadId, msgs] of Object.entries(snap.messagesByThread ?? {})) {
@@ -626,52 +586,7 @@ export async function runAssistantHeartbeatOnce(
       }
     }
 
-    // 2. Reminders: failed tasks & failed/auth-blocked routines
-    for (const tl of snap.taskLines ?? []) {
-      if (tl.status !== "failed") continue;
-      if (nowMs - (tl.updatedAt || 0) > SIGNAL_LOOKBACK_MS) continue;
-      const remId = `hb_rem_task_${tl.id}`;
-      const threadTitle = threadTitleById.get(tl.threadId) || "任务";
-      pushUnique({
-        id: remId,
-        kind: "resource_shared",
-        title: `任务执行异常 · ${tl.title}`,
-        body: `会话「${threadTitle}」中的任务线执行失败，建议查看排查。`,
-        summary: `任务「${tl.title}」执行失败`,
-        fromNodeId: "local_assistant",
-        fromName: "个人助理",
-        status: "info",
-        read: false,
-        createdAt: tl.updatedAt || nowMs,
-        bucket: "reminders",
-        sourceChannel: "internal",
-      });
-    }
-
-    for (const routine of snap.routines ?? []) {
-      if (routine.lastStatus !== "failed" && routine.lastStatus !== "blocked_auth") continue;
-      const runStamp = routine.lastRunAt ?? 0;
-      const remId = `hb_rem_routine_${routine.id}_${runStamp}`;
-      const detail =
-        routine.lastSummary?.trim() ||
-        (routine.lastStatus === "blocked_auth" ? "定时任务缺少授权，需要重新登录" : "定时任务执行失败");
-      pushUnique({
-        id: remId,
-        kind: "resource_shared",
-        title: `定时巡检异常 · ${routine.name}`,
-        body: detail,
-        summary: detail.slice(0, 140),
-        fromNodeId: "local_assistant",
-        fromName: "个人助理",
-        status: "info",
-        read: false,
-        createdAt: runStamp || nowMs,
-        bucket: "reminders",
-        sourceChannel: "internal",
-      });
-    }
-
-    // 3. Reminders: pending friend invites not yet reflected in inbox
+    // 2. Reminders: pending friend invites not yet reflected in inbox
     for (const friend of snap.friends ?? []) {
       if (friend.status !== "pending_in") continue;
       const alreadyHasReq = inbox.some(
@@ -695,8 +610,9 @@ export async function runAssistantHeartbeatOnce(
       });
     }
 
-    // 4. Mailbox: curated external signals (iMessage / Gmail / Feishu / Lark / IM caches)
-    for (const sig of externalSignals) {
+    // 3. Mailbox: strictly real external emails (Gmail / Composio / Feishu Mail / Lark Mail)
+    for (const sig of externalEmailSignals) {
+      if (!EMAIL_MAILBOX_CHANNELS.has(sig.sourceChannel)) continue;
       pushUnique({
         id: sig.id,
         kind: "resource_shared",
@@ -705,66 +621,12 @@ export async function runAssistantHeartbeatOnce(
         summary: sig.summary,
         fromNodeId: `ext_${sig.sourceChannel}`,
         fromName: sig.fromName,
-        ...(sig.groupId ? { groupId: sig.groupId } : {}),
         status: "info",
         read: false,
         createdAt: sig.createdAt,
         bucket: "mailbox",
         sourceChannel: sig.sourceChannel,
       });
-    }
-
-    // 5. Mailbox: high-signal unread/recent group messages (user mentioned or task completed)
-    const myNameLower = (snap.me?.name ?? "").trim().toLowerCase();
-    const myMentionNeedle = myNameLower ? `@${myNameLower}` : "";
-    const cutoffMs = nowMs - SIGNAL_LOOKBACK_MS;
-
-    for (const thread of snap.threads ?? []) {
-      if (thread.kind !== "group") continue;
-      const msgs = snap.messagesByThread?.[thread.id] ?? [];
-      if (msgs.length === 0) continue;
-
-      const recentMsgs = msgs.slice(-15);
-      for (const msg of recentMsgs) {
-        if (msg.role === "user" && msg.senderUserId === snap.me?.id) continue;
-        if (msg.kind === "action_card") continue;
-        if ((msg.createdAt || 0) < cutoffMs && thread.unreadCount <= 0) continue;
-
-        const text = (msg.text ?? "").replace(/\s+/g, " ").trim();
-        if (!text || text.length < 4) continue;
-        const lower = text.toLowerCase();
-
-        const mentionsMe = Boolean(myMentionNeedle && lower.includes(myMentionNeedle));
-        const isCompletionOrAlert =
-          msg.kind === "task_card" ||
-          /已完成|执行完毕|任务完成|交付完成|故障|异常|需要你|待确认|@all|@所有人/i.test(text);
-
-        if (!mentionsMe && !isCompletionOrAlert) {
-          const ruleMatch = matchesRuleList(`${thread.title} ${text}`.toLowerCase(), config.includeRules);
-          if (!ruleMatch) continue;
-        }
-        if (matchesRuleList(`${thread.title} ${text}`.toLowerCase(), config.excludeRules)) {
-          continue;
-        }
-
-        const sender = msg.senderName?.trim() || thread.title;
-        const snippet = text.length > 140 ? `${text.slice(0, 140)}…` : text;
-        pushUnique({
-          id: `hb_grp_${msg.id}`,
-          kind: "resource_shared",
-          title: mentionsMe ? `群聊提及 · ${thread.title}` : `群聊重点 · ${thread.title}`,
-          body: `${sender}：${text.slice(0, 360)}`,
-          summary: snippet,
-          fromNodeId: msg.senderBotId || msg.senderUserId || thread.targetId,
-          fromName: sender,
-          groupId: thread.targetId,
-          status: "info",
-          read: false,
-          createdAt: msg.createdAt || nowMs,
-          bucket: "mailbox",
-          sourceChannel: "internal",
-        });
-      }
     }
 
     // Keep inbox bounded while never dropping pending reminders
@@ -784,8 +646,8 @@ export async function runAssistantHeartbeatOnce(
 
     const summary =
       totalCreated > 0
-        ? `本次巡检新增 ${totalCreated} 条（提醒 ${createdReminders} · 精选消息 ${createdMailbox}），当前待处理提醒 ${pendingRemindersCount} 条、未读精选 ${unreadMailboxCount} 条。`
-        : `巡检完成，无新增高优事项（待处理提醒 ${pendingRemindersCount} 条 · 未读精选 ${unreadMailboxCount} 条）。`;
+        ? `本次巡检新增 ${totalCreated} 条（待办提醒 ${createdReminders} · 新邮件 ${createdMailbox}），当前待处理提醒 ${pendingRemindersCount} 条、未读邮件 ${unreadMailboxCount} 条。`
+        : `巡检完成，无新增高优事项（待处理提醒 ${pendingRemindersCount} 条 · 未读邮件 ${unreadMailboxCount} 条）。`;
 
     const updatedConfig = saveAssistantHeartbeatConfig(dataDir, {
       lastRunAt: nowMs,

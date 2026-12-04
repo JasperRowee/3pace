@@ -668,7 +668,14 @@ export function createRequestHandler(
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/action-cards/:cardId/resolve"))) {
         const resolution = String(body.resolution ?? body.decision ?? body.status ?? "approved_once") as Exclude<ActionCardPayload["status"], "pending">;
-        sendJson(res, 200, resolveActionCard(store, params.cardId!, resolution));
+        const actor =
+          typeof body.actorId === "string" || typeof body.actorName === "string"
+            ? {
+                actorId: typeof body.actorId === "string" ? body.actorId : undefined,
+                actorName: typeof body.actorName === "string" ? body.actorName : undefined,
+              }
+            : undefined;
+        sendJson(res, 200, resolveActionCard(store, params.cardId!, resolution, actor));
         return;
       }
 
@@ -678,6 +685,20 @@ export function createRequestHandler(
           void p2pMiniApp.sync.sendProjectInvite(created.project).catch(() => {});
         }
         return sendJson(res, 200, created);
+      }
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId/permissions"))) {
+        const updated = crud.patchProjectPermissions(params.projectId!, body);
+        if (updated.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(updated.project).catch(() => {});
+        }
+        return sendJson(res, 200, updated);
+      }
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId/roles"))) {
+        const updated = crud.patchProjectRoles(params.projectId!, body);
+        if (updated.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(updated.project).catch(() => {});
+        }
+        return sendJson(res, 200, updated);
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId"))) {
         const prevProject = store.getSnapshot().projects.find((p) => p.id === params!.projectId);
@@ -946,7 +967,9 @@ export function createRequestHandler(
       sendJson(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const status = message.includes("not found") ? 404 : 400;
+      const explicitStatus =
+        typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null;
+      const status = explicitStatus ?? (message.includes("not found") ? 404 : 400);
       sendJson(res, status, { ok: false, error: message });
     }
   };

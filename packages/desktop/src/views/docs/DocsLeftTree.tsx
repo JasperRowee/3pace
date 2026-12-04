@@ -1,4 +1,4 @@
-import type { MountedFolder } from "@3pace/shared";
+import type { DocItem, MountedFolder } from "@3pace/shared";
 import { Button, ContextMenu, Modal, cn } from "@3pace/ui";
 import {
   FolderGit2,
@@ -18,6 +18,32 @@ export type DocsNavFilter =
   | { kind: "private" }
   | { kind: "shared" }
   | { kind: "project"; projectId: string };
+
+type ExtendedDocItem = DocItem & {
+  sharedByFriendId?: string | null;
+  ownerNodeId?: string | null;
+  isRemoteShared?: boolean;
+};
+
+/**
+ * Strictly returns true ONLY for documents explicitly shared by another peer/friend,
+ * never for documents created locally by the current user.
+ */
+export function isDocSharedWithMe(doc: DocItem, localNodeId?: string | null): boolean {
+  const d = doc as ExtendedDocItem;
+  if (d.isRemoteShared === true) return true;
+  if (typeof d.sharedByFriendId === "string" && d.sharedByFriendId.trim().length > 0) {
+    return true;
+  }
+  if (
+    typeof d.ownerNodeId === "string" &&
+    d.ownerNodeId.trim().length > 0 &&
+    (!localNodeId || d.ownerNodeId !== localNodeId)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 interface ThreePaceBridge {
   pickFolder?: () => Promise<string | null>;
@@ -49,9 +75,12 @@ export function DocsLeftTree({
 
   const activeProjectId = navFilter.kind === "project" ? navFilter.projectId : null;
 
+  const localNodeId = (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
   const totalCount = snapshot.docs.length;
-  const privateCount = snapshot.docs.filter((d) => d.visibility === "private").length;
-  const sharedCount = snapshot.docs.filter((d) => d.visibility === "shared").length;
+  const sharedCount = snapshot.docs.filter((d) => isDocSharedWithMe(d, localNodeId)).length;
+  const privateCount = snapshot.docs.filter(
+    (d) => !isDocSharedWithMe(d, localNodeId) && d.visibility === "private",
+  ).length;
 
   const handleMountFolderClick = async () => {
     const picker = (window as unknown as { threePace?: ThreePaceBridge }).threePace?.pickFolder;

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type {
   AppBootstrapSnapshot,
   BotCallPolicy,
@@ -31,6 +31,9 @@ export interface ContactsTabProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
   connectionState?: ConnectionState;
+  initialSection?: "friends" | "bots" | "projects";
+  initialProjectId?: string | null;
+  initialTargetNonce?: number;
   projectPolicyOverrides: Record<string, ProjectContentPolicy>;
   projectMdOverrides: Record<string, string>;
   botPolicyOverrides: Record<string, BotCallPolicy>;
@@ -111,6 +114,9 @@ export function ContactsTab({
   snapshot,
   api,
   connectionState,
+  initialSection,
+  initialProjectId,
+  initialTargetNonce,
   projectPolicyOverrides,
   projectMdOverrides,
   botPolicyOverrides,
@@ -123,7 +129,7 @@ export function ContactsTab({
   onOpenMe,
 }: ContactsTabProps) {
   const { t } = useMobileI18n();
-  const [section, setSection] = useState<"friends" | "bots" | "projects">("friends");
+  const [section, setSection] = useState<"friends" | "bots" | "projects">(initialSection ?? "friends");
   const [addFriendOpen, setAddFriendOpen] = useState(false);
 
   // Friend Profile Sheet state
@@ -134,7 +140,18 @@ export function ContactsTab({
   const [deletedFriendIds, setDeletedFriendIds] = useState<Record<string, boolean>>({});
 
   // Project Detail Sheet state
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId ?? null);
+
+  useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection);
+    }
+    if (initialProjectId) {
+      setSelectedProjectId(initialProjectId);
+    }
+  }, [initialSection, initialProjectId, initialTargetNonce]);
+
+  const assistantBotId = snapshot.me.assistantBotId ?? null;
   const [savedProjectId, setSavedProjectId] = useState<string | null>(null);
   const [projectMembersOverrides, setProjectMembersOverrides] = useState<
     Record<string, { memberFriendIds: string[]; botIds: string[] }>
@@ -231,6 +248,7 @@ export function ContactsTab({
   };
 
   const handleToggleProjectBot = (project: Project, botId: string) => {
+    if (assistantBotId && botId === assistantBotId) return;
     const current = getEffectiveProjectMembers(project);
     const exists = current.botIds.includes(botId);
     const nextBotIds = exists
@@ -864,11 +882,13 @@ export function ContactsTab({
                       <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontWeight: 550 }}>
                         项目 AI 成员
                       </div>
-                      {snapshot.bots.length === 0 ? (
+                      {snapshot.bots.filter((bot) => !assistantBotId || bot.id !== assistantBotId).length === 0 ? (
                         <div style={{ fontSize: 12, color: "var(--m-ink-3)" }}>暂无可用 Bot</div>
                       ) : (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
-                          {snapshot.bots.map((bot) => {
+                          {snapshot.bots
+                            .filter((bot) => !assistantBotId || bot.id !== assistantBotId)
+                            .map((bot) => {
                             const exclusiveOther =
                               Boolean(bot.exclusiveProjectId) &&
                               bot.exclusiveProjectId !== selectedProject.id;

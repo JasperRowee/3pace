@@ -515,9 +515,9 @@ export function RoutinesView() {
         </div>
       </header>
 
-      {/* Spacious Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-8 pb-14">
-        <div className="mx-auto flex w-full max-w-[1000px] flex-col">
+      {/* Spacious Scrollable Body (stable scrollbar gutter prevents 5-row/6-row calendar jump) */}
+      <div className="flex-1 overflow-y-auto px-8 pb-14" style={{ scrollbarGutter: "stable" }}>
+        <div className="mx-auto flex w-full max-w-[1000px] min-w-0 flex-col">
           {activeTab === "plans" ? (
             <WeekPlansTab
               plans={plans}

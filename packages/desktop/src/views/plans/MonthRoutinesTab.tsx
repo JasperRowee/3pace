@@ -356,8 +356,11 @@ export function MonthRoutinesTab({
             ))}
           </div>
 
-          {/* Natural Hairline Week Rows */}
-          <div className="flex flex-col" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
+          {/* Natural Hairline Week Rows (fixed min-height avoids 5-row/6-row vertical jump) */}
+          <div
+            className="flex w-full min-h-[420px] flex-col"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
             {weeks.map((week) => {
               const isWeekExpanded = expandedWeekKey === week.weekKey;
               const weekHasEnabled = week.days.some(

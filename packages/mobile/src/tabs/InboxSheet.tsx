@@ -12,13 +12,12 @@ import {
   Check,
   CheckCheck,
   Inbox,
-  Info,
   Loader2,
   Mail,
   RefreshCw,
   ThumbsDown,
   ThumbsUp,
-  UserMinus,
+  Users,
   X,
 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
@@ -34,6 +33,7 @@ export interface InboxSheetProps {
     status: Exclude<ActionCardPayload["status"], "pending">,
   ) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenTeam?: (projectId?: string | null) => void;
   onClose: () => void;
   onRefresh?: () => Promise<void>;
 }
@@ -49,21 +49,24 @@ type ApiWithOptionalRefresh = MobileApiClient & {
   refresh?: () => Promise<void>;
 };
 
-const REMINDER_KINDS = new Set<string>([
+const ACTIONABLE_REMINDER_KINDS = new Set<string>([
   "approval",
   "action_card",
   "friend_request",
   "group_invite",
   "project_invite",
-  "friend_removed",
-  "group_removed",
-  "quota_alert",
-  "system_alert",
-  "routine_error",
 ]);
 
-const EXTERNAL_MAILBOX_CHANNELS = new Set<string>([
+const EMAIL_MAILBOX_CHANNELS = new Set<string>([
   "gmail",
+  "email",
+  "mail",
+  "imap",
+  "outlook",
+]);
+
+const NON_EMAIL_CHANNELS = new Set<string>([
+  "internal",
   "feishu",
   "lark",
   "wechat",
@@ -74,45 +77,43 @@ const EXTERNAL_MAILBOX_CHANNELS = new Set<string>([
   "discord",
 ]);
 
-function resolveInboxBucket(item: InboxItemExt): InboxBucket {
+export function resolveMobileInboxBucket(item: InboxItemExt): InboxBucket | null {
   const kindStr = String(item.kind ?? "").toLowerCase();
-  if (REMINDER_KINDS.has(kindStr)) return "reminders";
-  if (item.bucket === "reminders" || item.bucket === "mailbox") return item.bucket;
+  if (ACTIONABLE_REMINDER_KINDS.has(kindStr)) return "reminders";
+
   const ch = String(item.sourceChannel ?? "").toLowerCase();
-  if (EXTERNAL_MAILBOX_CHANNELS.has(ch)) return "mailbox";
+  if (EMAIL_MAILBOX_CHANNELS.has(ch)) return "mailbox";
+  if (NON_EMAIL_CHANNELS.has(ch)) return null;
   if (
-    item.id.startsWith("hb_imsg_") ||
-    item.id.startsWith("hb_ext_") ||
     item.id.startsWith("hb_grp_") ||
-    item.id.startsWith("hb_mail_")
+    item.id.startsWith("hb_imsg_") ||
+    item.id.startsWith("hb_ext_")
+  ) {
+    return null;
+  }
+  if (
+    item.id.startsWith("hb_mail_") ||
+    item.id.startsWith("mail_") ||
+    item.id.startsWith("email_")
   ) {
     return "mailbox";
   }
-  return "reminders";
+  if (item.bucket === "mailbox") return "mailbox";
+  return null;
 }
 
 function formatSourceChannelLabel(channel?: InboxItem["sourceChannel"]): string {
-  switch (channel) {
+  switch (String(channel ?? "").toLowerCase()) {
     case "gmail":
       return "Gmail";
-    case "feishu":
-      return "飞书";
-    case "lark":
-      return "Lark";
-    case "wechat":
-      return "微信";
-    case "whatsapp":
-      return "WhatsApp";
-    case "telegram":
-      return "Telegram";
-    case "imessage":
-      return "iMessage";
-    case "slack":
-      return "Slack";
-    case "discord":
-      return "Discord";
+    case "outlook":
+      return "Outlook";
+    case "email":
+    case "mail":
+    case "imap":
+      return "邮件";
     default:
-      return "群聊精选";
+      return "邮件摘要";
   }
 }
 
@@ -122,6 +123,7 @@ export function InboxSheet({
   cardStatusOverrides = {},
   onResolveCardLocal,
   onOpenThread,
+  onOpenTeam,
   onClose,
   onRefresh,
 }: InboxSheetProps) {
@@ -158,11 +160,23 @@ export function InboxSheet({
   const getFeedback = (item: InboxItemExt): "always" | "less" | null =>
     localFeedback[item.id] ?? item.feedback ?? null;
 
+  const actionCardById = useMemo(() => {
+    const map = new Map<string, ActionCardPayload>();
+    for (const msgs of Object.values(snapshot.messagesByThread ?? {})) {
+      for (const m of msgs) {
+        if (m.actionCard?.id) {
+          map.set(m.actionCard.id, m.actionCard);
+        }
+      }
+    }
+    return map;
+  }, [snapshot.messagesByThread]);
+
   const pendingApprovals = useMemo<NeedsYouItem[]>(() => {
     return (snapshot.needsYou ?? []).filter((n) => {
       if (localResolvedNeedsYou[n.id]) return false;
       if (n.actionCardId && cardStatusOverrides[n.actionCardId]) return false;
-      return true;
+      return n.kind === "permission" || n.kind === "approval" || n.kind === "login";
     });
   }, [snapshot.needsYou, cardStatusOverrides, localResolvedNeedsYou]);
 
@@ -173,7 +187,7 @@ export function InboxSheet({
 
   const reminderItems = useMemo(() => {
     return allItems.filter((item) => {
-      if (resolveInboxBucket(item) !== "reminders") return false;
+      if (resolveMobileInboxBucket(item) !== "reminders") return false;
       // Avoid duplicating action cards already rendered in the actionable approvals section
       if (item.id.startsWith("hb_rem_card_")) {
         const cardId = item.id.slice("hb_rem_card_".length);
@@ -184,7 +198,7 @@ export function InboxSheet({
   }, [allItems, activeApprovalCardIds]);
 
   const mailboxItems = useMemo(
-    () => allItems.filter((item) => resolveInboxBucket(item) === "mailbox"),
+    () => allItems.filter((item) => resolveMobileInboxBucket(item) === "mailbox"),
     [allItems],
   );
 
@@ -531,6 +545,10 @@ export function InboxSheet({
 
                   {pendingApprovals.map((item) => {
                     const isBusy = busyId === item.id;
+                    const linkedCard = item.actionCardId ? actionCardById.get(item.actionCardId) : undefined;
+                    const requiredApprovals = linkedCard?.requiredApprovals ?? 1;
+                    const approvedCount = linkedCard?.approvals?.length ?? 0;
+                    const showMultisig = requiredApprovals > 1;
                     return (
                       <div
                         key={item.id}
@@ -545,14 +563,33 @@ export function InboxSheet({
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink)" }}>
-                            {item.kind === "permission"
-                              ? "权限审批"
-                              : item.kind === "login"
-                                ? "登录授权"
-                                : "定时任务异常"}
-                          </span>
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                              {item.kind === "permission"
+                                ? "权限审批"
+                                : item.kind === "approval"
+                                  ? "团队审批"
+                                  : "登录授权"}
+                            </span>
+                            {showMultisig && (
+                              <span
+                                className="tp-tabular"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 500,
+                                  padding: "1px 7px",
+                                  borderRadius: 999,
+                                  border: "1px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink-2)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {approvedCount}/{requiredApprovals}
+                              </span>
+                            )}
+                          </div>
+                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {item.threadTitle}
                           </span>
                         </div>
@@ -563,7 +600,7 @@ export function InboxSheet({
                         </div>
 
                         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                          {item.kind === "permission" && (
+                          {(item.kind === "permission" || item.kind === "approval") && (
                             <>
                               <button
                                 type="button"
@@ -583,28 +620,30 @@ export function InboxSheet({
                                   opacity: isBusy ? 0.55 : 1,
                                 }}
                               >
-                                允许本次
+                                {item.kind === "approval" ? "同意" : "允许本次"}
                               </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleResolveApproval(item, "approved_always")}
-                                className="tp-tap"
-                                style={{
-                                  height: 29,
-                                  minHeight: 29,
-                                  padding: "0 11px",
-                                  borderRadius: 999,
-                                  border: "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink-2)",
-                                  fontSize: 12,
-                                  fontWeight: 400,
-                                  opacity: isBusy ? 0.55 : 1,
-                                }}
-                              >
-                                始终允许
-                              </button>
+                              {item.kind === "permission" && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleResolveApproval(item, "approved_always")}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 29,
+                                    minHeight: 29,
+                                    padding: "0 11px",
+                                    borderRadius: 999,
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink-2)",
+                                    fontSize: 12,
+                                    fontWeight: 400,
+                                    opacity: isBusy ? 0.55 : 1,
+                                  }}
+                                >
+                                  始终允许
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -647,28 +686,6 @@ export function InboxSheet({
                               }}
                             >
                               已登录，继续
-                            </button>
-                          )}
-
-                          {item.kind === "routine_error" && item.routineId && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleResolveApproval(item, "approved_once")}
-                              className="tp-tap"
-                              style={{
-                                height: 29,
-                                minHeight: 29,
-                                padding: "0 12px",
-                                borderRadius: 999,
-                                border: "none",
-                                background: "var(--m-capsule-bg)",
-                                color: "var(--m-capsule-ink)",
-                                fontSize: 12,
-                                fontWeight: 500,
-                              }}
-                            >
-                              立即重试
                             </button>
                           )}
 
@@ -723,85 +740,6 @@ export function InboxSheet({
                   const status = getStatus(item);
                   const unread = !isRead(item) || status === "pending";
                   const isBusy = busyId === item.id;
-
-                  if (item.kind === "friend_removed" || item.kind === "group_removed") {
-                    const defaultTitle =
-                      item.kind === "friend_removed"
-                        ? `${item.fromName} 已解除好友关系`
-                        : "你已被移出群聊";
-                    return (
-                      <div
-                        key={item.id}
-                        className="tp-hairline-b"
-                        onClick={() => {
-                          if (!isRead(item)) void markSingleRead(item);
-                        }}
-                        style={{
-                          padding: "13px 16px",
-                          display: "flex",
-                          alignItems: "flex-start",
-                          gap: 11,
-                          background: "var(--m-surface)",
-                          cursor: !isRead(item) ? "pointer" : "default",
-                        }}
-                      >
-                        <div
-                          style={{
-                            width: 34,
-                            height: 34,
-                            borderRadius: 11,
-                            border: "1px solid var(--m-border)",
-                            background: "var(--m-surface)",
-                            color: "var(--m-ink-3)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {item.kind === "friend_removed" ? <UserMinus size={15} /> : <Info size={15} />}
-                        </div>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {unread && (
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  background: "var(--m-ink)",
-                                  flexShrink: 0,
-                                }}
-                              />
-                            )}
-                            <span
-                              style={{
-                                fontSize: 13.5,
-                                fontWeight: 500,
-                                color: "var(--m-ink-2)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {item.title || defaultTitle}
-                            </span>
-                            <span
-                              className="tp-tabular"
-                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                            >
-                              {formatShortTime(item.createdAt)}
-                            </span>
-                          </div>
-                          {item.body && (
-                            <div style={{ fontSize: 12.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 3, lineHeight: 1.45 }}>
-                              {item.body}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
 
                   if (item.kind === "friend_request") {
                     return (
@@ -932,14 +870,16 @@ export function InboxSheet({
                     );
                   }
 
-                  // group_invite / resource_shared / system reminders
-                  const matchedThreadId = resolveGroupThreadId(item);
-                  const badgeLabel =
-                    item.kind === "group_invite"
+                  // project_invite / group_invite / actionable approvals
+                  const kindStr = String(item.kind ?? "").toLowerCase();
+                  const isProjectInvite = kindStr === "project_invite";
+                  const isGroupInvite = kindStr === "group_invite";
+                  const matchedThreadId = isGroupInvite ? resolveGroupThreadId(item) : null;
+                  const badgeLabel = isProjectInvite
+                    ? "团队邀请"
+                    : isGroupInvite
                       ? "群聊邀请"
-                      : item.id.startsWith("hb_rem_")
-                        ? "助理提醒"
-                        : "提醒";
+                      : "待审批";
 
                   return (
                     <div
@@ -1015,33 +955,139 @@ export function InboxSheet({
                           </div>
                         )}
 
-                        {matchedThreadId && (
-                          <div style={{ marginTop: 9 }}>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleEnterThread(item, matchedThreadId);
-                              }}
-                              className="tp-tap"
+                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                          {status === "pending" ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void respondItem(item, "accept");
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  height: 30,
+                                  minHeight: 30,
+                                  padding: "0 14px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "var(--m-capsule-bg)",
+                                  color: "var(--m-capsule-ink)",
+                                  fontSize: 12,
+                                  fontWeight: 500,
+                                  opacity: isBusy ? 0.6 : 1,
+                                }}
+                              >
+                                {isBusy ? "处理中…" : "接受"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void respondItem(item, "ignore");
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  height: 30,
+                                  minHeight: 30,
+                                  padding: "0 14px",
+                                  borderRadius: 999,
+                                  border: "1px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink-2)",
+                                  fontSize: 12,
+                                  fontWeight: 400,
+                                  opacity: isBusy ? 0.6 : 1,
+                                }}
+                              >
+                                忽略
+                              </button>
+                            </>
+                          ) : status === "accepted" ? (
+                            <>
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 12,
+                                  fontWeight: 400,
+                                  color: "var(--m-ink-3)",
+                                }}
+                              >
+                                <Check size={12} />
+                                <span>已接受</span>
+                              </span>
+                              {isProjectInvite ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!isRead(item)) void markSingleRead(item);
+                                    onClose();
+                                    onOpenTeam?.(item.projectId ?? null);
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 29,
+                                    minHeight: 29,
+                                    padding: "0 12px",
+                                    borderRadius: 999,
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink)",
+                                    fontSize: 12,
+                                    fontWeight: 500,
+                                    gap: 5,
+                                  }}
+                                >
+                                  <Users size={12} />
+                                  <span>查看团队</span>
+                                  <ArrowRight size={11.5} />
+                                </button>
+                              ) : matchedThreadId ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleEnterThread(item, matchedThreadId);
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 29,
+                                    minHeight: 29,
+                                    padding: "0 12px",
+                                    borderRadius: 999,
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink)",
+                                    fontSize: 12,
+                                    fontWeight: 500,
+                                    gap: 5,
+                                  }}
+                                >
+                                  <span>进入群聊</span>
+                                  <ArrowRight size={12} />
+                                </button>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span
                               style={{
-                                height: 29,
-                                minHeight: 29,
-                                padding: "0 12px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-surface)",
-                                color: "var(--m-ink)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
                                 fontSize: 12,
-                                fontWeight: 500,
-                                gap: 5,
+                                fontWeight: 400,
+                                color: "var(--m-ink-3)",
                               }}
                             >
-                              <span>进入会话</span>
-                              <ArrowRight size={12} />
-                            </button>
-                          </div>
-                        )}
+                              <span>{status === "ignored" ? "已忽略" : "已处理"}</span>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1083,7 +1129,7 @@ export function InboxSheet({
                 >
                   <Mail size={24} strokeWidth={1.6} />
                   <div style={{ fontSize: 13.5, fontWeight: 400 }}>
-                    {t("inbox.empty", "暂无精选邮件与跨渠道摘要")}
+                    {t("inbox.mailbox_empty", "暂无邮件与摘要")}
                   </div>
                   <button
                     type="button"

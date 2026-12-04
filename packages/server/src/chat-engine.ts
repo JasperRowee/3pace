@@ -2207,7 +2207,17 @@ export function postThreadMessage(
   return tx.response;
 }
 
-export function resolveActionCard(store: ThreePaceStore, cardId: string, resolution: Exclude<ActionCardPayload["status"], "pending">) {
+function normalizeApproverNodeId(raw?: string | null): string {
+  if (!raw || typeof raw !== "string") return "";
+  return raw.trim().replace(/^iroh:\/\//i, "").split(/[?#/]/)[0]?.trim().toLowerCase() ?? "";
+}
+
+export function resolveActionCard(
+  store: ThreePaceStore,
+  cardId: string,
+  resolution: Exclude<ActionCardPayload["status"], "pending">,
+  actor?: { actorId?: string; actorName?: string },
+) {
   const tx = store.mutate("action_card_resolved", (snap, helpers) => {
     let targetMsg: Message | undefined;
     for (const msgs of Object.values(snap.messagesByThread)) {
@@ -2218,13 +2228,97 @@ export function resolveActionCard(store: ThreePaceStore, cardId: string, resolut
 
     const now = Date.now();
     const card = targetMsg.actionCard;
+    const cardThread = snap.threads.find((t) => t.id === targetMsg.threadId);
+    let bot = snap.bots.find((b) => b.id === card.botId);
+
+    // Determine current actor identity & aliases
+    const actorId = actor?.actorId?.trim() || "me";
+    const isLocalMe = actorId === "me" || actorId === snap.me.id;
+    const actorFriend = !isLocalMe ? snap.friends.find((f) => f.id === actorId) : undefined;
+    const actorName =
+      actor?.actorName?.trim() ||
+      (isLocalMe ? snap.me.name : (actorFriend?.name ?? actorId));
+
+    const actorAliases = new Set<string>([actorId]);
+    if (isLocalMe) {
+      actorAliases.add("me");
+      if (snap.me.id) actorAliases.add(snap.me.id);
+      const localNorm = normalizeApproverNodeId(snap.me.irohNodeId);
+      if (localNorm) actorAliases.add(localNorm);
+    } else if (actorFriend?.irohNodeId) {
+      const friendNorm = normalizeApproverNodeId(actorFriend.irohNodeId);
+      if (friendNorm) actorAliases.add(friendNorm);
+    } else {
+      const rawNorm = normalizeApproverNodeId(actorId);
+      if (rawNorm) actorAliases.add(rawNorm);
+    }
+
+    const isBotOwnerAction =
+      !card.permissionDomain &&
+      Boolean(bot && !bot.isRemoteFriendBot && (isLocalMe || actorId === bot.ownerId));
+
+    // Enforce eligibleApproverIds / ownerNodeId
+    if (Array.isArray(card.eligibleApproverIds) && card.eligibleApproverIds.length > 0) {
+      const isEligible = card.eligibleApproverIds.some((id) => {
+        const clean = id.trim();
+        if (!clean) return false;
+        if (actorAliases.has(clean)) return true;
+        const norm = normalizeApproverNodeId(clean);
+        return Boolean(norm && actorAliases.has(norm));
+      });
+      if (!isEligible && !isBotOwnerAction) {
+        const err = new Error("你没有该项操作的审批权限") as Error & { status?: number };
+        err.status = 403;
+        throw err;
+      }
+    } else if (card.ownerNodeId) {
+      const cardOwnerNorm = normalizeApproverNodeId(card.ownerNodeId);
+      if (cardOwnerNorm && !actorAliases.has(cardOwnerNorm) && !isBotOwnerAction) {
+        const err = new Error("你没有该项操作的审批权限") as Error & { status?: number };
+        err.status = 403;
+        throw err;
+      }
+    }
+
+    // Multisig approval support: accumulate distinct approvals until requiredApprovals is met
+    const isApprovalResolution =
+      resolution === "approved_once" ||
+      resolution === "approved_always" ||
+      resolution === "approved_session";
+    const requiredApprovals =
+      typeof card.requiredApprovals === "number" && card.requiredApprovals > 1
+        ? Math.floor(card.requiredApprovals)
+        : 1;
+
+    if (isApprovalResolution && requiredApprovals > 1) {
+      const approvals = (card.approvals ??= []);
+      if (!approvals.some((a) => a.actorId === actorId)) {
+        approvals.push({ actorId, actorName, approvedAt: now });
+      }
+      if (approvals.length < requiredApprovals) {
+        card.status = "pending";
+        return {
+          result: {
+            ok: true,
+            actionCard: card,
+            continuationMessage: null as Message | null,
+            reviewDiff: null as ReviewDiffItem | null,
+            awaitingMoreApprovals: true,
+            approvalsCount: approvals.length,
+            requiredApprovals,
+          },
+          silentResume: null,
+        };
+      }
+    }
+
     card.status = resolution;
     card.resolvedAt = now;
     snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
     const pendingOp = helpers.popCardOp(cardId);
-
-    const cardThread = snap.threads.find((t) => t.id === targetMsg.threadId);
-    const bot = snap.bots.find((b) => b.id === (pendingOp?.botId ?? card.botId));
+    if (pendingOp?.botId && pendingOp.botId !== card.botId) {
+      bot = snap.bots.find((b) => b.id === pendingOp.botId) ?? bot;
+    }
 
     // Orthogonal execution_plan ActionCard: silent resume without inserting any fake user message!
     if (card.kind === "execution_plan") {

@@ -28,6 +28,8 @@ import type {
   ImPluginStatus,
   LanguagePackPayload,
   SharedScreenKind,
+  TeamPermissionsConfig,
+  TeamRole,
   TerminalActivityItem,
   LiveTaskCardPayload,
   LocalFileNode,
@@ -1485,7 +1487,12 @@ export const desktopApi = {
     return res.ok && Array.isArray(res.data?.items) ? res.data.items : [];
   },
 
-  async addArenaPromptBankItem(payload: { title: string; prompt: string; category?: string }): Promise<{ ok: boolean; item?: ArenaPromptBankItem }> {
+  async addArenaPromptBankItem(payload: {
+    title: string;
+    prompt: string;
+    category?: string;
+    difficulty?: "beginner" | "intermediate" | "hard" | "expert";
+  }): Promise<{ ok: boolean; item?: ArenaPromptBankItem }> {
     const res = await reqJson<{ ok?: boolean; item?: ArenaPromptBankItem }>("/api/arena/prompt-bank", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -1551,6 +1558,46 @@ export const desktopApi = {
       { method: "POST", body: "{}" },
     );
     return { ok: res.ok && res.data?.ok !== false, plugin: res.data?.plugin, output: res.data?.output, error: res.data?.error };
+  },
+
+  async loginImPlugin(
+    id: ImPluginId,
+    payload?: { accountLabel?: string; credential?: string },
+  ): Promise<{ ok: boolean; plugin?: ImPluginStatus; loginUrl?: string | null; message?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus; loginUrl?: string | null; message?: string; error?: string }>(
+      `/api/im-plugins/${encodeURIComponent(id)}/login`,
+      { method: "POST", body: JSON.stringify(payload ?? {}) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      plugin: res.data?.plugin,
+      loginUrl: res.data?.loginUrl ?? null,
+      message: res.data?.message,
+      error: res.data?.error,
+    };
+  },
+
+  async updateProjectPermissions(
+    projectId: string,
+    permissions: TeamPermissionsConfig,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/permissions`,
+      { method: "PATCH", body: JSON.stringify({ permissions }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async updateProjectMemberRole(
+    projectId: string,
+    memberKey: string,
+    role: TeamRole,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/roles`,
+      { method: "PATCH", body: JSON.stringify({ memberKey, role }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
 
   async toggleImPlugin(id: ImPluginId, enabled: boolean): Promise<{ ok: boolean; plugin?: ImPluginStatus }> {

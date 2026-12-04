@@ -5,18 +5,19 @@ import type {
   DefaultResponderMode,
   DocItem,
   GroupSharedScreenState,
+  Project,
   ReviewDiffItem,
   RoutineItem,
   SharedScreenKind,
   SubagentRun,
   TaskLineItem,
+  TeamRole,
   TerminalActivityItem,
 } from "@3pace/shared";
 import {
   Badge,
   BotAvatar,
   Button,
-  Checkbox,
   GroupAvatar,
   PersonAvatar,
   SelectMenu,
@@ -46,9 +47,7 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
-  PanelRight,
   Pencil,
-  PictureInPicture2,
   Play,
   Plus,
   RefreshCw,
@@ -137,6 +136,74 @@ function formatRelativeTime(ts?: number | null): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
+}
+
+function resolveLocalTeamRole(
+  project: Project | undefined,
+  me: { id?: string | null; irohNodeId?: string | null } | undefined,
+): TeamRole {
+  if (!project) return "owner";
+  const roles = project.permissions?.memberRoles ?? {};
+  const keys = ["me", me?.id, me?.irohNodeId].filter((v): v is string => Boolean(v && v.trim()));
+  for (const key of keys) {
+    const r = roles[key];
+    if (r === "owner" || r === "admin" || r === "member") return r;
+  }
+  if (!project.ownerNodeId || (me?.irohNodeId && project.ownerNodeId === me.irohNodeId)) {
+    return "owner";
+  }
+  return "member";
+}
+
+function resolveTeamMemberRole(
+  project: Project | undefined,
+  memberId: string,
+  nodeId?: string | null,
+): TeamRole {
+  if (!project) return "member";
+  const roles = project.permissions?.memberRoles ?? {};
+  const explicit = roles[memberId] ?? (nodeId ? roles[nodeId] : undefined);
+  if (explicit === "owner" || explicit === "admin" || explicit === "member") {
+    return explicit;
+  }
+  if (project.ownerNodeId && nodeId && project.ownerNodeId === nodeId) {
+    return "owner";
+  }
+  return "member";
+}
+
+function teamRoleLabel(role: TeamRole): string {
+  if (role === "owner") return "主人";
+  if (role === "admin") return "管理员";
+  return "成员";
+}
+
+async function renameInlineFileTarget(
+  item: InlineFileItem,
+  newName: string,
+): Promise<boolean> {
+  const trimmed = newName.trim();
+  if (!trimmed || trimmed === item.title) return false;
+  if (item.doc) {
+    return desktopApi.patchDoc(item.doc.id, { title: trimmed });
+  }
+  if (item.artifact?.localFilePath) {
+    const res = await fetch(`${API_ORIGIN}/api/files/rename`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: item.artifact.localFilePath, newName: trimmed }),
+    });
+    return res.ok;
+  }
+  return false;
+}
+
+async function deleteInlineFileTarget(item: InlineFileItem): Promise<boolean> {
+  if (!item.doc) return false;
+  const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(item.doc.id)}`, {
+    method: "DELETE",
+  });
+  return res.ok;
 }
 
 function TaskBotBadge({ bot, status }: { bot?: Bot; status: TaskLineItem["status"] }) {
@@ -293,42 +360,266 @@ function FileContentPreview({ item, compact }: { item: InlineFileItem; compact?:
 
 export function StandaloneFileSidebar({
   item,
+  onItemUpdated,
   onClose,
 }: {
   item: InlineFileItem;
+  onItemUpdated?: (next: InlineFileItem) => void;
   onClose: () => void;
 }) {
+  const { snapshot, refreshSnapshot } = useAppState();
+  const [editing, setEditing] = useState(false);
+  const [contentDraft, setContentDraft] = useState(item.content);
+  const [savingContent, setSavingContent] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(item.title);
+  const [savingRename, setSavingRename] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const liveDoc = useMemo(
+    () => (item.doc ? snapshot.docs.find((d) => d.id === item.doc!.id) ?? item.doc : undefined),
+    [item.doc, snapshot.docs],
+  );
+  const liveItem = useMemo<InlineFileItem>(
+    () =>
+      liveDoc
+        ? {
+            ...item,
+            title: liveDoc.title,
+            content: liveDoc.content ?? "",
+            doc: liveDoc,
+          }
+        : item,
+    [item, liveDoc],
+  );
+
+  useEffect(() => {
+    setEditing(false);
+    setRenaming(false);
+    setConfirmDelete(false);
+    setContentDraft(liveItem.content);
+    setRenameDraft(liveItem.title);
+  }, [item.key]);
+
+  const canEdit = Boolean(liveItem.doc && liveItem.kind !== "sheet");
+  const canRename = Boolean(liveItem.doc || liveItem.artifact?.localFilePath);
+  const canDelete = Boolean(liveItem.doc);
+
+  const handleSaveContent = async () => {
+    if (!liveItem.doc || savingContent) return;
+    setSavingContent(true);
+    try {
+      const ok = await desktopApi.patchDoc(liveItem.doc.id, { content: contentDraft });
+      if (ok) {
+        await refreshSnapshot();
+        onItemUpdated?.({
+          ...liveItem,
+          content: contentDraft,
+          doc: { ...liveItem.doc, content: contentDraft },
+        });
+        setEditing(false);
+      }
+    } finally {
+      setSavingContent(false);
+    }
+  };
+
+  const handleCommitRename = async () => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === liveItem.title) {
+      setRenaming(false);
+      return;
+    }
+    setSavingRename(true);
+    try {
+      const ok = await renameInlineFileTarget(liveItem, trimmed);
+      if (ok) {
+        await refreshSnapshot();
+        onItemUpdated?.({
+          ...liveItem,
+          title: trimmed,
+          doc: liveItem.doc ? { ...liveItem.doc, title: trimmed } : undefined,
+        });
+        setRenaming(false);
+      }
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!canDelete || deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await deleteInlineFileTarget(liveItem);
+      if (ok) {
+        await refreshSnapshot();
+        onClose();
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
     >
       <div
-        className="flex h-[42px] shrink-0 items-center justify-between gap-2 px-3.5"
+        className="flex h-[44px] shrink-0 items-center justify-between gap-2 px-3.5"
         style={{
           background: "var(--bg-panel)",
           borderBottom: "0.5px solid var(--edge-hairline)",
         }}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <FileText size={13.5} strokeWidth={1.75} className="shrink-0 text-[var(--ink-secondary)]" />
-          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-            {item.title}
-          </span>
+          {renaming ? (
+            <div
+              className="flex min-w-0 flex-1 items-center gap-1 rounded-[7px] px-2 py-0.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCommitRename();
+                  if (e.key === "Escape") setRenaming(false);
+                }}
+                disabled={savingRename}
+                className="min-w-0 flex-1 bg-transparent text-[12.5px] font-medium text-[var(--ink-primary)] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="保存重命名"
+                onClick={() => void handleCommitRename()}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <Check size={12} />
+              </button>
+              <button
+                type="button"
+                aria-label="取消重命名"
+                onClick={() => setRenaming(false)}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ) : (
+            <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+              {liveItem.title}
+            </span>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="收起预览"
-          aria-label="收起预览"
-          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-        >
-          <X size={14} strokeWidth={1.8} />
-        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {editing ? (
+            <>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={savingContent}
+                onClick={() => {
+                  setContentDraft(liveItem.content);
+                  setEditing(false);
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={savingContent}
+                onClick={() => void handleSaveContent()}
+              >
+                {savingContent ? "保存中…" : "保存"}
+              </Button>
+            </>
+          ) : confirmDelete ? (
+            <>
+              <Button size="xs" variant="ghost" onClick={() => setConfirmDelete(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={deleting}
+                onClick={() => void handleDelete()}
+              >
+                {deleting ? "删除中…" : "确认删除"}
+              </Button>
+            </>
+          ) : (
+            <>
+              {canEdit ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setContentDraft(liveItem.content);
+                    setEditing(true);
+                  }}
+                >
+                  编辑
+                </Button>
+              ) : null}
+              {canRename && !renaming ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setRenameDraft(liveItem.title);
+                    setRenaming(true);
+                  }}
+                >
+                  重命名
+                </Button>
+              ) : null}
+              {canDelete ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  删除
+                </Button>
+              ) : null}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            title="收起预览"
+            aria-label="收起预览"
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <X size={14} strokeWidth={1.8} />
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
-        <FileContentPreview item={item} compact={false} />
+        {editing ? (
+          <textarea
+            autoFocus
+            value={contentDraft}
+            onChange={(e) => setContentDraft(e.target.value)}
+            className="font-mono-code h-full min-h-[320px] w-full resize-none rounded-[10px] p-3 text-[12.5px] leading-[1.6] text-[var(--ink-primary)] outline-none"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          />
+        ) : (
+          <FileContentPreview item={liveItem} compact={false} />
+        )}
       </div>
     </div>
   );
@@ -550,7 +841,7 @@ function InlineTerminalPanel({
   const isMultiLine = cmdInput.includes("\n");
 
   return (
-    <div className="flex flex-col gap-2 px-2.5 pb-2.5 pt-2">
+    <div className="flex min-h-0 flex-1 flex-col gap-2 px-2.5 pb-2.5 pt-2">
       {/* Header with ONLY 重置 button + live Agent takeover indicator */}
       <div className="flex items-center justify-between gap-2 px-0.5">
         <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
@@ -600,7 +891,7 @@ function InlineTerminalPanel({
       {/* Crisp Light/White Monochrome Terminal Log Surface */}
       <div
         ref={logViewportRef}
-        className="font-mono-code flex h-[220px] w-full flex-col gap-2 overflow-y-auto rounded-[10px] p-2.5 text-[11px] leading-[1.55]"
+        className="font-mono-code flex min-h-[160px] flex-1 w-full flex-col gap-2 overflow-y-auto rounded-[10px] p-2.5 text-[11px] leading-[1.55]"
         style={{
           background: "var(--bg-canvas)",
           color: "var(--ink-primary)",
@@ -765,9 +1056,17 @@ function InlineFilesPanel({
   focusedDocId?: string | null;
   onExpandFileSidebar: (item: InlineFileItem) => void;
 }) {
-  const { snapshot } = useAppState();
+  const { snapshot, refreshSnapshot } = useAppState();
   const [filter, setFilter] = useState<FileFilter>("all");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [editingContent, setEditingContent] = useState(false);
+  const [contentDraft, setContentDraft] = useState("");
+  const [savingContent, setSavingContent] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const thread = useMemo(
     () => snapshot.threads.find((t) => t.id === threadId),
@@ -931,7 +1230,16 @@ function InlineFilesPanel({
 
   useEffect(() => {
     setSelectedKey(null);
+    setEditingContent(false);
+    setRenaming(false);
+    setConfirmDelete(false);
   }, [threadId]);
+
+  useEffect(() => {
+    setEditingContent(false);
+    setRenaming(false);
+    setConfirmDelete(false);
+  }, [selectedKey]);
 
   const selectedItem = useMemo(
     () => (selectedKey ? allFiles.find((f) => f.key === selectedKey) ?? null : null),
@@ -944,11 +1252,62 @@ function InlineFilesPanel({
   );
 
   if (selectedItem) {
+    const canEdit = Boolean(selectedItem.doc && selectedItem.kind !== "sheet");
+    const canRename = Boolean(selectedItem.doc || selectedItem.artifact?.localFilePath);
+    const canDelete = Boolean(selectedItem.doc);
+
+    const handleSaveInlineContent = async () => {
+      if (!selectedItem.doc || savingContent) return;
+      setSavingContent(true);
+      try {
+        const ok = await desktopApi.patchDoc(selectedItem.doc.id, { content: contentDraft });
+        if (ok) {
+          await refreshSnapshot();
+          setEditingContent(false);
+        }
+      } finally {
+        setSavingContent(false);
+      }
+    };
+
+    const handleCommitInlineRename = async () => {
+      const trimmed = renameDraft.trim();
+      if (!trimmed || trimmed === selectedItem.title) {
+        setRenaming(false);
+        return;
+      }
+      setSavingRename(true);
+      try {
+        const ok = await renameInlineFileTarget(selectedItem, trimmed);
+        if (ok) {
+          await refreshSnapshot();
+          setRenaming(false);
+        }
+      } finally {
+        setSavingRename(false);
+      }
+    };
+
+    const handleDeleteInline = async () => {
+      if (!canDelete || deleting) return;
+      setDeleting(true);
+      try {
+        const ok = await deleteInlineFileTarget(selectedItem);
+        if (ok) {
+          await refreshSnapshot();
+          setSelectedKey(null);
+          setConfirmDelete(false);
+        }
+      } finally {
+        setDeleting(false);
+      }
+    };
+
     return (
-      <div className="flex flex-col px-2.5 pb-2.5 pt-2">
-        {/* Compact Preview Header: 返回列表 + filename + 全屏 */}
+      <div className="flex min-h-0 flex-1 flex-col px-2.5 pb-2.5 pt-2">
+        {/* Compact Preview Header: 返回 + filename + 展开 */}
         <div
-          className="mb-2 flex items-center justify-between gap-1.5 pb-2"
+          className="mb-2 flex shrink-0 items-center justify-between gap-1.5 pb-2"
           style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
           <button
@@ -957,12 +1316,42 @@ function InlineFilesPanel({
             className="inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
             <ArrowLeft size={11.5} />
-            <span>返回列表</span>
+            <span>返回</span>
           </button>
 
-          <span className="min-w-0 flex-1 truncate text-center text-[11.5px] font-medium text-[var(--ink-primary)]">
-            {selectedItem.title}
-          </span>
+          {renaming ? (
+            <div
+              className="flex min-w-0 flex-1 items-center gap-1 rounded-[6px] px-1.5 py-0.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCommitInlineRename();
+                  if (e.key === "Escape") setRenaming(false);
+                }}
+                disabled={savingRename}
+                className="min-w-0 flex-1 bg-transparent text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="保存名称"
+                onClick={() => void handleCommitInlineRename()}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <Check size={11} />
+              </button>
+            </div>
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-center text-[11.5px] font-medium text-[var(--ink-primary)]">
+              {selectedItem.title}
+            </span>
+          )}
 
           <button
             type="button"
@@ -974,29 +1363,120 @@ function InlineFilesPanel({
             }}
           >
             <Maximize2 size={10.5} />
-            <span>全屏</span>
+            <span>展开</span>
           </button>
         </div>
 
-        {/* Inline Preview Body */}
+        {/* File Actions Bar: 编辑 / 重命名 / 删除 */}
+        {canEdit || canRename || canDelete ? (
+          <div className="mb-2 flex shrink-0 items-center justify-end gap-1">
+            {editingContent ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={savingContent}
+                  onClick={() => {
+                    setContentDraft(selectedItem.content);
+                    setEditingContent(false);
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={savingContent}
+                  onClick={() => void handleSaveInlineContent()}
+                >
+                  {savingContent ? "保存中…" : "保存"}
+                </Button>
+              </>
+            ) : confirmDelete ? (
+              <>
+                <Button size="xs" variant="ghost" onClick={() => setConfirmDelete(false)}>
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={deleting}
+                  onClick={() => void handleDeleteInline()}
+                >
+                  {deleting ? "删除中…" : "确认删除"}
+                </Button>
+              </>
+            ) : (
+              <>
+                {canEdit ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContentDraft(selectedItem.content);
+                      setEditingContent(true);
+                    }}
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Pencil size={10} />
+                    <span>编辑</span>
+                  </button>
+                ) : null}
+                {canRename && !renaming ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(selectedItem.title);
+                      setRenaming(true);
+                    }}
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  >
+                    <span>重命名</span>
+                  </button>
+                ) : null}
+                {canDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+                  >
+                    <Trash2 size={10} />
+                    <span>删除</span>
+                  </button>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {/* Inline Preview / Editor Body */}
         <div
-          className="max-h-[42vh] overflow-y-auto rounded-[10px] p-2.5"
+          className="min-h-0 flex-1 overflow-y-auto rounded-[10px] p-2.5"
           style={{
             background: "var(--bg-canvas)",
             border: "0.5px solid var(--edge-hairline)",
           }}
         >
-          <FileContentPreview item={selectedItem} compact />
+          {editingContent ? (
+            <textarea
+              autoFocus
+              rows={10}
+              value={contentDraft}
+              onChange={(e) => setContentDraft(e.target.value)}
+              className="font-mono-code min-h-[200px] w-full resize-none border-0 bg-transparent text-[11.5px] leading-[1.55] text-[var(--ink-primary)] outline-none"
+            />
+          ) : (
+            <FileContentPreview item={selectedItem} compact />
+          )}
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col gap-2 px-2.5 pb-2.5 pt-2">
+    <div className="flex min-h-0 flex-1 flex-col gap-2 px-2.5 pb-2.5 pt-2">
       {/* Compact Filter Pills */}
       <div
-        className="grid grid-cols-4 gap-0.5 rounded-full p-[3px]"
+        className="grid shrink-0 grid-cols-4 gap-0.5 rounded-full p-[3px]"
         style={{ background: "var(--bg-subtle)" }}
       >
         {(
@@ -1027,7 +1507,7 @@ function InlineFilesPanel({
       </div>
 
       {/* File List */}
-      <div className="flex max-h-[44vh] flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {visibleFiles.length === 0 ? (
           <div className="py-6 text-center text-[11.5px] text-[var(--ink-muted)]">
             暂无关联文件或文档
@@ -1119,11 +1599,7 @@ function InlineScreenPanel({
         ) : isPoppedOut ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
             <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-              {screenDisplayMode === "floating"
-                ? "已在悬浮窗中打开"
-                : screenDisplayMode === "sidebar"
-                  ? "已在右侧栏中展开"
-                  : "已在全屏中显示"}
+              已在右侧栏中展开
             </span>
             <button
               type="button"
@@ -1147,7 +1623,7 @@ function InlineScreenPanel({
           />
         )}
 
-        {/* Hover-only translucent controls inside the screen frame (hidden at rest, never blocks content) */}
+        {/* Hover-only translucent controls inside the screen frame: ONLY 展开 & 关闭 */}
         {activeKind ? (
           <div
             className="pointer-events-none absolute top-1.5 right-1.5 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/screen:pointer-events-auto group-hover/screen:opacity-100"
@@ -1156,35 +1632,23 @@ function InlineScreenPanel({
               border: "0.5px solid rgba(255, 255, 255, 0.16)",
             }}
           >
-            {(
-              [
-                { id: "floating" as const, label: "悬浮", Icon: PictureInPicture2 },
-                { id: "sidebar" as const, label: "侧边栏", Icon: PanelRight },
-                { id: "fullscreen" as const, label: "全屏", Icon: Maximize2 },
-              ]
-            ).map(({ id, label, Icon }) => {
-              const active = screenDisplayMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  title={label}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChangeDisplayMode(active ? "dock" : id);
-                  }}
-                  className={cn(
-                    "tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 px-1.5 text-[10px] outline-none transition-colors",
-                    active
-                      ? "bg-white font-medium text-[#111315]"
-                      : "bg-transparent font-normal text-white/85 hover:bg-white/15 hover:text-white",
-                  )}
-                >
-                  <Icon size={10} strokeWidth={1.85} />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              title="展开"
+              onClick={(e) => {
+                e.stopPropagation();
+                onChangeDisplayMode(screenDisplayMode === "sidebar" ? "dock" : "sidebar");
+              }}
+              className={cn(
+                "tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 px-2 text-[10px] outline-none transition-colors",
+                screenDisplayMode === "sidebar"
+                  ? "bg-white font-medium text-[#111315]"
+                  : "bg-transparent font-normal text-white/85 hover:bg-white/15 hover:text-white",
+              )}
+            >
+              <Maximize2 size={10} strokeWidth={1.85} />
+              <span>展开</span>
+            </button>
             <span className="mx-0.5 h-3 w-px bg-white/15" aria-hidden="true" />
             <button
               type="button"
@@ -1659,8 +2123,8 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
   };
 
   return (
-    <div className="flex flex-col pt-2">
-      <div className="px-2.5 pb-2">
+    <div className="flex min-h-0 flex-1 flex-col pt-2">
+      <div className="shrink-0 px-2.5 pb-2">
         <div
           role="tablist"
           aria-label="任务分类"
@@ -1704,7 +2168,7 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
         style={{ background: "var(--edge-hairline)" }}
       />
 
-      <div className="flex max-h-[44vh] flex-col gap-1 overflow-y-auto px-1.5 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-1.5 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {activeTab === "active" ? (
           <>
             {pendingApprovals.length > 0 ? (
@@ -1943,6 +2407,26 @@ function DockMembersTab({
   );
 
   const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+  const project = useMemo(
+    () => (resolvedProjectId ? snapshot.projects.find((p) => p.id === resolvedProjectId) : undefined),
+    [resolvedProjectId, snapshot.projects],
+  );
+  const isTeamGroup = Boolean(group?.projectId && project);
+  const localTeamRole = useMemo(
+    () => resolveLocalTeamRole(project, snapshot.me),
+    [project, snapshot.me],
+  );
+  const canInviteHumans = !isTeamGroup || localTeamRole === "owner" || localTeamRole === "admin";
+  const canKickHuman = useCallback(
+    (friendId: string, friendNodeId?: string | null) => {
+      if (!isTeamGroup) return true;
+      if (localTeamRole === "member") return false;
+      const targetRole = resolveTeamMemberRole(project, friendId, friendNodeId);
+      if (localTeamRole === "admin") return targetRole === "member";
+      return targetRole !== "owner";
+    },
+    [isTeamGroup, localTeamRole, project],
+  );
   const botMap = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
 
   const memberBots = useMemo(
@@ -1964,15 +2448,24 @@ function DockMembersTab({
     [memberBots],
   );
 
+  const scopedHumanCandidates = useMemo(() => {
+    if (!group) return [];
+    if (isTeamGroup && project) {
+      const allowedSet = new Set(project.memberFriendIds);
+      return snapshot.friends.filter((f) => allowedSet.has(f.id));
+    }
+    return snapshot.friends;
+  }, [group, isTeamGroup, project, snapshot.friends]);
+
   const groupFriends = useMemo(
-    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
-    [group, snapshot.friends],
+    () => (group ? scopedHumanCandidates.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, scopedHumanCandidates],
   );
 
   const availableFriendsToPull = useMemo(() => {
-    if (!group) return [];
-    return snapshot.friends.filter((f) => !group.memberFriendIds.includes(f.id));
-  }, [group, snapshot.friends]);
+    if (!group || !canInviteHumans) return [];
+    return scopedHumanCandidates.filter((f) => !group.memberFriendIds.includes(f.id));
+  }, [group, canInviteHumans, scopedHumanCandidates]);
 
   const availableBotsToPull = useMemo(() => {
     if (!group) return [];
@@ -2332,49 +2825,51 @@ function DockMembersTab({
             border: "0.5px dashed var(--edge-strong)",
           }}
         >
-          {/* Section 1: 好友 */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-              好友 ({availableFriendsToPull.length})
-            </span>
-            {availableFriendsToPull.length === 0 ? (
-              <span className="text-[11.5px] text-[var(--ink-muted)]">
-                暂无可邀请的其他好友
+          {/* Section 1: 团队成员 / 好友 (only shown when user has permission to invite humans) */}
+          {canInviteHumans ? (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+                {isTeamGroup ? "团队成员" : "好友"} ({availableFriendsToPull.length})
               </span>
-            ) : (
-              availableFriendsToPull.map((fr) => (
-                <div key={fr.id} className="flex items-center justify-between gap-2 py-1">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <PersonAvatar
-                      name={fr.name}
-                      avatarUrl={fr.avatarUrl}
-                      size={24}
-                      online={fr.status === "online"}
-                    />
-                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                      {fr.name}
-                    </span>
+              {availableFriendsToPull.length === 0 ? (
+                <span className="text-[11.5px] text-[var(--ink-muted)]">
+                  {isTeamGroup ? "所有团队成员均已在本群" : "暂无可邀请的其他好友"}
+                </span>
+              ) : (
+                availableFriendsToPull.map((fr) => (
+                  <div key={fr.id} className="flex items-center justify-between gap-2 py-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <PersonAvatar
+                        name={fr.name}
+                        avatarUrl={fr.avatarUrl}
+                        size={24}
+                        online={fr.status === "online"}
+                      />
+                      <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                        {fr.name}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() =>
+                        void updateGroup(group.id, {
+                          memberFriendIds: [...group.memberFriendIds, fr.id],
+                        })
+                      }
+                    >
+                      <Plus size={11} /> 邀请
+                    </Button>
                   </div>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() =>
-                      void updateGroup(group.id, {
-                        memberFriendIds: [...group.memberFriendIds, fr.id],
-                      })
-                    }
-                  >
-                    <Plus size={11} /> 邀请
-                  </Button>
-                </div>
-              ))
-            )}
-          </div>
+                ))
+              )}
+            </div>
+          ) : null}
 
           {/* Section 2: 机器人 */}
           <div
-            className="flex flex-col gap-1.5 pt-2.5"
-            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            className={cn("flex flex-col gap-1.5", canInviteHumans && "pt-2.5")}
+            style={canInviteHumans ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
           >
             <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
               机器人 ({availableBotsToPull.length})
@@ -2435,13 +2930,15 @@ function DockMembersTab({
         </div>
       ) : null}
 
-      {/* Section 1: 好友 (Humans ALWAYS First) */}
+      {/* Section 1: 团队成员 / 好友 (Humans ALWAYS First) */}
       <div className="flex flex-col gap-1.5">
         <span className="px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-          好友 ({groupFriends.length})
+          {isTeamGroup ? "团队成员" : "好友"} ({groupFriends.length})
         </span>
-        {snapshot.friends.length === 0 ? (
-          <div className="px-1 text-[12px] text-[var(--ink-tertiary)]">通讯录暂无好友</div>
+        {scopedHumanCandidates.length === 0 ? (
+          <div className="px-1 text-[12px] text-[var(--ink-tertiary)]">
+            {isTeamGroup ? "团队暂无其他成员" : "通讯录暂无好友"}
+          </div>
         ) : (
           <div
             className="flex flex-col divide-y overflow-hidden rounded-[12px]"
@@ -2451,43 +2948,81 @@ function DockMembersTab({
               borderColor: "var(--edge-hairline)",
             }}
           >
-            {snapshot.friends.map((fr) => {
-              const checked = group.memberFriendIds.includes(fr.id);
+            {scopedHumanCandidates.map((fr) => {
+              const inGroup = group.memberFriendIds.includes(fr.id);
+              const memberRole = isTeamGroup
+                ? resolveTeamMemberRole(project, fr.id, fr.irohNodeId)
+                : null;
+              const allowKick = inGroup && canKickHuman(fr.id, fr.irohNodeId);
+              const allowInvite = !inGroup && canInviteHumans;
+
               return (
                 <div
                   key={fr.id}
                   className="flex items-center justify-between gap-2 px-3 py-2"
                   style={{ borderColor: "var(--edge-hairline)" }}
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Checkbox
-                      checked={checked}
-                      onChange={(next) => {
-                        const ids = next
-                          ? [...group.memberFriendIds, fr.id]
-                          : group.memberFriendIds.filter((id) => id !== fr.id);
-                        void updateGroup(group.id, { memberFriendIds: ids });
-                      }}
-                    />
+                  <div className="flex min-w-0 items-center gap-2">
                     <PersonAvatar
                       name={fr.name}
                       avatarUrl={fr.avatarUrl}
                       size={24}
                       online={fr.status === "online"}
                     />
-                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                      {fr.name}
-                    </span>
+                    <div className="flex min-w-0 flex-col">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                          {fr.name}
+                        </span>
+                        {memberRole ? (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-normal text-[var(--ink-tertiary)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {teamRoleLabel(memberRole)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="text-[10px] text-[var(--ink-muted)]">
+                        {inGroup ? (fr.status === "online" ? "在线 · 已在群内" : "离线 · 已在群内") : "未在群内"}
+                      </span>
+                    </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {checked && onMentionBot ? (
+                    {inGroup && onMentionBot ? (
                       <Button size="xs" variant="ghost" onClick={() => onMentionBot(fr.name)}>
                         <AtSign size={11} />
                       </Button>
                     ) : null}
-                    <Badge tone={fr.status === "online" ? "online" : "neutral"}>
-                      {fr.status === "online" ? "在线" : "离线"}
-                    </Badge>
+                    {allowInvite ? (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() =>
+                          void updateGroup(group.id, {
+                            memberFriendIds: [...group.memberFriendIds, fr.id],
+                          })
+                        }
+                      >
+                        邀请
+                      </Button>
+                    ) : null}
+                    {allowKick ? (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          void updateGroup(group.id, {
+                            memberFriendIds: group.memberFriendIds.filter((id) => id !== fr.id),
+                          })
+                        }
+                      >
+                        踢出
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
               );
@@ -2685,8 +3220,6 @@ function DockSettingsTab({
   );
   const [savingHeartbeat, setSavingHeartbeat] = useState(false);
   const [runningHeartbeat, setRunningHeartbeat] = useState(false);
-  const [includeRuleDraft, setIncludeRuleDraft] = useState("");
-  const [excludeRuleDraft, setExcludeRuleDraft] = useState("");
 
   useEffect(() => {
     setEditingTitle(false);
@@ -2739,6 +3272,14 @@ function DockSettingsTab({
   if (!thread) return null;
 
   const resolvedProjectId = group?.projectId ?? thread.projectId ?? null;
+  const project = resolvedProjectId
+    ? snapshot.projects.find((p) => p.id === resolvedProjectId)
+    : undefined;
+  const isGroupOwner = group
+    ? project
+      ? resolveLocalTeamRole(project, snapshot.me) === "owner"
+      : !group.ownerNodeId || !snapshot.me.irohNodeId || group.ownerNodeId === snapshot.me.irohNodeId
+    : true;
   const memberBots = group
     ? group.memberBotIds
         .map((id) => snapshot.bots.find((b) => b.id === id))
@@ -2799,22 +3340,6 @@ function DockSettingsTab({
     } finally {
       setRunningHeartbeat(false);
     }
-  };
-
-  const handleAddIncludeRule = () => {
-    const clean = includeRuleDraft.trim();
-    if (!clean) return;
-    setIncludeRuleDraft("");
-    if (heartbeat.includeRules.includes(clean)) return;
-    void patchHeartbeat({ includeRules: [...heartbeat.includeRules, clean] });
-  };
-
-  const handleAddExcludeRule = () => {
-    const clean = excludeRuleDraft.trim();
-    if (!clean) return;
-    setExcludeRuleDraft("");
-    if (heartbeat.excludeRules.includes(clean)) return;
-    void patchHeartbeat({ excludeRules: [...heartbeat.excludeRules, clean] });
   };
 
   const responderValue = group
@@ -3089,174 +3614,28 @@ function DockSettingsTab({
             </div>
           </div>
 
-          {/* Editable 关注规则 (放进邮箱) */}
+          {/* 立即巡检 + 1-line 最近巡检时间 + quiet hint */}
           <div
             className="flex flex-col gap-1.5 pt-2"
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-              关注规则 (放进邮箱)
-            </span>
-            {heartbeat.includeRules.length > 0 ? (
-              <div className="flex flex-wrap gap-1">
-                {heartbeat.includeRules.map((rule) => (
-                  <span
-                    key={rule}
-                    className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-[2px] text-[10.5px] text-[var(--ink-primary)]"
-                    style={{
-                      background: "var(--bg-subtle)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <span className="truncate">{rule}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除规则 ${rule}`}
-                      onClick={() =>
-                        void patchHeartbeat({
-                          includeRules: heartbeat.includeRules.filter((r) => r !== rule),
-                        })
-                      }
-                      className="inline-flex cursor-pointer items-center border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            <div className="flex items-center gap-1">
-              <input
-                type="text"
-                value={includeRuleDraft}
-                onChange={(e) => setIncludeRuleDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddIncludeRule();
-                  }
-                }}
-                placeholder="添加关键词或来源…"
-                className="h-[26px] min-w-0 flex-1 rounded-[7px] px-2 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              />
-              <button
-                type="button"
-                disabled={!includeRuleDraft.trim()}
-                onClick={handleAddIncludeRule}
-                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 text-[var(--ink-primary)] disabled:opacity-40"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
+            <div className="flex items-center justify-between gap-2">
+              <span className="tp-tabular truncate text-[10.5px] text-[var(--ink-muted)]">
+                最近巡检：{heartbeat.lastRunAt ? formatRelativeTime(heartbeat.lastRunAt) : "尚未巡检"}
+              </span>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={runningHeartbeat}
+                onClick={() => void handleRunHeartbeatNow()}
               >
-                <Plus size={11.5} />
-              </button>
+                <RefreshCw size={10.5} className={runningHeartbeat ? "animate-spin" : ""} />
+                <span>{runningHeartbeat ? "巡检中…" : "立即巡检"}</span>
+              </Button>
             </div>
-          </div>
-
-          {/* Editable 过滤规则 (忽略) */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-              过滤规则 (忽略)
-            </span>
-            {heartbeat.excludeRules.length > 0 ? (
-              <div className="flex flex-wrap gap-1">
-                {heartbeat.excludeRules.map((rule) => (
-                  <span
-                    key={rule}
-                    className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-[2px] text-[10.5px] text-[var(--ink-secondary)]"
-                    style={{
-                      background: "var(--bg-subtle)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <span className="truncate">{rule}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除过滤 ${rule}`}
-                      onClick={() =>
-                        void patchHeartbeat({
-                          excludeRules: heartbeat.excludeRules.filter((r) => r !== rule),
-                        })
-                      }
-                      className="inline-flex cursor-pointer items-center border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            <div className="flex items-center gap-1">
-              <input
-                type="text"
-                value={excludeRuleDraft}
-                onChange={(e) => setExcludeRuleDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddExcludeRule();
-                  }
-                }}
-                placeholder="添加忽略词（如促销、验证码）…"
-                className="h-[26px] min-w-0 flex-1 rounded-[7px] px-2 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              />
-              <button
-                type="button"
-                disabled={!excludeRuleDraft.trim()}
-                onClick={handleAddExcludeRule}
-                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 text-[var(--ink-primary)] disabled:opacity-40"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <Plus size={11.5} />
-              </button>
-            </div>
-          </div>
-
-          {/* 立即巡检一次 + lastSummary */}
-          <div
-            className="flex flex-col gap-1.5 pt-2"
-            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-          >
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={runningHeartbeat}
-              onClick={() => void handleRunHeartbeatNow()}
-              className="w-full"
-            >
-              <RefreshCw size={11.5} className={runningHeartbeat ? "animate-spin" : ""} />
-              <span>{runningHeartbeat ? "正在巡检…" : "立即巡检一次"}</span>
-            </Button>
-
-            {heartbeat.lastSummary ? (
-              <div
-                className="rounded-[8px] px-2.5 py-2 text-[11px] leading-[1.45] text-[var(--ink-secondary)]"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--ink-muted)]">
-                  <span>最近巡检摘要</span>
-                  {heartbeat.lastRunAt ? (
-                    <span className="tp-tabular">{formatRelativeTime(heartbeat.lastRunAt)}</span>
-                  ) : null}
-                </div>
-                <div className="mt-0.5 text-[var(--ink-primary)]">{heartbeat.lastSummary}</div>
-              </div>
-            ) : null}
+            <p className="m-0 text-[10.5px] leading-[1.45] text-[var(--ink-muted)]">
+              日常在对话里告诉助理关注什么，它会自动记住
+            </p>
           </div>
         </div>
       ) : null}
@@ -3432,7 +3811,7 @@ function DockSettingsTab({
         </div>
       </div>
 
-      {/* Danger Zone: Delete Group */}
+      {/* Danger Zone: Owner sees 解散群聊; Non-owner sees 退出群聊 */}
       {group ? (
         <div
           className="flex items-center justify-between gap-2 rounded-[13px] px-3 py-2.5"
@@ -3443,10 +3822,12 @@ function DockSettingsTab({
         >
           <div>
             <div className="text-[12.5px] font-medium" style={{ color: "var(--status-danger)" }}>
-              删除并解散群聊
+              {isGroupOwner ? "解散群聊" : "退出群聊"}
             </div>
             <div className="text-[11px] text-[var(--ink-tertiary)]">
-              永久移除该群聊会话（项目文档不受影响）
+              {isGroupOwner
+                ? "永久移除该群聊会话（项目文档不受影响）"
+                : "退出当前群聊会话（不影响其他成员）"}
             </div>
           </div>
           {confirmDeleteGroup ? (
@@ -3469,12 +3850,12 @@ function DockSettingsTab({
                   }
                 }}
               >
-                确认删除
+                {isGroupOwner ? "确认解散" : "确认退出"}
               </Button>
             </div>
           ) : (
             <Button size="xs" variant="danger" onClick={() => setConfirmDeleteGroup(true)}>
-              删除群聊
+              {isGroupOwner ? "解散群聊" : "退出群聊"}
             </Button>
           )}
         </div>
@@ -3606,35 +3987,38 @@ export function RightFloatingDock({
       aria-label="右侧悬浮卡片"
       aria-hidden={!visible}
       className={cn(
-        "app-no-drag absolute top-[62px] right-[20px] z-20 flex w-[296px] flex-col gap-2.5 transition-[opacity,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+        "app-no-drag pointer-events-none absolute top-[62px] right-[20px] bottom-[20px] z-20 flex w-[296px] flex-col gap-2.5 transition-[opacity,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
         visible
-          ? "translate-x-0 opacity-100 pointer-events-auto"
-          : "translate-x-[24px] opacity-0 pointer-events-none [&_*]:pointer-events-none",
+          ? "translate-x-0 opacity-100"
+          : "translate-x-[24px] opacity-0 [&_*]:pointer-events-none",
       )}
     >
-      {/* Top Floating Card: Group Avatar + Group Name + 6 Buttons (3 cols × 2 rows) */}
+      {/* Top Floating Card: Centered 56px Avatar + Name + Subtitle + 2×3 Button Grid */}
       <div
-        className="pointer-events-auto flex w-full flex-col rounded-[16px] p-1.5"
+        className={cn(
+          "flex w-full shrink-0 flex-col rounded-[16px] p-2",
+          visible ? "pointer-events-auto" : "pointer-events-none",
+        )}
         style={{
           background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
           boxShadow: "var(--shadow-float)",
         }}
       >
-        <div className="flex items-center gap-2.5 px-2 pt-1.5 pb-2">
+        <div className="flex flex-col items-center gap-1.5 px-2 pt-2.5 pb-2.5 text-center">
           <div className="shrink-0">
             {group ? (
-              <GroupAvatar members={memberBots} size={32} label={group.name} />
+              <GroupAvatar members={memberBots} size={56} label={group.name} />
             ) : (
-              <ThreadFace thread={thread} snapshot={snapshot} size={32} showOnline />
+              <ThreadFace thread={thread} snapshot={snapshot} size={56} showOnline />
             )}
           </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="truncate text-[13px] font-medium leading-[1.3] tracking-[-0.01em] text-[var(--ink-primary)]">
+          <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
+            <span className="max-w-full truncate text-[14px] font-medium leading-[1.3] tracking-[-0.01em] text-[var(--ink-primary)]">
               {headerTitle}
             </span>
             {headerSubtitle ? (
-              <span className="truncate text-[10.5px] font-normal leading-[1.3] text-[var(--ink-tertiary)]">
+              <span className="max-w-full truncate text-[11px] font-normal leading-[1.35] text-[var(--ink-tertiary)]">
                 {headerSubtitle}
               </span>
             ) : null}
@@ -3642,12 +4026,12 @@ export function RightFloatingDock({
         </div>
 
         <div
-          className="mx-1.5 mb-1.5 h-[0.5px] shrink-0"
+          className="mx-1.5 mb-2 h-[0.5px] shrink-0"
           style={{ background: "var(--edge-hairline)" }}
         />
 
-        {/* 3 Columns × 2 Rows Grid: 屏幕 / 文件 / 成员 / 设置 / 任务 / 终端 */}
-        <nav aria-label="工作区切换" className="grid grid-cols-3 gap-1">
+        {/* 2 Columns × 3 Rows Grid: 屏幕 / 文件 / 成员 / 设置 / 任务 / 终端 */}
+        <nav aria-label="工作区切换" className="grid grid-cols-2 gap-1.5">
           {DOCK_BUTTONS.map(({ id, label, Icon }) => {
             const isActive = activeSection === id;
             const showDot =
@@ -3662,14 +4046,14 @@ export function RightFloatingDock({
                 aria-pressed={isActive}
                 onClick={() => onSelectSection(id)}
                 className={cn(
-                  "tp-press relative flex h-[34px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] border-0 px-1.5 outline-none transition-colors focus:outline-none",
+                  "tp-press relative flex h-[34px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] border-0 px-2.5 outline-none transition-colors focus:outline-none",
                   isActive
                     ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
                     : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
                 )}
               >
                 <Icon
-                  size={13}
+                  size={13.5}
                   strokeWidth={isActive ? 1.9 : 1.7}
                   className={cn(
                     "shrink-0",
@@ -3679,7 +4063,7 @@ export function RightFloatingDock({
                 <span className="truncate text-[12px] font-medium leading-none">{label}</span>
                 {showDot ? (
                   <span
-                    className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full animate-pulse"
+                    className="absolute top-1.5 right-2 h-1.5 w-1.5 rounded-full animate-pulse"
                     style={{
                       background: isActive ? "#34d399" : "var(--status-online)",
                     }}
@@ -3691,9 +4075,12 @@ export function RightFloatingDock({
         </nav>
       </div>
 
-      {/* Bottom Floating Card: Unified Inline Content Area */}
+      {/* Bottom Floating Card: Unified Inline Content Area (compact when empty, grows naturally downward) */}
       <div
-        className="pointer-events-auto flex w-full flex-col overflow-hidden rounded-[16px]"
+        className={cn(
+          "flex min-h-0 max-h-[calc(100vh-280px)] w-full flex-col overflow-hidden rounded-[16px]",
+          visible ? "pointer-events-auto" : "pointer-events-none",
+        )}
         style={{
           background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
@@ -3703,14 +4090,16 @@ export function RightFloatingDock({
         {activeSection === "tasks" ? <InlineTasksPanel focusedBotId={focusedBotId} /> : null}
 
         {activeSection === "screen" ? (
-          <InlineScreenPanel
-            sharedScreen={sharedScreen}
-            memberBots={memberBots}
-            screenDisplayMode={screenDisplayMode}
-            onSelectScreenKind={onSelectScreenKind}
-            onUpdateSharedScreen={onUpdateSharedScreen}
-            onChangeDisplayMode={onChangeScreenDisplayMode}
-          />
+          <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <InlineScreenPanel
+              sharedScreen={sharedScreen}
+              memberBots={memberBots}
+              screenDisplayMode={screenDisplayMode}
+              onSelectScreenKind={onSelectScreenKind}
+              onUpdateSharedScreen={onUpdateSharedScreen}
+              onChangeDisplayMode={onChangeScreenDisplayMode}
+            />
+          </div>
         ) : null}
 
         {activeSection === "files" ? (
@@ -3724,13 +4113,13 @@ export function RightFloatingDock({
         ) : null}
 
         {activeSection === "members" ? (
-          <div className="max-h-[52vh] overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <DockMembersTab threadId={thread.id} onMentionBot={onMentionBot} />
           </div>
         ) : null}
 
         {activeSection === "settings" ? (
-          <div className="max-h-[52vh] overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <DockSettingsTab
               threadId={thread.id}
               onClose={() => onSelectSection("tasks")}

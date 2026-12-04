@@ -348,6 +348,7 @@ export interface P2pGroupInvitePayload {
     name: string;
     threadId: string;
     projectId?: string | null;
+    ownerNodeId?: string | null;
     memberBotIds: string[];
     normDocs?: ProjectNormDoc[];
   };
@@ -356,6 +357,8 @@ export interface P2pGroupInvitePayload {
     name: string;
     description: string;
     sharedMarkdown: string;
+    ownerNodeId?: string | null;
+    permissions?: Project["permissions"];
     normDocs?: ProjectNormDoc[];
   } | null;
   botProfiles: P2pBotProfile[];
@@ -376,6 +379,8 @@ export interface P2pProjectInvitePayload {
     name: string;
     description: string;
     sharedMarkdown: string;
+    ownerNodeId?: string | null;
+    permissions?: Project["permissions"];
     normDocs?: ProjectNormDoc[];
     botIds?: string[];
   };
@@ -1979,6 +1984,7 @@ export class P2pSyncCoordinator {
         name: group.name,
         threadId: group.threadId,
         projectId: group.projectId ?? null,
+        ownerNodeId: group.ownerNodeId ?? (snap.me.irohNodeId || status?.nodeId || null),
         memberBotIds: [...group.memberBotIds],
         ...(Array.isArray(group.normDocs) ? { normDocs: group.normDocs } : {}),
       },
@@ -1988,6 +1994,8 @@ export class P2pSyncCoordinator {
             name: project.name,
             description: project.description,
             sharedMarkdown: project.sharedMarkdown,
+            ownerNodeId: project.ownerNodeId ?? (snap.me.irohNodeId || status?.nodeId || null),
+            ...(project.permissions ? { permissions: project.permissions } : {}),
             ...(Array.isArray(project.normDocs) ? { normDocs: project.normDocs } : {}),
           }
         : null,
@@ -2171,12 +2179,24 @@ export class P2pSyncCoordinator {
             ? sanitizeIncomingNormDocs(rawProject.normDocs, projId, now)
             : undefined;
 
+          const incomingProjOwner =
+            typeof rawProject.ownerNodeId === "string" && rawProject.ownerNodeId.trim()
+              ? rawProject.ownerNodeId.trim()
+              : (rawId ? `iroh://${rawId}` : null);
+          const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
           const existingProj = snap.projects.find((p) => p.id === projId);
           if (existingProj) {
             existingProj.name = projName;
             existingProj.description = projDesc;
             existingProj.sharedMarkdown = projSharedMd;
             if (incomingNorms) existingProj.normDocs = incomingNorms;
+            const existingOwnerRaw = normalizeRawNodeId(existingProj.ownerNodeId ?? "");
+            if (!existingOwnerRaw && incomingProjOwner) {
+              existingProj.ownerNodeId = incomingProjOwner;
+            }
+            if (rawProject.permissions && typeof rawProject.permissions === "object" && (!myRawId || existingOwnerRaw !== myRawId)) {
+              existingProj.permissions = rawProject.permissions as Project["permissions"];
+            }
             if (!existingProj.memberFriendIds.includes(friend.id)) {
               existingProj.memberFriendIds.push(friend.id);
             }
@@ -2191,6 +2211,10 @@ export class P2pSyncCoordinator {
               name: projName,
               description: projDesc,
               sharedMarkdown: projSharedMd,
+              ownerNodeId: incomingProjOwner,
+              ...(rawProject.permissions && typeof rawProject.permissions === "object"
+                ? { permissions: rawProject.permissions as Project["permissions"] }
+                : {}),
               ...(incomingNorms ? { normDocs: incomingNorms } : {}),
               memberFriendIds: [friend.id],
               botIds: [...incomingMemberBotIds],
@@ -2225,12 +2249,19 @@ export class P2pSyncCoordinator {
         ? sanitizeIncomingNormDocs(rawGroup.normDocs, groupId, now)
         : undefined;
 
+      const incomingGroupOwner =
+        typeof rawGroup.ownerNodeId === "string" && rawGroup.ownerNodeId.trim()
+          ? rawGroup.ownerNodeId.trim()
+          : (rawId ? `iroh://${rawId}` : null);
       let group = snap.groups.find((g) => g.id === groupId || g.threadId === groupThreadId);
       const groupExistedLocally = Boolean(group);
       const wasRemovedByPeer = Boolean(group?.removedByPeer);
       if (group) {
         group.name = groupName;
         group.projectId = groupProjectId;
+        if (!normalizeRawNodeId(group.ownerNodeId ?? "") && incomingGroupOwner) {
+          group.ownerNodeId = incomingGroupOwner;
+        }
         group.removedByPeer = false;
         group.removedAt = undefined;
         if (!group.memberFriendIds.includes(friend.id)) {
@@ -2245,6 +2276,7 @@ export class P2pSyncCoordinator {
           id: groupId,
           name: groupName,
           projectId: groupProjectId,
+          ownerNodeId: incomingGroupOwner,
           memberFriendIds: [friend.id],
           memberBotIds: [...incomingMemberBotIds],
           defaultResponder: { kind: "auto" },
@@ -2471,6 +2503,25 @@ export class P2pSyncCoordinator {
         return { ok: true, removed: false, groupId, shouldForgetPeer: false };
       }
 
+      // Guard: NEVER allow a non-owner remote peer to kick the local owner or dissolve a locally-owned group
+      const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+      const parentProject = group.projectId ? snap.projects.find((p) => p.id === group.projectId) : null;
+      const groupOwnerRaw = normalizeRawNodeId(group.ownerNodeId ?? "");
+      const projectOwnerRaw = normalizeRawNodeId(parentProject?.ownerNodeId ?? "");
+      const localOwnsGroup = Boolean(
+        myRawId &&
+          ((groupOwnerRaw && groupOwnerRaw === myRawId) || (!groupOwnerRaw && projectOwnerRaw && projectOwnerRaw === myRawId)),
+      );
+      if (localOwnsGroup && (!rawId || rawId !== myRawId)) {
+        return {
+          ok: false,
+          removed: false,
+          groupId,
+          shouldForgetPeer: false,
+          error: "无权移出群主或解散对方拥有的群聊",
+        };
+      }
+
       const senderFriend = rawId
         ? snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId)
         : undefined;
@@ -2583,6 +2634,8 @@ export class P2pSyncCoordinator {
         name: project.name,
         description: project.description,
         sharedMarkdown: project.sharedMarkdown,
+        ownerNodeId: project.ownerNodeId ?? (myNodeId || null),
+        ...(project.permissions ? { permissions: project.permissions } : {}),
         ...(Array.isArray(project.normDocs) ? { normDocs: project.normDocs } : {}),
         botIds: Array.from(sharedBotIdSet),
       },
@@ -2788,6 +2841,11 @@ export class P2pSyncCoordinator {
         ? sanitizeIncomingNormDocs(rawProject.normDocs, projId, now)
         : undefined;
 
+      const incomingProjOwner =
+        typeof rawProject.ownerNodeId === "string" && rawProject.ownerNodeId.trim()
+          ? rawProject.ownerNodeId.trim()
+          : (rawId ? `iroh://${rawId}` : null);
+      const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
       let project = snap.projects.find((p) => p.id === projId);
       const projectExistedLocally = Boolean(project);
       if (project) {
@@ -2795,6 +2853,13 @@ export class P2pSyncCoordinator {
         project.description = projDesc;
         project.sharedMarkdown = projSharedMd;
         if (incomingNorms) project.normDocs = incomingNorms;
+        const existingOwnerRaw = normalizeRawNodeId(project.ownerNodeId ?? "");
+        if (!existingOwnerRaw && incomingProjOwner) {
+          project.ownerNodeId = incomingProjOwner;
+        }
+        if (rawProject.permissions && typeof rawProject.permissions === "object" && (!myRawId || existingOwnerRaw !== myRawId)) {
+          project.permissions = rawProject.permissions as Project["permissions"];
+        }
         if (!project.memberFriendIds.includes(friend.id)) {
           project.memberFriendIds.push(friend.id);
         }
@@ -2808,6 +2873,10 @@ export class P2pSyncCoordinator {
           id: projId,
           name: projName,
           description: projDesc,
+          ownerNodeId: incomingProjOwner,
+          ...(rawProject.permissions && typeof rawProject.permissions === "object"
+            ? { permissions: rawProject.permissions as Project["permissions"] }
+            : {}),
           sharedMarkdown: projSharedMd,
           ...(incomingNorms ? { normDocs: incomingNorms } : {}),
           memberFriendIds: [friend.id],
@@ -2990,9 +3059,28 @@ export class P2pSyncCoordinator {
 
     const outcome = this.store.mutate("p2p_project_remove_received", (snap, helpers) => {
       const project = snap.projects.find((p) => p.id === projectId);
-      const affectedGroups = snap.groups.filter(
-        (g) => g.projectId === projectId || incomingGroupIds.has(g.id),
-      );
+      const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+      const projOwnerRaw = normalizeRawNodeId(project?.ownerNodeId ?? "");
+
+      // Guard: NEVER allow a non-owner remote peer to remove the local owner or dissolve a locally-owned project
+      if (project && myRawId && projOwnerRaw && projOwnerRaw === myRawId && (!rawId || rawId !== myRawId)) {
+        return {
+          ok: false,
+          removed: false,
+          projectId,
+          affectedGroupIds: [] as string[],
+          error: "无权移出团队主人或解散对方拥有的团队",
+        };
+      }
+
+      const affectedGroups = snap.groups.filter((g) => {
+        if (!(g.projectId === projectId || incomingGroupIds.has(g.id))) return false;
+        const gOwnerRaw = normalizeRawNodeId(g.ownerNodeId ?? "");
+        if (myRawId && gOwnerRaw && gOwnerRaw === myRawId && (!rawId || rawId !== myRawId)) {
+          return false;
+        }
+        return true;
+      });
       if (!project && affectedGroups.length === 0) {
         return { ok: true, removed: false, projectId, affectedGroupIds: [] as string[] };
       }
@@ -4525,12 +4613,20 @@ export class P2pSyncCoordinator {
           changed = true;
         }
       }
-      if (profile.avatarShape !== undefined && existing.avatarShape !== profile.avatarShape) {
-        existing.avatarShape = profile.avatarShape;
+      const incomingShape =
+        typeof profile.avatarShape === "string" && profile.avatarShape.trim() ? profile.avatarShape.trim() : null;
+      const incomingColor =
+        typeof profile.avatarColor === "string" && profile.avatarColor.trim() ? profile.avatarColor.trim() : null;
+      if (incomingShape && existing.avatarShape !== incomingShape) {
+        existing.avatarShape = incomingShape;
         changed = true;
       }
-      if (profile.avatarColor !== undefined && existing.avatarColor !== profile.avatarColor) {
-        existing.avatarColor = profile.avatarColor;
+      if (incomingColor && existing.avatarColor !== incomingColor) {
+        existing.avatarColor = incomingColor;
+        changed = true;
+      }
+      if (resolvedOwnerNodeId && existing.isRemoteFriendBot === true && existing.ownerNodeId !== resolvedOwnerNodeId) {
+        existing.ownerNodeId = resolvedOwnerNodeId;
         changed = true;
       }
       if (profile.avatarUrl !== undefined && existing.avatarUrl !== profile.avatarUrl) {
@@ -4551,6 +4647,10 @@ export class P2pSyncCoordinator {
 
     const now = Date.now();
     const effectiveOwnerId = resolvedOwnerNodeId || profile.ownerId || "remote_peer";
+    const initialShape =
+      typeof profile.avatarShape === "string" && profile.avatarShape.trim() ? profile.avatarShape.trim() : "squircle";
+    const initialColor =
+      typeof profile.avatarColor === "string" && profile.avatarColor.trim() ? profile.avatarColor.trim() : "teal";
     const remoteBot: Bot = {
       id: botId,
       name: typeof profile.name === "string" && profile.name.trim() ? profile.name.trim() : "好友机器人",
@@ -4563,8 +4663,8 @@ export class P2pSyncCoordinator {
           : `${resolvedOwnerName} 的设备`,
       isRemoteFriendBot: true,
       ownerNodeId: resolvedOwnerNodeId || null,
-      avatarShape: profile.avatarShape ?? "squircle",
-      avatarColor: profile.avatarColor ?? "teal",
+      avatarShape: initialShape,
+      avatarColor: initialColor,
       avatarCrop: "mascot",
       avatarUrl: profile.avatarUrl ?? null,
       mascotExpression: profile.mascotExpression ?? "idle",
@@ -5179,8 +5279,12 @@ export class P2pSyncCoordinator {
       this.store.mutate("p2p_sync_avatar", (snap) => {
         const bot = snap.bots.find((b) => b.id === botId);
         if (bot) {
-          if (payload.avatarShape !== undefined) bot.avatarShape = payload.avatarShape;
-          if (payload.avatarColor !== undefined) bot.avatarColor = payload.avatarColor;
+          if (typeof payload.avatarShape === "string" && payload.avatarShape.trim()) {
+            bot.avatarShape = payload.avatarShape.trim();
+          }
+          if (typeof payload.avatarColor === "string" && payload.avatarColor.trim()) {
+            bot.avatarColor = payload.avatarColor.trim();
+          }
           bot.avatarUrl = payload.avatarUrl || `data:image/svg+xml;utf8,${encodeURIComponent(payload.svg)}`;
         }
       });

@@ -165,10 +165,12 @@ function ImPluginsPanel({
   );
   const [refreshing, setRefreshing] = useState(false);
   const [installingId, setInstallingId] = useState<ImPluginId | null>(null);
+  const [loggingInId, setLoggingInId] = useState<ImPluginId | null>(null);
   const [togglingId, setTogglingId] = useState<ImPluginId | null>(null);
   const [feedbackById, setFeedbackById] = useState<Record<string, { tone: "ok" | "err"; text: string }>>({});
   const [editingAuthId, setEditingAuthId] = useState<ImPluginId | null>(null);
   const [authLabelDraft, setAuthLabelDraft] = useState("");
+  const [credentialDraft, setCredentialDraft] = useState("");
   const [savingAuthId, setSavingAuthId] = useState<ImPluginId | null>(null);
 
   const loadPlugins = useCallback(async (silent = false) => {
@@ -205,7 +207,7 @@ function ImPluginsPanel({
           ...prev,
           [plugin.id]: {
             tone: "ok",
-            text: res.output?.trim() ? `已安装：${res.output.trim().slice(0, 120)}` : "安装完成，现可开启使用",
+            text: "插件已安装就绪，点击「登录连接」即可绑定账号",
           },
         }));
       } else {
@@ -213,7 +215,7 @@ function ImPluginsPanel({
           ...prev,
           [plugin.id]: {
             tone: "err",
-            text: res.error || "安装未完成，可手动运行下方命令",
+            text: "安装未能完成，请检查网络后重试",
           },
         }));
       }
@@ -221,6 +223,57 @@ function ImPluginsPanel({
       await onMutated();
     } finally {
       setInstallingId(null);
+    }
+  };
+
+  const handleLoginPlugin = async (
+    plugin: ImPluginStatus,
+    options?: { accountLabel?: string; credential?: string },
+  ) => {
+    if (loggingInId) return;
+    setLoggingInId(plugin.id);
+    setFeedbackById((prev) => {
+      const next = { ...prev };
+      delete next[plugin.id];
+      return next;
+    });
+    try {
+      const res = await desktopApi.loginImPlugin(plugin.id, {
+        accountLabel: options?.accountLabel?.trim() || undefined,
+        credential: options?.credential?.trim() || undefined,
+      });
+      if (res.plugin) {
+        setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? res.plugin! : p)));
+      }
+      if (res.loginUrl) {
+        window.open(res.loginUrl, "_blank", "noopener,noreferrer");
+      }
+      if (res.ok) {
+        setFeedbackById((prev) => ({
+          ...prev,
+          [plugin.id]: {
+            tone: "ok",
+            text:
+              res.message ||
+              (res.loginUrl ? "已打开授权登录页，完成登录后将自动同步" : "账号已连接"),
+          },
+        }));
+        setEditingAuthId(null);
+        setAuthLabelDraft("");
+        setCredentialDraft("");
+      } else {
+        setFeedbackById((prev) => ({
+          ...prev,
+          [plugin.id]: {
+            tone: "err",
+            text: res.error || "连接未完成，请稍后重试",
+          },
+        }));
+      }
+      await loadPlugins(true);
+      await onMutated();
+    } finally {
+      setLoggingInId(null);
     }
   };
 
@@ -304,11 +357,15 @@ function ImPluginsPanel({
         {plugins.map((plugin) => {
           const { label: transportLabel, Icon: TransportIcon } = getTransportBadgeMeta(plugin.transport);
           const isInstalling = installingId === plugin.id || Boolean(plugin.installing);
+          const isLoggingIn = loggingInId === plugin.id;
           const isToggling = togglingId === plugin.id;
           const isEditingAuth = editingAuthId === plugin.id;
           const isSavingAuth = savingAuthId === plugin.id;
           const cardFeedback = feedbackById[plugin.id];
           const isZeroInstall = plugin.id === "imessage";
+          const isOAuthChannel = plugin.id === "feishu" || plugin.id === "lark";
+          const needsCredential =
+            plugin.id === "telegram" || plugin.id === "slack" || plugin.id === "discord";
 
           return (
             <div
@@ -325,20 +382,7 @@ function ImPluginsPanel({
                 {/* Header: Icon + Name + Toggle */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    {plugin.id === "imessage" ? (
-                      <div
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
-                        style={{
-                          background: "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          color: "var(--ink-primary)",
-                        }}
-                      >
-                        <MessageSquare size={16} strokeWidth={1.7} />
-                      </div>
-                    ) : (
-                      <BrandLogo slug={plugin.id} name={plugin.name} size={36} iconSize={18} />
-                    )}
+                    <BrandLogo slug={plugin.id} name={plugin.name} size={36} iconSize={20} />
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -360,12 +404,12 @@ function ImPluginsPanel({
 
                   <Switch
                     checked={plugin.enabled}
-                    disabled={isToggling}
+                    disabled={isToggling || (!plugin.installed && !isZeroInstall)}
                     onChange={(next) => void handleToggle(plugin, next)}
                   />
                 </div>
 
-                {/* Badges Row: Transport + Domain + Install Status */}
+                {/* Badges Row: Transport + Region + Install Status */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
@@ -383,7 +427,7 @@ function ImPluginsPanel({
 
                   {plugin.domain ? (
                     <span
-                      className="font-mono-code rounded-full px-2 py-0.5"
+                      className="rounded-full px-2 py-0.5"
                       style={{
                         fontSize: 10.5,
                         fontWeight: 400,
@@ -392,7 +436,7 @@ function ImPluginsPanel({
                         color: "var(--ink-tertiary)",
                       }}
                     >
-                      --domain {plugin.domain}
+                      {plugin.domain === "feishu" ? "国内版" : "海外版"}
                     </span>
                   ) : null}
 
@@ -416,7 +460,7 @@ function ImPluginsPanel({
                     <span>
                       {plugin.installed
                         ? isZeroInstall
-                          ? "零安装就绪"
+                          ? "本机就绪"
                           : isZh
                             ? "已安装"
                             : t("studio.installed", "Installed")
@@ -425,7 +469,7 @@ function ImPluginsPanel({
                   </span>
                 </div>
 
-                {/* Notes & Command Hint */}
+                {/* Clean Consumer Notes (Zero CLI Commands / Raw Logs) */}
                 {plugin.notes ? (
                   <p
                     className="m-0 line-clamp-2"
@@ -433,22 +477,6 @@ function ImPluginsPanel({
                   >
                     {plugin.notes}
                   </p>
-                ) : null}
-
-                {plugin.binaryPath || plugin.installCommand ? (
-                  <div
-                    className="font-mono-code truncate rounded-[8px] px-2.5 py-1.5"
-                    title={plugin.binaryPath || plugin.installCommand}
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 400,
-                      background: "var(--bg-panel)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    {plugin.installed && plugin.binaryPath ? plugin.binaryPath : plugin.installCommand}
-                  </div>
                 ) : null}
 
                 {cardFeedback ? (
@@ -466,7 +494,7 @@ function ImPluginsPanel({
                 ) : null}
               </div>
 
-              {/* Footer: Account / Connection Status + On-Demand Install Action */}
+              {/* Footer: Clean 2-Step Consumer Flow (Install -> Login Connect -> Connected) */}
               <div
                 className="flex flex-col gap-2 pt-2.5"
                 style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
@@ -483,35 +511,16 @@ function ImPluginsPanel({
                       className="truncate"
                       style={{
                         fontSize: 11.5,
-                        fontWeight: 400,
-                        color: plugin.connected ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        fontWeight: plugin.connected ? 500 : 400,
+                        color: plugin.connected ? "var(--status-online)" : "var(--ink-tertiary)",
                       }}
                     >
                       {plugin.connected
-                        ? plugin.accountLabel
-                          ? `${plugin.accountLabel} · 已连接`
-                          : isZh
-                            ? "已连接"
-                            : t("studio.connected", "Connected")
-                        : isZeroInstall
-                          ? "本机 chat.db 只读"
-                          : "未配置账号"}
+                        ? `已连接 · ${plugin.accountLabel || (isZeroInstall ? "本机 iMessage" : "默认账号")}`
+                        : !plugin.installed && !isZeroInstall
+                          ? "需先安装插件"
+                          : "尚未登录连接"}
                     </span>
-                    <button
-                      type="button"
-                      aria-label={`配置 ${plugin.name} 账号`}
-                      onClick={() => {
-                        if (isEditingAuth) {
-                          setEditingAuthId(null);
-                        } else {
-                          setEditingAuthId(plugin.id);
-                          setAuthLabelDraft(plugin.accountLabel ?? "");
-                        }
-                      }}
-                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      <Pencil size={10.5} />
-                    </button>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -527,33 +536,57 @@ function ImPluginsPanel({
                         ) : (
                           <Download size={11.5} />
                         )}
-                        <span>
-                          {isInstalling
-                            ? isZh
-                              ? "安装中…"
-                              : t("studio.installing", "Installing...")
-                            : isZh
-                              ? "按需安装"
-                              : t("studio.install", "Install")}
-                        </span>
+                        <span>{isInstalling ? "安装中…" : "安装插件"}</span>
                       </Button>
-                    ) : !isZeroInstall ? (
+                    ) : !plugin.connected ? (
                       <Button
                         size="xs"
-                        variant="ghost"
-                        disabled={isInstalling}
-                        onClick={() => void handleInstall(plugin)}
+                        variant="primary"
+                        disabled={isLoggingIn}
+                        onClick={() => {
+                          if (isZeroInstall) {
+                            void handleLoginPlugin(plugin, { accountLabel: "本机 iMessage" });
+                          } else if (isOAuthChannel) {
+                            void handleLoginPlugin(plugin);
+                          } else {
+                            setEditingAuthId(isEditingAuth ? null : plugin.id);
+                            setAuthLabelDraft(plugin.accountLabel ?? "");
+                            setCredentialDraft("");
+                          }
+                        }}
                       >
-                        {isInstalling ? <Loader2 size={11} className="animate-spin" /> : null}
-                        <span>{isInstalling ? "检查中…" : "重新检查"}</span>
+                        {isLoggingIn ? <Loader2 size={11.5} className="animate-spin" /> : null}
+                        <span>
+                          {isLoggingIn
+                            ? "连接中…"
+                            : isZeroInstall
+                              ? "连接本机 iMessage"
+                              : "登录连接"}
+                        </span>
                       </Button>
-                    ) : null}
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => {
+                          if (isEditingAuth) {
+                            setEditingAuthId(null);
+                          } else {
+                            setEditingAuthId(plugin.id);
+                            setAuthLabelDraft(plugin.accountLabel ?? "");
+                            setCredentialDraft("");
+                          }
+                        }}
+                      >
+                        <span>{isEditingAuth ? "收起" : "管理账号"}</span>
+                      </Button>
+                    )}
                   </div>
                 </div>
 
                 {isEditingAuth ? (
                   <div
-                    className="flex flex-wrap items-center gap-1.5 rounded-[10px] px-2.5 py-2"
+                    className="flex flex-col gap-2 rounded-[10px] p-2.5"
                     style={{
                       background: "var(--bg-panel)",
                       border: "0.5px solid var(--edge-hairline)",
@@ -563,41 +596,89 @@ function ImPluginsPanel({
                       autoFocus
                       type="text"
                       value={authLabelDraft}
-                      disabled={isSavingAuth}
+                      disabled={isSavingAuth || isLoggingIn}
                       onChange={(e) => setAuthLabelDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") {
+                        if (e.key === "Enter" && !needsCredential) {
                           e.preventDefault();
-                          void handleSaveAuth(plugin, true);
+                          if (plugin.connected) {
+                            void handleSaveAuth(plugin, true);
+                          } else {
+                            void handleLoginPlugin(plugin, { accountLabel: authLabelDraft });
+                          }
                         } else if (e.key === "Escape") {
                           setEditingAuthId(null);
                         }
                       }}
-                      placeholder="账号标识（如：工作飞书 / 个人号）"
-                      className="h-[26px] min-w-[120px] flex-1 rounded-[7px] px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                      placeholder="账号名称（如：工作账号 / 个人号）"
+                      className="h-[28px] w-full rounded-[7px] px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                       style={{
                         background: "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     />
-                    {plugin.connected ? (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={isSavingAuth}
-                        onClick={() => void handleSaveAuth(plugin, false)}
-                      >
-                        断开
-                      </Button>
+
+                    {!plugin.connected && needsCredential ? (
+                      <input
+                        type="password"
+                        value={credentialDraft}
+                        disabled={isLoggingIn}
+                        onChange={(e) => setCredentialDraft(e.target.value)}
+                        placeholder="访问令牌 / Bot Token（可选，支持扫码或令牌登录）"
+                        className="h-[28px] w-full rounded-[7px] px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      />
                     ) : null}
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      disabled={isSavingAuth}
-                      onClick={() => void handleSaveAuth(plugin, true)}
-                    >
-                      {isSavingAuth ? "保存中…" : "标记已连接"}
-                    </Button>
+
+                    <div className="flex items-center justify-end gap-1.5">
+                      {plugin.connected ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={isSavingAuth}
+                            onClick={() => void handleSaveAuth(plugin, false)}
+                          >
+                            断开连接
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={isSavingAuth}
+                            onClick={() => void handleSaveAuth(plugin, true)}
+                          >
+                            {isSavingAuth ? "保存中…" : "保存"}
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={isLoggingIn}
+                            onClick={() => setEditingAuthId(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={isLoggingIn}
+                            onClick={() =>
+                              void handleLoginPlugin(plugin, {
+                                accountLabel: authLabelDraft || plugin.name,
+                                credential: credentialDraft,
+                              })
+                            }
+                          >
+                            {isLoggingIn ? "连接中…" : "开始连接"}
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 ) : null}
               </div>

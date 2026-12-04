@@ -15,7 +15,7 @@ import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 import { ChatThreadRow } from "./ChatThreadRow.tsx";
 import { ConnectionStatusDot, type ConnectionState } from "../MobileHeader.tsx";
 import { CreateGroupOrBotSheet, type CreateSheetMode } from "./CreateGroupOrBotSheet.tsx";
-import { InboxSheet } from "./InboxSheet.tsx";
+import { InboxSheet, resolveMobileInboxBucket } from "./InboxSheet.tsx";
 
 export interface ChatsTabProps {
   snapshot: AppBootstrapSnapshot;
@@ -28,6 +28,7 @@ export interface ChatsTabProps {
   onToggleHiddenLocal: (threadId: string, hidden: boolean) => void;
   onTogglePinnedLocal: (threadId: string, pinned: boolean) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenTeam?: (projectId?: string | null) => void;
   onResolveCardLocal: (cardId: string, status: Exclude<ActionCardPayload["status"], "pending">) => void;
   onOpenMe?: () => void;
   onRefresh?: () => Promise<void>;
@@ -59,6 +60,7 @@ export function ChatsTab({
   onToggleHiddenLocal,
   onTogglePinnedLocal,
   onOpenThread,
+  onOpenTeam,
   onResolveCardLocal,
   onRefresh,
 }: ChatsTabProps) {
@@ -96,6 +98,7 @@ export function ChatsTab({
       pendingApprovals.map((n) => n.actionCardId).filter((x): x is string => Boolean(x)),
     );
     const inboxOnly = (snapshot.inbox ?? []).filter((i) => {
+      if (resolveMobileInboxBucket(i) === null) return false;
       if (i.id.startsWith("hb_rem_card_") && activeCardIds.has(i.id.slice("hb_rem_card_".length))) {
         return false;
       }
@@ -721,6 +724,7 @@ export function ChatsTab({
           cardStatusOverrides={cardStatusOverrides}
           onResolveCardLocal={onResolveCardLocal}
           onOpenThread={openThreadAndMarkRead}
+          onOpenTeam={onOpenTeam}
           onClose={() => setInboxOpen(false)}
           onRefresh={onRefresh}
         />

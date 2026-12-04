@@ -8,15 +8,72 @@ import type {
   Project,
   ProjectNormDoc,
   SharedScreenKind,
+  TeamPermissionDomain,
+  TeamPermissionsConfig,
+  TeamRole,
   UserProfile,
 } from "@3pace/shared";
 import { handleAssetAndStudioMutations } from "./crud-studio.ts";
 import { type ThreePaceStore, buildDefaultProjectNormDocs } from "./db.ts";
-import { makeId } from "./permissions.ts";
+import {
+  DEFAULT_TEAM_PERMISSIONS,
+  canDissolveGroup,
+  canManageTeamMember,
+  makeId,
+  resolveTeamMemberRole,
+} from "./permissions.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
+
+function makeHttpError(status: number, message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
+
+function isPersonalAssistantBot(snap: AppBootstrapSnapshot, bot: Bot): boolean {
+  return (
+    bot.id === "bot_assistant" ||
+    Boolean(snap.me?.assistantBotId && snap.me.assistantBotId === bot.id) ||
+    Boolean((bot as Bot & { isPersonalAssistant?: boolean }).isPersonalAssistant)
+  );
+}
+
+function assertOwnedBotChanges(snap: AppBootstrapSnapshot, prevBotIds: string[], nextBotIds: string[]): void {
+  const prevSet = new Set(prevBotIds);
+  const nextSet = new Set(nextBotIds);
+  for (const id of nextSet) {
+    if (!prevSet.has(id)) {
+      const bot = snap.bots.find((b) => b.id === id);
+      if (bot?.isRemoteFriendBot === true) {
+        throw makeHttpError(403, "仅可添加或移除自己拥有的机器人");
+      }
+    }
+  }
+  for (const id of prevSet) {
+    if (!nextSet.has(id)) {
+      const bot = snap.bots.find((b) => b.id === id);
+      if (bot?.isRemoteFriendBot === true) {
+        throw makeHttpError(403, "仅可添加或移除自己拥有的机器人");
+      }
+    }
+  }
+}
+
+const VALID_TEAM_DOMAINS = new Set<TeamPermissionDomain>([
+  "read_chat",
+  "edit_content",
+  "code_system",
+  "external_comms",
+  "finance_trade",
+  "sensitive_admin",
+]);
 
 function enforceExclusiveBotProjectInvariant(snap: AppBootstrapSnapshot): void {
   for (const bot of snap.bots ?? []) {
+    if (isPersonalAssistantBot(snap, bot)) {
+      bot.exclusiveProjectId = null;
+      continue;
+    }
     const rawExcl = typeof bot.exclusiveProjectId === "string" ? bot.exclusiveProjectId.trim() : "";
     bot.exclusiveProjectId = rawExcl || null;
     if (!bot.exclusiveProjectId) continue;
@@ -226,6 +283,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           : Array.isArray(body.botIds)
             ? [...new Set(body.botIds)]
             : [];
+        assertOwnedBotChanges(snap, [], mergedBotIds);
         const memberFriendIds = Array.isArray(body.memberFriendIds) ? [...new Set(body.memberFriendIds)] : [];
         const incomingNorms = Array.isArray(body.normDocs) ? sanitizeNormDocs(body.normDocs, id, now) : undefined;
         const memSlot = incomingNorms?.find((d) => d.slot === "项目记忆");
@@ -235,6 +293,16 @@ export function handleEntityMutations(store: ThreePaceStore) {
             : memSlot
               ? memSlot.content
               : `# ${name} 共享规范\n`;
+        const defaultPerms = DEFAULT_TEAM_PERMISSIONS("me");
+        const initialPerms: TeamPermissionsConfig = body.permissions
+          ? {
+              memberRoles: { ...defaultPerms.memberRoles, ...(body.permissions.memberRoles ?? {}) },
+              memberGrants: { ...defaultPerms.memberGrants, ...(body.permissions.memberGrants ?? {}) },
+              multisigRules: { ...defaultPerms.multisigRules, ...(body.permissions.multisigRules ?? {}) },
+              customRules: Array.isArray(body.permissions.customRules) ? body.permissions.customRules : [],
+              updatedAt: now,
+            }
+          : defaultPerms;
         const project: Project = {
           id,
           name,
@@ -256,6 +324,8 @@ export function handleEntityMutations(store: ThreePaceStore) {
             ...DEFAULT_PROJECT_POLICY,
             ...(body.contentPolicy ?? {}),
           },
+          ownerNodeId: body.ownerNodeId ?? (snap.me.irohNodeId || null),
+          permissions: initialPerms,
           createdAt: now,
           updatedAt: now,
         };
@@ -273,6 +343,12 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const now = Date.now();
         const prevPolicy = { ...DEFAULT_PROJECT_POLICY, ...(project.contentPolicy ?? {}) };
         const prevNormDocs = project.normDocs;
+        const prevBotIds = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? [])])];
+        if (Array.isArray(body.memberBotIds)) {
+          assertOwnedBotChanges(snap, prevBotIds, [...new Set(body.memberBotIds)]);
+        } else if (Array.isArray(body.botIds)) {
+          assertOwnedBotChanges(snap, prevBotIds, [...new Set(body.botIds)]);
+        }
         Object.assign(project, body, { id: project.id, updatedAt: now });
         if ("avatarUrl" in body) {
           project.avatarUrl = typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
@@ -325,10 +401,118 @@ export function handleEntityMutations(store: ThreePaceStore) {
       });
     },
 
+    patchProjectPermissions(
+      projectId: string,
+      body: Partial<TeamPermissionsConfig> & { permissions?: Partial<TeamPermissionsConfig> },
+    ) {
+      return store.mutate("project_permissions_patched", (snap) => {
+        const project = snap.projects.find((p) => p.id === projectId);
+        if (!project) throw new Error(`Project not found: ${projectId}`);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+        if (!canManageTeamMember(actorRole, null, "edit_permissions")) {
+          throw makeHttpError(403, "仅团队主人或管理员可修改团队权限配置");
+        }
+        const now = Date.now();
+        const incoming = body.permissions ?? body;
+        const current = project.permissions ?? DEFAULT_TEAM_PERMISSIONS("me");
+        const nextGrants: Record<string, TeamPermissionDomain[]> = { ...(current.memberGrants ?? {}) };
+        if (incoming.memberGrants && typeof incoming.memberGrants === "object") {
+          for (const [k, domains] of Object.entries(incoming.memberGrants)) {
+            if (!Array.isArray(domains)) continue;
+            nextGrants[k] = [
+              ...new Set(domains.filter((d): d is TeamPermissionDomain => VALID_TEAM_DOMAINS.has(d as TeamPermissionDomain))),
+            ];
+          }
+        }
+        const nextMultisig: TeamPermissionsConfig["multisigRules"] = { ...(current.multisigRules ?? {}) };
+        if (incoming.multisigRules && typeof incoming.multisigRules === "object") {
+          for (const [domain, rule] of Object.entries(incoming.multisigRules)) {
+            if (!VALID_TEAM_DOMAINS.has(domain as TeamPermissionDomain)) continue;
+            if (!rule || typeof rule !== "object" || Number(rule.requiredApprovals) < 2) {
+              delete nextMultisig[domain as TeamPermissionDomain];
+            } else {
+              nextMultisig[domain as TeamPermissionDomain] = {
+                requiredApprovals: Math.max(2, Math.floor(Number(rule.requiredApprovals))),
+                ...(Array.isArray(rule.approverIds)
+                  ? { approverIds: [...new Set(rule.approverIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0))] }
+                  : {}),
+              };
+            }
+          }
+        }
+        const nextCustomRules = Array.isArray(incoming.customRules)
+          ? incoming.customRules
+              .filter((r) => r && typeof r === "object" && typeof r.text === "string" && r.text.trim().length > 0)
+              .map((r) => ({
+                id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : makeId("rule"),
+                text: r.text.trim(),
+                requiredApprovals: Math.max(1, Math.floor(Number(r.requiredApprovals) || 1)),
+              }))
+          : (current.customRules ?? []);
+        project.permissions = {
+          memberRoles: { ...(current.memberRoles ?? { me: "owner" }) },
+          memberGrants: nextGrants,
+          multisigRules: nextMultisig,
+          customRules: nextCustomRules,
+          updatedAt: now,
+        };
+        project.updatedAt = now;
+        return { ok: true, project, permissions: project.permissions };
+      });
+    },
+
+    patchProjectRoles(
+      projectId: string,
+      body: { memberKey?: string; memberId?: string; role?: TeamRole; memberRoles?: Record<string, TeamRole> },
+    ) {
+      return store.mutate("project_roles_patched", (snap) => {
+        const project = snap.projects.find((p) => p.id === projectId);
+        if (!project) throw new Error(`Project not found: ${projectId}`);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+        if (!canManageTeamMember(actorRole, null, "set_role")) {
+          throw makeHttpError(403, "仅团队主人可以修改成员角色");
+        }
+        const now = Date.now();
+        const current = project.permissions ?? DEFAULT_TEAM_PERMISSIONS("me");
+        const nextRoles: Record<string, TeamRole> = { ...(current.memberRoles ?? { me: "owner" }) };
+
+        const applyRole = (key: string, role: unknown) => {
+          const cleanKey = key.trim();
+          if (!cleanKey || cleanKey === "me") return;
+          if (role === "admin" || role === "member") {
+            nextRoles[cleanKey] = role;
+          }
+        };
+
+        if (body.memberRoles && typeof body.memberRoles === "object") {
+          for (const [k, r] of Object.entries(body.memberRoles)) {
+            applyRole(k, r);
+          }
+        }
+        const singleKey = typeof body.memberKey === "string" ? body.memberKey : typeof body.memberId === "string" ? body.memberId : "";
+        if (singleKey && body.role) {
+          applyRole(singleKey, body.role);
+        }
+
+        nextRoles.me = "owner";
+        project.permissions = {
+          ...current,
+          memberRoles: nextRoles,
+          updatedAt: now,
+        };
+        project.updatedAt = now;
+        return { ok: true, project, permissions: project.permissions };
+      });
+    },
+
     deleteProject(projectId: string) {
       return store.mutate("project_deleted", (snap) => {
         const project = snap.projects.find((p) => p.id === projectId);
         if (!project) throw new Error(`Project not found: ${projectId}`);
+        const actorRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId);
+        if (!canManageTeamMember(actorRole, null, "dissolve")) {
+          throw makeHttpError(403, "仅主人可以解散群聊或团队");
+        }
         snap.projects = snap.projects.filter((p) => p.id !== projectId);
 
         for (const group of snap.groups ?? []) {
@@ -457,12 +641,15 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const defaultResponder = body.defaultResponder ?? { kind: "auto" };
         const recipientRouting =
           body.recipientRouting ?? (defaultResponder.kind === "auto" ? "auto" : "by_member");
+        const initialBotIds = body.memberBotIds ?? (snap.bots[0] ? [snap.bots[0].id] : []);
+        assertOwnedBotChanges(snap, [], initialBotIds);
         const group: Group = {
           id,
           name: body.name ?? "新建讨论群",
           projectId: body.projectId ?? null,
+          ownerNodeId: body.ownerNodeId ?? (snap.me.irohNodeId || null),
           memberFriendIds: body.memberFriendIds ?? [],
-          memberBotIds: body.memberBotIds ?? (snap.bots[0] ? [snap.bots[0].id] : []),
+          memberBotIds: initialBotIds,
           defaultResponder,
           recipientRouting,
           workflowMode: body.workflowMode ?? "chat",
@@ -497,6 +684,9 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const now = Date.now();
         const prevNormDocs = group.normDocs;
         const prevSharedScreen = group.sharedScreen;
+        if (Array.isArray(body.memberBotIds)) {
+          assertOwnedBotChanges(snap, group.memberBotIds ?? [], body.memberBotIds);
+        }
         Object.assign(group, body, { id: group.id });
         if ("activeWorkflowId" in body) {
           group.activeWorkflowId = body.activeWorkflowId ?? null;
@@ -565,6 +755,10 @@ export function handleEntityMutations(store: ThreePaceStore) {
       return store.mutate("group_deleted", (snap) => {
         const group = snap.groups.find((g) => g.id === groupId);
         if (!group) throw new Error(`Group not found: ${groupId}`);
+        const parentProj = group.projectId ? snap.projects.find((p) => p.id === group.projectId) : null;
+        if (!canDissolveGroup(group, parentProj, snap.me.irohNodeId, "me")) {
+          throw makeHttpError(403, "仅主人可以解散群聊或团队");
+        }
         snap.groups = snap.groups.filter((g) => g.id !== groupId);
         const removedThreadIds = new Set<string>();
         snap.threads = snap.threads.filter((t) => {
@@ -717,10 +911,14 @@ export function handleEntityMutations(store: ThreePaceStore) {
           bot.accountProfileId = body.accountProfileId ?? null;
         }
         if ("exclusiveProjectId" in body) {
-          bot.exclusiveProjectId =
-            typeof body.exclusiveProjectId === "string" && body.exclusiveProjectId.trim()
-              ? body.exclusiveProjectId.trim()
-              : null;
+          if (isPersonalAssistantBot(snap, bot)) {
+            bot.exclusiveProjectId = null;
+          } else {
+            bot.exclusiveProjectId =
+              typeof body.exclusiveProjectId === "string" && body.exclusiveProjectId.trim()
+                ? body.exclusiveProjectId.trim()
+                : null;
+          }
         }
         enforceExclusiveBotProjectInvariant(snap);
         const dmThread = snap.threads.find((t) => t.id === bot.dmThreadId);

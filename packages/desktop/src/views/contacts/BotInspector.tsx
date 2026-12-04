@@ -167,6 +167,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   };
 
   const isRemote = Boolean(bot.isRemoteFriendBot);
+  const isPersonalAssistant =
+    bot.id === "bot_assistant" ||
+    Boolean(snapshot.me.assistantBotId && bot.id === snapshot.me.assistantBotId) ||
+    Boolean((bot as Bot & { isPersonalAssistant?: boolean }).isPersonalAssistant);
   const existingBotNames = useMemo(() => snapshot.bots.map((b) => b.name), [snapshot.bots]);
 
   const policy = bot.callPolicy;
@@ -350,37 +354,39 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
           ) : null}
         </div>
 
-        {/* Clean 3-Column Affiliation, Engine Account & Runtime Selector Strip (hidden/read-only for Remote Friend Bot) */}
+        {/* Clean Affiliation, Engine Account & Runtime Selector Strip (hidden/read-only for Remote Friend Bot) */}
         {!isRemote ? (
           <div
-            className="grid grid-cols-1 gap-3.5 pt-4 md:grid-cols-3"
+            className={`grid grid-cols-1 gap-3.5 pt-4 ${isPersonalAssistant ? "md:grid-cols-2" : "md:grid-cols-3"}`}
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            <div>
-              <div
-                className="flex items-center gap-1.5"
-                style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)", marginBottom: 6 }}
-              >
-                <FolderKanban size={11.5} />
-                <span>团队归属（项目专属 / 全局常驻）</span>
+            {!isPersonalAssistant ? (
+              <div>
+                <div
+                  className="flex items-center gap-1.5"
+                  style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)", marginBottom: 6 }}
+                >
+                  <FolderKanban size={11.5} />
+                  <span>团队归属（项目专属 / 全局常驻）</span>
+                </div>
+                <SelectMenu
+                  value={selectedAffiliationValue}
+                  onChange={(val) =>
+                    void applyBotExclusiveAffiliation({
+                      botId: bot.id,
+                      exclusiveProjectId: val === RESIDENT_AFFILIATION_KEY ? null : val,
+                      projects: snapshot.projects,
+                      groups: snapshot.groups,
+                      updateBot,
+                      updateProject,
+                      updateGroup,
+                    })
+                  }
+                  options={affiliationOptions}
+                  className="w-full"
+                />
               </div>
-              <SelectMenu
-                value={selectedAffiliationValue}
-                onChange={(val) =>
-                  void applyBotExclusiveAffiliation({
-                    botId: bot.id,
-                    exclusiveProjectId: val === RESIDENT_AFFILIATION_KEY ? null : val,
-                    projects: snapshot.projects,
-                    groups: snapshot.groups,
-                    updateBot,
-                    updateProject,
-                    updateGroup,
-                  })
-                }
-                options={affiliationOptions}
-                className="w-full"
-              />
-            </div>
+            ) : null}
 
             <div>
               <div

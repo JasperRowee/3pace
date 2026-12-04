@@ -53,6 +53,38 @@ export interface ProjectNormDoc {
   updatedAt: number;
 }
 
+export type TeamRole = "owner" | "admin" | "member";
+
+export type TeamPermissionDomain =
+  | "read_chat"
+  | "edit_content"
+  | "code_system"
+  | "external_comms"
+  | "finance_trade"
+  | "sensitive_admin";
+
+export interface TeamMultisigRule {
+  requiredApprovals: number; // >= 2 means everyone (including owner) needs N distinct approvals
+  approverIds?: string[];    // optional subset of member IDs; if empty, any team member with the permission (or admin/owner) can vote
+}
+
+export interface TeamCustomPermissionRule {
+  id: string;
+  text: string;
+  requiredApprovals: number;
+}
+
+export interface TeamPermissionsConfig {
+  /** Keyed by member identifier ("me", friendId, or nodeId) */
+  memberRoles: Record<string, TeamRole>;
+  /** Keyed by member identifier; checked domains = direct execution without approval (even owner is not auto-granted everything!) */
+  memberGrants: Record<string, TeamPermissionDomain[]>;
+  /** Domains requiring >= N distinct approvals from anyone including owner */
+  multisigRules: Partial<Record<TeamPermissionDomain, TeamMultisigRule>>;
+  customRules?: TeamCustomPermissionRule[];
+  updatedAt?: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -71,6 +103,8 @@ export interface Project {
   botIds: string[];
   memberBotIds?: string[];
   contentPolicy: ProjectContentPolicy;
+  ownerNodeId?: string | null;
+  permissions?: TeamPermissionsConfig | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -471,6 +505,7 @@ export interface Group {
   id: string;
   name: string;
   projectId?: string | null;
+  ownerNodeId?: string | null;
   memberFriendIds: string[];
   memberBotIds: string[];
   defaultResponder: DefaultResponderMode;
@@ -529,6 +564,11 @@ export interface ActionCardPayload {
   actionSummary: string;
   planSteps?: string[];
   planDispatches?: Array<{ botName: string; model?: string; task: string }>;
+  permissionDomain?: TeamPermissionDomain;
+  requiredApprovals?: number;
+  approvals?: Array<{ actorId: string; actorName: string; approvedAt: number }>;
+  eligibleApproverIds?: string[];
+  ownerNodeId?: string | null;
   resolvedAt?: number;
 }
 
@@ -1339,6 +1379,7 @@ export interface ArenaPromptBankItem {
   title: string;
   prompt: string;
   category: string;
+  difficulty?: "beginner" | "intermediate" | "hard" | "expert";
   isBuiltin?: boolean;
   createdAt: number;
 }

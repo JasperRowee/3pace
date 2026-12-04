@@ -140,7 +140,27 @@ export function ChatDetailScreen({
 
   const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
 
-  const botMap = useMemo(() => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
+  const botMap = useMemo(() => {
+    const base = api.baseUrl.replace(/\/+$/, "");
+    return new Map<string, Bot>(
+      snapshot.bots.map((b) => {
+        const avatarShape = b.avatarShape?.trim() || undefined;
+        const avatarColor = b.avatarColor?.trim() || undefined;
+        const rawUrl = b.avatarUrl?.trim() || null;
+        const avatarUrl =
+          rawUrl && rawUrl.startsWith("/") ? `${base}${rawUrl}` : rawUrl;
+        return [
+          b.id,
+          {
+            ...b,
+            avatarShape,
+            avatarColor,
+            avatarUrl,
+          },
+        ];
+      }),
+    );
+  }, [snapshot.bots, api.baseUrl]);
 
   useEffect(() => {
     if (selectedHeaderBotId) {
@@ -859,25 +879,6 @@ export function ChatDetailScreen({
                         }}
                       />
                       <span>{liveMemberStatus.text}</span>
-                    </span>
-                  ) : headerBots.length === 1 && headerBots[0] ? (
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 3,
-                        fontSize: 11,
-                        fontWeight: 400,
-                        color: "var(--m-ink-3)",
-                        lineHeight: 1.15,
-                        maxWidth: "100%",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      <span>{headerBots[0].model || headerBots[0].engine}</span>
-                      <ChevronDown size={10.5} style={{ opacity: 0.7, flexShrink: 0 }} />
                     </span>
                   ) : thread.kind === "friend_dm" ? (
                     <span

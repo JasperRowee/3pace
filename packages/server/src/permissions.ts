@@ -1,5 +1,17 @@
 import crypto from "node:crypto";
-import type { ActionCardPayload, AppBootstrapSnapshot, Bot, DocItem, Message, NeedsYouItem, Project } from "@3pace/shared";
+import type {
+  ActionCardPayload,
+  AppBootstrapSnapshot,
+  Bot,
+  DocItem,
+  Group,
+  Message,
+  NeedsYouItem,
+  Project,
+  TeamPermissionDomain,
+  TeamPermissionsConfig,
+  TeamRole,
+} from "@3pace/shared";
 import type { PendingCardOp, StoreHelpers } from "./db.ts";
 
 export type BotCallSurface =
@@ -78,22 +90,6 @@ export function checkBotCallPermission(params: {
   });
 
   if (!isOwner) {
-    const callerAllowed =
-      policy.allowedCallers.includes("*") ||
-      policy.allowedCallers.includes(callerUserId) ||
-      Boolean(projectId && policy.allowedCallers.includes(projectId));
-    if (!callerAllowed) {
-      const surf =
-        surface === "os_control"
-          ? "os_control"
-          : surface === "shell"
-            ? "shell"
-            : surface.startsWith("mini_app")
-              ? "mini_app"
-              : "file_share";
-      const reason = `调用者 ${callerUserId} 不在 Bot「${bot.name}」的允许调用白名单中，需等待所有者授权。`;
-      return deny("BOT_CALL_POLICY", surf, reason, effectiveMemory, makeBotOp(reason));
-    }
     if ((surface === "chat" || surface === "read" || surface === "mini_app_read") && !policy.allowChatAndRead) {
       const reason = `Bot「${bot.name}」未对外部成员开放读取/对话权限，需确认。`;
       return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
@@ -299,4 +295,189 @@ export function createActionCardAndNeedsYou(
   }
 
   return { card, message, needsYou };
+}
+
+/** 6-Domain Team Permissions & Multisig Helpers */
+export type TeamMemberManageAction = "invite" | "kick" | "set_role" | "edit_permissions" | "dissolve";
+
+export interface TeamActionPermissionResult {
+  allowed: boolean;
+  requiresApproval: boolean;
+  requiredApprovals: number;
+  eligibleApproverIds?: string[];
+}
+
+function normalizeNodeId(nodeId?: string | null): string {
+  if (!nodeId || typeof nodeId !== "string") return "";
+  const trimmed = nodeId.trim();
+  if (!trimmed) return "";
+  const withoutScheme = trimmed.replace(/^iroh:\/\//i, "");
+  const base = withoutScheme.split(/[?#/]/)[0] ?? "";
+  return base.trim().toLowerCase();
+}
+
+export function DEFAULT_TEAM_PERMISSIONS(ownerKey = "me"): TeamPermissionsConfig {
+  return {
+    memberRoles: { [ownerKey]: "owner" },
+    memberGrants: { [ownerKey]: ["read_chat", "edit_content", "code_system"] },
+    multisigRules: {},
+    customRules: [],
+    updatedAt: Date.now(),
+  };
+}
+
+export function resolveTeamMemberRole(
+  project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
+  memberKey: string,
+  localNodeId?: string | null,
+): TeamRole {
+  if (!project) return memberKey === "me" ? "owner" : "member";
+  const normLocal = normalizeNodeId(localNodeId);
+  const normProjOwner = normalizeNodeId(project.ownerNodeId);
+  const normMember = normalizeNodeId(memberKey);
+
+  if (memberKey === "me") {
+    if (!normProjOwner || (normLocal && normProjOwner === normLocal)) {
+      return "owner";
+    }
+  } else if (normProjOwner && normMember && normProjOwner === normMember) {
+    return "owner";
+  }
+
+  const roles = project.permissions?.memberRoles ?? {};
+  if (roles[memberKey]) return roles[memberKey]!;
+  if (memberKey === "me" && normLocal) {
+    for (const [k, r] of Object.entries(roles)) {
+      if (normalizeNodeId(k) === normLocal) return r;
+    }
+  }
+  return "member";
+}
+
+export function canManageTeamMember(
+  actorRole: TeamRole,
+  targetRole: TeamRole | null | undefined,
+  action: TeamMemberManageAction,
+): boolean {
+  if (action === "dissolve" || action === "set_role") {
+    return actorRole === "owner";
+  }
+  if (action === "kick") {
+    if (targetRole === "owner") return false;
+    if (actorRole === "owner") return targetRole === "admin" || targetRole === "member" || !targetRole;
+    if (actorRole === "admin") return targetRole === "member";
+    return false;
+  }
+  if (action === "invite" || action === "edit_permissions") {
+    return actorRole === "owner" || actorRole === "admin";
+  }
+  return false;
+}
+
+export function canDissolveGroup(
+  group: Pick<Group, "ownerNodeId" | "projectId"> | null | undefined,
+  project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
+  localNodeId?: string | null,
+  actorKey = "me",
+): boolean {
+  if (!group) return false;
+  const normLocal = normalizeNodeId(localNodeId);
+  const normGroupOwner = normalizeNodeId(group.ownerNodeId);
+  const normActor = actorKey === "me" ? normLocal : normalizeNodeId(actorKey);
+
+  if (normGroupOwner) {
+    if (normActor && normGroupOwner === normActor) return true;
+  } else if (!project && actorKey === "me") {
+    return true;
+  }
+
+  if (project) {
+    const role = resolveTeamMemberRole(project, actorKey, localNodeId);
+    if (role === "owner") return true;
+  }
+
+  return false;
+}
+
+export function mapToolToPermissionDomain(toolName: string): TeamPermissionDomain {
+  const t = toolName.trim().toLowerCase();
+  if (!t) return "read_chat";
+  if (/^(delete_|drop_|secret_|permission_)/.test(t)) {
+    return "sensitive_admin";
+  }
+  if (/^(trade_|wallet_|payment_|transfer_|order_)/.test(t)) {
+    return "finance_trade";
+  }
+  if (
+    t === "gmail_send" ||
+    t === "lark_send" ||
+    t === "feishu_send" ||
+    t === "send_message" ||
+    /^email_/.test(t)
+  ) {
+    return "external_comms";
+  }
+  if (t === "computer_use" || /^(shell_|process_|terminal_|git_)/.test(t)) {
+    return "code_system";
+  }
+  if (t === "file_write" || /^(doc_|sheet_|edit_)/.test(t)) {
+    return "edit_content";
+  }
+  if (/^(read_|get_|list_|search_)/.test(t)) {
+    return "read_chat";
+  }
+  return "edit_content";
+}
+
+export function evaluateTeamActionPermission(
+  project: Pick<Project, "ownerNodeId" | "permissions"> | null | undefined,
+  actorKey: string,
+  domain: TeamPermissionDomain,
+): TeamActionPermissionResult {
+  if (domain === "read_chat") {
+    return { allowed: true, requiresApproval: false, requiredApprovals: 0 };
+  }
+
+  const perms = project?.permissions ?? DEFAULT_TEAM_PERMISSIONS("me");
+  const grants = perms.memberGrants ?? {};
+  const roles = perms.memberRoles ?? {};
+
+  const grantedMembers = Object.entries(grants)
+    .filter(([, domains]) => Array.isArray(domains) && domains.includes(domain))
+    .map(([memberId]) => memberId);
+  const ownersAndAdmins = Object.entries(roles)
+    .filter(([, role]) => role === "owner" || role === "admin")
+    .map(([memberId]) => memberId);
+  const defaultEligible =
+    grantedMembers.length > 0
+      ? grantedMembers
+      : ownersAndAdmins.length > 0
+        ? ownersAndAdmins
+        : ["me"];
+
+  const multisig = perms.multisigRules?.[domain];
+  if (multisig && multisig.requiredApprovals >= 2) {
+    const eligibleApproverIds =
+      Array.isArray(multisig.approverIds) && multisig.approverIds.length > 0
+        ? [...new Set(multisig.approverIds)]
+        : [...new Set(defaultEligible)];
+    return {
+      allowed: false,
+      requiresApproval: true,
+      requiredApprovals: multisig.requiredApprovals,
+      eligibleApproverIds,
+    };
+  }
+
+  const actorGrants = grants[actorKey];
+  if (Array.isArray(actorGrants) && actorGrants.includes(domain)) {
+    return { allowed: true, requiresApproval: false, requiredApprovals: 0 };
+  }
+
+  return {
+    allowed: false,
+    requiresApproval: true,
+    requiredApprovals: 1,
+    eligibleApproverIds: [...new Set(defaultEligible)],
+  };
 }

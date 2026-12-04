@@ -262,7 +262,6 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     closeHoverCardImmediately();
-    if (bot.isRemoteFriendBot) return;
     setContextModelBot({
       bot,
       anchor: { x: e.clientX, y: e.clientY },
@@ -523,6 +522,9 @@ export function TopRoomPill({
 
   const visibleHoverPlatformTabs = useMemo(() => {
     if (!hoveredBot) return [];
+    if (hoveredBot.isRemoteFriendBot) {
+      return ALL_PLATFORM_TABS;
+    }
     return ALL_PLATFORM_TABS.filter(
       (tab) => connectedPlatforms.has(tab.id) || tab.id === hoveredBotPlatform,
     );
@@ -539,10 +541,11 @@ export function TopRoomPill({
     const seen = new Set<string>();
     const list: QuickModelOption[] = [];
 
+    const allowCatalogFallback = Boolean(hoveredBot.isRemoteFriendBot);
     const pushIfMatching = (opt: QuickModelOption) => {
       if (resolveQuickPlatformId(opt.model, opt.engine) !== effectiveHoverPlatform) return;
       const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
-      if (!opt.available && !isCurrent) return;
+      if (!allowCatalogFallback && !opt.available && !isCurrent) return;
       const key = opt.model.toLowerCase();
       if (seen.has(key)) return;
       seen.add(key);
@@ -553,9 +556,9 @@ export function TopRoomPill({
       pushIfMatching(opt);
     }
 
-    // Include models directly from connected liveEngines in case modelOptions hasn't refreshed
+    // Include models directly from connected liveEngines (or all catalog engines for remote friend bots)
     for (const eng of liveEngines) {
-      if (!eng.available) continue;
+      if (!allowCatalogFallback && !eng.available) continue;
       const candidates =
         eng.models && eng.models.length > 0
           ? eng.models
@@ -895,25 +898,7 @@ export function TopRoomPill({
                 style={{ background: "var(--edge-hairline)" }}
               />
 
-              {hoveredBot.isRemoteFriendBot ? (
-                <div className="flex flex-col gap-1.5 px-0.5 py-1">
-                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                    <span className="text-[var(--ink-tertiary)]">所属好友</span>
-                    <span
-                      className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      来自 {hoveredBot.ownerName || "好友"}
-                    </span>
-                  </div>
-                  <div className="text-[11px] leading-[1.45] text-[var(--ink-muted)]">
-                    好友的机器人 · 仅可在群聊中 @ 协作，无法修改模型或思考深度
-                  </div>
-                </div>
-              ) : !hasConnectedEngine ? (
+              {!hasConnectedEngine && !hoveredBot.isRemoteFriendBot ? (
                 <button
                   type="button"
                   onClick={openAiSettings}
@@ -930,6 +915,13 @@ export function TopRoomPill({
                 </button>
               ) : (
                 <>
+                  {hoveredBot.isRemoteFriendBot ? (
+                    <div className="flex items-center justify-between gap-2 px-0.5 text-[11px]">
+                      <span className="text-[var(--ink-tertiary)]">
+                        来自 {hoveredBot.ownerName || "好友"} · 切换仅作用于你的对话
+                      </span>
+                    </div>
+                  ) : null}
                   {/* Dynamic Connected Platform Segmented Tabs */}
                   {visibleHoverPlatformTabs.length > 1 ? (
                     <div

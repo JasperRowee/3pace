@@ -143,6 +143,10 @@ export function ChatDetailScreen({
   }, [api, cachedEngines]);
 
   const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
+  const allCatalogBrands = useMemo(
+    () => buildUnifiedBrandGroups(engines, { includeDisconnected: true }),
+    [engines],
+  );
 
   const localActorIds = useMemo(
     () => new Set([snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v))),
@@ -1082,13 +1086,17 @@ export function ChatDetailScreen({
 
             {/* Integrated Downward-Growing Compact Member Drawer (grows seamlessly from the top nav bar) */}
             {selectedHeaderBot && (() => {
+              const effectiveBrands =
+                selectedHeaderBot.isRemoteFriendBot && allCatalogBrands.length > 0
+                  ? allCatalogBrands
+                  : unifiedBrands;
               const activeBrandId: UnifiedBrandId | null =
-                modelBrandTab && unifiedBrands.some((b) => b.brand === modelBrandTab)
+                modelBrandTab && effectiveBrands.some((b) => b.brand === modelBrandTab)
                   ? modelBrandTab
-                  : (unifiedBrands.find((b) => b.brand === engineToBrand(selectedHeaderBot.engine))?.brand ??
-                    unifiedBrands[0]?.brand ??
+                  : (effectiveBrands.find((b) => b.brand === engineToBrand(selectedHeaderBot.engine))?.brand ??
+                    effectiveBrands[0]?.brand ??
                     null);
-              const activeBrand = unifiedBrands.find((b) => b.brand === activeBrandId);
+              const activeBrand = effectiveBrands.find((b) => b.brand === activeBrandId);
               const modelOptions = activeBrand?.models ?? [];
 
               return (
@@ -1191,22 +1199,21 @@ export function ChatDetailScreen({
                     )}
                   </div>
 
-                  {/* Unified Logged-In Brands (ChatGPT / Claude / Gemini / Grok) or Zero-Connected Clean State */}
-                  {!selectedHeaderBot.isRemoteFriendBot &&
-                    (unifiedBrands.length > 0 ? (
+                  {/* Unified Logged-In Brands (or Catalog Brands for Remote Friend Bots) */}
+                  {effectiveBrands.length > 0 ? (
                       <>
                         <div style={{ padding: "0 12px 8px" }}>
                           <div
                             style={{
                               display: "grid",
-                              gridTemplateColumns: `repeat(${unifiedBrands.length}, minmax(0, 1fr))`,
+                              gridTemplateColumns: `repeat(${Math.min(effectiveBrands.length, 4)}, minmax(0, 1fr))`,
                               gap: 4,
                               padding: 3,
                               borderRadius: 12,
                               background: "var(--m-subtle)",
                             }}
                           >
-                            {unifiedBrands.map((group) => {
+                            {effectiveBrands.map((group) => {
                               const active = group.brand === activeBrandId;
                               return (
                                 <button
@@ -1322,7 +1329,7 @@ export function ChatDetailScreen({
                           当前宿主机未连接任何模型账号，请先在桌面端登录或配置 ChatGPT / Claude / Gemini / Grok 后再切换模型。
                         </div>
                       </div>
-                    ))}
+                    )}
                 </div>
               );
             })()}

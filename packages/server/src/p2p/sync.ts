@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc } from "@3pace/shared";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
-import { dispatchIncomingPeerMessageToLocalBots } from "../chat-engine.ts";
+import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
@@ -151,6 +151,7 @@ export interface P2pMessageEnvelope {
   groupId?: string | null;
   message: Message;
   botProfile?: P2pBotProfile | null;
+  peerRunContext?: P2pPeerRunContext | null;
   sentAt: number;
   signature: string;
 }
@@ -4236,6 +4237,55 @@ export class P2pSyncCoordinator {
     });
   }
 
+  private buildPeerRunContextForGroupMessage(
+    snap: ReturnType<ThreePaceStore["getSnapshot"]>,
+    threadId: string,
+    message: Message,
+    groupId?: string | null,
+  ): P2pPeerRunContext | null {
+    // Only human-authored group messages carry caller workflow & remote bot model overrides.
+    if (message.senderBotId || message.role === "system") return null;
+    const group =
+      (groupId ? snap.groups.find((g) => g.id === groupId) : undefined) ??
+      snap.groups.find((g) => g.threadId === threadId);
+    if (!group) return null;
+
+    const botModelOverrides: NonNullable<P2pPeerRunContext["botModelOverrides"]> = {};
+    for (const botId of group.memberBotIds) {
+      const bot = snap.bots.find((b) => b.id === botId);
+      if (!bot || bot.isRemoteFriendBot !== true) continue;
+      if (bot.localModelOverride === true) {
+        botModelOverrides[bot.id] = {
+          engine: bot.engine,
+          model: bot.model,
+          ...(bot.effortLevel !== undefined ? { effortLevel: bot.effortLevel } : {}),
+        };
+      }
+    }
+
+    const activeRhythm = group.activeRhythmId
+      ? ((snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId) ?? null)
+      : null;
+    const rawPresetId =
+      group.thinkingPresetId !== undefined ? group.thinkingPresetId : (snap.activeThinkingPresetId ?? null);
+    const thinkingPreset =
+      typeof rawPresetId === "string" && rawPresetId.trim() && rawPresetId.trim() !== "none"
+        ? ((snap.thinkingPresets ?? []).find((p) => p.id === rawPresetId.trim()) ?? null)
+        : null;
+
+    return {
+      ...(Object.keys(botModelOverrides).length > 0 ? { botModelOverrides } : {}),
+      workflowMode: group.workflowMode,
+      rhythm: activeRhythm,
+      specEnabled: Boolean(group.specEnabled),
+      requirePlanApproval: Boolean(group.requirePlanApproval),
+      thinkingPresetId: rawPresetId ?? null,
+      thinkingPreset,
+      activeSkillIds: Array.isArray(group.activeSkillIds) ? [...group.activeSkillIds] : [],
+      discussionState: group.discussionState ?? null,
+    };
+  }
+
   private buildSignedEnvelope(threadId: string, message: Message, groupId?: string | null): P2pMessageEnvelope {
     const snap = this.store.getSnapshot();
     const fromNodeId = snap.me.irohNodeId || "iroh://local";
@@ -4243,6 +4293,10 @@ export class P2pSyncCoordinator {
     const thread = snap.threads.find((t) => t.id === threadId);
     const threadKind: "friend_dm" | "group" = groupId || thread?.kind === "group" ? "group" : "friend_dm";
     const outboundMessage = this.buildOutboundMessageForP2p(message);
+    const peerRunContext =
+      threadKind === "group"
+        ? this.buildPeerRunContextForGroupMessage(snap, threadId, message, groupId)
+        : null;
     const unsigned: Omit<P2pMessageEnvelope, "signature"> = {
       version: 1,
       envelopeId: makeId("env"),
@@ -4254,6 +4308,7 @@ export class P2pSyncCoordinator {
       groupId: groupId ?? null,
       message: outboundMessage,
       botProfile: senderBot ? toBotProfile(senderBot, fromNodeId, snap.me.name) : null,
+      ...(peerRunContext ? { peerRunContext } : {}),
       sentAt: Date.now(),
     };
     const canonical = canonicalEnvelopePayload(unsigned);
@@ -4575,9 +4630,16 @@ export class P2pSyncCoordinator {
         this.enqueueMissingAttachmentsForMessage(fromNodeId, result.threadId, result.message);
         const incomingThreadId = result.threadId;
         const incomingMessage = result.message;
+        const incomingPeerRunContext = envelope.peerRunContext ?? null;
         void Promise.resolve()
           .then(() => {
-            dispatchIncomingPeerMessageToLocalBots(this.store, incomingThreadId, incomingMessage);
+            dispatchIncomingPeerMessageToLocalBots(
+              this.store,
+              incomingThreadId,
+              incomingMessage,
+              undefined,
+              incomingPeerRunContext,
+            );
           })
           .catch(() => {});
       }
@@ -4619,13 +4681,15 @@ export class P2pSyncCoordinator {
           existing.title = profile.title;
           changed = true;
         }
-        if (profile.engine && existing.engine !== profile.engine) {
-          existing.engine = profile.engine;
-          changed = true;
-        }
-        if (typeof profile.model === "string" && profile.model.trim() && existing.model !== profile.model.trim()) {
-          existing.model = profile.model.trim();
-          changed = true;
+        if (existing.localModelOverride !== true) {
+          if (profile.engine && existing.engine !== profile.engine) {
+            existing.engine = profile.engine;
+            changed = true;
+          }
+          if (typeof profile.model === "string" && profile.model.trim() && existing.model !== profile.model.trim()) {
+            existing.model = profile.model.trim();
+            changed = true;
+          }
         }
         if (resolvedOwnerNodeId && existing.ownerNodeId !== resolvedOwnerNodeId) {
           existing.ownerNodeId = resolvedOwnerNodeId;

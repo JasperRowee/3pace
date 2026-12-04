@@ -931,9 +931,28 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const bot = snap.bots.find((b) => b.id === botId);
         if (!bot) throw new Error(`Bot not found: ${botId}`);
         if (bot.isRemoteFriendBot === true) {
-          const err = new Error("这是好友的机器人，仅可查看与协作，无法修改或删除") as Error & { status?: number };
-          err.status = 403;
-          throw err;
+          const REMOTE_MODEL_OVERRIDE_KEYS = new Set(["engine", "model", "effortLevel"]);
+          const providedKeys = Object.keys(body).filter(
+            (k) => (body as Record<string, unknown>)[k] !== undefined,
+          );
+          const onlyModelOverride =
+            providedKeys.length > 0 && providedKeys.every((k) => REMOTE_MODEL_OVERRIDE_KEYS.has(k));
+          if (!onlyModelOverride) {
+            const err = new Error("这是好友的机器人，仅可调整模型/思考深度与协作，无法修改其他设置或删除") as Error & {
+              status?: number;
+            };
+            err.status = 403;
+            throw err;
+          }
+          if (body.engine !== undefined) bot.engine = body.engine;
+          if (body.model !== undefined) bot.model = body.model;
+          if (body.effortLevel !== undefined) bot.effortLevel = body.effortLevel;
+          bot.localModelOverride = true;
+          const dmThread = snap.threads.find((t) => t.id === bot.dmThreadId);
+          if (dmThread) {
+            dmThread.subtitle = `${bot.title} · ${bot.model}`;
+          }
+          return { ok: true, bot };
         }
         const nextPolicy = body.callPolicy ? { ...bot.callPolicy, ...body.callPolicy } : bot.callPolicy;
         const nextSlashCommands =
@@ -973,7 +992,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const bot = snap.bots.find((b) => b.id === botId);
         if (!bot) throw new Error(`Bot not found: ${botId}`);
         if (bot.isRemoteFriendBot === true) {
-          const err = new Error("这是好友的机器人，仅可查看与协作，无法修改或删除") as Error & { status?: number };
+          const err = new Error("这是好友的机器人，仅可调整模型/思考深度与协作，无法删除") as Error & { status?: number };
           err.status = 403;
           throw err;
         }

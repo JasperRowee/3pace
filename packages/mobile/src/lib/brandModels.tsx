@@ -121,14 +121,18 @@ export function isEngineLoggedIn(eng: EngineAccountStatus): boolean {
  * Collapses raw server engines into clean logged-in user brands,
  * hiding unauthenticated engines and technical aliases.
  */
-export function buildUnifiedBrandGroups(engines: EngineAccountStatus[]): UnifiedBrandGroup[] {
+export function buildUnifiedBrandGroups(
+  engines: EngineAccountStatus[],
+  opts?: { includeDisconnected?: boolean },
+): UnifiedBrandGroup[] {
+  const includeDisconnected = Boolean(opts?.includeDisconnected);
   const map = new Map<
     UnifiedBrandId,
     { displayName: string; seenModels: Set<string>; models: Array<{ id: string; label: string; engine: string }> }
   >();
 
   for (const eng of engines) {
-    if (!isEngineLoggedIn(eng)) continue;
+    if (!includeDisconnected && !isEngineLoggedIn(eng)) continue;
     const brand = engineToBrand(eng.engine);
     if (!brand) continue;
     const list = eng.models ?? [];

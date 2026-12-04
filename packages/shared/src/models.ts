@@ -282,6 +282,8 @@ export interface Bot {
   ownerDeviceName: string;
   /** True when this bot belongs to a remote P2P friend and only participates when pulled into a shared group */
   isRemoteFriendBot?: boolean;
+  /** True when the local user explicitly overrode a remote friend bot's engine/model/reasoningEffort for their turns */
+  localModelOverride?: boolean;
   /** Raw Iroh NodeId of the remote owner when isRemoteFriendBot is true */
   ownerNodeId?: string | null;
   avatarShape?: string | null;

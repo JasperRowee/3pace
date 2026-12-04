@@ -26,6 +26,7 @@ import {
   type TaskLineItem,
   type TeamPermissionDomain,
   type TeamPermissionsConfig,
+  type ThinkingModulePreset,
   type WorkflowDefinition,
   type WorkflowExecutionMode,
   compileSkillForModel,
@@ -106,6 +107,9 @@ export interface TurnWorkflowSnapshot {
   verification?: RhythmVerification;
   verifierModel?: string;
   domain?: ScoreboardDomainId;
+  thinkingPresetId?: string | null;
+  thinkingPreset?: ThinkingModulePreset | null;
+  activeSkillIds?: string[];
 }
 
 interface ActiveRun extends StreamRunHandle {
@@ -248,9 +252,14 @@ export function resolveTurnWorkflowSnapshot(
   threadId?: string,
   overrides?: {
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
-    rhythm?: CoreWorkflowRhythm;
+    rhythm?: CoreWorkflowRhythm | null;
     workflow?: WorkflowDefinition;
     domain?: ScoreboardDomainId;
+    specEnabled?: boolean;
+    requirePlanApproval?: boolean;
+    thinkingPresetId?: string | null;
+    thinkingPreset?: ThinkingModulePreset | null;
+    activeSkillIds?: string[];
   },
 ): TurnWorkflowSnapshot {
   const thread = threadId ? snap.threads.find((t) => t.id === threadId) : undefined;
@@ -258,8 +267,9 @@ export function resolveTurnWorkflowSnapshot(
     ? snap.groups.find((g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId))
     : undefined;
   const activeRhythm =
-    overrides?.rhythm ??
-    (group?.activeRhythmId ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId) : undefined);
+    overrides?.rhythm !== undefined
+      ? (overrides.rhythm ?? undefined)
+      : (group?.activeRhythmId ? (snap.coreWorkflows ?? []).find((r) => r.id === group.activeRhythmId) : undefined);
   const activeWorkflow =
     overrides?.workflow ??
     (group?.activeWorkflowId ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId) : undefined);
@@ -282,27 +292,33 @@ export function resolveTurnWorkflowSnapshot(
             : "parallel";
     }
   }
-  if (mode === "auto" && isExecMode(group?.workflowMode)) {
+  if (mode === "auto" && overrides?.workflowMode === undefined && isExecMode(group?.workflowMode)) {
     mode = group.workflowMode;
   }
 
+  const effectiveSpecFlag =
+    overrides?.specEnabled !== undefined ? overrides.specEnabled : Boolean(group?.specEnabled);
   let specSplit: RhythmSpecSplit =
-    activeRhythm?.specSplit ?? (group?.specEnabled ? "on" : "auto");
+    activeRhythm?.specSplit ?? (effectiveSpecFlag ? "on" : "auto");
   if (mode === "self_claim") {
     specSplit = "on";
   }
 
+  const effectiveRequireApproval =
+    overrides?.requirePlanApproval !== undefined
+      ? overrides.requirePlanApproval
+      : Boolean(group?.requirePlanApproval);
   let approvalMode: RhythmApprovalMode = activeRhythm?.approvalMode ?? "auto";
   if (
     approvalMode === "auto" &&
-    (group?.requirePlanApproval ||
+    (effectiveRequireApproval ||
       activeRhythm?.requirePlanApproval ||
       activeWorkflow?.requirePlanApproval ||
       activeRhythm?.execution === "confirm_first")
   ) {
     approvalMode = "on";
   } else if (
-    group?.requirePlanApproval === true &&
+    effectiveRequireApproval &&
     activeRhythm?.approvalMode !== "off"
   ) {
     approvalMode = "on";
@@ -324,6 +340,9 @@ export function resolveTurnWorkflowSnapshot(
     verification,
     verifierModel,
     ...(overrides?.domain ? { domain: overrides.domain } : {}),
+    ...(overrides?.thinkingPresetId !== undefined ? { thinkingPresetId: overrides.thinkingPresetId } : {}),
+    ...(overrides?.thinkingPreset !== undefined ? { thinkingPreset: overrides.thinkingPreset } : {}),
+    ...(overrides?.activeSkillIds !== undefined ? { activeSkillIds: overrides.activeSkillIds } : {}),
   };
 }
 
@@ -1358,8 +1377,10 @@ export function buildSplitPromptContext(
       ? effectiveWf.mode
       : null;
   const roomSpecEnabled = effectiveWf.specSplit === "on";
-  const roomActiveSkillIds = Array.isArray(group?.activeSkillIds)
-    ? [...new Set(group.activeSkillIds.filter(Boolean))].sort((a, b) => a.localeCompare(b))
+  const rawActiveSkillIds =
+    effectiveWf.activeSkillIds !== undefined ? effectiveWf.activeSkillIds : group?.activeSkillIds;
+  const roomActiveSkillIds = Array.isArray(rawActiveSkillIds)
+    ? [...new Set(rawActiveSkillIds.filter(Boolean))].sort((a, b) => a.localeCompare(b))
     : [];
   if (
     roomWorkflowMode ||
@@ -1530,16 +1551,25 @@ export function buildSplitPromptContext(
   }
 
   const rawPresetId =
-    group && group.thinkingPresetId !== undefined
-      ? group.thinkingPresetId
-      : snap.activeThinkingPresetId;
+    effectiveWf.thinkingPresetId !== undefined
+      ? effectiveWf.thinkingPresetId
+      : group && group.thinkingPresetId !== undefined
+        ? group.thinkingPresetId
+        : snap.activeThinkingPresetId;
   const effectivePresetId =
     typeof rawPresetId === "string" && rawPresetId.trim() && rawPresetId.trim() !== "none"
       ? rawPresetId.trim()
       : null;
 
-  if (effectivePresetId) {
-    const preset = (snap.thinkingPresets ?? []).find((p) => p.id === effectivePresetId);
+  const resolvedPreset =
+    effectiveWf.thinkingPreset !== undefined
+      ? effectiveWf.thinkingPreset
+      : effectivePresetId
+        ? (snap.thinkingPresets ?? []).find((p) => p.id === effectivePresetId)
+        : undefined;
+
+  if (resolvedPreset?.slotSkillMap) {
+    const preset = resolvedPreset;
     if (preset?.slotSkillMap) {
       const compiledModules: string[] = [];
       const seenSkillIds = new Set<string>();

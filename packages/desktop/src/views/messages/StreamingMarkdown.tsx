@@ -1,5 +1,5 @@
 import type { Bot } from "@3pace/shared";
-import { BotAvatar, PersonAvatar } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
 import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Terminal } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
@@ -75,26 +75,25 @@ function isValidInlineMemberMatch(
 function InlineMemberChip({
   member,
   onMentionBot,
-  variant = "default",
 }: {
   member: InlineMemberEntity;
   onMentionBot?: (name: string) => void;
   variant?: "default" | "on-user-bubble";
 }) {
+  const nameColor =
+    member.kind === "bot"
+      ? botInk(member.bot ?? { id: member.id, name: member.name })
+      : "var(--ink-primary)";
   const baseClassName =
-    "inline-flex items-center gap-1 align-baseline rounded-full px-1.5 py-[1px] mx-[1px] text-[13px] font-medium leading-[1.35] text-[var(--ink-primary)] transition-colors";
-  const surfaceStyle = {
-    background: variant === "on-user-bubble" ? "var(--bg-elevated)" : "var(--bg-subtle)",
-    border: "0.5px solid var(--edge-hairline)",
-  };
+    "inline-flex items-center gap-[4px] align-baseline p-0 m-0 mx-[2px] border-0 bg-transparent font-medium leading-[inherit] whitespace-nowrap";
 
   const inner = (
     <>
-      <span className="inline-flex shrink-0 items-center justify-center self-center">
+      <span className="inline-flex shrink-0 items-center justify-center self-center translate-y-[0.5px]">
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={14}
+            size={16}
             staticOnly
             bleed={false}
             title={null}
@@ -103,11 +102,13 @@ function InlineMemberChip({
           <PersonAvatar
             name={member.name}
             avatarUrl={member.avatarUrl ?? undefined}
-            size={14}
+            size={16}
           />
         )}
       </span>
-      <span>{member.name}</span>
+      <span className="group-hover/mchip:underline underline-offset-[3px]" style={{ color: nameColor }}>
+        {member.name}
+      </span>
     </>
   );
 
@@ -121,8 +122,7 @@ function InlineMemberChip({
           e.stopPropagation();
           onMentionBot(member.name);
         }}
-        className={`${baseClassName} border-0 hover:bg-[var(--bg-hover)] cursor-pointer`}
-        style={surfaceStyle}
+        className={`group/mchip ${baseClassName} cursor-pointer`}
       >
         {inner}
       </button>
@@ -130,7 +130,7 @@ function InlineMemberChip({
   }
 
   return (
-    <span className={baseClassName} style={surfaceStyle}>
+    <span className={baseClassName}>
       {inner}
     </span>
   );

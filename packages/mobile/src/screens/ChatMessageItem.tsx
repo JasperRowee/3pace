@@ -9,7 +9,7 @@ import type {
   SkillItem,
   SkillSharePayload,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
 import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Loader2, Sparkles, Square, Wrench, X } from "lucide-react";
 import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
@@ -412,27 +412,27 @@ function compileMemberMatcher(members: InlineMentionMember[]): CompiledMemberMat
 
 function InlineMemberChip({
   member,
-  inUserBubble = false,
 }: {
   member: InlineMentionMember;
   inUserBubble?: boolean;
 }) {
+  const nameColor =
+    member.kind === "bot"
+      ? botInk(member.bot ?? { id: member.id, name: member.name })
+      : "var(--m-ink)";
   return (
     <span
       style={{
         display: "inline-flex",
         alignItems: "center",
         gap: 4,
-        verticalAlign: "-0.14em",
-        padding: "1px 6.5px 1px 2.5px",
-        margin: "0 1.5px",
-        borderRadius: 999,
-        border: "0.5px solid var(--m-border)",
-        background: inUserBubble ? "var(--m-surface)" : "var(--m-subtle)",
-        color: "var(--m-ink)",
-        fontSize: "0.86em",
+        verticalAlign: "-0.16em",
+        padding: 0,
+        margin: "0 2px",
+        color: nameColor,
+        fontSize: "inherit",
         fontWeight: 500,
-        lineHeight: 1.35,
+        lineHeight: "inherit",
         whiteSpace: "nowrap",
         maxWidth: "100%",
       }}
@@ -448,11 +448,11 @@ function InlineMemberChip({
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={14}
+            size={16}
             staticOnly
           />
         ) : (
-          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={14} />
+          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={16} />
         )}
       </span>
       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{member.name}</span>

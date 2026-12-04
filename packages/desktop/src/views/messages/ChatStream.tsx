@@ -14,7 +14,7 @@ import type {
   SkillItem,
   WorkflowExecutionMode,
 } from "@3pace/shared";
-import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, cn } from "@3pace/ui";
+import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, botInk, cn } from "@3pace/ui";
 import {
   ArrowRight,
   ArrowUp,
@@ -41,6 +41,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
   type ReactNode,
@@ -1204,8 +1205,13 @@ export function ChatStream({
       if (atom.start > cursor) {
         nodes.push(draft.slice(cursor, atom.start));
       }
+      const chipInk = atom.candidate.bot ? botInk(atom.candidate.bot) : "var(--ink-primary)";
       nodes.push(
-        <span key={`cm-${atom.start}`} className="tp-mention-editor-chip">
+        <span
+          key={`cm-${atom.start}`}
+          className="tp-mention-editor-chip"
+          style={{ "--tp-chip-ink": chipInk } as CSSProperties}
+        >
           <span className="tp-mention-editor-chip-at">
             {atom.raw[0]}
             <span className="tp-mention-editor-chip-face">

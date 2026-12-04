@@ -79,13 +79,8 @@ body,
 }
 
 .tp-mention-editor-chip {
-  --tp-chip-fill: var(--bg-subtle);
-  color: var(--ink-primary);
-  background: var(--tp-chip-fill);
-  box-shadow: 0 0 0 2px var(--tp-chip-fill), 0 0 0 2.5px var(--edge-hairline);
-  border-radius: 6px;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
+  color: var(--tp-chip-ink, var(--ink-primary));
+  background: none;
 }
 
 .tp-mention-editor-chip-at {

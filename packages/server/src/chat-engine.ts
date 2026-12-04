@@ -15,6 +15,7 @@ import {
   type ReviewDiffItem,
   type SkillItem,
   type TaskLineItem,
+  type ThinkingModulePreset,
   type WorkflowExecutionMode,
   compileSkillForModel,
 } from "@3pace/shared";
@@ -1046,11 +1047,32 @@ export interface DispatchIncomingPeerBotsResult {
   botMessages: Message[];
 }
 
+export interface P2pPeerBotModelOverride {
+  engine?: Bot["engine"];
+  model?: string;
+  effortLevel?: Bot["effortLevel"];
+}
+
+export interface P2pPeerRunContext {
+  /** Caller's chosen model/engine/effort overrides for remote friend bots in this group. */
+  botModelOverrides?: Record<string, P2pPeerBotModelOverride>;
+  /** Caller's active workflow & thinking-module configuration for this group. */
+  workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+  rhythm?: CoreWorkflowRhythm | null;
+  specEnabled?: boolean;
+  requirePlanApproval?: boolean;
+  thinkingPresetId?: string | null;
+  thinkingPreset?: ThinkingModulePreset | null;
+  activeSkillIds?: string[];
+  discussionState?: DiscussionChannelState | null;
+}
+
 export function dispatchIncomingPeerMessageToLocalBots(
   store: ThreePaceStore,
   threadId: string,
   incomingMsg: Message,
   execOpts?: PostThreadExecOptions,
+  peerRunContext?: P2pPeerRunContext | null,
 ): DispatchIncomingPeerBotsResult {
   // Never trigger on bot-authored or system messages to prevent P2P bot loops.
   const isHumanAuthor =
@@ -1130,9 +1152,27 @@ export function dispatchIncomingPeerMessageToLocalBots(
 
   const slashInv = parseSlashCommandInvocation(snap, threadId, rawText);
   const invokedSkills = extractInvokedSkills(snap, rawText);
-  const discussionDirective = group.discussionState?.enabled
-    ? buildDiscussionDirective(group.discussionState)
+  const effectiveDiscussion =
+    peerRunContext?.discussionState !== undefined
+      ? peerRunContext.discussionState
+      : (group.discussionState ?? null);
+  const discussionDirective = effectiveDiscussion?.enabled
+    ? buildDiscussionDirective(effectiveDiscussion)
     : "";
+  const rhythmDirective = peerRunContext?.rhythm
+    ? buildCoreRhythmDirective(peerRunContext.rhythm)
+    : "";
+  const turnWorkflowSnapshot: TurnWorkflowSnapshot | undefined = peerRunContext
+    ? resolveTurnWorkflowSnapshot(snap, threadId, {
+        workflowMode: peerRunContext.workflowMode,
+        rhythm: peerRunContext.rhythm,
+        specEnabled: peerRunContext.specEnabled,
+        requirePlanApproval: peerRunContext.requirePlanApproval,
+        thinkingPresetId: peerRunContext.thinkingPresetId,
+        thinkingPreset: peerRunContext.thinkingPreset,
+        activeSkillIds: peerRunContext.activeSkillIds,
+      })
+    : undefined;
   const useRealAsyncRun = Boolean(execOpts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
 
   const dispatchedBotIds = allowedBots.map((b) => b.id);
@@ -1146,19 +1186,31 @@ export function dispatchIncomingPeerMessageToLocalBots(
       const matchedSlash = slashInv && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
       let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : rawText;
       const skillPrefix = invokedSkills.skills.length > 0 ? buildInvokedSkillsPromptPrefix(invokedSkills.skills, bot) : "";
-      const prefixParts = [discussionDirective, skillPrefix].filter(Boolean);
+      const prefixParts = [discussionDirective, rhythmDirective, skillPrefix].filter(Boolean);
       if (prefixParts.length > 0) {
         effectivePrompt = `${prefixParts.join("\n\n")}\n\n${effectivePrompt}`;
+      }
+      const effectiveBot = structuredClone(bot);
+      const modelOverride = peerRunContext?.botModelOverrides?.[bot.id];
+      if (modelOverride) {
+        if (modelOverride.engine) effectiveBot.engine = modelOverride.engine;
+        if (typeof modelOverride.model === "string" && modelOverride.model.trim()) {
+          effectiveBot.model = modelOverride.model.trim();
+        }
+        if (modelOverride.effortLevel !== undefined) {
+          effectiveBot.effortLevel = modelOverride.effortLevel;
+        }
       }
       const placeholder = scheduleBotTurnWithHandoff(
         store,
         threadId,
-        structuredClone(bot),
+        effectiveBot,
         structuredClone(incomingMsg),
         {
           isGroup: true,
           allowConcurrentInThread: true,
           promptText: effectivePrompt,
+          workflowSnapshot: turnWorkflowSnapshot,
         },
         {
           handoffDepth: 0,

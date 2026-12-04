@@ -7,6 +7,7 @@ import type {
   DiscussionChannelState,
   EngineAccountStatus,
   FileContextCapsule,
+  FriendRemoteControlPolicy,
   GroupRecipientRouting,
   I18nStateSnapshot,
   LocalFileNode,
@@ -135,6 +136,8 @@ export interface MobileApiClient {
     payload: Record<string, unknown>,
   ) => Promise<{ ok: boolean; error?: string }>;
   endPeerRemoteControl: (friendId: string, sessionId: string) => Promise<boolean>;
+  toggleRemoteControl: (enabled: boolean) => Promise<boolean>;
+  updateFriendRemoteControlPolicy: (friendId: string, policy: FriendRemoteControlPolicy) => Promise<boolean>;
   updateEngineAccountBilling: (
     accountId: string,
     patch: {
@@ -265,6 +268,136 @@ export interface MobileApiClient {
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
+const ALT_API_URLS_STORAGE_KEY = "3pace-mobile-alt-api-urls-v1";
+
+export interface StoredAlternateApiUrls {
+  lanUrl?: string;
+  tailscaleUrl?: string;
+  tunnelUrl?: string;
+  customUrl?: string;
+  activeUrl?: string;
+}
+
+function normalizeBaseUrl(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (!/^https?:\/\//i.test(trimmed)) return "";
+  return trimmed;
+}
+
+export function getStoredAlternateApiUrls(): StoredAlternateApiUrls {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(ALT_API_URLS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredAlternateApiUrls;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function recordAlternateApiUrls(patch: {
+  lanUrl?: string | null;
+  tailscaleUrl?: string | null;
+  tunnelUrl?: string | null;
+  customUrl?: string | null;
+  activeUrl?: string | null;
+}): void {
+  if (typeof window === "undefined") return;
+  try {
+    const prev = getStoredAlternateApiUrls();
+    const next: StoredAlternateApiUrls = { ...prev };
+    const lan = normalizeBaseUrl(patch.lanUrl);
+    const ts = normalizeBaseUrl(patch.tailscaleUrl);
+    const tun = normalizeBaseUrl(patch.tunnelUrl);
+    const custom = normalizeBaseUrl(patch.customUrl);
+    const active = normalizeBaseUrl(patch.activeUrl);
+    if (lan) next.lanUrl = lan;
+    if (ts) next.tailscaleUrl = ts;
+    if (tun) next.tunnelUrl = tun;
+    if (custom) next.customUrl = custom;
+    if (active) next.activeUrl = active;
+    window.localStorage.setItem(ALT_API_URLS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getCandidateApiBases(currentBase: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw?: string | null) => {
+    const norm = normalizeBaseUrl(raw);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+
+  push(currentBase);
+  const stored = getStoredAlternateApiUrls();
+  const nativeBase = getNativeConfig()?.apiBase;
+  push(nativeBase);
+  push(stored.activeUrl);
+  push(stored.lanUrl);
+  push(stored.tailscaleUrl);
+  push(stored.tunnelUrl);
+  push(stored.customUrl);
+  if (
+    typeof window !== "undefined" &&
+    (window.location.protocol === "http:" || window.location.protocol === "https:")
+  ) {
+    push(window.location.origin);
+  }
+  return out;
+}
+
+export async function probeApiHealth(baseUrl: string, timeoutMs = 3000): Promise<boolean> {
+  const norm = normalizeBaseUrl(baseUrl);
+  const target = norm ? `${norm}/api/health` : "/api/health";
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer =
+    controller && typeof window !== "undefined"
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+  try {
+    const res = await fetch(target, {
+      method: "GET",
+      headers: getAuthHeaders(),
+      cache: "no-store",
+      signal: controller?.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
+
+export async function probeAndFailoverApiBase(
+  currentBase: string,
+  timeoutMs = 3000,
+): Promise<{ ok: boolean; baseUrl: string; switched: boolean }> {
+  const normCurrent = normalizeBaseUrl(currentBase);
+  const candidates = getCandidateApiBases(normCurrent);
+  if (candidates.length === 0) {
+    const relativeOk = await probeApiHealth("", timeoutMs);
+    return { ok: relativeOk, baseUrl: normCurrent, switched: false };
+  }
+
+  for (const candidate of candidates) {
+    const ok = await probeApiHealth(candidate, timeoutMs);
+    if (ok) {
+      const switched = Boolean(normCurrent && candidate !== normCurrent) || (!normCurrent && Boolean(candidate));
+      if (switched) {
+        recordAlternateApiUrls({ activeUrl: candidate });
+      }
+      return { ok: true, baseUrl: candidate, switched };
+    }
+  }
+  return { ok: false, baseUrl: normCurrent || candidates[0]!, switched: false };
+}
 
 export function getNativeConfig(): ThreePaceNativeConfig | null {
   if (typeof window === "undefined") return null;
@@ -645,6 +778,27 @@ export function createMobileApi(
         method: "POST",
         body: JSON.stringify({ sessionId }),
       });
+      return res.ok;
+    },
+
+    async toggleRemoteControl(enabled) {
+      const res = await requestJson(`${base}/api/connect/mobile/config`, {
+        method: "POST",
+        body: JSON.stringify({ remoteControlEnabled: enabled }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async updateFriendRemoteControlPolicy(friendId, policy) {
+      const res = await requestJson(
+        `${base}/api/friends/${encodeURIComponent(friendId)}/remote-control-policy`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ policy }),
+        },
+      );
+      await refresh();
       return res.ok;
     },
 

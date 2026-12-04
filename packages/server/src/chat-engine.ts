@@ -518,14 +518,16 @@ export function pickRespondingBot(
   }
 
   if (effectiveRouting === "by_member") {
+    // Multi-human group anti-hijack: if there is more than 1 human in the group and NO explicit @mention,
+    // ALWAYS return null (do NOT fall into responder.kind === "bot").
+    if (group.memberFriendIds.length > 0) {
+      return null;
+    }
     const responder = group.defaultResponder;
     if (responder.kind === "bot") {
       return snap.bots.find((b) => b.id === responder.botId) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
     }
     if (responder.kind === "mention_only") {
-      return null;
-    }
-    if (group.memberFriendIds.length > 0) {
       return null;
     }
     return idleGroupBots[0] ?? groupBots[0] ?? null;
@@ -1203,7 +1205,7 @@ export function dispatchBotToThread(
 
     const wokenBots: Bot[] = [];
     for (const candidate of candidateBots) {
-      if (candidate.id === fromBot.id) continue;
+      if (candidate.id === fromBot.id || candidate.isRemoteFriendBot === true) continue;
       const perm = checkBotCallPermission({
         bot: candidate,
         callerUserId: snap.me.id,
@@ -1346,6 +1348,9 @@ function scheduleBotTurnWithHandoff(
   },
   chain: HandoffChainContext,
 ): Message | null {
+  if (bot.isRemoteFriendBot === true) {
+    return null;
+  }
   let immediatePlaceholder: Message | null = null;
   const boundCustomRunner = chain.customRunner
     ? (ctx: { signal: AbortSignal; onDelta: (delta: string) => void; userPrompt: string; systemContext: string }) =>
@@ -1450,7 +1455,7 @@ function handleBotTurnCompleteHandoff(
   const settings = loadUserSettings(store);
   const eligibleTargets: Bot[] = [];
   for (const target of rawTargets) {
-    if (chain.visitedBotIds.has(target.id)) continue;
+    if (chain.visitedBotIds.has(target.id) || target.isRemoteFriendBot === true) continue;
     const perm = checkBotCallPermission({
       bot: target,
       callerUserId: chain.senderUserId,
@@ -1734,12 +1739,20 @@ export function postThreadMessage(
 
     // Resolve responding bot via unified priority state machine BEFORE pushing userMsg
     // so replyToId lookup sees clean prior history
+    const contextualCapsuleBotId =
+      !body.targetBotId &&
+      !explicitMentionedBot &&
+      !repliedToBot &&
+      body.contextCapsule &&
+      group?.defaultResponder?.kind === "bot"
+        ? group.defaultResponder.botId
+        : undefined;
     const bot = pickRespondingBot(snap, threadId, body.text, {
       explicitBotId:
         body.targetBotId ??
         (!explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
           ? activeLiveTaskLine.liveTaskCard.leadBotId
-          : undefined),
+          : contextualCapsuleBotId),
       replyToId: body.replyToId,
       recipientRouting: body.recipientRouting,
       workflowFirstBotId: workflowFirstBot?.id ?? null,
@@ -1770,6 +1783,12 @@ export function postThreadMessage(
     const botMessages: Message[] = [];
     let createdReview: ReviewDiffItem | null = null;
     if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
+
+    // Never execute remote friend bots locally — let the P2P push deliver the @mention
+    // to the bot's owner Mac, which executes the bot and syncs the reply back.
+    if (bot.isRemoteFriendBot === true) {
+      return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
+    }
 
     const isGroup = thread.kind === "group";
     const project = thread.projectId ? snap.projects.find((p) => p.id === thread.projectId) : undefined;
@@ -2014,7 +2033,7 @@ export function postThreadMessage(
       !repliedToBot
     ) {
       const candidateGroupBots = snap.bots.filter(
-        (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
+        (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id && b.isRemoteFriendBot !== true,
       );
       const sortedPeers = [
         ...candidateGroupBots.filter((b) => !b.busy),
@@ -2776,6 +2795,20 @@ export function pickMessageForBot(
           explicitBotId: bot.id,
           botMessages: [cardRes.message],
           actionCard: cardRes.card,
+        },
+        deferred: null,
+      };
+    }
+
+    if (bot.isRemoteFriendBot === true) {
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          botMessages: [] as Message[],
         },
         deferred: null,
       };

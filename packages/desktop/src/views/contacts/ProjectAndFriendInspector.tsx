@@ -588,7 +588,7 @@ export function ProjectInspector({
       {/* Top Header with Project Meta & Associated Group Pills */}
       <div
         className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex min-w-0 items-start gap-3.5">
@@ -720,7 +720,7 @@ export function ProjectInspector({
       {/* Borderless / Subtle-Fill Member Selection Card (Zero heavy black borders!) */}
       <div
         className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -732,7 +732,7 @@ export function ProjectInspector({
 
           <div
             className="flex h-[30px] w-[184px] items-center gap-1.5 rounded-full px-3"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <Search size={12.5} style={{ color: "var(--ink-tertiary)" }} />
             <input
@@ -850,7 +850,7 @@ export function ProjectInspector({
                       onClick={() => setRemoveFriendTarget(fr)}
                       className="tp-press inline-flex h-[24px] shrink-0 items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
                       style={{
-                        background: "var(--bg-card)",
+                        background: "var(--bg-subtle)",
                         border: "0.5px solid var(--edge-hairline)",
                         fontSize: 11,
                         fontWeight: 500,
@@ -923,7 +923,7 @@ export function ProjectInspector({
                       key={bot.id}
                       className="flex items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-2.5"
                       style={{
-                        background: "var(--bg-subtle)",
+                        background: "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
@@ -1074,7 +1074,7 @@ export function ProjectInspector({
                       key={bot.id}
                       className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
                       style={{
-                        background: "var(--bg-subtle)",
+                        background: "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
@@ -1214,7 +1214,7 @@ export function ProjectInspector({
       {/* Clean Collapsible / Previewable 3pace.md Card */}
       <div
         className="flex flex-col gap-3 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1361,7 +1361,7 @@ export function ProjectInspector({
           {/* 1. 成员角色 */}
           <div
             className="flex flex-col gap-3.5 rounded-[16px] p-5"
-            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -1479,7 +1479,7 @@ export function ProjectInspector({
           {/* 2. 6 大业务直通权限矩阵 */}
           <div
             className="flex flex-col gap-3.5 rounded-[16px] p-5"
-            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -1592,7 +1592,7 @@ export function ProjectInspector({
           {/* 3. 多人审批（多签）规则 + 自定义规则 */}
           <div
             className="flex flex-col gap-4 rounded-[16px] p-5"
-            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -2297,7 +2297,7 @@ export function FriendInspector({
       {/* Friend Header Card */}
       <div
         className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex items-center gap-4">
           <span className="relative inline-flex shrink-0">
@@ -2312,7 +2312,7 @@ export function FriendInspector({
                 height: 12,
                 borderRadius: "50%",
                 background: presenceDotColor,
-                border: "2.5px solid var(--bg-card)",
+                border: "2.5px solid var(--bg-elevated)",
               }}
             />
           </span>
@@ -2380,7 +2380,7 @@ export function FriendInspector({
         {/* P2P Connection Status & Node Ticket */}
         <div
           className="flex flex-col justify-between gap-4 rounded-[16px] p-5"
-          style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
@@ -2483,7 +2483,7 @@ export function FriendInspector({
         {/* Pull Into Group Quick Selector & Shared Groups */}
         <div
           className="flex flex-col justify-between gap-4 rounded-[16px] p-5"
-          style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
@@ -2555,7 +2555,7 @@ export function FriendInspector({
       {/* Remote Screen Control Section */}
       <div
         className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">

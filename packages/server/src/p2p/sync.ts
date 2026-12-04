@@ -2267,6 +2267,12 @@ export class P2pSyncCoordinator {
         if (!group.memberFriendIds.includes(friend.id)) {
           group.memberFriendIds.push(friend.id);
         }
+        if (group.memberFriendIds.length > 0) {
+          group.defaultResponder = { kind: "mention_only" };
+          if (!group.recipientRouting || group.recipientRouting === "auto") {
+            group.recipientRouting = "by_member";
+          }
+        }
         group.memberBotIds = [...new Set([...(group.memberBotIds ?? []), ...incomingMemberBotIds])];
         if (incomingGroupNorms) {
           group.normDocs = incomingGroupNorms;
@@ -2279,8 +2285,8 @@ export class P2pSyncCoordinator {
           ownerNodeId: incomingGroupOwner,
           memberFriendIds: [friend.id],
           memberBotIds: [...incomingMemberBotIds],
-          defaultResponder: { kind: "auto" },
-          recipientRouting: "auto",
+          defaultResponder: { kind: "mention_only" },
+          recipientRouting: "by_member",
           workflowMode: "chat",
           ...(incomingGroupNorms ? { normDocs: incomingGroupNorms } : {}),
           threadId: groupThreadId,

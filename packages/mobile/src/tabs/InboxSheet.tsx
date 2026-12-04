@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -140,6 +140,7 @@ export function InboxSheet({
   const [localRead, setLocalRead] = useState<Record<string, boolean>>({});
   const [localFeedback, setLocalFeedback] = useState<Record<string, "always" | "less">>({});
   const [localResolvedNeedsYou, setLocalResolvedNeedsYou] = useState<Record<string, boolean>>({});
+  const autoReadFiredRef = useRef(false);
 
   const triggerRefresh = async () => {
     try {
@@ -149,6 +150,30 @@ export function InboxSheet({
       // Ignore refresh errors; SSE will sync
     }
   };
+
+  // Auto-mark all read as soon as Inbox opens so the unread badge clears immediately
+  // (pending approvals and pending invites stay visible)
+  useEffect(() => {
+    if (autoReadFiredRef.current) return;
+    autoReadFiredRef.current = true;
+    const raw = (snapshot.inbox ?? []) as InboxItemExt[];
+    const unreadNonPendingIds: Record<string, boolean> = {};
+    for (const item of raw) {
+      if (!item.read && item.status !== "pending") {
+        unreadNonPendingIds[item.id] = true;
+      }
+    }
+    if (Object.keys(unreadNonPendingIds).length > 0) {
+      setLocalRead((prev) => ({ ...prev, ...unreadNonPendingIds }));
+    }
+    void api
+      .markInboxReadBatch({ bucket: "all" })
+      .then(() => triggerRefresh())
+      .catch(() => {
+        // Ignore transient errors
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const allItems = useMemo<InboxItemExt[]>(() => {
     const raw = (snapshot.inbox ?? []) as InboxItemExt[];
@@ -565,8 +590,8 @@ export function InboxSheet({
                         style={{
                           padding: "11px 12px",
                           borderRadius: 13,
-                          border: "1px solid var(--m-border)",
-                          background: "var(--m-card-soft)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          background: "var(--bg-elevated)",
                           display: "flex",
                           flexDirection: "column",
                           gap: 8,

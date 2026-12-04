@@ -108,14 +108,37 @@ export async function handlePluginsI18nMutationRoute(
     if (!isImPluginId(pluginId)) {
       return { handled: true, status: 404, payload: { ok: false, error: `IM plugin not found: ${pluginId}` } };
     }
+    const appId = typeof body.appId === "string" ? body.appId : undefined;
+    const appSecret = typeof body.appSecret === "string" ? body.appSecret : undefined;
+    const token = typeof body.token === "string" ? body.token : undefined;
+    const apiId = typeof body.apiId === "string" ? body.apiId : undefined;
+    const apiHash = typeof body.apiHash === "string" ? body.apiHash : undefined;
+    const phone = typeof body.phone === "string" ? body.phone : undefined;
     const accountLabel = typeof body.accountLabel === "string" ? body.accountLabel : undefined;
     const credential = typeof body.credential === "string" ? body.credential : undefined;
-    const res = await startImPluginLogin(store.dataDir, pluginId, { accountLabel, credential });
+    const res = await startImPluginLogin(store.dataDir, pluginId, {
+      appId,
+      appSecret,
+      token,
+      apiId,
+      apiHash,
+      phone,
+      accountLabel,
+      credential,
+    });
     store.mutate("im_plugin_login_started", () => null);
     return {
       handled: true,
       status: res.ok ? 200 : 400,
-      payload: { ...res, plugins: listImPlugins(store.dataDir) },
+      payload: {
+        ok: res.ok,
+        ...(res.needsConfig ? { needsConfig: true } : {}),
+        ...(res.loginUrl ? { loginUrl: res.loginUrl } : {}),
+        message: res.message,
+        ...(res.error ? { error: res.error } : {}),
+        plugin: res.plugin,
+        plugins: listImPlugins(store.dataDir),
+      },
     };
   }
 

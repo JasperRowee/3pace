@@ -162,22 +162,48 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 /* iPhone Duo Unfolded / Wide Layout & Far-Right Vertical Rail */
 .tp-mobile-root.tp-duo-wide {
   --m-tabbar-h: 0px;
+  --tp-duo-pad-top: calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px)) + 16px);
+  --tp-duo-pad-bottom: calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px);
+  --tp-duo-pad-left: calc(max(var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px)) + 18px);
+  --tp-duo-pad-right: calc(max(var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px)) + 18px);
+  padding-top: var(--tp-duo-pad-top);
+  padding-bottom: var(--tp-duo-pad-bottom);
+  padding-left: var(--tp-duo-pad-left);
+  padding-right: var(--tp-duo-pad-right);
+}
+
+/* Avoid double safe-area top padding inside duo-wide since root already applies outer top breathing room */
+.tp-mobile-root.tp-duo-wide .tp-safe-top {
+  padding-top: 0px;
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-right {
-  padding-right: max(86px, env(safe-area-inset-right, 0px));
+  /* 16px+ safe-area rail inset + 66px rail width + 18px clearance gap */
+  --tp-duo-pad-right: calc(max(16px, var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px)) + 84px);
+  padding-right: var(--tp-duo-pad-right);
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-left {
-  padding-left: max(86px, env(safe-area-inset-left, 0px));
+  --tp-duo-pad-left: calc(max(16px, var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px)) + 84px);
+  padding-left: var(--tp-duo-pad-left);
+}
+
+.tp-mobile-root.tp-duo-wide .tp-stack-screen {
+  top: var(--tp-duo-pad-top);
+  bottom: var(--tp-duo-pad-bottom);
+  left: var(--tp-duo-pad-left);
+  right: var(--tp-duo-pad-right);
+  height: auto;
+  max-height: none;
+  border-radius: 18px;
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-right .tp-stack-screen {
-  right: max(86px, env(safe-area-inset-right, 0px));
+  right: var(--tp-duo-pad-right);
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-left .tp-stack-screen {
-  left: max(86px, env(safe-area-inset-left, 0px));
+  left: var(--tp-duo-pad-left);
 }
 
 .tp-duo-split-shell {
@@ -186,20 +212,22 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   flex: 1;
   min-height: 0;
   min-width: 0;
+  gap: 12px;
   overflow: hidden;
   background: var(--m-canvas);
 }
 
 .tp-duo-split-list {
-  width: 300px;
-  min-width: 288px;
-  max-width: 310px;
+  width: 312px;
+  min-width: 292px;
+  max-width: 328px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  border-right: 0.5px solid var(--m-hairline);
+  border-right: 0.5px solid var(--edge-hairline);
+  padding-right: 6px;
   background: var(--m-canvas);
 }
 

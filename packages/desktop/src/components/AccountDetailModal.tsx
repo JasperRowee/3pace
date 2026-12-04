@@ -141,11 +141,42 @@ export function clampQuotaPct(val: number): number {
   return Math.max(0, Math.min(100, Math.round(val)));
 }
 
+export type EngineQuotaReadingExtended = EngineQuotaReading & {
+  usageNote?: string | null;
+  recent7dTokens?: number | null;
+};
+
+export function formatCompactChineseTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 100_000_000) return `${(tokens / 100_000_000).toFixed(1)}亿`;
+  if (tokens >= 10_000) return `${(tokens / 10_000).toFixed(1)}万`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
+
+export function formatQuotaUsageSummary(q?: EngineQuotaReading | null): string | null {
+  if (!q) return null;
+  const ext = q as EngineQuotaReadingExtended;
+  const note = ext.usageNote?.trim();
+  if (note) return note;
+  const recent7d = ext.recent7dTokens;
+  if (typeof recent7d === "number" && Number.isFinite(recent7d) && recent7d > 0) {
+    const plan = q.planLabel?.trim();
+    const tokenText = `近 7 日已用 ${formatCompactChineseTokens(recent7d)}`;
+    return plan ? `${plan} · ${tokenText}` : tokenText;
+  }
+  return null;
+}
+
 export function hasLiveQuotaSignal(q?: EngineQuotaReading | null): boolean {
   if (!q) return false;
   if (q.fiveHourAvailable === true || q.sevenDayAvailable === true) return true;
   if (typeof q.fiveHourLeftPct === "number" || typeof q.sevenDayLeftPct === "number") return true;
   if (Array.isArray(q.modelQuotas) && q.modelQuotas.length > 0) return true;
+  const ext = q as EngineQuotaReadingExtended;
+  if (ext.usageNote?.trim() || (typeof ext.recent7dTokens === "number" && ext.recent7dTokens > 0)) {
+    return true;
+  }
   if (q.fiveHourAvailable === undefined && q.sevenDayAvailable === undefined) {
     return (q.fiveHourUsedPct ?? 0) > 0 || (q.weeklyUsedPct ?? 0) > 0;
   }
@@ -580,6 +611,8 @@ export function AccountDetailModal({
   const tokensToday = effectiveQuota?.tokensToday ?? 0;
   const estimatedCostUsd = effectiveQuota?.estimatedCostUsd ?? 0;
   const updatedText = formatUpdatedClock(effectiveQuota?.liveCheckedAt);
+  const usageSummary = formatQuotaUsageSummary(effectiveQuota);
+  const recent7dTokens = (effectiveQuota as EngineQuotaReadingExtended | undefined)?.recent7dTokens ?? 0;
 
   const notifyUpdated = async () => {
     window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
@@ -1142,6 +1175,20 @@ export function AccountDetailModal({
                     );
                   })}
                 </div>
+              ) : usageSummary ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="tp-tabular flex items-baseline justify-between gap-2">
+                    <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      近 7 日用量
+                    </span>
+                    <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      {usageSummary}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.45 }}>
+                    基于近 7 日实际调用统计，点击「刷新额度」可重新同步。
+                  </div>
+                </div>
               ) : (
                 <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
                   {isConnected
@@ -1167,6 +1214,13 @@ export function AccountDetailModal({
                       <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>Token</span>
                       <span className="font-mono-code font-medium" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
                         {tokensToday >= 1000 ? `${(tokensToday / 1000).toFixed(1)}k` : tokensToday}
+                      </span>
+                    </div>
+                  ) : recent7dTokens > 0 ? (
+                    <div className="flex items-baseline gap-1.5">
+                      <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>近 7 日 Token</span>
+                      <span className="font-mono-code font-medium" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {formatCompactChineseTokens(recent7dTokens)}
                       </span>
                     </div>
                   ) : null}

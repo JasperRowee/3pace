@@ -10,10 +10,14 @@ import {
   type ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
-import { AtSign, Check, MonitorPlay, Square } from "lucide-react";
+import { AtSign, Check, Monitor, MonitorPlay, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
+import {
+  RemoteScreenControlModal,
+  type RemoteScreenControlTarget,
+} from "../RemoteScreenControlModal.tsx";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import { SimpleModelMenu } from "./ComposerControls.tsx";
 import { formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
@@ -130,7 +134,7 @@ const EFFORT_OPTIONS: ReadonlyArray<{
   { value: "max", label: "最高" },
 ];
 
-const HOVER_CARD_WIDTH = 272;
+const HOVER_CARD_WIDTH = 348;
 const HOVER_OPEN_DELAY_MS = 100;
 const HOVER_CLOSE_DELAY_MS = 220;
 
@@ -160,6 +164,7 @@ export function TopRoomPill({
     bot: Bot;
     anchor: { x: number; y: number };
   } | null>(null);
+  const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
 
@@ -209,6 +214,7 @@ export function TopRoomPill({
     clearHoverCloseTimer();
     setHoverCard(null);
     setContextModelBot(null);
+    setRcTarget(null);
   }, [thread.id]);
 
   const scheduleOpenHoverCardFor = (bot: Bot, el: HTMLElement) => {
@@ -723,6 +729,41 @@ export function TopRoomPill({
                 {dmFriend.status === "online" ? "在线" : "离线"}
               </span>
             ) : null}
+            {thread.kind === "friend_dm" && dmFriend ? (
+              <>
+                <span className="h-3.5 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
+                <button
+                  type="button"
+                  disabled={dmFriend.status !== "online"}
+                  title={
+                    dmFriend.status === "online"
+                      ? `远程控制 ${dmFriend.name} 的电脑`
+                      : "好友当前离线，上线后可发起远程控制"
+                  }
+                  onClick={() => {
+                    if (dmFriend.status !== "online") return;
+                    setRcTarget({
+                      mode: "peer",
+                      friendId: dmFriend.id,
+                      friendName: dmFriend.name || thread.title,
+                    });
+                  }}
+                  className={cn(
+                    "tp-press inline-flex h-[25px] shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors outline-none",
+                    dmFriend.status === "online"
+                      ? "cursor-pointer text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                      : "cursor-not-allowed text-[var(--ink-muted)] opacity-55",
+                  )}
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <Monitor size={12} strokeWidth={1.8} />
+                  <span>远程控制</span>
+                </button>
+              </>
+            ) : null}
           </div>
         )}
 
@@ -772,7 +813,7 @@ export function TopRoomPill({
         ) : null}
       </div>
 
-      {/* Portal 272px Swiss Hover Card with Segmented Model Family Switcher & Effort Control */}
+      {/* Portal 348px Swiss Hover Card with Segmented Model Family Switcher & Effort Control */}
       {hoverCard && hoveredBot && typeof document !== "undefined"
         ? createPortal(
             <div
@@ -783,7 +824,7 @@ export function TopRoomPill({
                 clearHoverCloseTimer();
               }}
               onMouseLeave={scheduleCloseHoverCard}
-              className="flex w-[272px] flex-col gap-2 rounded-[14px] p-2.5 select-none"
+              className="flex w-[348px] flex-col gap-2 rounded-[14px] p-2.5 select-none"
               style={{
                 position: "fixed",
                 left: hoverCard.left,
@@ -894,10 +935,9 @@ export function TopRoomPill({
                     <div
                       role="tablist"
                       aria-label="模型品牌切换"
-                      className="grid gap-0.5 rounded-[9px] p-0.5"
+                      className="flex flex-wrap gap-0.5 rounded-[9px] p-0.5"
                       style={{
                         background: "var(--bg-subtle)",
-                        gridTemplateColumns: `repeat(${Math.min(visibleHoverPlatformTabs.length, 4)}, minmax(0, 1fr))`,
                       }}
                     >
                       {visibleHoverPlatformTabs.map((tab) => {
@@ -913,14 +953,14 @@ export function TopRoomPill({
                             }}
                             onClick={() => setHoverPlatformTab(tab.id)}
                             className={cn(
-                              "tp-press flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
+                              "tp-press flex h-[25px] flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-2 text-[11.5px] whitespace-nowrap outline-none transition-all",
                               active
                                 ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
                                 : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                             )}
                           >
                             <BrandLogo slug={tab.slug} iconSize={11} bare />
-                            <span className="truncate">{tab.label}</span>
+                            <span className="whitespace-nowrap">{tab.label}</span>
                           </button>
                         );
                       })}
@@ -1040,6 +1080,9 @@ export function TopRoomPill({
         onUpdateBot={onUpdateBot}
         onClose={() => setContextModelBot(null)}
       />
+
+      {/* Friend DM 1-Click Remote Screen Control Modal */}
+      <RemoteScreenControlModal target={rcTarget} onClose={() => setRcTarget(null)} />
     </>
   );
 }

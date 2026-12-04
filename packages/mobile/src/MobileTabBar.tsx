@@ -53,7 +53,9 @@ export function MobileTabBar({
 
   if (orientation === "right" || orientation === "left") {
     const isLeft = orientation === "left";
-    const edgeOffset = isLeft ? { left: 10 } : { right: 10 };
+    const edgeOffset = isLeft
+      ? { left: "max(16px, var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px))" }
+      : { right: "max(16px, var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px))" };
     const hiddenTransform = isLeft
       ? "translate3d(-24px, 0, 0) scale(0.96)"
       : "translate3d(24px, 0, 0) scale(0.96)";
@@ -65,10 +67,10 @@ export function MobileTabBar({
         className="tp-floating-rail"
         style={{
           position: "fixed",
-          top: "max(176px, calc(50% - 140px))",
+          top: "max(calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px)) + 56px), calc(50% - 144px))",
           ...edgeOffset,
           width: 66,
-          maxHeight: "calc(100dvh - 196px)",
+          maxHeight: "calc(100dvh - max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px)) - max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) - 96px)",
           overflowY: "auto",
           zIndex: 25,
           borderRadius: 22,

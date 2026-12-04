@@ -16,10 +16,10 @@ import {
 } from "@3pace/shared";
 import { BotAvatar, Switch, cn } from "@3pace/ui";
 import {
+  BrainCircuit,
   Check,
   ChevronDown,
   ChevronLeft,
-  Layers,
   MessageSquare,
   Pencil,
   Plus,
@@ -920,7 +920,7 @@ export function SimpleModelMenu({
   useLayoutEffect(() => {
     if (!open || !anchor) return;
     const el = panelRef.current;
-    const w = el?.offsetWidth ?? 300;
+    const w = el?.offsetWidth ?? 348;
     const h = el?.offsetHeight ?? 256;
     const next = clampFloatingCoords(anchor.x, anchor.y, w, h, preferAbove);
     setCoords((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
@@ -969,7 +969,7 @@ export function SimpleModelMenu({
       role="dialog"
       aria-label={`${bot.name} 模型与思考强度`}
       onContextMenu={(e) => e.preventDefault()}
-      className="flex w-[300px] flex-col gap-1.5 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-2 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+      className="flex w-[348px] flex-col gap-1.5 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-2 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
       style={{
         position: "fixed",
         left: coords.left,
@@ -1015,14 +1015,14 @@ export function SimpleModelMenu({
                     type="button"
                     onClick={() => setSelectedFamily(tab.id)}
                     className={cn(
-                      "inline-flex h-8 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-1.5 text-[12px] cursor-pointer outline-none focus:outline-none transition-colors -mb-[1px]",
+                      "inline-flex h-8 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2 text-[12px] whitespace-nowrap cursor-pointer outline-none focus:outline-none transition-colors -mb-[1px]",
                       active
                         ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
                         : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                     )}
                   >
                     <ModelFamilyIcon family={tab.id} size={12} />
-                    <span className="truncate">{tab.label}</span>
+                    <span className="whitespace-nowrap">{tab.label}</span>
                     {showDisconnectedTag ? (
                       <span
                         className="shrink-0 rounded-full border border-[#EBECEF] px-1 text-[9.5px] leading-[1.35] font-normal text-[var(--ink-muted)] [.dark_&]:border-[var(--edge-hairline)]"
@@ -1381,7 +1381,7 @@ export function ComposerControls({
   const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
   const [discussionAnchor, setDiscussionAnchor] = useState<{ x: number; y: number } | null>(null);
   const [workflowAnchor, setWorkflowAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [skillsAnchor, setSkillsAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [thinkingAnchor, setThinkingAnchor] = useState<{ x: number; y: number } | null>(null);
 
   // Inline workflow preset editor state & optimistic list cache
   const [editingDraft, setEditingDraft] = useState<WorkflowEditorDraft | null>(null);
@@ -1390,7 +1390,7 @@ export function ComposerControls({
 
   // Local fallback state when in DM (no group object)
   const [dmRhythmId, setDmRhythmId] = useState<string | null>(null);
-  const [dmActiveSkillIds, setDmActiveSkillIds] = useState<string[]>([]);
+  void skills;
 
   useEffect(() => {
     setOptimisticRhythms(null);
@@ -1506,10 +1506,6 @@ export function ComposerControls({
     return found ? found.shortLabel : "自动";
   }, [discussion.style]);
 
-  const effectiveActiveSkillIds: string[] = group
-    ? (group.activeSkillIds ?? [])
-    : dmActiveSkillIds;
-
   const closeWorkflowPopover = () => {
     setWorkflowAnchor(null);
     setEditingDraft(null);
@@ -1602,29 +1598,6 @@ export function ComposerControls({
       setSavingWorkflow(false);
     }
   };
-
-  const handleToggleSkillId = (skillId: string) => {
-    const exists = effectiveActiveSkillIds.includes(skillId);
-    const next = exists
-      ? effectiveActiveSkillIds.filter((id) => id !== skillId)
-      : [...effectiveActiveSkillIds, skillId];
-    if (group) {
-      void onUpdateGroup(group.id, { activeSkillIds: next });
-    } else {
-      setDmActiveSkillIds(next);
-    }
-  };
-
-  const sortedSkills = useMemo(() => {
-    const activeSet = new Set(effectiveActiveSkillIds);
-    return [...skills].sort((a, b) => {
-      const aAct = activeSet.has(a.id) ? 1 : 0;
-      const bAct = activeSet.has(b.id) ? 1 : 0;
-      if (aAct !== bAct) return bAct - aAct;
-      if (a.installed !== b.installed) return Number(b.installed) - Number(a.installed);
-      return a.name.localeCompare(b.name, "zh-CN");
-    });
-  }, [skills, effectiveActiveSkillIds]);
 
   if (!group && !dmBot) return null;
 
@@ -1738,50 +1711,51 @@ export function ComposerControls({
         <ChevronDown size={11} className="opacity-65" />
       </button>
 
-      {/* 4. 技能 (Frameless room activeSkillIds selector immediately right of workflow) */}
-      <button
-        type="button"
-        title={
-          effectiveActiveSkillIds.length > 0
-            ? `已启用 ${effectiveActiveSkillIds.length} 项房间技能`
-            : "选择房间常驻技能（如讨论、TDD、代码审查、写作风格）"
-        }
-        className={BORDERLESS_CONTROL_CLS}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setSkillsAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-        }}
+      {/* 4. 思考模块 (Thinking Module / Preset selector for both group chats & DMs; single skills via /) */}
+      <div
+        className={cn(
+          "inline-flex items-center rounded-md transition-colors",
+          activeThinkingPreset && "bg-[var(--bg-subtle)]",
+        )}
       >
-        <Layers size={12.5} className="shrink-0" />
-        <span>
-          {effectiveActiveSkillIds.length > 0
-            ? `技能 · ${effectiveActiveSkillIds.length}`
-            : "技能"}
-        </span>
-        <ChevronDown size={11} className="opacity-65" />
-      </button>
-
-      {/* Subtle Removable Active Thinking Module Tag (hidden when 无) */}
-      {activeThinkingPreset ? (
-        <div
-          className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--bg-subtle)] pr-1 pl-2 text-[11.5px] text-[var(--ink-secondary)] select-none"
-          title="当前已启用思考模块（点击 × 切回无，或在工作流菜单切换）"
+        <button
+          type="button"
+          title={
+            activeThinkingPreset
+              ? `当前思考模块：${activeThinkingPreset.name}（单项技能请在输入框输入 / 调用）`
+              : "选择思考模块预设（单项技能请在输入框输入 / 调用）"
+          }
+          className={cn(
+            BORDERLESS_CONTROL_CLS,
+            activeThinkingPreset && "pr-1 font-medium text-[var(--ink-primary)]",
+          )}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setThinkingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+          }}
         >
-          <span className="max-w-[128px] truncate">思考模块: {activeThinkingPreset.name}</span>
+          <BrainCircuit size={13} strokeWidth={1.85} className="shrink-0" />
+          <span className="max-w-[124px] truncate">
+            {activeThinkingPreset ? activeThinkingPreset.name : "思考模块"}
+          </span>
+          {!activeThinkingPreset ? <ChevronDown size={11} className="opacity-65" /> : null}
+        </button>
+
+        {activeThinkingPreset ? (
           <button
             type="button"
             aria-label="关闭思考模块"
-            title="关闭思考模块"
+            title="切回默认（无思考模块）"
             onClick={(e) => {
               e.stopPropagation();
               void onSelectThinkingPreset(null);
             }}
-            className="tp-press flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
+            className="tp-press mr-0.5 flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
           >
             <X size={11} />
           </button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
 
       {/* Popover: 只读讨论通道 (264px) */}
       <FloatingPopoverShell
@@ -2223,87 +2197,97 @@ export function ComposerControls({
         )}
       </FloatingPopoverShell>
 
-      {/* Popover: 房间技能多选 (268px) */}
+      {/* Popover: 思考模块选择 (280px) */}
       <FloatingPopoverShell
-        open={Boolean(skillsAnchor)}
-        anchor={skillsAnchor}
-        width={268}
-        ariaLabel="选择房间技能"
-        onClose={() => setSkillsAnchor(null)}
+        open={Boolean(thinkingAnchor)}
+        anchor={thinkingAnchor}
+        width={280}
+        ariaLabel="选择思考模块"
+        onClose={() => setThinkingAnchor(null)}
       >
         <div className="flex flex-col gap-1.5 p-2">
-          <div className="flex items-center justify-between px-1.5 pt-0.5">
-            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-              房间技能 {effectiveActiveSkillIds.length > 0 ? `(${effectiveActiveSkillIds.length})` : ""}
-            </span>
-            {effectiveActiveSkillIds.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (group) {
-                    void onUpdateGroup(group.id, { activeSkillIds: [] });
-                  } else {
-                    setDmActiveSkillIds([]);
-                  }
-                }}
-                className="border-0 bg-transparent px-1 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
-              >
-                清空
-              </button>
-            ) : null}
+          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">思考模块</span>
+            <span className="text-[10.5px] text-[var(--ink-muted)]">单项技能用 / 调用</span>
           </div>
 
-          {sortedSkills.length === 0 ? (
-            <div className="px-2 py-4 text-center text-[11.5px] text-[var(--ink-muted)]">
-              暂无可用技能，可前往左侧「技能」页创建或安装
-            </div>
-          ) : (
-            <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
-              {sortedSkills.map((sk) => {
-                const checked = effectiveActiveSkillIds.includes(sk.id);
+          <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => {
+                void onSelectThinkingPreset(null);
+                setThinkingAnchor(null);
+              }}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                !activeThinkingPreset
+                  ? "bg-[var(--bg-raised)]"
+                  : "bg-transparent hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <div className="min-w-0 flex-1">
+                <div
+                  className={cn(
+                    "truncate text-[12.5px] text-[var(--ink-primary)]",
+                    !activeThinkingPreset && "font-medium",
+                  )}
+                >
+                  默认（无思考模块）
+                </div>
+                <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                  按模型默认思考方式响应
+                </div>
+              </div>
+              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                {!activeThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
+              </span>
+            </button>
+
+            {thinkingPresets.length === 0 ? (
+              <div className="px-2 py-3 text-center text-[11.5px] text-[var(--ink-muted)]">
+                暂无思考模块，可前往「连接应用与技能」创建
+              </div>
+            ) : (
+              thinkingPresets.map((preset) => {
+                const selected = activeThinkingPreset?.id === preset.id;
                 return (
                   <button
-                    key={sk.id}
+                    key={preset.id}
                     type="button"
-                    onClick={() => handleToggleSkillId(sk.id)}
+                    onClick={() => {
+                      void onSelectThinkingPreset(preset.id);
+                      setThinkingAnchor(null);
+                    }}
                     className={cn(
-                      "flex w-full items-start gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                      checked ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
+                      "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                      selected
+                        ? "bg-[var(--bg-raised)]"
+                        : "bg-transparent hover:bg-[var(--bg-hover)]",
                     )}
                   >
-                    <span
-                      className={cn(
-                        "mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] transition-colors",
-                        checked
-                          ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
-                          : "bg-transparent",
-                      )}
-                      style={{
-                        border: checked ? "1px solid var(--ink-primary)" : "1px solid var(--edge-strong)",
-                      }}
-                    >
-                      {checked ? <Check size={10} strokeWidth={2.6} /> : null}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span
+                    <div className="min-w-0 flex-1">
+                      <div
                         className={cn(
-                          "block truncate text-[12.5px] text-[var(--ink-primary)]",
-                          checked && "font-medium",
+                          "truncate text-[12.5px] text-[var(--ink-primary)]",
+                          selected && "font-medium",
                         )}
                       >
-                        {sk.name}
-                      </span>
-                      {sk.description ? (
-                        <span className="block truncate text-[11px] text-[var(--ink-tertiary)]">
-                          {sk.description}
-                        </span>
+                        {preset.name}
+                      </div>
+                      {preset.description ? (
+                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {preset.description}
+                        </div>
                       ) : null}
+                    </div>
+                    <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                      {selected ? <Check size={13} strokeWidth={2.25} /> : null}
                     </span>
                   </button>
                 );
-              })}
-            </div>
-          )}
+              })
+            )}
+          </div>
         </div>
       </FloatingPopoverShell>
     </>

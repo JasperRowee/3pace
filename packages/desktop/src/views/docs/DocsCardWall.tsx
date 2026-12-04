@@ -472,7 +472,7 @@ export function DocsCardWall({
             <div className="app-no-drag flex shrink-0 items-center gap-2">
               <div
                 className="flex h-[30px] w-[204px] items-center gap-2 rounded-full px-3"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
               >
                 <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
                 <input
@@ -521,11 +521,11 @@ export function DocsCardWall({
                   type="button"
                   onClick={() => onOpenDoc(doc)}
                   className="tp-press flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)]"
-                  style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden"
-                    style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+                    style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
                   >
                     <DocThumbnail doc={doc} />
                     <span
@@ -566,11 +566,11 @@ export function DocsCardWall({
                 type="button"
                 onClick={() => onOpenFolder(folder)}
                 className="tp-press flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)]"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
               >
                 <div
                   className="relative flex h-[144px] w-full overflow-hidden"
-                  style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+                  style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
                 >
                   <FolderThumbnail folder={folder} />
                   <span

@@ -1026,6 +1026,7 @@ function buildResumeTurnPrompt(
   userPrompt: string,
   attachments?: Message["attachments"],
   incrementalSyncBlock?: string,
+  dynamicTurnContext?: string,
 ): string {
   const sections: string[] = [];
   if (incrementalSyncBlock && incrementalSyncBlock.trim()) {
@@ -1041,6 +1042,9 @@ function buildResumeTurnPrompt(
     sections.push(`[Attached Files & Images]\n${attLines.join("\n\n")}`);
   }
   sections.push(userPrompt);
+  if (dynamicTurnContext && dynamicTurnContext.trim()) {
+    sections.push(dynamicTurnContext.trim());
+  }
   return sections.join("\n\n");
 }
 
@@ -1114,7 +1118,8 @@ function formatTeamPermissionsPromptSummary(
     }
     const granted = Object.entries(grants)
       .filter(([, ds]) => Array.isArray(ds) && ds.includes(domain))
-      .map(([k]) => resolveMemberLabel(k));
+      .map(([k]) => resolveMemberLabel(k))
+      .sort((a, b) => a.localeCompare(b));
     if (granted.length > 0) {
       return `- ${domain}（${label}）: 直接允许 [${granted.join("、")}]；其余成员需先发审批卡片`;
     }
@@ -1130,7 +1135,121 @@ function formatTeamPermissionsPromptSummary(
   return lines.join("\n");
 }
 
-export function buildSystemContext(
+export interface SplitPromptContext {
+  /** 100% static prefix across turns for maximum LLM KV prefix cache hit rate. */
+  systemPrompt: string;
+  /** Volatile per-turn context appended to the end of the latest user turn. */
+  dynamicContext: string;
+  /** Lightweight volatile turn context for CLI --resume turns (omits history already in session). */
+  resumeDynamicContext: string;
+}
+
+export function buildDynamicTurnContext(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot: Bot,
+  isGroup: boolean,
+  contextCapsule?: FileContextCapsule | null,
+  options?: { includeHistory?: boolean; now?: Date },
+): string {
+  const includeHistory = options?.includeHistory !== false;
+  const parts: string[] = [];
+
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const group = snap.groups.find(
+    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+  );
+  const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+
+  // 1. Live member / teammate busy-idle statuses (volatile per turn — kept OUT of static prefix)
+  const otherTeammates = (snap.bots ?? [])
+    .filter((b) => b.id !== bot.id)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if ((isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+    const busyOrActive = otherTeammates
+      .slice(0, 12)
+      .map((b) => {
+        const statusLabel = b.busy
+          ? `busy${b.currentActivity ? `: ${b.currentActivity}` : ""}`
+          : "idle";
+        return `- ${b.name} (${b.id}): ${statusLabel}`;
+      });
+    parts.push(`[Live Teammate Statuses]\n${busyOrActive.join("\n")}`);
+  }
+
+  // 2. Active shared screen toggle (volatile per turn — kept OUT of static prefix)
+  const sharedScreen = group?.sharedScreen;
+  const activeScreenKind = sharedScreen?.activeKind ?? null;
+  if (sharedScreen && activeScreenKind) {
+    const screenLabels: Record<typeof activeScreenKind, string> = {
+      cloud_computer: "后台电脑",
+      sandbox: "隔离沙箱",
+      host_screen: "本机屏幕",
+      miniapp: "小程序",
+      browser: "浏览器",
+    };
+    const label = screenLabels[activeScreenKind] ?? activeScreenKind;
+    const ssLines: string[] = [
+      `[群聊共享屏幕 — 当前已开启：${label}]`,
+      `当前群聊的所有成员都在实时观看并共享这个「${label}」屏幕。所有可视化展示、界面检查、页面操作或屏幕交互都应直接在此共享屏幕上进行，方便群内所有人实时同步看到结果。`,
+    ];
+    if (activeScreenKind === "browser" && sharedScreen.browserUrl) {
+      ssLines.push(`当前浏览器共享地址：${sharedScreen.browserUrl}`);
+    }
+    if (activeScreenKind === "miniapp" && sharedScreen.miniAppId) {
+      ssLines.push(`当前共享小程序 ID：${sharedScreen.miniAppId}`);
+    }
+    if (activeScreenKind === "host_screen" && sharedScreen.computerUseEnabled !== false) {
+      ssLines.push(
+        "用户已开启本机 Mac 实时共享屏幕，且默认开启了 Computer Use 权限：你可以直接在用户的 Mac 屏幕上执行 Computer Use 键鼠与界面操作，用户正在实时观看。",
+      );
+    }
+    parts.push(ssLines.join("\n"));
+  }
+
+  // 3. Per-turn context capsule (volatile per turn)
+  if (contextCapsule) {
+    const doc = snap.docs.find((d) => d.id === contextCapsule.targetId);
+    if (doc?.kind === "sheet" && doc.sheets?.[0]) {
+      const preview = doc.sheets[0].rows.slice(0, 30).map((r) => r.map((c) => c.raw).join("\t")).join("\n");
+      parts.push(`[Attached Sheet: ${doc.title}${contextCapsule.selectionLabel ? ` (${contextCapsule.selectionLabel})` : ""}]\n${preview}`);
+    } else if (doc) {
+      parts.push(`[Attached Doc: ${doc.title}]\n${doc.content.slice(0, 6000)}`);
+    } else if (contextCapsule.targetKind === "local_file" && fs.existsSync(contextCapsule.targetId)) {
+      try {
+        parts.push(`[Attached File: ${contextCapsule.title}]\n${fs.readFileSync(contextCapsule.targetId, "utf8").slice(0, 6000)}`);
+      } catch { /* ignore unreadable file */ }
+    }
+  }
+
+  // 4. Recent attachments & conversation history (for fresh/stateless turns; omitted on CLI --resume)
+  if (includeHistory) {
+    const history = (snap.messagesByThread[threadId] ?? []).slice(-10);
+    const recentAttachments = history
+      .flatMap((m) => m.attachments ?? [])
+      .slice(-6);
+    if (recentAttachments.length > 0) {
+      const attLines = recentAttachments.map((att) => {
+        const pathNote = att.localPath ? ` (Local file path: ${att.localPath})` : "";
+        const previewNote = att.textPreview ? `\nContent preview:\n${att.textPreview.slice(0, 4000)}` : "";
+        return `- [${att.kind.toUpperCase()}] ${att.name}${pathNote}${previewNote}`;
+      });
+      parts.push(`[Attached Files & Images — inspect local file paths directly when needed]\n${attLines.join("\n\n")}`);
+    }
+    if (history.length > 0) {
+      const lines = history.map((m) => `${m.senderName || m.role}: ${m.text}`).join("\n");
+      parts.push(`[Recent Conversation]\n${lines}`);
+    }
+  }
+
+  // 5. Current turn timestamp (strictly in dynamicContext, NEVER in static prefix)
+  const nowDate = options?.now ?? new Date();
+  parts.push(`[Current Turn Timestamp]\n${nowDate.toISOString()}`);
+
+  return parts.filter(Boolean).join("\n\n");
+}
+
+export function buildSplitPromptContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
   bot: Bot,
@@ -1138,7 +1257,7 @@ export function buildSystemContext(
   contextCapsule?: FileContextCapsule | null,
   store?: ThreePaceStore,
   workflowSnapshot?: TurnWorkflowSnapshot,
-): string {
+): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
   const activeLocale = store ? getActiveLocale(store.dataDir) : (snap.locale ?? "zh-CN");
   const localizeSkillMeta = (skill: { id: string; slug: string; name: string; description?: string }) => {
@@ -1176,13 +1295,18 @@ export function buildSystemContext(
     parts.push(`[About the User (${snap.me.name || "User"})]\n${aboutMe}`);
   }
 
-  const enabledMcpNames = (snap.mcpServers ?? []).filter((m) => m.enabled).map((m) => m.name);
+  const enabledMcpNames = (snap.mcpServers ?? [])
+    .filter((m) => m.enabled)
+    .map((m) => m.name)
+    .sort((a, b) => a.localeCompare(b));
   if (enabledMcpNames.length > 0) {
     parts.push(`[Connected Apps & MCP]\n${enabledMcpNames.join(", ")}`);
   }
 
   if (store) {
-    const vaultKeyNames = listVaultKeys(store.dataDir).map((k) => k.name);
+    const vaultKeyNames = listVaultKeys(store.dataDir)
+      .map((k) => k.name)
+      .sort((a, b) => a.localeCompare(b));
     if (vaultKeyNames.length > 0) {
       parts.push(`[Available Vault Keys]\n${vaultKeyNames.join(", ")}`);
     }
@@ -1198,11 +1322,14 @@ export function buildSystemContext(
     process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
   ).replace(/\/+$/, "");
 
-  const otherTeammates = (snap.bots ?? []).filter((b) => b.id !== bot.id);
+  const otherTeammates = (snap.bots ?? [])
+    .filter((b) => b.id !== bot.id)
+    .sort((a, b) => a.id.localeCompare(b.id));
   if ((isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+    // Deterministically sorted by ID with NO volatile busy/idle flags so prefix cache stays 100% warm
     const teammateSummary = otherTeammates
       .slice(0, 12)
-      .map((b) => `- ${b.name} (id=${b.id}, role=${b.title}, model=${b.model}${b.busy ? ", busy" : ""})`)
+      .map((b) => `- ${b.name} (id=${b.id}, role=${b.title}, model=${b.model})`)
       .join("\n");
     parts.push(
       [
@@ -1231,7 +1358,9 @@ export function buildSystemContext(
       ? effectiveWf.mode
       : null;
   const roomSpecEnabled = effectiveWf.specSplit === "on";
-  const roomActiveSkillIds = Array.isArray(group?.activeSkillIds) ? group.activeSkillIds.filter(Boolean) : [];
+  const roomActiveSkillIds = Array.isArray(group?.activeSkillIds)
+    ? [...new Set(group.activeSkillIds.filter(Boolean))].sort((a, b) => a.localeCompare(b))
+    : [];
   if (
     roomWorkflowMode ||
     roomSpecEnabled ||
@@ -1272,7 +1401,8 @@ export function buildSystemContext(
     if (roomActiveSkillIds.length > 0) {
       const resolvedSkills = roomActiveSkillIds
         .map((sid) => (snap.skills ?? []).find((s) => s.id === sid || s.slug === sid))
-        .filter((s): s is NonNullable<typeof s> => Boolean(s));
+        .filter((s): s is NonNullable<typeof s> => Boolean(s))
+        .sort((a, b) => a.id.localeCompare(b.id));
       const skillLabels =
         resolvedSkills.length > 0
           ? resolvedSkills
@@ -1354,10 +1484,13 @@ export function buildSystemContext(
   }
 
   if (isPrimaryAssistant) {
-    const localGroups = (snap.groups ?? []).filter((g) => g.removedByPeer !== true);
+    const localGroups = (snap.groups ?? [])
+      .filter((g) => g.removedByPeer !== true)
+      .sort((a, b) => a.id.localeCompare(b.id));
     if (localGroups.length > 0) {
       const groupLines = localGroups.map((g) => {
-        const memberNames = g.memberBotIds
+        const memberNames = [...g.memberBotIds]
+          .sort((a, b) => a.localeCompare(b))
           .map((id) => snap.bots.find((b) => b.id === id)?.name)
           .filter((name): name is string => Boolean(name));
         return `- ${g.name} (${g.id}) — 成员: ${memberNames.length > 0 ? memberNames.join(", ") : "暂无 Bot 成员"}`;
@@ -1374,12 +1507,13 @@ export function buildSystemContext(
       );
     }
   } else {
-    const otherGroups = (snap.groups ?? []).filter(
-      (g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id) && g.id !== group?.id,
-    );
+    const otherGroups = (snap.groups ?? [])
+      .filter((g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id) && g.id !== group?.id)
+      .sort((a, b) => a.id.localeCompare(b.id));
     if (otherGroups.length > 0) {
       const otherGroupLines = otherGroups.map((g) => {
-        const memberNames = g.memberBotIds
+        const memberNames = [...g.memberBotIds]
+          .sort((a, b) => a.localeCompare(b))
           .map((id) => snap.bots.find((b) => b.id === id)?.name)
           .filter((name): name is string => Boolean(name));
         return `- ${g.name} (${g.id}) — 成员: ${memberNames.join(", ")}`;
@@ -1409,7 +1543,12 @@ export function buildSystemContext(
     if (preset?.slotSkillMap) {
       const compiledModules: string[] = [];
       const seenSkillIds = new Set<string>();
-      for (const [slotName, skillId] of Object.entries(preset.slotSkillMap)) {
+      // Deterministically sort thinking modules alphabetically by skillId (then slotName)
+      const sortedEntries = Object.entries(preset.slotSkillMap).sort((a, b) => {
+        const idCmp = (a[1] ?? "").localeCompare(b[1] ?? "");
+        return idCmp !== 0 ? idCmp : a[0].localeCompare(b[0]);
+      });
+      for (const [slotName, skillId] of sortedEntries) {
         if (!skillId || seenSkillIds.has(skillId)) continue;
         seenSkillIds.add(skillId);
         const skill = (snap.skills ?? []).find((s) => s.id === skillId && s.installed);
@@ -1429,7 +1568,8 @@ export function buildSystemContext(
 
   if (Array.isArray(bot.skillIds) && bot.skillIds.length > 0) {
     const compiledEquipped: string[] = [];
-    for (const skillId of bot.skillIds) {
+    const sortedSkillIds = [...new Set(bot.skillIds)].sort((a, b) => a.localeCompare(b));
+    for (const skillId of sortedSkillIds) {
       const skill = (snap.skills ?? []).find((s) => s.id === skillId);
       if (!skill) continue;
       const compiled = compileSkillForModel(skill, bot.model, bot.engine);
@@ -1452,7 +1592,7 @@ export function buildSystemContext(
   if (project) {
     const activeNorms = (project.normDocs ?? [])
       .filter((d) => d.alwaysLoad !== false && typeof d.content === "string" && d.content.trim().length > 0)
-      .sort((a, b) => a.order - b.order);
+      .sort((a, b) => (a.order - b.order) || a.id.localeCompare(b.id));
     if (activeNorms.length > 0) {
       const formattedNorms = activeNorms
         .map((d) => `### [${d.slot}] ${d.title}\n${d.content.trim()}`)
@@ -1471,7 +1611,7 @@ export function buildSystemContext(
   } else if (group?.normDocs?.length) {
     const groupNorms = group.normDocs
       .filter((d) => d.alwaysLoad !== false && typeof d.content === "string" && d.content.trim().length > 0)
-      .sort((a, b) => a.order - b.order);
+      .sort((a, b) => (a.order - b.order) || a.id.localeCompare(b.id));
     if (groupNorms.length > 0) {
       const formattedGroupNorms = groupNorms
         .map((d) => `### [${d.slot}] ${d.title}\n${d.content.trim()}`)
@@ -1479,64 +1619,39 @@ export function buildSystemContext(
       parts.push(`[Group: ${group.name} — Norms & Memory]\n${formattedGroupNorms}`);
     }
   }
-  const sharedScreen = group?.sharedScreen;
-  const activeScreenKind = sharedScreen?.activeKind ?? null;
-  if (sharedScreen && activeScreenKind) {
-    const screenLabels: Record<typeof activeScreenKind, string> = {
-      cloud_computer: "后台电脑",
-      sandbox: "隔离沙箱",
-      host_screen: "本机屏幕",
-      miniapp: "小程序",
-      browser: "浏览器",
-    };
-    const label = screenLabels[activeScreenKind] ?? activeScreenKind;
-    const ssLines: string[] = [
-      `[群聊共享屏幕 — 当前已开启：${label}]`,
-      `当前群聊的所有成员都在实时观看并共享这个「${label}」屏幕。所有可视化展示、界面检查、页面操作或屏幕交互都应直接在此共享屏幕上进行，方便群内所有人实时同步看到结果。`,
-    ];
-    if (activeScreenKind === "browser" && sharedScreen.browserUrl) {
-      ssLines.push(`当前浏览器共享地址：${sharedScreen.browserUrl}`);
-    }
-    if (activeScreenKind === "miniapp" && sharedScreen.miniAppId) {
-      ssLines.push(`当前共享小程序 ID：${sharedScreen.miniAppId}`);
-    }
-    if (activeScreenKind === "host_screen" && sharedScreen.computerUseEnabled !== false) {
-      ssLines.push(
-        "用户已开启本机 Mac 实时共享屏幕，且默认开启了 Computer Use 权限：你可以直接在用户的 Mac 屏幕上执行 Computer Use 键鼠与界面操作，用户正在实时观看。",
-      );
-    }
-    parts.push(ssLines.join("\n"));
-  }
-  if (contextCapsule) {
-    const doc = snap.docs.find((d) => d.id === contextCapsule.targetId);
-    if (doc?.kind === "sheet" && doc.sheets?.[0]) {
-      const preview = doc.sheets[0].rows.slice(0, 30).map((r) => r.map((c) => c.raw).join("\t")).join("\n");
-      parts.push(`[Attached Sheet: ${doc.title}${contextCapsule.selectionLabel ? ` (${contextCapsule.selectionLabel})` : ""}]\n${preview}`);
-    } else if (doc) {
-      parts.push(`[Attached Doc: ${doc.title}]\n${doc.content.slice(0, 6000)}`);
-    } else if (contextCapsule.targetKind === "local_file" && fs.existsSync(contextCapsule.targetId)) {
-      try {
-        parts.push(`[Attached File: ${contextCapsule.title}]\n${fs.readFileSync(contextCapsule.targetId, "utf8").slice(0, 6000)}`);
-      } catch { /* ignore unreadable file */ }
-    }
-  }
-  const history = (snap.messagesByThread[threadId] ?? []).slice(-10);
-  const recentAttachments = history
-    .flatMap((m) => m.attachments ?? [])
-    .slice(-6);
-  if (recentAttachments.length > 0) {
-    const attLines = recentAttachments.map((att) => {
-      const pathNote = att.localPath ? ` (Local file path: ${att.localPath})` : "";
-      const previewNote = att.textPreview ? `\nContent preview:\n${att.textPreview.slice(0, 4000)}` : "";
-      return `- [${att.kind.toUpperCase()}] ${att.name}${pathNote}${previewNote}`;
-    });
-    parts.push(`[Attached Files & Images — inspect local file paths directly when needed]\n${attLines.join("\n\n")}`);
-  }
-  if (history.length > 0) {
-    const lines = history.map((m) => `${m.senderName || m.role}: ${m.text}`).join("\n");
-    parts.push(`[Recent Conversation]\n${lines}`);
-  }
-  return parts.filter(Boolean).join("\n\n");
+
+  const now = new Date();
+  const systemPrompt = parts.filter(Boolean).join("\n\n");
+  const dynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
+    includeHistory: true,
+    now,
+  });
+  const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
+    includeHistory: false,
+    now,
+  });
+
+  return { systemPrompt, dynamicContext, resumeDynamicContext };
+}
+
+export function buildSystemContext(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot: Bot,
+  isGroup: boolean,
+  contextCapsule?: FileContextCapsule | null,
+  store?: ThreePaceStore,
+  workflowSnapshot?: TurnWorkflowSnapshot,
+): string {
+  return buildSplitPromptContext(
+    snap,
+    threadId,
+    bot,
+    isGroup,
+    contextCapsule,
+    store,
+    workflowSnapshot,
+  ).systemPrompt;
 }
 
 function toCliEngineOrUndefined(eng: AiEngineId): CliEngineId | undefined {
@@ -1907,6 +2022,8 @@ export async function runSinglePrompt(
   opts: {
     bot: Bot;
     systemContext: string;
+    dynamicContext?: string;
+    resumeDynamicContext?: string;
     userPrompt: string;
     threadId?: string;
     userMessageId?: string;
@@ -1926,6 +2043,10 @@ export async function runSinglePrompt(
     onActivity?: () => void;
   },
 ): Promise<string> {
+  // Never execute remote friend bots locally (owned by another peer, not this Mac)
+  if (opts.bot.isRemoteFriendBot === true) {
+    return "";
+  }
   const run = opts.run ?? { controller: new AbortController() };
   const onDelta = opts.onDelta ?? (() => {});
   const settings = loadUserSettings(store);
@@ -1948,9 +2069,14 @@ export async function runSinglePrompt(
     }
   }
 
+  const effectiveUserPrompt =
+    !opts.rawPromptMode && opts.dynamicContext?.trim()
+      ? `${opts.userPrompt}\n\n${opts.dynamicContext.trim()}`
+      : opts.userPrompt;
+
   const fullPrompt = opts.rawPromptMode
     ? opts.userPrompt
-    : `${effectiveSystemContext}\n\n[User Request]\n${opts.userPrompt}`;
+    : `${effectiveSystemContext}\n\n[User Request]\n${effectiveUserPrompt}`;
 
   // Zero-connected-model guard: never fabricate an active fallback model when 0 engines are connected
   const connectedEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
@@ -2098,7 +2224,7 @@ export async function runSinglePrompt(
         return await runOpenAiStream(
           { ...creds, model: primaryModel },
           effectiveSystemContext,
-          opts.userPrompt,
+          effectiveUserPrompt,
           run.controller.signal,
           onDelta,
           opts.onActivity,
@@ -2116,7 +2242,7 @@ export async function runSinglePrompt(
             return await runOpenAiStream(
               { ...creds, model: fallbackSpec.model },
               effectiveSystemContext,
-              opts.userPrompt,
+              effectiveUserPrompt,
               run.controller.signal,
               onDelta,
               opts.onActivity,
@@ -2187,7 +2313,12 @@ export async function runSinglePrompt(
               excludeIds,
             )
           : "";
-      const concisePrompt = buildResumeTurnPrompt(opts.userPrompt, opts.turnAttachments, syncBlock);
+      const concisePrompt = buildResumeTurnPrompt(
+        opts.userPrompt,
+        opts.turnAttachments,
+        syncBlock,
+        !opts.rawPromptMode ? opts.resumeDynamicContext : undefined,
+      );
       try {
         const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
           model: primaryModelForEng,
@@ -2297,7 +2428,7 @@ export async function runSinglePrompt(
       return await runOpenAiStream(
         { ...fallbackCreds, model: apiModel },
         effectiveSystemContext,
-        opts.userPrompt,
+        effectiveUserPrompt,
         run.controller.signal,
         onDelta,
         opts.onActivity,
@@ -2977,7 +3108,7 @@ export function startThreadAiRun(
   };
   activeRuns.set(runKey, run);
   const snapForCtx = store.getSnapshot();
-  const systemContext = buildSystemContext(
+  const splitCtx = buildSplitPromptContext(
     snapForCtx,
     params.threadId,
     params.bot,
@@ -2986,6 +3117,7 @@ export function startThreadAiRun(
     store,
     effectiveWorkflowSnapshot,
   );
+  const systemContext = splitCtx.systemPrompt;
 
   const configuredTurnTimeoutSec = loadUserSettings(store).ai.turnTimeoutSec;
   const idleTimeoutMs =
@@ -3180,6 +3312,8 @@ export function startThreadAiRun(
           : runSinglePrompt(store, {
               bot: effectiveEffort ? { ...params.bot, effortLevel: effectiveEffort } : params.bot,
               systemContext,
+              dynamicContext: splitCtx.dynamicContext,
+              resumeDynamicContext: splitCtx.resumeDynamicContext,
               userPrompt: runPromptForModel,
               threadId: params.threadId,
               userMessageId: params.userMsg.id,

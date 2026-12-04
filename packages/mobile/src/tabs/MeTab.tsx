@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type {
   AppBootstrapSnapshot,
   EngineAccountStatus,
+  EngineQuotaReading,
+  FriendRemoteControlPolicy,
   ModelBenchmarkEntry,
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, Pencil, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
-import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
+import { getAuthHeaders, recordAlternateApiUrls, type MobileApiClient } from "../api.ts";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
@@ -26,11 +28,35 @@ import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 export interface MeTabProps {
   snapshot: AppBootstrapSnapshot;
   api?: MobileApiClient;
+  engines?: EngineAccountStatus[];
+  enginesLoading?: boolean;
+  onRefreshEngines?: () => Promise<void>;
   connectionState?: ConnectionState;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onRefresh: () => Promise<void>;
 }
+
+type ExtendedQuotaReading = EngineQuotaReading & {
+  usageNote?: string | null;
+  recent7dTokens?: number | null;
+};
+
+function formatRecent7dUsage(tokens: number): string {
+  const safe = Number.isFinite(tokens) ? Math.max(0, Math.round(tokens)) : 0;
+  if (safe >= 10000) {
+    const wan = safe / 10000;
+    const formatted = wan >= 100 ? Math.round(wan).toString() : wan.toFixed(1).replace(/\.0$/, "");
+    return `近 7 日已用 ${formatted}万`;
+  }
+  return `近 7 日已用 ${safe.toLocaleString("en-US")}`;
+}
+
+const REMOTE_POLICY_OPTIONS: ReadonlyArray<{ value: FriendRemoteControlPolicy; label: string }> = [
+  { value: "ask", label: "每次审批" },
+  { value: "direct", label: "始终允许" },
+  { value: "off", label: "禁止" },
+];
 
 type UserPresence = "online" | "focus" | "busy";
 type RankingSortKey = "intelligence" | "coding" | "winrate" | "speed";
@@ -152,7 +178,17 @@ function isPushSynced(status: NativePushStatus | null): boolean {
   return Boolean(status.synced || status.apnsSynced || status.registered);
 }
 
-export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, onRefresh }: MeTabProps) {
+export function MeTab({
+  snapshot,
+  api,
+  engines: propEngines,
+  enginesLoading: propEnginesLoading,
+  onRefreshEngines,
+  connectionState,
+  theme,
+  onToggleTheme,
+  onRefresh,
+}: MeTabProps) {
   const { locale, packs, busyLocale, t, setLocale, installPack, refreshI18n } = useMobileI18n();
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -174,13 +210,20 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
   const [modelLabOpen, setModelLabOpen] = useState(false);
   const [rankSort, setRankSort] = useState<RankingSortKey>("intelligence");
 
-  // Dynamic connected engines state
-  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
-  const [enginesLoading, setEnginesLoading] = useState(false);
+  // Dynamic connected engines state (lifted into MobileApp to prevent reload flash on tab switch)
+  const [localEngines, setLocalEngines] = useState<EngineAccountStatus[]>([]);
+  const [localEnginesLoading, setLocalEnginesLoading] = useState(false);
+  const engines = propEngines ?? localEngines;
+  const enginesLoading = propEnginesLoading ?? localEnginesLoading;
   const [selectedHeatmapProvider, setSelectedHeatmapProvider] = useState<{
     key: string;
     label: string;
   } | null>(null);
+  const [togglingRemoteControl, setTogglingRemoteControl] = useState(false);
+  const [friendPolicyOverrides, setFriendPolicyOverrides] = useState<
+    Record<string, FriendRemoteControlPolicy>
+  >({});
+  const [busyFriendPolicyId, setBusyFriendPolicyId] = useState<string | null>(null);
 
   // Native iOS APNs push bridge state
   const [pushSheetOpen, setPushSheetOpen] = useState(false);
@@ -204,19 +247,23 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
       (window as unknown as ThreePaceBridgeWindow).webkit?.messageHandlers?.threePace,
   );
 
-  // Fetch connected engines dynamically from server
+  // Fetch connected engines dynamically from server (delegates to global MobileApp cache when provided)
   const fetchEngines = useCallback(async () => {
+    if (onRefreshEngines) {
+      await onRefreshEngines();
+      return;
+    }
     if (!api) return;
-    setEnginesLoading(true);
+    setLocalEnginesLoading(true);
     try {
       const list = await api.fetchEngines();
-      setEngines(list);
+      setLocalEngines(list);
     } catch {
       // Keep last known engines list on transient error
     } finally {
-      setEnginesLoading(false);
+      setLocalEnginesLoading(false);
     }
-  }, [api]);
+  }, [api, onRefreshEngines]);
 
   const [remoteControlOpen, setRemoteControlOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -259,21 +306,32 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
       if (!res.ok) return;
       const data = (await res.json()) as {
         lanUrl?: string;
+        tailscaleUrl?: string | null;
+        tailscaleIp?: string | null;
+        tailscaleMagicDns?: string | null;
+        tailscaleConnected?: boolean;
         tunnelEnabled?: boolean;
         tunnelStatus?: string;
         tunnelUrl?: string | null;
         remoteControlEnabled?: boolean;
       };
       setMobileConnectInfo(data);
+      recordAlternateApiUrls({
+        lanUrl: data.lanUrl,
+        tailscaleUrl: data.tailscaleUrl,
+        tunnelUrl: data.tunnelUrl,
+      });
     } catch {
       // ignore transient error
     }
   }, [apiBase]);
 
   useEffect(() => {
-    void fetchEngines();
+    if (!propEngines) {
+      void fetchEngines();
+    }
     void fetchMobileConnectInfo();
-  }, [fetchEngines, fetchMobileConnectInfo]);
+  }, [propEngines, fetchEngines, fetchMobileConnectInfo]);
 
   // Native iOS APNs push bridge lifecycle
   useEffect(() => {
@@ -330,58 +388,130 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
       "hunyuan",
       "doubao",
     ];
-    const byBrand = new Map<
-      UnifiedBrandId,
-      {
-        key: string;
-        brand: UnifiedBrandId;
-        engine: string;
-        accountName: string;
-        planBadge: string | null;
-        connBadge: string;
-        isGeminiFamily: boolean;
-        quota: EngineAccountStatus["quota"];
-        fallbackLabel: string;
-      }
-    >();
+    type EngineRow = {
+      key: string;
+      brand: UnifiedBrandId | null;
+      engine: string;
+      accountName: string;
+      planBadge: string | null;
+      connBadge: string;
+      isGeminiFamily: boolean;
+      quota: ExtendedQuotaReading | undefined;
+      usageSummary: string | null;
+      fallbackLabel: string;
+    };
+    const byBrand = new Map<UnifiedBrandId, EngineRow>();
+    const extraRows: EngineRow[] = [];
+    const seenExtraEngines = new Set<string>();
 
     for (const eng of engines) {
       if (!isEngineLoggedIn(eng)) continue;
       const brand = engineToBrand(eng.engine);
-      if (!brand) continue;
 
       const isGeminiFamily = brand === "gemini";
       const accounts = (eng.accounts ?? []).filter((a) => a.authenticated !== false);
       const bestAcc = accounts.find((a) => Boolean(a.quota)) ?? accounts[0];
-      const quota = bestAcc?.quota ?? eng.quota;
+      const quota = (bestAcc?.quota ?? eng.quota) as ExtendedQuotaReading | undefined;
       const connBadge = eng.cliInstalled ? "CLI" : eng.apiKeyConfigured ? "API" : "已登录";
+      const rawPlan = quota?.planLabel?.trim() || "";
+      const basePlanName = rawPlan.includes("·") ? rawPlan.split("·")[0]!.trim() : rawPlan;
       const planBadge =
-        quota?.planLabel ||
+        basePlanName ||
         (eng.engine === "antigravity" || eng.engine === "antigravity-acp" ? "Antigravity" : null);
-      const candidate = {
-        key: brand,
+
+      let usageSummary: string | null = null;
+      if (quota?.usageNote && quota.usageNote.trim()) {
+        usageSummary = quota.usageNote.trim();
+      } else if (typeof quota?.recent7dTokens === "number" && quota.recent7dTokens > 0) {
+        const prefix = basePlanName || (brand === "grok" ? "SuperGrok" : "");
+        const suffix = formatRecent7dUsage(quota.recent7dTokens);
+        usageSummary = prefix ? `${prefix} · ${suffix}` : suffix;
+      } else if (brand === "grok" && rawPlan) {
+        usageSummary = rawPlan;
+      }
+
+      const candidate: EngineRow = {
+        key: brand ?? eng.engine,
         brand,
         engine: eng.engine,
-        accountName: brandDisplayName(brand),
+        accountName: brand ? brandDisplayName(brand) : eng.label || eng.engine,
         planBadge,
         connBadge,
         isGeminiFamily,
         quota,
+        usageSummary,
         fallbackLabel:
-          bestAcc?.defaultModel || eng.defaultModelLabel || eng.defaultModel || "已登录",
+          usageSummary ||
+          bestAcc?.defaultModel ||
+          eng.defaultModelLabel ||
+          eng.defaultModel ||
+          "已登录",
       };
 
-      const existing = byBrand.get(brand);
-      // Prefer the entry that carries live quota metrics; never duplicate a brand
-      if (!existing || (!existing.quota && candidate.quota)) {
-        byBrand.set(brand, candidate);
+      if (brand) {
+        const existing = byBrand.get(brand);
+        // Prefer the entry that carries live quota or usageNote metrics; never duplicate a brand
+        if (
+          !existing ||
+          (!existing.quota && candidate.quota) ||
+          (!existing.usageSummary && candidate.usageSummary)
+        ) {
+          byBrand.set(brand, candidate);
+        }
+      } else {
+        const key = eng.engine.toLowerCase();
+        if (!seenExtraEngines.has(key)) {
+          seenExtraEngines.add(key);
+          extraRows.push(candidate);
+        }
       }
     }
 
-    return order
+    const orderedKnown = order
       .map((brand) => byBrand.get(brand))
-      .filter((row): row is NonNullable<typeof row> => Boolean(row));
+      .filter((row): row is EngineRow => Boolean(row));
+
+    return [...orderedKnown, ...extraRows];
   }, [engines]);
+
+  const acceptedFriends = useMemo(
+    () =>
+      snapshot.friends.filter(
+        (f) => !f.removedByPeer && f.status !== "pending_in" && f.status !== "pending_out",
+      ),
+    [snapshot.friends],
+  );
+
+  const handleToggleRemoteControl = async () => {
+    if (!api || togglingRemoteControl) return;
+    const next = !mobileConnectInfo?.remoteControlEnabled;
+    setTogglingRemoteControl(true);
+    setMobileConnectInfo((prev) => ({ ...(prev ?? {}), remoteControlEnabled: next }));
+    try {
+      const ok = await api.toggleRemoteControl(next);
+      if (!ok) {
+        setMobileConnectInfo((prev) => ({ ...(prev ?? {}), remoteControlEnabled: !next }));
+      } else {
+        void fetchMobileConnectInfo();
+      }
+    } finally {
+      setTogglingRemoteControl(false);
+    }
+  };
+
+  const handleSetFriendRemotePolicy = async (
+    friendId: string,
+    policy: FriendRemoteControlPolicy,
+  ) => {
+    if (!api || busyFriendPolicyId === friendId) return;
+    setBusyFriendPolicyId(friendId);
+    setFriendPolicyOverrides((prev) => ({ ...prev, [friendId]: policy }));
+    try {
+      await api.updateFriendRemoteControlPolicy(friendId, policy);
+    } finally {
+      setBusyFriendPolicyId(null);
+    }
+  };
 
   const rankedModels = useMemo(() => {
     const list = [...snapshot.models];
@@ -645,9 +775,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
         <div
           style={{
             borderRadius: 22,
-            border: "0.5px solid rgba(0, 0, 0, 0.045)",
-            background: "var(--m-surface)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
+            border: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-elevated)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
             color: "var(--m-ink)",
             overflow: "hidden",
           }}
@@ -710,7 +840,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                   <span
                     style={{
                       fontSize: 19,
-                      fontWeight: 720,
+                      fontWeight: 500,
                       letterSpacing: "-0.025em",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
@@ -725,7 +855,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                       alignItems: "center",
                       gap: 4,
                       fontSize: 11,
-                      fontWeight: 600,
+                      fontWeight: 500,
                       padding: "2px 8px",
                       borderRadius: 999,
                       background: "var(--m-subtle)",
@@ -861,9 +991,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
             style={{
               padding: "14px 14px 13px",
               borderRadius: 20,
-              border: "0.5px solid rgba(0, 0, 0, 0.045)",
-              background: "var(--m-surface)",
-              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.055), 0 1px 3px rgba(0, 0, 0, 0.03)",
+              border: "0.5px solid var(--edge-hairline)",
+              background: "var(--bg-elevated)",
+              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.045), 0 1px 3px rgba(0, 0, 0, 0.025)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -905,9 +1035,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
             style={{
               padding: "14px 14px 13px",
               borderRadius: 20,
-              border: "0.5px solid rgba(0, 0, 0, 0.045)",
-              background: "var(--m-surface)",
-              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.055), 0 1px 3px rgba(0, 0, 0, 0.03)",
+              border: "0.5px solid var(--edge-hairline)",
+              background: "var(--bg-elevated)",
+              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.045), 0 1px 3px rgba(0, 0, 0, 0.025)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -933,7 +1063,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               <span
                 style={{
                   fontSize: 11,
-                  fontWeight: 600,
+                  fontWeight: 500,
                   padding: "2px 8px",
                   borderRadius: 999,
                   background: "var(--m-subtle)",
@@ -944,7 +1074,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               </span>
             </div>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 660, letterSpacing: "-0.015em" }}>外观模式</div>
+              <div style={{ fontSize: 14, fontWeight: 500, letterSpacing: "-0.015em" }}>外观模式</div>
               <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
                 当前：{theme === "dark" ? "深色模式" : "浅色模式"}
               </div>
@@ -956,9 +1086,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid rgba(0, 0, 0, 0.045)",
-            background: "var(--m-surface)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
+            border: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-elevated)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
             overflow: "hidden",
           }}
         >
@@ -971,7 +1101,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               gap: 8,
             }}
           >
-            <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>
+            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--m-ink)" }}>
               已连接账号与配额
             </span>
             <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
@@ -1068,11 +1198,13 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                 }
               }
 
-              const resetText = quota?.resetLabel || (quota?.turnsToday ? `今日 ${quota.turnsToday} 轮` : "");
+              const resetText =
+                quota?.resetLabel ||
+                (quota?.turnsToday ? `今日 ${quota.turnsToday} 轮` : "");
               const isHeatmapFocused =
                 Boolean(selectedHeatmapProvider) &&
                 (selectedHeatmapProvider?.key === row.engine ||
-                  engineToBrand(selectedHeatmapProvider?.key ?? "") === row.brand);
+                  (row.brand !== null && engineToBrand(selectedHeatmapProvider?.key ?? "") === row.brand));
 
               return (
                 <div
@@ -1082,7 +1214,8 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                   onClick={() =>
                     setSelectedHeatmapProvider((prev) =>
                       prev &&
-                      (prev.key === row.engine || engineToBrand(prev.key) === row.brand)
+                      (prev.key === row.engine ||
+                        (row.brand !== null && engineToBrand(prev.key) === row.brand))
                         ? null
                         : { key: row.engine, label: row.accountName },
                     )
@@ -1092,7 +1225,8 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                       e.preventDefault();
                       setSelectedHeatmapProvider((prev) =>
                         prev &&
-                        (prev.key === row.engine || engineToBrand(prev.key) === row.brand)
+                        (prev.key === row.engine ||
+                          (row.brand !== null && engineToBrand(prev.key) === row.brand))
                           ? null
                           : { key: row.engine, label: row.accountName },
                       );
@@ -1106,7 +1240,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                     justifyContent: "space-between",
                     gap: 12,
                     cursor: "pointer",
-                    background: isHeatmapFocused ? "var(--m-card-soft)" : "transparent",
+                    background: isHeatmapFocused ? "var(--m-subtle)" : "transparent",
                     transition: "background-color 140ms ease",
                   }}
                 >
@@ -1125,7 +1259,11 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                         flexShrink: 0,
                       }}
                     >
-                      <BrandLogoIcon brand={row.brand} size={17} />
+                      {row.brand ? (
+                        <BrandLogoIcon brand={row.brand} size={17} />
+                      ) : (
+                        <Cpu size={15} strokeWidth={1.8} />
+                      )}
                     </span>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
@@ -1262,8 +1400,20 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                       })}
                     </div>
                   ) : (
-                    <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                      {row.fallbackLabel}
+                    <span
+                      className="tp-tabular"
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: row.usageSummary ? 500 : 400,
+                        color: row.usageSummary ? "var(--m-ink-2)" : "var(--m-ink-3)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        maxWidth: 185,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {row.usageSummary ?? row.fallbackLabel}
                     </span>
                   )}
                 </div>
@@ -1282,34 +1432,44 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
           onClearProvider={() => setSelectedHeatmapProvider(null)}
         />
 
-        {/* 4. 远程能力与连接（远程控制 Mac + 宿主机连接） */}
+        {/* 4. 远程控制（我的 Mac + 好友远程控制权限） */}
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid rgba(0, 0, 0, 0.045)",
-            background: "var(--m-surface)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
+            border: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-elevated)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
             overflow: "hidden",
           }}
         >
-          <button
-            type="button"
-            onClick={() => setRemoteControlOpen(true)}
-            className="tp-tap"
+          {/* Header Row: 远程控制 + Toggle Switch + Open Screen */}
+          <div
             style={{
-              width: "100%",
-              minHeight: 54,
-              padding: "12px 16px",
-              border: "none",
-              background: "transparent",
-              color: "var(--m-ink)",
+              padding: "13px 16px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 10,
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <button
+              type="button"
+              onClick={() => setRemoteControlOpen(true)}
+              className="tp-tap"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: 0,
+                border: "none",
+                background: "transparent",
+                color: "var(--m-ink)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-start",
+                gap: 10,
+                textAlign: "left",
+              }}
+            >
               <span
                 style={{
                   width: 32,
@@ -1323,30 +1483,186 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                   color: "var(--m-ink)",
                 }}
               >
-                <Monitor size={16} strokeWidth={1.9} />
+                <Monitor size={16} strokeWidth={1.85} />
               </span>
-              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1 }}>
-                <span style={{ fontSize: 14, fontWeight: 620 }}>远程控制 Mac</span>
-                <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
-                  屏幕画面 · 点击输入 · 防休眠与系统控制
+              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, color: "var(--m-ink)" }}>远程控制</span>
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 400,
+                    color: "var(--m-ink-3)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "100%",
+                  }}
+                >
+                  {macHostName} · {mobileConnectInfo?.remoteControlEnabled ? "点击打开实时画面" : "开启后可远程操控"}
                 </span>
               </span>
-            </span>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12,
-                fontWeight: 600,
-                color: mobileConnectInfo?.remoteControlEnabled ? "var(--status-online)" : "var(--m-ink-3)",
-                flexShrink: 0,
-              }}
-            >
-              <span>{mobileConnectInfo?.remoteControlEnabled ? "已开启" : "去开启"}</span>
-              <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
-            </span>
-          </button>
+            </button>
+
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(mobileConnectInfo?.remoteControlEnabled)}
+                aria-label="切换 Mac 远程控制开关"
+                disabled={togglingRemoteControl || !api}
+                onClick={() => void handleToggleRemoteControl()}
+                style={{
+                  width: 40,
+                  height: 24,
+                  borderRadius: 999,
+                  border: "0.5px solid var(--edge-hairline)",
+                  background: mobileConnectInfo?.remoteControlEnabled
+                    ? "var(--m-capsule-bg)"
+                    : "var(--m-subtle)",
+                  padding: 2,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: mobileConnectInfo?.remoteControlEnabled ? "flex-end" : "flex-start",
+                  cursor: api ? "pointer" : "default",
+                  opacity: togglingRemoteControl ? 0.55 : 1,
+                  transition: "background-color 160ms ease",
+                }}
+              >
+                <span
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: 999,
+                    background: mobileConnectInfo?.remoteControlEnabled
+                      ? "var(--m-capsule-ink)"
+                      : "var(--bg-elevated)",
+                    boxShadow: "0 1px 2px rgba(0, 0, 0, 0.16)",
+                  }}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRemoteControlOpen(true)}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--edge-hairline)",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  gap: 3,
+                }}
+              >
+                <span>画面</span>
+                <ChevronRight size={12.5} style={{ color: "var(--m-ink-3)" }} />
+              </button>
+            </div>
+          </div>
+
+          {/* Friend Remote Control Policies (每次审批 / 始终允许 / 禁止) */}
+          {acceptedFriends.length > 0 && (
+            <div className="tp-hairline-t" style={{ padding: "10px 16px 12px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  marginBottom: 8,
+                }}
+              >
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                  好友远程控制权限
+                </span>
+                <span className="tp-tabular" style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                  {acceptedFriends.length} 位好友
+                </span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {acceptedFriends.map((friend) => {
+                  const currentPolicy: FriendRemoteControlPolicy =
+                    friendPolicyOverrides[friend.id] ?? friend.remoteControlPolicy ?? "off";
+                  const isBusy = busyFriendPolicyId === friend.id;
+                  return (
+                    <div
+                      key={friend.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                        <PersonAvatar
+                          name={friend.name}
+                          avatarUrl={resolveMediaUrl(friend.avatarUrl, apiBase)}
+                          size={26}
+                          online={friend.status === "online"}
+                        />
+                        <span
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 500,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {friend.name}
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 2,
+                          padding: 2,
+                          borderRadius: 999,
+                          background: "var(--m-subtle)",
+                          flexShrink: 0,
+                          opacity: isBusy ? 0.6 : 1,
+                        }}
+                      >
+                        {REMOTE_POLICY_OPTIONS.map((opt) => {
+                          const active = currentPolicy === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={isBusy || !api}
+                              onClick={() => void handleSetFriendRemotePolicy(friend.id, opt.value)}
+                              style={{
+                                height: 24,
+                                padding: "0 8px",
+                                borderRadius: 999,
+                                border: "none",
+                                background: active ? "var(--bg-elevated)" : "transparent",
+                                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                                fontSize: 11,
+                                fontWeight: active ? 500 : 400,
+                                cursor: api ? "pointer" : "default",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <button
             type="button"
@@ -1390,8 +1706,8 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                 <Wifi size={15.5} strokeWidth={1.9} />
               </span>
               <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1 }}>
-                <span style={{ fontSize: 14, fontWeight: 600 }}>远程连接与 Tailscale</span>
-                <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                <span style={{ fontSize: 14, fontWeight: 500 }}>远程连接与 Tailscale</span>
+                <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
                   {macHostName} · {connectionChannelLabel}
                 </span>
               </span>
@@ -1402,7 +1718,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                 alignItems: "center",
                 gap: 6,
                 fontSize: 12,
-                fontWeight: 600,
+                fontWeight: 500,
                 color: macOnline ? "var(--status-online)" : "var(--m-ink-3)",
                 flexShrink: 0,
               }}
@@ -1417,9 +1733,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
         <div
           style={{
             borderRadius: 20,
-            border: "0.5px solid rgba(0, 0, 0, 0.045)",
-            background: "var(--m-surface)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.03)",
+            border: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-elevated)",
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
             overflow: "hidden",
           }}
         >

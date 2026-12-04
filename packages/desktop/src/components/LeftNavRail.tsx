@@ -36,6 +36,7 @@ import {
   AccountDetailModal,
   clampQuotaPct,
   formatQuotaResetCountdown,
+  formatQuotaUsageSummary,
   getPlatformLogoSlug,
   getPlatformName,
   hasLiveQuotaSignal,
@@ -217,17 +218,23 @@ function buildAccountQuotaRow(
 
   const metrics = buildWindowMetrics(fiveHourLeft, sevenDayLeft, modelAvgLeft);
   const tokensToday = q?.tokensToday ?? 0;
+  const usageSummary = formatQuotaUsageSummary(q);
+  const planLabel = q?.planLabel?.trim();
 
   let summaryText: string;
   if (!available && metrics.bars.length === 0) {
     summaryText = "已配置";
   } else if (metrics.summaryText) {
     summaryText = metrics.summaryText;
+  } else if (usageSummary) {
+    summaryText = usageSummary;
   } else if (tokensToday > 0) {
     summaryText =
       tokensToday >= 1000
         ? `今日 ${(tokensToday / 1000).toFixed(1)}k tok`
         : `今日 ${tokensToday} tok`;
+  } else if (planLabel) {
+    summaryText = `${planLabel} · 已就绪`;
   } else {
     summaryText = "已就绪";
   }
@@ -878,7 +885,8 @@ export function LeftNavRail() {
 
                           {row.summaryText ? (
                             <span
-                              className="tp-tabular shrink-0 whitespace-nowrap"
+                              title={row.summaryText}
+                              className="tp-tabular max-w-[168px] shrink-0 truncate whitespace-nowrap"
                               style={{
                                 fontSize: 10.5,
                                 color: !row.available

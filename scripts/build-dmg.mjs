@@ -261,12 +261,21 @@ function hasKeychainNotaryProfile(profile) {
   try {
     execFileSync(
       "security",
-      ["find-generic-password", "-s", `com.apple.gke.notary.tool.saved-creds.${profile}`],
+      ["find-generic-password", "-l", `com.apple.gke.notary.tool.saved-creds.${profile}`],
       { stdio: "ignore" },
     );
     return true;
   } catch {
-    return false;
+    try {
+      execFileSync(
+        "xcrun",
+        ["notarytool", "history", "--keychain-profile", profile, "--output-format", "json"],
+        { stdio: "ignore", timeout: 15_000 },
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -340,12 +349,96 @@ if (fs.existsSync(tailnetBinSrc)) {
   console.warn(`[build-dmg] Warning: embedded sidecar not found at ${tailnetBinSrc}; skipping bundle`);
 }
 
-// 6. Sign the app bundle (prefers Developer ID Application w/ Hardened Runtime, falls back to Apple Development or ad-hoc)
-execFileSync(
-  "codesign",
-  ["--force", "--deep", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
-  { stdio: "inherit" },
-);
+// 6. Sign the app bundle (prefers Developer ID Application w/ Hardened Runtime inside-out signing, falls back to Apple Development or ad-hoc)
+const ENTITLEMENTS_PATH = path.join(REPO_ROOT, "scripts/entitlements.mac.plist");
+const ENTITLEMENT_FLAGS =
+  IS_DEVELOPER_ID && fs.existsSync(ENTITLEMENTS_PATH)
+    ? ["--entitlements", ENTITLEMENTS_PATH]
+    : [];
+
+if (IS_DEVELOPER_ID) {
+  const signFile = (targetPath, withEntitlements = false) => {
+    execFileSync(
+      "codesign",
+      [
+        "--force",
+        ...RUNTIME_SIGN_FLAGS,
+        ...(withEntitlements ? ENTITLEMENT_FLAGS : []),
+        "--sign",
+        CODESIGN_IDENTITY,
+        targetPath,
+      ],
+      { stdio: "pipe" },
+    );
+  };
+
+  // Walk Contents/Frameworks and Contents/Resources to sign nested libraries/addons inside-out
+  const collectByExt = (dir, exts, out = []) => {
+    if (!fs.existsSync(dir)) return out;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        collectByExt(full, exts, out);
+      } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+
+  const frameworksDir = path.join(APP_DEST, "Contents/Frameworks");
+  const resourcesDir = path.join(APP_DEST, "Contents/Resources");
+
+  // 6a. Sign all .dylib / .so / .node binaries first
+  const nestedLibs = [
+    ...collectByExt(frameworksDir, [".dylib", ".so", ".node"]),
+    ...collectByExt(resourcesDir, [".dylib", ".so", ".node"]),
+  ];
+  for (const lib of nestedLibs) {
+    signFile(lib, false);
+  }
+  console.log(`[build-dmg] Signed ${nestedLibs.length} nested libraries/addons`);
+
+  // 6b. Sign nested helper executables inside frameworks (e.g. chrome_crashpad_handler, ShipIt)
+  const extraExecs = [
+    path.join(frameworksDir, "Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler"),
+    path.join(frameworksDir, "Squirrel.framework/Versions/A/Resources/ShipIt"),
+  ];
+  for (const bin of extraExecs) {
+    if (fs.existsSync(bin)) signFile(bin, false);
+  }
+
+  // 6c. Sign nested Helper .app bundles with Electron Hardened Runtime entitlements
+  if (fs.existsSync(frameworksDir)) {
+    for (const entry of fs.readdirSync(frameworksDir)) {
+      const full = path.join(frameworksDir, entry);
+      if (entry.endsWith(".app")) {
+        signFile(full, true);
+      }
+    }
+    // 6d. Sign .framework bundles
+    for (const entry of fs.readdirSync(frameworksDir)) {
+      const full = path.join(frameworksDir, entry);
+      if (entry.endsWith(".framework")) {
+        signFile(full, false);
+      }
+    }
+  }
+
+  // 6e. Finally sign the top-level .app bundle with entitlements
+  execFileSync(
+    "codesign",
+    ["--force", ...RUNTIME_SIGN_FLAGS, ...ENTITLEMENT_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
+    { stdio: "inherit" },
+  );
+} else {
+  execFileSync(
+    "codesign",
+    ["--force", "--deep", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
+    { stdio: "inherit" },
+  );
+}
 
 // 6b. Mandatory pre-DMG verification of bundled @number0/iroh native addon
 const bundledPlatDir = path.join(irohDestDir, platPkgName);

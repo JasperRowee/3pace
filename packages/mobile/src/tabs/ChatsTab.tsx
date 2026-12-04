@@ -468,12 +468,13 @@ export function ChatsTab({
                 border:
                   assistantThread && activeThreadId === assistantThread.id
                     ? "1px solid var(--m-border-strong)"
-                    : "0.5px solid var(--m-hairline)",
+                    : "0.5px solid var(--edge-hairline)",
                 borderRadius: 22,
                 background:
                   assistantThread && activeThreadId === assistantThread.id
                     ? "var(--m-subtle)"
-                    : "var(--m-card-soft)",
+                    : "var(--bg-elevated)",
+                boxShadow: "0 2px 10px rgba(0, 0, 0, 0.04)",
                 padding: "16px 18px 14px",
                 display: "flex",
                 flexDirection: "column",
@@ -498,9 +499,9 @@ export function ChatsTab({
                       borderRadius: 999,
                       background: "var(--m-capsule-bg)",
                       color: "var(--m-capsule-ink)",
-                      border: "2px solid var(--m-card-soft)",
+                      border: "2px solid var(--bg-elevated)",
                       fontSize: 10.5,
-                      fontWeight: 700,
+                      fontWeight: 500,
                       display: "inline-flex",
                       alignItems: "center",
                       justifyContent: "center",
@@ -515,7 +516,7 @@ export function ChatsTab({
                 <span
                   style={{
                     fontSize: 15.5,
-                    fontWeight: 680,
+                    fontWeight: 500,
                     letterSpacing: "-0.015em",
                     color: "var(--m-ink)",
                   }}
@@ -665,7 +666,7 @@ export function ChatsTab({
                   background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
                   color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
                   fontSize: 12,
-                  fontWeight: active ? 620 : 500,
+                  fontWeight: active ? 500 : 400,
                   whiteSpace: "nowrap",
                   cursor: "pointer",
                   flexShrink: 0,

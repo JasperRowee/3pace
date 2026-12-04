@@ -18,7 +18,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, PageHeader } from "../components/Page.tsx";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -132,11 +132,48 @@ export function InboxView() {
   const [optimisticReadIds, setOptimisticReadIds] = useState<Record<string, boolean>>({});
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
   const [optimisticFeedback, setOptimisticFeedback] = useState<Record<string, "always" | "less">>({});
+  const didInitialAutoMarkRef = useRef(false);
+  const autoMarkedIdsRef = useRef<Set<string>>(new Set());
+  const autoMarkingRef = useRef(false);
 
   const rawInbox = useMemo<ExtendedInboxItem[]>(() => {
     const list = (snapshot as SnapshotWithInbox).inbox ?? [];
     return [...list].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   }, [snapshot]);
+
+  // Auto-mark all inbox items read on entering Inbox, and whenever new unread non-pending items arrive
+  useEffect(() => {
+    const unreadNonPendingIds = rawInbox
+      .filter((item) => !item.read && item.status !== "pending" && !autoMarkedIdsRef.current.has(item.id))
+      .map((item) => item.id);
+
+    const shouldInitialMark = !didInitialAutoMarkRef.current;
+    if (!shouldInitialMark && unreadNonPendingIds.length === 0) return;
+    if (autoMarkingRef.current) return;
+
+    didInitialAutoMarkRef.current = true;
+    autoMarkingRef.current = true;
+    for (const id of unreadNonPendingIds) {
+      autoMarkedIdsRef.current.add(id);
+    }
+
+    if (unreadNonPendingIds.length > 0) {
+      setOptimisticReadIds((prev) => {
+        const next = { ...prev };
+        for (const id of unreadNonPendingIds) next[id] = true;
+        return next;
+      });
+    }
+
+    void desktopApi
+      .markInboxRead({ bucket: "all" })
+      .then((ok) => {
+        if (ok) void refreshSnapshot();
+      })
+      .finally(() => {
+        autoMarkingRef.current = false;
+      });
+  }, [rawInbox, refreshSnapshot]);
 
   const reminderItems = useMemo(
     () => rawInbox.filter((item) => isReminderCoreItem(item)),
@@ -489,7 +526,7 @@ export function InboxView() {
                   </div>
                 </div>
                 <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  点击卡片查看详情即自动标为已读
+                  进入收件箱后已自动标为已读，待审批与邀请保留操作
                 </span>
               </div>
 

@@ -21,6 +21,9 @@ export interface LiveProviderQuotaSnapshot {
   sevenDayLeftPct: number | null;
   sevenDayResetsAt: string | null;
   planLabel: string | null;
+  planName?: string | null;
+  usageNote?: string | null;
+  recent7dTokens?: number | null;
   modelQuotas?: Array<{ name: string; leftPct: number; resetsAt?: string | null }>;
   subscriptionActiveUntil?: string | null;
   inferredRenewalDay?: number | null;
@@ -793,10 +796,108 @@ function formatGrokPlanLabel(rawTier?: string | null, hasOidcPersonal?: boolean)
   return "Grok Build CLI";
 }
 
+export function formatGrokRecent7dUsageNote(recent7dTokens: number): string {
+  const safe = Number.isFinite(recent7dTokens) ? Math.max(0, Math.round(recent7dTokens)) : 0;
+  if (safe >= 10_000) {
+    const wan = safe / 10_000;
+    const formatted = wan >= 100 ? Math.round(wan).toString() : wan.toFixed(1).replace(/\.0$/, "");
+    return `近 7 日已用 ${formatted}万`;
+  }
+  if (safe > 0) {
+    return `近 7 日已用 ${safe.toLocaleString("en-US")} tokens`;
+  }
+  return "近 7 日暂无用量";
+}
+
+function extractEffectiveTokens(rec: Record<string, unknown>): number {
+  const input = typeof rec.inputTokens === "number" && Number.isFinite(rec.inputTokens) ? rec.inputTokens : 0;
+  const output = typeof rec.outputTokens === "number" && Number.isFinite(rec.outputTokens) ? rec.outputTokens : 0;
+  if (input > 0 || output > 0) return Math.max(0, input + output);
+  const total = typeof rec.totalTokens === "number" && Number.isFinite(rec.totalTokens) ? rec.totalTokens : 0;
+  return Math.max(0, total);
+}
+
+export function scanGrokRecent7dTokens(profileDir: string, nowMs = Date.now()): number {
+  const cutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const sessionsCandidates = [
+    path.join(profileDir, ".grok", "sessions"),
+    path.join(profileDir, "sessions"),
+  ];
+  const sessionsRoot = sessionsCandidates.find((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (!sessionsRoot) return 0;
+
+  let totalTokens = 0;
+  let workspaceEntries: fs.Dirent[] = [];
+  try {
+    workspaceEntries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  for (const wsEntry of workspaceEntries) {
+    if (!wsEntry.isDirectory()) continue;
+    const wsDir = path.join(sessionsRoot, wsEntry.name);
+    let sessionEntries: fs.Dirent[] = [];
+    try {
+      sessionEntries = fs.readdirSync(wsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const sessEntry of sessionEntries) {
+      if (!sessEntry.isDirectory()) continue;
+      const usagePath = path.join(wsDir, sessEntry.name, "usage.json");
+      let mtimeMs = 0;
+      try {
+        const st = fs.statSync(usagePath);
+        if (!st.isFile()) continue;
+        mtimeMs = st.mtimeMs;
+        // Skip files clearly untouched for > 8 days
+        if (mtimeMs < cutoffMs - 86_400_000) continue;
+      } catch {
+        continue;
+      }
+
+      const data = readJsonFileSafe(usagePath);
+      if (!data) continue;
+
+      const updatedAtMs =
+        typeof data.updatedAt === "string" && !Number.isNaN(Date.parse(data.updatedAt))
+          ? Date.parse(data.updatedAt)
+          : mtimeMs;
+
+      if (Array.isArray(data.turns) && data.turns.length > 0) {
+        for (const turnRaw of data.turns) {
+          if (!turnRaw || typeof turnRaw !== "object") continue;
+          const turn = turnRaw as Record<string, unknown>;
+          const turnTs =
+            typeof turn.endedAt === "string" && !Number.isNaN(Date.parse(turn.endedAt))
+              ? Date.parse(turn.endedAt)
+              : updatedAtMs;
+          if (turnTs >= cutoffMs) {
+            totalTokens += extractEffectiveTokens(turn);
+          }
+        }
+      } else if (data.session && typeof data.session === "object" && updatedAtMs >= cutoffMs) {
+        totalTokens += extractEffectiveTokens(data.session as Record<string, unknown>);
+      }
+    }
+  }
+
+  return Math.max(0, Math.round(totalTokens));
+}
+
 export function parseGrokLocalAuthAndConfig(
   authData: Record<string, unknown> | null,
   configToml: string | null,
   settingsCacheData?: Record<string, unknown> | null,
+  recent7dTokens?: number | null,
 ): LiveProviderQuotaSnapshot | null {
   let authenticated = false;
   let detectedTier: string | null = null;
@@ -920,11 +1021,27 @@ export function parseGrokLocalAuthAndConfig(
     }
   }
 
-  if (!authenticated && !hasConfig && !fiveHourAvailable && !sevenDayAvailable) {
+  const hasUsageTokens = typeof recent7dTokens === "number" && Number.isFinite(recent7dTokens) && recent7dTokens > 0;
+  if (!authenticated && !hasConfig && !fiveHourAvailable && !sevenDayAvailable && !hasUsageTokens) {
     return null;
   }
 
   const inferredRenewalDay = inferRenewalDayFromIso(subscriptionActiveUntil);
+  const planName =
+    authenticated || hasUsageTokens
+      ? formatGrokPlanLabel(detectedTier, hasOidcPersonal || (!detectedTier && (authenticated || hasUsageTokens)))
+      : "Grok Build CLI";
+  const normalizedRecent7dTokens =
+    typeof recent7dTokens === "number" && Number.isFinite(recent7dTokens)
+      ? Math.max(0, Math.round(recent7dTokens))
+      : null;
+  const usageSuffix =
+    normalizedRecent7dTokens !== null && normalizedRecent7dTokens > 0
+      ? formatGrokRecent7dUsageNote(normalizedRecent7dTokens)
+      : null;
+  const usageNote = usageSuffix ? `${planName} · ${usageSuffix}` : null;
+  const planLabel = usageNote ?? planName;
+
   return {
     fiveHourAvailable,
     fiveHourUsedPct,
@@ -934,9 +1051,10 @@ export function parseGrokLocalAuthAndConfig(
     weeklyUsedPct,
     sevenDayLeftPct,
     sevenDayResetsAt,
-    planLabel: authenticated
-      ? formatGrokPlanLabel(detectedTier, hasOidcPersonal)
-      : "Grok Build CLI",
+    planLabel,
+    planName,
+    ...(usageNote ? { usageNote } : {}),
+    ...(normalizedRecent7dTokens !== null ? { recent7dTokens: normalizedRecent7dTokens } : {}),
     ...(subscriptionActiveUntil ? { subscriptionActiveUntil } : {}),
     ...(inferredRenewalDay !== null ? { inferredRenewalDay } : {}),
     liveCheckedAt: new Date().toISOString(),
@@ -973,7 +1091,8 @@ export async function fetchGrokLiveQuota(profileDir: string): Promise<LiveProvid
     if (settingsCacheData) break;
   }
 
-  return parseGrokLocalAuthAndConfig(authData, configToml, settingsCacheData);
+  const recent7dTokens = scanGrokRecent7dTokens(profileDir);
+  return parseGrokLocalAuthAndConfig(authData, configToml, settingsCacheData, recent7dTokens);
 }
 
 export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
@@ -1037,6 +1156,9 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
           ? {
               ...prevSnap,
               planLabel: snapshot.planLabel ?? prevSnap.planLabel,
+              planName: snapshot.planName ?? prevSnap.planName ?? null,
+              usageNote: snapshot.usageNote ?? prevSnap.usageNote ?? null,
+              recent7dTokens: snapshot.recent7dTokens ?? prevSnap.recent7dTokens ?? null,
               subscriptionActiveUntil: snapshot.subscriptionActiveUntil ?? prevSnap.subscriptionActiveUntil ?? null,
               inferredRenewalDay: snapshot.inferredRenewalDay ?? prevSnap.inferredRenewalDay ?? null,
               liveCheckedAt: snapshot.liveCheckedAt,

@@ -647,9 +647,14 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const id = body.id ?? makeId("grp");
         const threadId = body.threadId ?? `thr_${id}`;
         const proj = body.projectId ? snap.projects.find((p) => p.id === body.projectId) : null;
-        const defaultResponder = body.defaultResponder ?? { kind: "auto" };
-        const recipientRouting =
-          body.recipientRouting ?? (defaultResponder.kind === "auto" ? "auto" : "by_member");
+        const memberFriendIds = Array.isArray(body.memberFriendIds) ? [...new Set(body.memberFriendIds)] : [];
+        const isMultiHuman = memberFriendIds.length > 0;
+        const defaultResponder: Group["defaultResponder"] = isMultiHuman
+          ? { kind: "mention_only" }
+          : (body.defaultResponder ?? { kind: "auto" });
+        const recipientRouting: Group["recipientRouting"] = isMultiHuman
+          ? (body.recipientRouting && body.recipientRouting !== "auto" ? body.recipientRouting : "by_member")
+          : (body.recipientRouting ?? (defaultResponder.kind === "auto" ? "auto" : "by_member"));
         const initialBotIds = body.memberBotIds ?? (snap.bots[0] ? [snap.bots[0].id] : []);
         assertOwnedBotChanges(snap, [], initialBotIds);
         const group: Group = {
@@ -657,7 +662,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           name: body.name ?? "新建讨论群",
           projectId: body.projectId ?? null,
           ownerNodeId: body.ownerNodeId ?? (snap.me.irohNodeId || null),
-          memberFriendIds: body.memberFriendIds ?? [],
+          memberFriendIds,
           memberBotIds: initialBotIds,
           defaultResponder,
           recipientRouting,
@@ -697,6 +702,9 @@ export function handleEntityMutations(store: ThreePaceStore) {
           assertOwnedBotChanges(snap, group.memberBotIds ?? [], body.memberBotIds);
         }
         Object.assign(group, body, { id: group.id });
+        if (Array.isArray(body.memberFriendIds)) {
+          group.memberFriendIds = [...new Set(body.memberFriendIds)];
+        }
         if ("activeWorkflowId" in body) {
           group.activeWorkflowId = body.activeWorkflowId ?? null;
         }
@@ -716,6 +724,14 @@ export function handleEntityMutations(store: ThreePaceStore) {
         } else if ("defaultResponder" in body && body.defaultResponder && !("recipientRouting" in body)) {
           if (body.defaultResponder.kind === "auto") group.recipientRouting = "auto";
           else if (group.recipientRouting === "auto") group.recipientRouting = "by_member";
+        }
+        // Multi-human group rule: whenever more than 1 human is in the group,
+        // automatically cancel default bot responder so humans can chat freely.
+        if (group.memberFriendIds.length > 0) {
+          group.defaultResponder = { kind: "mention_only" };
+          if (!group.recipientRouting || group.recipientRouting === "auto") {
+            group.recipientRouting = "by_member";
+          }
         }
         if (Array.isArray(body.normDocs)) {
           group.normDocs = sanitizeNormDocs(body.normDocs, group.id, now);
@@ -974,7 +990,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         for (const group of snap.groups) {
           group.memberBotIds = group.memberBotIds.filter((id) => id !== botId);
           if (group.defaultResponder?.kind === "bot" && group.defaultResponder.botId === botId) {
-            group.defaultResponder = { kind: "auto" };
+            group.defaultResponder = group.memberFriendIds.length > 0 ? { kind: "mention_only" } : { kind: "auto" };
           }
         }
         for (const project of snap.projects) {

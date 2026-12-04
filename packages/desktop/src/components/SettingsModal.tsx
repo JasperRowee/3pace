@@ -1,6 +1,6 @@
 import type { AiEngineId, EngineAccountStatus } from "@3pace/shared";
 import { Modal } from "@3pace/ui";
-import { Cpu, Database, Mic, Shield, ShieldCheck, SlidersHorizontal, Smartphone } from "lucide-react";
+import { Cpu, Database, Mic, Monitor, Shield, ShieldCheck, SlidersHorizontal, Smartphone } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
   desktopApi,
@@ -17,20 +17,21 @@ import { applyTtsPrefs } from "../lib/tts.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 import { AiSettingsTab } from "./settings/AiSettingsTab.tsx";
-import { ConnectSettingsTab } from "./settings/ConnectSettingsTab.tsx";
+import { ConnectSettingsTab, RemoteControlSettingsTab } from "./settings/ConnectSettingsTab.tsx";
 import { DataSettingsTab } from "./settings/DataSettingsTab.tsx";
 import { GeneralSettingsTab } from "./settings/GeneralSettingsTab.tsx";
 import { SecurityVaultTab } from "./settings/SecurityVaultTab.tsx";
 import { SystemPermissionsTab } from "./settings/SystemPermissionsTab.tsx";
 import { VoiceSettingsTab } from "./settings/VoiceSettingsTab.tsx";
 
-export type SettingsTab = "general" | "permissions" | "ai" | "connect" | "voice" | "security" | "data";
+export type SettingsTab = "general" | "permissions" | "ai" | "connect" | "remote" | "voice" | "security" | "data";
 
 const TABS: Array<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: "general", label: "通用", Icon: SlidersHorizontal },
   { id: "permissions", label: "系统权限", Icon: ShieldCheck },
   { id: "ai", label: "模型与账号", Icon: Cpu },
   { id: "connect", label: "连接与手机", Icon: Smartphone },
+  { id: "remote", label: "远程控制", Icon: Monitor },
   { id: "voice", label: "语音", Icon: Mic },
   { id: "security", label: "权限与密钥", Icon: Shield },
   { id: "data", label: "数据", Icon: Database },
@@ -74,16 +75,13 @@ export function SettingsModal() {
   const [dataDir, setDataDir] = useState("~/.3pace");
   const [stats, setStats] = useState<StorageAndUsageStatsClient | null>(null);
 
-  // AI & Telegram state
+  // AI state
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [configEngine, setConfigEngine] = useState<AiEngineId>("claude");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
-  const [telegramBotToken, setTelegramBotToken] = useState("");
-  const [telegramChatId, setTelegramChatId] = useState("");
-  const [telegramConfigured, setTelegramConfigured] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [configFeedback, setConfigFeedback] = useState<string | null>(null);
 
@@ -132,10 +130,6 @@ export function SettingsModal() {
       if (res) {
         setEngines(res.engines);
         if (res.defaultEngine) setConfigEngine(res.defaultEngine);
-        if (res.telegram) {
-          setTelegramConfigured(Boolean(res.telegram.botTokenConfigured));
-          if (res.telegram.chatId) setTelegramChatId(res.telegram.chatId);
-        }
         const matched = res.engines.find((e) => e.engine === (res.defaultEngine ?? configEngine)) ?? res.engines[0];
         if (matched) {
           setBaseUrl(matched.baseUrl ?? "");
@@ -171,7 +165,7 @@ export function SettingsModal() {
   useEffect(() => {
     if (!settingsOpen) return;
     void loadCoreSettings();
-    if (tab === "ai" || tab === "connect") void loadEnginesStatus();
+    if (tab === "ai") void loadEnginesStatus();
     if (tab === "connect") void loadPairing();
     if (tab === "voice") void loadVoice();
     if (tab === "data") void loadUpdater();
@@ -210,12 +204,9 @@ export function SettingsModal() {
         apiKey: apiKey.trim() || undefined,
         baseUrl: baseUrl.trim() || undefined,
         defaultModel: defaultModel.trim() || undefined,
-        telegramBotToken: telegramBotToken.trim() || undefined,
-        telegramChatId: telegramChatId.trim() || undefined,
       });
       if (res.ok) {
         setApiKey("");
-        setTelegramBotToken("");
         setConfigFeedback("已保存配置并同步到本机引擎服务");
         await loadEnginesStatus();
         await refreshSnapshot();
@@ -350,21 +341,17 @@ export function SettingsModal() {
               pairing={pairing}
               p2pSync={p2pSync}
               irohNodeId={snapshot.me.irohNodeId}
-              telegramConfigured={telegramConfigured}
-              telegramBotToken={telegramBotToken}
-              telegramChatId={telegramChatId}
-              savingTelegram={savingConfig}
-              onTelegramTokenChange={setTelegramBotToken}
-              onTelegramChatIdChange={setTelegramChatId}
-              onSaveTelegram={() => void handleSaveEngineConfig()}
               onOpenMobilePreview={() => {
                 setSettingsOpen(false);
                 setMobilePreviewOpen(true);
               }}
+              onOpenRemoteControl={() => setTab("remote")}
               onRefreshPairing={() => void loadPairing()}
               onPatchSettings={patchSettings}
             />
           ) : null}
+
+          {tab === "remote" ? <RemoteControlSettingsTab /> : null}
 
           {tab === "voice" ? (
             <VoiceSettingsTab

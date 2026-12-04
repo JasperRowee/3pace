@@ -1,17 +1,19 @@
-import { Button, Switch } from "@3pace/ui";
+import type { FriendRemoteControlPolicy } from "@3pace/shared";
+import { Button, PersonAvatar, SegmentedControl, Switch } from "@3pace/ui";
 import {
+  ArrowRight,
   Check,
-  ChevronDown,
-  ChevronRight,
   Copy,
   ExternalLink,
   KeyRound,
   Laptop,
+  Monitor,
   Power,
   RefreshCw,
   Smartphone,
+  Users,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   type MobileConnectStatusClient,
   type P2pSyncStatusClient,
@@ -21,6 +23,7 @@ import {
   type UserSettingsClient,
   desktopApi,
 } from "../../lib/api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 function formatLastSeen(ts: number): string {
@@ -58,14 +61,8 @@ export function ConnectSettingsTab({
   pairing,
   p2pSync,
   irohNodeId,
-  telegramConfigured,
-  telegramBotToken,
-  telegramChatId,
-  savingTelegram,
-  onTelegramTokenChange,
-  onTelegramChatIdChange,
-  onSaveTelegram,
   onOpenMobilePreview,
+  onOpenRemoteControl,
   onRefreshPairing,
   onPatchSettings,
 }: {
@@ -73,34 +70,18 @@ export function ConnectSettingsTab({
   pairing: PairingInfoClient | null;
   p2pSync: P2pSyncStatusClient | null;
   irohNodeId: string;
-  telegramConfigured: boolean;
-  telegramBotToken: string;
-  telegramChatId: string;
-  savingTelegram: boolean;
-  onTelegramTokenChange: (v: string) => void;
-  onTelegramChatIdChange: (v: string) => void;
-  onSaveTelegram: () => void;
   onOpenMobilePreview: () => void;
+  onOpenRemoteControl?: () => void;
   onRefreshPairing: () => void;
   onPatchSettings: (patch: Record<string, unknown>) => Promise<void>;
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [showTelegram, setShowTelegram] = useState(false);
   const [mobileConnect, setMobileConnect] = useState<MobileConnectStatusClient | null>(null);
   const [customDomainDraft, setCustomDomainDraft] = useState("");
   const [savingRemote, setSavingRemote] = useState(false);
-  const [savingRemoteControl, setSavingRemoteControl] = useState(false);
-  const [remoteControlStatus, setRemoteControlStatus] = useState<RemoteControlStatusClient | null>(null);
   const [rotatingToken, setRotatingToken] = useState(false);
   const [tokenRotatedNotice, setTokenRotatedNotice] = useState(false);
   const [qrMode, setQrMode] = useState<"pair" | "lan">("pair");
-
-  const loadRemoteControlStatus = useCallback(async () => {
-    const res = await desktopApi.fetchRemoteControlStatus();
-    if (res) {
-      setRemoteControlStatus(res);
-    }
-  }, []);
 
   const loadMobileConnect = useCallback(async (syncDraft = false) => {
     const res = await desktopApi.fetchMobileConnect();
@@ -108,9 +89,6 @@ export function ConnectSettingsTab({
       setMobileConnect(res);
       if (syncDraft) {
         setCustomDomainDraft(res.customDomain);
-      }
-      if (!res.remoteControlEnabled) {
-        setRemoteControlStatus(null);
       }
     }
   }, []);
@@ -134,19 +112,6 @@ export function ConnectSettingsTab({
     }, 3_000);
     return () => window.clearInterval(timer);
   }, [mobileConnect?.tunnelEnabled, mobileConnect?.tunnelStatus, loadMobileConnect]);
-
-  // Load and gently refresh remote control live status while enabled
-  useEffect(() => {
-    if (!mobileConnect?.remoteControlEnabled) {
-      setRemoteControlStatus(null);
-      return;
-    }
-    void loadRemoteControlStatus();
-    const timer = window.setInterval(() => {
-      void loadRemoteControlStatus();
-    }, 5_000);
-    return () => window.clearInterval(timer);
-  }, [mobileConnect?.remoteControlEnabled, loadRemoteControlStatus]);
 
   const copyText = async (key: string, text: string) => {
     await navigator.clipboard.writeText(text);
@@ -199,31 +164,9 @@ export function ConnectSettingsTab({
     }
   };
 
-  const handleToggleRemoteControl = async (enabled: boolean) => {
-    setSavingRemoteControl(true);
-    try {
-      const updated = await desktopApi.updateMobileConnectConfig({
-        remoteControlEnabled: enabled,
-      });
-      if (updated) {
-        setMobileConnect(updated);
-        if (updated.remoteControlEnabled) {
-          void loadRemoteControlStatus();
-        } else {
-          setRemoteControlStatus(null);
-        }
-      }
-    } finally {
-      setSavingRemoteControl(false);
-    }
-  };
-
   const handleRefreshAll = () => {
     onRefreshPairing();
     void loadMobileConnect(false);
-    if (mobileConnect?.remoteControlEnabled) {
-      void loadRemoteControlStatus();
-    }
   };
 
   const pairedDevices = pairing?.pairedDevices ?? [];
@@ -574,100 +517,20 @@ export function ConnectSettingsTab({
         />
       </SettingsGroup>
 
-      <SettingsGroup
-        title="手机远程控制本机"
-        hint={
-          <span
-            className="inline-flex items-center gap-1.5"
-            style={{ color: mobileConnect?.remoteControlEnabled ? "var(--ink-secondary)" : "var(--ink-muted)" }}
-          >
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{
-                background: mobileConnect?.remoteControlEnabled ? "var(--status-online)" : "var(--edge-strong)",
-              }}
-            />
-            {mobileConnect?.remoteControlEnabled ? "已开启" : "已关闭"}
-          </span>
-        }
-      >
-        <SettingsRow
-          title="允许手机远程控制本机"
-          description="开启后，已配对的手机可查看电脑屏幕、发送点击/按键及快捷控制（需本机授予屏幕录制与辅助功能权限）"
-          control={
-            <Switch
-              checked={mobileConnect?.remoteControlEnabled ?? false}
-              disabled={savingRemoteControl}
-              onChange={(v) => void handleToggleRemoteControl(v)}
-            />
-          }
-        />
-
-        {mobileConnect?.remoteControlEnabled ? (
-          <div className="flex flex-col gap-2.5 py-2.5">
-            <div
-              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2.5"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="flex flex-wrap items-center gap-3">
-                <span
-                  className="inline-flex items-center gap-1.5"
-                  style={{ fontSize: 12, color: "var(--ink-secondary)" }}
-                >
-                  <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{
-                      background: remoteControlStatus?.caffeinateActive
-                        ? "var(--status-online)"
-                        : "var(--edge-strong)",
-                    }}
-                  />
-                  防休眠：{remoteControlStatus?.caffeinateActive ? "已开启" : "未开启"}
-                </span>
-                <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                  最近遥控操作：{remoteControlStatus?.recentActions.length ?? 0} 条
-                </span>
-              </div>
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={savingRemoteControl}
-                onClick={() => void handleToggleRemoteControl(false)}
-              >
-                <Power size={12} /> 一键关闭远程控制
+      {onOpenRemoteControl ? (
+        <SettingsGroup title="远程控制">
+          <SettingsRow
+            title="手机与好友远程控制本机"
+            description="集中管理手机远程控制开关、防休眠状态，以及每位好友的桌面操控审批策略"
+            control={
+              <Button size="xs" variant="secondary" onClick={onOpenRemoteControl}>
+                <span>前往设置</span>
+                <ArrowRight size={12} />
               </Button>
-            </div>
-
-            {remoteControlStatus && remoteControlStatus.recentActions.length > 0 ? (
-              <div
-                className="flex flex-col divide-y rounded-[10px] px-3 py-1"
-                style={{ border: "0.5px solid var(--edge-hairline)", borderColor: "var(--edge-hairline)" }}
-              >
-                {remoteControlStatus.recentActions.slice(0, 5).map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-2 py-1.5"
-                    style={{ borderColor: "var(--edge-hairline)" }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        style={{ background: item.ok ? "var(--status-online)" : "#dc2626" }}
-                      />
-                      <span className="truncate" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                        {item.detail || item.action}
-                      </span>
-                    </div>
-                    <span className="shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                      {formatLastSeen(item.at)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </SettingsGroup>
+            }
+          />
+        </SettingsGroup>
+      ) : null}
 
       <SettingsGroup title="已连接设备" hint={pairedDevices.length > 0 ? `${pairedDevices.length} 台` : undefined}>
         {pairedDevices.length === 0 ? (
@@ -737,45 +600,315 @@ export function ConnectSettingsTab({
         />
       </SettingsGroup>
 
-      <SettingsGroup title="外部通知通道">
-        <div className="py-2.5">
-          <button
-            type="button"
-            onClick={() => setShowTelegram((v) => !v)}
-            className="flex w-full items-center justify-between"
-          >
-            <span className="flex items-center gap-1.5" style={{ fontSize: 13.5, fontWeight: 500 }}>
-              {showTelegram ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              Telegram 推送
+    </div>
+  );
+}
+
+const FRIEND_RC_POLICY_OPTIONS: Array<{ value: FriendRemoteControlPolicy; label: string }> = [
+  { value: "ask", label: "每次审批" },
+  { value: "direct", label: "始终允许" },
+  { value: "off", label: "禁止" },
+];
+
+export function RemoteControlSettingsTab() {
+  const { snapshot, refreshSnapshot } = useAppState();
+  const [mobileConnect, setMobileConnect] = useState<MobileConnectStatusClient | null>(null);
+  const [remoteControlStatus, setRemoteControlStatus] = useState<RemoteControlStatusClient | null>(null);
+  const [savingMobileRc, setSavingMobileRc] = useState(false);
+  const [savingFriendId, setSavingFriendId] = useState<string | null>(null);
+  const [optimisticPolicies, setOptimisticPolicies] = useState<Record<string, FriendRemoteControlPolicy>>({});
+
+  const loadRemoteControlStatus = useCallback(async () => {
+    const res = await desktopApi.fetchRemoteControlStatus();
+    if (res) setRemoteControlStatus(res);
+  }, []);
+
+  const loadMobileConnect = useCallback(async () => {
+    const res = await desktopApi.fetchMobileConnect();
+    if (res) {
+      setMobileConnect(res);
+      if (!res.remoteControlEnabled) {
+        setRemoteControlStatus(null);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMobileConnect();
+  }, [loadMobileConnect]);
+
+  useEffect(() => {
+    if (!mobileConnect?.remoteControlEnabled) {
+      setRemoteControlStatus(null);
+      return;
+    }
+    void loadRemoteControlStatus();
+    const timer = window.setInterval(() => {
+      void loadRemoteControlStatus();
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [mobileConnect?.remoteControlEnabled, loadRemoteControlStatus]);
+
+  const handleToggleMobileRemoteControl = async (enabled: boolean) => {
+    setSavingMobileRc(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({
+        remoteControlEnabled: enabled,
+      });
+      if (updated) {
+        setMobileConnect(updated);
+        if (updated.remoteControlEnabled) {
+          void loadRemoteControlStatus();
+        } else {
+          setRemoteControlStatus(null);
+        }
+      }
+    } finally {
+      setSavingMobileRc(false);
+    }
+  };
+
+  const realFriends = useMemo(
+    () =>
+      snapshot.friends.filter(
+        (friend) => friend.status !== "pending_in" && friend.status !== "pending_out",
+      ),
+    [snapshot.friends],
+  );
+
+  const handleChangeFriendPolicy = async (friendId: string, nextPolicy: FriendRemoteControlPolicy) => {
+    setOptimisticPolicies((prev) => ({ ...prev, [friendId]: nextPolicy }));
+    setSavingFriendId(friendId);
+    try {
+      const res = await desktopApi.setFriendRemoteControlPolicy(friendId, nextPolicy);
+      if (res.ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticPolicies((prev) => {
+          const copy = { ...prev };
+          delete copy[friendId];
+          return copy;
+        });
+      }
+    } finally {
+      setSavingFriendId((curr) => (curr === friendId ? null : curr));
+    }
+  };
+
+  const mobileEnabled = Boolean(mobileConnect?.remoteControlEnabled);
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Card 1: 手机远程控制本机 */}
+      <section
+        className="flex flex-col gap-3 rounded-[14px] p-4"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Monitor size={14.5} strokeWidth={1.7} style={{ color: "var(--ink-secondary)" }} />
+            <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              手机远程控制本机
             </span>
-            <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{telegramConfigured ? "已配置" : "未配置"}</span>
-          </button>
-          {showTelegram ? (
-            <div className="mt-3 flex flex-col gap-2.5">
-              <div className="grid grid-cols-2 gap-2.5">
-                <input
-                  type="password"
-                  value={telegramBotToken}
-                  onChange={(e) => onTelegramTokenChange(e.target.value)}
-                  placeholder="Bot Token"
-                  className="tp-input"
-                />
-                <input
-                  value={telegramChatId}
-                  onChange={(e) => onTelegramChatIdChange(e.target.value)}
-                  placeholder="Chat ID"
-                  className="tp-input"
-                />
-              </div>
-              <div className="flex justify-end">
-                <Button size="xs" variant="primary" onClick={onSaveTelegram} disabled={savingTelegram}>
-                  保存
-                </Button>
-              </div>
-            </div>
-          ) : null}
+          </div>
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+            style={{
+              fontSize: 11,
+              fontWeight: 400,
+              background: "var(--bg-panel)",
+              border: "0.5px solid var(--edge-hairline)",
+              color: mobileEnabled ? "var(--ink-primary)" : "var(--ink-muted)",
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                background: mobileEnabled ? "var(--status-online)" : "var(--edge-strong)",
+              }}
+            />
+            {mobileEnabled ? "已开启" : "已关闭"}
+          </span>
         </div>
-      </SettingsGroup>
+
+        <div
+          className="flex items-center justify-between gap-4 pt-3"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="min-w-0 flex-1">
+            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+              允许我的手机远程控制本机
+            </div>
+            <div className="mt-0.5" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.45 }}>
+              开启后，已配对的手机可查看电脑屏幕、发送点击/按键及快捷控制（需本机授予屏幕录制与辅助功能权限）
+            </div>
+          </div>
+          <Switch
+            checked={mobileEnabled}
+            disabled={savingMobileRc}
+            onChange={(v) => void handleToggleMobileRemoteControl(v)}
+          />
+        </div>
+
+        {mobileEnabled ? (
+          <div className="flex flex-col gap-2.5">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2.5"
+              style={{
+                background: "var(--bg-panel)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="flex flex-wrap items-center gap-3.5">
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{
+                      background: remoteControlStatus?.caffeinateActive
+                        ? "var(--status-online)"
+                        : "var(--edge-strong)",
+                    }}
+                  />
+                  防休眠：{remoteControlStatus?.caffeinateActive ? "已开启" : "未开启"}
+                </span>
+                <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  最近遥控记录：{remoteControlStatus?.recentActions.length ?? 0} 条
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={savingMobileRc}
+                onClick={() => void handleToggleMobileRemoteControl(false)}
+              >
+                <Power size={12} /> 一键关闭
+              </Button>
+            </div>
+
+            {remoteControlStatus && remoteControlStatus.recentActions.length > 0 ? (
+              <div
+                className="flex flex-col divide-y rounded-[10px] px-3 py-1"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  borderColor: "var(--edge-hairline)",
+                }}
+              >
+                {remoteControlStatus.recentActions.slice(0, 5).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 py-1.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: item.ok ? "var(--status-online)" : "#dc2626" }}
+                      />
+                      <span className="truncate" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-secondary)" }}>
+                        {item.detail || item.action}
+                      </span>
+                    </div>
+                    <span className="tp-tabular shrink-0" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                      {formatLastSeen(item.at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                暂无最近遥控记录
+              </div>
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      {/* Card 2: 好友远程控制本机 */}
+      <section
+        className="flex flex-col gap-3 rounded-[14px] p-4"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users size={14.5} strokeWidth={1.7} style={{ color: "var(--ink-secondary)" }} />
+            <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              好友远程控制本机
+            </span>
+          </div>
+          <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+            {realFriends.length} 位好友
+          </span>
+        </div>
+
+        <p
+          className="m-0"
+          style={{
+            fontSize: 12,
+            fontWeight: 400,
+            lineHeight: 1.5,
+            color: "var(--ink-tertiary)",
+          }}
+        >
+          好友发起控制请求时会立即弹出桌面审批卡并推送到收件箱「提醒」，你同意后才开始共享与操控，随时可一键断开
+        </p>
+
+        <div style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+          {realFriends.length === 0 ? (
+            <div className="pt-3" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+              暂无已添加的好友，在通讯录添加好友后即可在此单独配置远程控制权限。
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+              {realFriends.map((friend) => {
+                const policy: FriendRemoteControlPolicy =
+                  optimisticPolicies[friend.id] ?? friend.remoteControlPolicy ?? "ask";
+                const isSaving = savingFriendId === friend.id;
+                const isOnline = friend.status === "online";
+
+                return (
+                  <div
+                    key={friend.id}
+                    className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-3 last:pb-0"
+                    style={{ borderColor: "var(--edge-hairline)", opacity: isSaving ? 0.72 : 1 }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <PersonAvatar name={friend.name} avatarUrl={friend.avatarUrl} size={30} />
+                      <div className="min-w-0">
+                        <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          {friend.name}
+                        </div>
+                        <div className="flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ background: isOnline ? "var(--status-online)" : "var(--edge-strong)" }}
+                          />
+                          <span>{isOnline ? "在线" : "离线"}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <SegmentedControl
+                      value={policy}
+                      onChange={(next) => void handleChangeFriendPolicy(friend.id, next)}
+                      options={FRIEND_RC_POLICY_OPTIONS}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

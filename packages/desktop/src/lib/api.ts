@@ -1562,14 +1562,38 @@ export const desktopApi = {
 
   async loginImPlugin(
     id: ImPluginId,
-    payload?: { accountLabel?: string; credential?: string },
-  ): Promise<{ ok: boolean; plugin?: ImPluginStatus; loginUrl?: string | null; message?: string; error?: string }> {
-    const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus; loginUrl?: string | null; message?: string; error?: string }>(
+    payload?: {
+      appId?: string;
+      appSecret?: string;
+      token?: string;
+      apiId?: string;
+      apiHash?: string;
+      phone?: string;
+      accountLabel?: string;
+      credential?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    needsConfig?: boolean;
+    plugin?: ImPluginStatus;
+    loginUrl?: string | null;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      needsConfig?: boolean;
+      plugin?: ImPluginStatus;
+      loginUrl?: string | null;
+      message?: string;
+      error?: string;
+    }>(
       `/api/im-plugins/${encodeURIComponent(id)}/login`,
       { method: "POST", body: JSON.stringify(payload ?? {}) },
     );
     return {
       ok: res.ok && res.data?.ok !== false,
+      needsConfig: res.data?.needsConfig,
       plugin: res.data?.plugin,
       loginUrl: res.data?.loginUrl ?? null,
       message: res.data?.message,

@@ -51,6 +51,7 @@ export interface ChatDetailScreenProps {
   thread: ThreadSummary;
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  cachedEngines?: EngineAccountStatus[];
   isOffline?: boolean;
   localMessages: Message[];
   cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
@@ -73,6 +74,7 @@ export function ChatDetailScreen({
   thread,
   snapshot,
   api,
+  cachedEngines,
   isOffline = false,
   localMessages,
   cardStatusOverrides,
@@ -101,7 +103,8 @@ export function ChatDetailScreen({
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [clearedAfterTs, setClearedAfterTs] = useState<number>(0);
-  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [localEngines, setLocalEngines] = useState<EngineAccountStatus[]>([]);
+  const engines = cachedEngines && cachedEngines.length > 0 ? cachedEngines : localEngines;
   const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "preset" | "slash" | null>(null);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
@@ -135,8 +138,9 @@ export function ChatDetailScreen({
   }, [selectedHeaderBotId, modeSheet]);
 
   useEffect(() => {
-    void api.fetchEngines().then(setEngines).catch(() => {});
-  }, [api]);
+    if (cachedEngines && cachedEngines.length > 0) return;
+    void api.fetchEngines().then(setLocalEngines).catch(() => {});
+  }, [api, cachedEngines]);
 
   const unifiedBrands = useMemo(() => buildUnifiedBrandGroups(engines), [engines]);
 
@@ -232,7 +236,12 @@ export function ChatDetailScreen({
     setStreamsByMsgId({});
     if (typeof EventSource === "undefined") return;
     const eventsUrl = appendAuthTokenToUrl(`${api.baseUrl.replace(/\/+$/, "")}/api/events`);
-    const es = new EventSource(eventsUrl);
+    const BACKOFF_MS = [1000, 2000, 4000, 8000, 10000];
+    let disposed = false;
+    let es: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
+
     const handleRaw = (raw: string) => {
       try {
         const ev = JSON.parse(raw) as ServerEvent;
@@ -262,11 +271,77 @@ export function ChatDetailScreen({
         // Ignore heartbeat frames
       }
     };
-    es.onmessage = (e) => handleRaw(e.data);
-    for (const evtName of ["stream_delta", "stream_done"]) {
-      es.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
+
+    const closeEs = () => {
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // ignore
+        }
+        es = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer !== null) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      const delay = BACKOFF_MS[Math.min(retryAttempt, BACKOFF_MS.length - 1)] ?? 10000;
+      retryAttempt = Math.min(retryAttempt + 1, BACKOFF_MS.length - 1);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      closeEs();
+      const nextEs = new EventSource(eventsUrl);
+      nextEs.onopen = () => {
+        retryAttempt = 0;
+      };
+      nextEs.onmessage = (e) => handleRaw(e.data);
+      for (const evtName of ["stream_delta", "stream_done"]) {
+        nextEs.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
+      }
+      nextEs.onerror = () => {
+        if (disposed) return;
+        closeEs();
+        scheduleReconnect();
+      };
+      es = nextEs;
+    };
+
+    connect();
+
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        retryAttempt = 0;
+        connect();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onResume);
     }
-    return () => es.close();
+    window.addEventListener("online", onResume);
+    window.addEventListener("focus", onResume);
+
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      closeEs();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onResume);
+      }
+      window.removeEventListener("online", onResume);
+      window.removeEventListener("focus", onResume);
+    };
   }, [api.baseUrl, thread.id]);
 
   const activeStreams = useMemo(() => Object.values(streamsByMsgId), [streamsByMsgId]);
@@ -581,7 +656,7 @@ export function ChatDetailScreen({
         <div
           ref={topNavRef}
           style={{
-            padding: "6px 12px 4px",
+            padding: inline ? "4px 14px 4px" : "6px 12px 4px",
             pointerEvents: "auto",
           }}
         >

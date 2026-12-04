@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppBootstrapSnapshot } from "@3pace/shared";
-import { appendAuthTokenToUrl, getAuthHeaders, getNativeConfig, type ThreePaceNativeConfig } from "./api.ts";
+import {
+  appendAuthTokenToUrl,
+  getAuthHeaders,
+  getNativeConfig,
+  probeAndFailoverApiBase,
+  recordAlternateApiUrls,
+  type ThreePaceNativeConfig,
+} from "./api.ts";
 
 function isDemoModeUrl(): boolean {
   if (typeof window === "undefined") return false;
@@ -329,6 +336,8 @@ export function useStandaloneBridge({
 }: StandaloneBridgeInput) {
   const demoMode = isDemoModeUrl();
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
+  const [failoverApiBase, setFailoverApiBase] = useState<string | null>(null);
+  const probingRef = useRef(false);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
     demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
   );
@@ -361,6 +370,10 @@ export function useStandaloneBridge({
         window as unknown as { __THREEPACE_NATIVE_CONFIG__?: ThreePaceNativeConfig }
       ).__THREEPACE_NATIVE_CONFIG__ = merged;
       setNativeConfig(merged);
+      if (merged.apiBase?.trim()) {
+        recordAlternateApiUrls({ customUrl: merged.apiBase.trim(), activeUrl: merged.apiBase.trim() });
+        setFailoverApiBase(null);
+      }
       if (typeof merged.isConnected === "boolean") {
         setIsOffline(!merged.isConnected);
         if (!merged.isConnected) {
@@ -372,25 +385,50 @@ export function useStandaloneBridge({
     return () => window.removeEventListener("3pace:native-config", handleNativeConfig);
   }, []);
 
-  const effectiveApiBase = (nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
+  const effectiveApiBase = (failoverApiBase?.trim() || nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
   const activePairToken = nativeConfig.pairToken?.trim() || "";
   const canUseRelativeOrigin =
     typeof window !== "undefined" &&
     (window.location.protocol === "http:" || window.location.protocol === "https:");
 
-  const fetchAutoBootstrap = useCallback(async () => {
+  // Passively record alternate LAN / Tailnet / tunnel URLs from the host whenever connected
+  const syncAlternateUrls = useCallback(async (base: string) => {
     if (demoMode) return;
-    if (!effectiveApiBase && !canUseRelativeOrigin) {
+    const headers = getAuthHeaders();
+    try {
+      const target = base ? `${base}/api/connect/mobile` : "/api/connect/mobile";
+      const res = await fetch(target, { headers, cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        lanUrl?: string | null;
+        tailscaleUrl?: string | null;
+        tunnelUrl?: string | null;
+      };
+      recordAlternateApiUrls({
+        lanUrl: data.lanUrl,
+        tailscaleUrl: data.tailscaleUrl,
+        tunnelUrl: data.tunnelUrl,
+        activeUrl: base || undefined,
+      });
+    } catch {
+      // Ignore transient discovery errors
+    }
+  }, [demoMode]);
+
+  const fetchAutoBootstrap = useCallback(async (explicitBase?: string) => {
+    if (demoMode) return false;
+    const targetBase = (explicitBase ?? effectiveApiBase).replace(/\/+$/, "");
+    if (!targetBase && !canUseRelativeOrigin) {
       setIsOffline(true);
       setConnectionState("offline");
-      return;
+      return false;
     }
     const headers = getAuthHeaders();
     try {
-      let res = effectiveApiBase
-        ? await fetch(`${effectiveApiBase}/api/bootstrap`, { headers })
+      let res = targetBase
+        ? await fetch(`${targetBase}/api/bootstrap`, { headers })
         : await fetch("/api/bootstrap", { headers });
-      if (!res.ok && effectiveApiBase && canUseRelativeOrigin) {
+      if (!res.ok && targetBase && canUseRelativeOrigin) {
         res = await fetch("/api/bootstrap", { headers });
       }
       if (res.ok) {
@@ -399,12 +437,13 @@ export function useStandaloneBridge({
         saveCachedSnapshot(data);
         setIsOffline(false);
         setConnectionState("connected");
-        return;
+        return true;
       }
       setIsOffline(true);
       setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+      return false;
     } catch {
-      if (effectiveApiBase && canUseRelativeOrigin) {
+      if (targetBase && canUseRelativeOrigin) {
         try {
           const fallback = await fetch("/api/bootstrap", { headers });
           if (fallback.ok) {
@@ -413,7 +452,7 @@ export function useStandaloneBridge({
             saveCachedSnapshot(data);
             setIsOffline(false);
             setConnectionState("connected");
-            return;
+            return true;
           }
         } catch {
           // Keep last cached snapshot when offline
@@ -421,6 +460,7 @@ export function useStandaloneBridge({
       }
       setIsOffline(true);
       setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+      return false;
     }
   }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken]);
 
@@ -430,18 +470,34 @@ export function useStandaloneBridge({
       setIsOffline(true);
       return;
     }
-    void fetchAutoBootstrap();
+
+    if (effectiveApiBase) {
+      recordAlternateApiUrls({ activeUrl: effectiveApiBase });
+    }
+    void fetchAutoBootstrap().then((ok) => {
+      if (ok) void syncAlternateUrls(effectiveApiBase);
+    });
+
     if (typeof EventSource === "undefined") return;
     if (!effectiveApiBase && !canUseRelativeOrigin) return;
 
     const eventsUrl = appendAuthTokenToUrl(
       effectiveApiBase ? `${effectiveApiBase}/api/events` : "/api/events",
     );
+    const BACKOFF_MS = [1000, 2000, 4000, 8000, 10000];
     let disposed = false;
     let es: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
 
-    const connectSSE = () => {
-      if (disposed) return;
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const closeEventSource = () => {
       if (es) {
         try {
           es.close();
@@ -450,25 +506,87 @@ export function useStandaloneBridge({
         }
         es = null;
       }
+    };
+
+    const probeAndRecover = async (forceReconnect: boolean) => {
+      if (disposed || probingRef.current) return;
+      probingRef.current = true;
+      try {
+        const result = await probeAndFailoverApiBase(effectiveApiBase, 3000);
+        if (disposed) return;
+        if (result.ok && result.switched && result.baseUrl && result.baseUrl !== effectiveApiBase) {
+          // Seamlessly switch to the healthy alternate URL (LAN <-> Tailnet / custom domain)
+          setFailoverApiBase(result.baseUrl);
+          setIsOffline(false);
+          setConnectionState("connected");
+          void fetchAutoBootstrap(result.baseUrl);
+          return;
+        }
+        if (result.ok) {
+          setIsOffline(false);
+          setConnectionState("connected");
+          void fetchAutoBootstrap();
+          if (forceReconnect || !es || es.readyState === EventSource.CLOSED) {
+            retryAttempt = 0;
+            connectSSE();
+          }
+          return;
+        }
+        // Still unreachable; keep reconnecting with exponential backoff
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          setIsOffline(true);
+          setConnectionState("offline");
+        } else {
+          setConnectionState("reconnecting");
+          scheduleReconnect();
+        }
+      } finally {
+        probingRef.current = false;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer !== null) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setIsOffline(true);
+        setConnectionState("offline");
+        return;
+      }
+      const delay = BACKOFF_MS[Math.min(retryAttempt, BACKOFF_MS.length - 1)] ?? 10000;
+      retryAttempt = Math.min(retryAttempt + 1, BACKOFF_MS.length - 1);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (disposed) return;
+        void probeAndRecover(true);
+      }, delay);
+    };
+
+    const connectSSE = () => {
+      if (disposed) return;
+      clearRetryTimer();
+      closeEventSource();
       const nextEs = new EventSource(eventsUrl);
       nextEs.onopen = () => {
+        retryAttempt = 0;
+        clearRetryTimer();
         setIsOffline(false);
         setConnectionState("connected");
       };
       nextEs.onmessage = () => {
+        retryAttempt = 0;
         setIsOffline(false);
         setConnectionState("connected");
         void fetchAutoBootstrap();
       };
       nextEs.onerror = () => {
+        if (disposed) return;
+        closeEventSource();
         if (typeof navigator !== "undefined" && navigator.onLine === false) {
-          setIsOffline(true);
-          setConnectionState("offline");
-        } else if (nextEs.readyState === EventSource.CLOSED) {
           setIsOffline(true);
           setConnectionState("offline");
         } else {
           setConnectionState("reconnecting");
+          scheduleReconnect();
         }
       };
       es = nextEs;
@@ -478,34 +596,43 @@ export function useStandaloneBridge({
 
     const onResume = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void fetchAutoBootstrap();
-      if (!es || es.readyState === EventSource.CLOSED) {
-        connectSSE();
-      }
+      retryAttempt = 0;
+      clearRetryTimer();
+      void probeAndRecover(false);
     };
     const onBrowserOffline = () => {
+      clearRetryTimer();
+      closeEventSource();
       setIsOffline(true);
       setConnectionState("offline");
     };
-    window.addEventListener("visibilitychange", onResume);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onResume);
+    }
     window.addEventListener("online", onResume);
     window.addEventListener("offline", onBrowserOffline);
     window.addEventListener("focus", onResume);
     return () => {
       disposed = true;
-      if (es) {
-        try {
-          es.close();
-        } catch {
-          // ignore
-        }
+      clearRetryTimer();
+      closeEventSource();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onResume);
       }
-      window.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("online", onResume);
       window.removeEventListener("offline", onBrowserOffline);
       window.removeEventListener("focus", onResume);
     };
-  }, [propSnapshot, demoMode, effectiveApiBase, activePairToken, nativeConfig.isConnected, canUseRelativeOrigin, fetchAutoBootstrap]);
+  }, [
+    propSnapshot,
+    demoMode,
+    effectiveApiBase,
+    activePairToken,
+    nativeConfig.isConnected,
+    canUseRelativeOrigin,
+    fetchAutoBootstrap,
+    syncAlternateUrls,
+  ]);
 
   useEffect(() => {
     if (propTheme || typeof document === "undefined") return;

@@ -852,9 +852,9 @@ function MiniAppWallCard({
           onOpen();
         }
       }}
-      className="tp-press group flex items-center justify-between gap-3.5 rounded-[14px] px-4 py-3.5 text-left transition-all hover:bg-[var(--bg-hover)]"
+      className="tp-press group flex items-center justify-between gap-3.5 rounded-[14px] px-4 py-3.5 text-left transition-all hover:shadow-[var(--shadow-float)]"
       style={{
-        background: "var(--bg-card)",
+        background: "var(--bg-elevated)",
         border: "0.5px solid var(--edge-hairline)",
         cursor: "pointer",
       }}
@@ -867,7 +867,7 @@ function MiniAppWallCard({
         <div className="flex flex-wrap items-center gap-1.5">
           <span
             className="truncate"
-            style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)", lineHeight: 1.25 }}
+            style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)", lineHeight: 1.25 }}
           >
             {app.name}
           </span>
@@ -875,7 +875,7 @@ function MiniAppWallCard({
           <span
             className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5"
             style={{
-              background: "var(--bg-elevated)",
+              background: "var(--bg-subtle)",
               border: "0.5px solid var(--edge-hairline)",
               fontSize: 10.5,
               fontWeight: 500,
@@ -889,7 +889,7 @@ function MiniAppWallCard({
             <span
               className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
               style={{
-                background: "var(--bg-elevated)",
+                background: "var(--bg-subtle)",
                 border: "0.5px solid var(--edge-hairline)",
                 fontSize: 10.5,
                 fontWeight: 500,
@@ -906,10 +906,10 @@ function MiniAppWallCard({
               className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5"
               title={`已绑定 ${autoCount} 个专属自动化`}
               style={{
-                background: "var(--bg-elevated)",
+                background: "var(--bg-subtle)",
                 border: "0.5px solid var(--edge-hairline)",
                 fontSize: 10.5,
-                fontWeight: 550,
+                fontWeight: 500,
                 color: "var(--ink-secondary)",
               }}
             >
@@ -1412,7 +1412,7 @@ function MiniAppEditorModal({
             {/* Icon Settings */}
             <div
               className="flex flex-col gap-3 rounded-[12px] p-3"
-              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
             >
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
@@ -1494,7 +1494,7 @@ function MiniAppEditorModal({
             <div
               className="flex flex-col divide-y rounded-[12px]"
               style={{
-                background: "var(--bg-subtle)",
+                background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-hairline)",
                 borderColor: "var(--edge-hairline)",
               }}
@@ -1545,7 +1545,7 @@ function MiniAppEditorModal({
             {/* Authorized Bots Selector */}
             <div
               className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
             >
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -1607,7 +1607,7 @@ function MiniAppEditorModal({
             {automations.length === 0 && !addingAuto ? (
               <div
                 className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-8 text-center"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
               >
                 <Zap size={20} strokeWidth={1.6} style={{ color: "var(--ink-tertiary)" }} />
                 <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}>
@@ -1628,7 +1628,7 @@ function MiniAppEditorModal({
                     <div
                       key={auto.id}
                       className="flex flex-col gap-2 rounded-[12px] p-3"
-                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                      style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
@@ -1724,7 +1724,7 @@ function MiniAppEditorModal({
             {addingAuto ? (
               <div
                 className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-strong)" }}
+                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
               >
                 <div className="flex items-center justify-between">
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
@@ -1986,7 +1986,7 @@ export function MiniAppsView() {
               </div>
               <div
                 className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
               >
                 <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
                 <input

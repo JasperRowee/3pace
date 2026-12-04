@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
   BotCallPolicy,
+  EngineAccountStatus,
   Friend,
   Message,
   ProjectContentPolicy,
@@ -40,6 +41,29 @@ type StackScreenState =
   | { kind: "doc"; docId: string }
   | { kind: "local_file"; filePath: string; title: string; folderId?: string }
   | { kind: "mini_app"; appId: string };
+
+const CACHED_ENGINES_STORAGE_KEY = "3pace-mobile-cached-engines-v1";
+
+function loadCachedEngines(): EngineAccountStatus[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(CACHED_ENGINES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as EngineAccountStatus[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedEngines(list: EngineAccountStatus[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CACHED_ENGINES_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 export function MobileApp({
   snapshot: propSnapshot,
@@ -83,8 +107,36 @@ export function MobileApp({
   const [routineEnabledOverrides, setRoutineEnabledOverrides] = useState<Record<string, boolean>>({});
   const [routineLastRunOverrides, setRoutineLastRunOverrides] = useState<Record<string, number>>({});
   const [miniAppSignedInOverrides, setMiniAppSignedInOverrides] = useState<Record<string, boolean>>({});
+  const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
+  const [enginesLoading, setEnginesLoading] = useState(false);
 
   const api = useMemo(() => createMobileApi(effectiveApiBase, onRefresh), [effectiveApiBase, onRefresh]);
+
+  const refreshEngines = useCallback(async () => {
+    setEnginesLoading(true);
+    try {
+      const list = await api.fetchEngines();
+      if (list.length > 0) {
+        setEngines(list);
+        saveCachedEngines(list);
+      }
+    } catch {
+      // Preserve last known cached engines on transient error
+    } finally {
+      setEnginesLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void refreshEngines();
+  }, [refreshEngines]);
+
+  // Refresh engines silently whenever connection recovers
+  useEffect(() => {
+    if (connectionState === "connected") {
+      void refreshEngines();
+    }
+  }, [connectionState, refreshEngines]);
   const topScreen = stack[stack.length - 1] ?? null;
 
   const pushScreen = (next: StackScreenState) => setStack((prev) => [...prev, next]);
@@ -316,6 +368,7 @@ export function MobileApp({
                       thread={splitActiveThread}
                       snapshot={snapshot}
                       api={api}
+                      cachedEngines={engines}
                       isOffline={isOffline}
                       localMessages={localMessagesByThread[splitActiveThread.id] ?? []}
                       cardStatusOverrides={cardStatusOverrides}
@@ -447,6 +500,9 @@ export function MobileApp({
           <MeTab
             snapshot={snapshot}
             api={api}
+            engines={engines}
+            enginesLoading={enginesLoading}
+            onRefreshEngines={refreshEngines}
             connectionState={connectionState}
             theme={theme}
             onToggleTheme={onToggleTheme}
@@ -472,6 +528,7 @@ export function MobileApp({
           thread={activeThread}
           snapshot={snapshot}
           api={api}
+          cachedEngines={engines}
           isOffline={isOffline}
           localMessages={localMessagesByThread[activeThread.id] ?? []}
           cardStatusOverrides={cardStatusOverrides}

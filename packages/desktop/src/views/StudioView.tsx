@@ -70,18 +70,6 @@ const FALLBACK_IM_PLUGINS: ImPluginStatus[] = [
     notes: "已内置官方海外版通道，可与国内飞书账号并存使用",
   },
   {
-    id: "wechat",
-    name: "微信 (WeChat)",
-    subtitle: "本机只读聊天记录解析",
-    transport: "local_db",
-    packageName: "chatlog",
-    installed: false,
-    enabled: false,
-    connected: false,
-    domain: null,
-    notes: "本机只读数据库解析，安全检索历史消息与文件",
-  },
-  {
     id: "imessage",
     name: "iMessage / 短信",
     subtitle: "Mac 原生消息只读（免配置）",
@@ -152,6 +140,55 @@ function getTransportBadgeMeta(transport: ImPluginStatus["transport"]): {
   return { label: "MCP 插件", Icon: Plug };
 }
 
+function openExternalUrlSafe(url: string) {
+  if (window.threePace?.openExternal) {
+    void window.threePace.openExternal(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+function getImLoginModalMeta(plugin: ImPluginStatus | null): {
+  title: string;
+  subtitle: string;
+  submitLabel: string;
+} {
+  if (!plugin) return { title: "登录连接", subtitle: "", submitLabel: "连接" };
+  if (plugin.id === "feishu" || plugin.id === "lark") {
+    return {
+      title: `连接 ${plugin.name}`,
+      subtitle: "填写开放平台应用的 App ID 与 App Secret，保存后将打开浏览器完成 OAuth 授权。",
+      submitLabel: "开始 OAuth 授权",
+    };
+  }
+  if (plugin.id === "slack") {
+    return {
+      title: "连接 Slack",
+      subtitle: "粘贴工作区 OAuth Token，服务端将调用 Slack auth.test 验证并连接。",
+      submitLabel: "验证并连接",
+    };
+  }
+  if (plugin.id === "discord") {
+    return {
+      title: "连接 Discord",
+      subtitle: "填写 Discord Bot Token，服务端将调用 /users/@me 验证并连接。",
+      submitLabel: "验证并连接",
+    };
+  }
+  if (plugin.id === "telegram") {
+    return {
+      title: "连接 Telegram",
+      subtitle: "填写从 my.telegram.org 获取的 API ID、API Hash 以及绑定手机号。",
+      submitLabel: "保存并连接",
+    };
+  }
+  return {
+    title: `连接 ${plugin.name}`,
+    subtitle: plugin.subtitle || "",
+    submitLabel: "开始连接",
+  };
+}
+
 function ImPluginsPanel({
   initialPlugins,
   onMutated,
@@ -162,25 +199,33 @@ function ImPluginsPanel({
   const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
 
-  const [plugins, setPlugins] = useState<ImPluginStatus[]>(() =>
-    initialPlugins && initialPlugins.length > 0 ? initialPlugins : FALLBACK_IM_PLUGINS,
-  );
+  const [plugins, setPlugins] = useState<ImPluginStatus[]>(() => {
+    const base = initialPlugins && initialPlugins.length > 0 ? initialPlugins : FALLBACK_IM_PLUGINS;
+    return base.filter((p) => p.id !== "wechat");
+  });
   const [refreshing, setRefreshing] = useState(false);
   const [installingId, setInstallingId] = useState<ImPluginId | null>(null);
   const [loggingInId, setLoggingInId] = useState<ImPluginId | null>(null);
   const [togglingId, setTogglingId] = useState<ImPluginId | null>(null);
+  const [disconnectingId, setDisconnectingId] = useState<ImPluginId | null>(null);
   const [feedbackById, setFeedbackById] = useState<Record<string, { tone: "ok" | "err"; text: string }>>({});
-  const [editingAuthId, setEditingAuthId] = useState<ImPluginId | null>(null);
-  const [authLabelDraft, setAuthLabelDraft] = useState("");
-  const [credentialDraft, setCredentialDraft] = useState("");
-  const [savingAuthId, setSavingAuthId] = useState<ImPluginId | null>(null);
+
+  // Platform-specific clean white login modal state
+  const [loginModalPluginId, setLoginModalPluginId] = useState<ImPluginId | null>(null);
+  const [appIdDraft, setAppIdDraft] = useState("");
+  const [appSecretDraft, setAppSecretDraft] = useState("");
+  const [tokenDraft, setTokenDraft] = useState("");
+  const [apiIdDraft, setApiIdDraft] = useState("");
+  const [apiHashDraft, setApiHashDraft] = useState("");
+  const [phoneDraft, setPhoneDraft] = useState("");
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const loadPlugins = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
     try {
       const list = await desktopApi.fetchImPlugins();
       if (list.length > 0) {
-        setPlugins(list);
+        setPlugins(list.filter((p) => p.id !== "wechat"));
       }
     } finally {
       if (!silent) setRefreshing(false);
@@ -190,6 +235,23 @@ function ImPluginsPanel({
   useEffect(() => {
     void loadPlugins(false);
   }, [loadPlugins]);
+
+  const openLoginModal = (plugin: ImPluginStatus) => {
+    setLoginModalPluginId(plugin.id);
+    setAppIdDraft("");
+    setAppSecretDraft("");
+    setTokenDraft("");
+    setApiIdDraft("");
+    setApiHashDraft("");
+    setPhoneDraft("");
+    setModalError(null);
+  };
+
+  const closeLoginModal = () => {
+    if (loggingInId) return;
+    setLoginModalPluginId(null);
+    setModalError(null);
+  };
 
   const handleInstall = async (plugin: ImPluginStatus) => {
     if (installingId) return;
@@ -230,25 +292,31 @@ function ImPluginsPanel({
 
   const handleLoginPlugin = async (
     plugin: ImPluginStatus,
-    options?: { accountLabel?: string; credential?: string },
+    payload?: {
+      appId?: string;
+      appSecret?: string;
+      token?: string;
+      apiId?: string;
+      apiHash?: string;
+      phone?: string;
+    },
+    fromModal = false,
   ) => {
     if (loggingInId) return;
     setLoggingInId(plugin.id);
+    setModalError(null);
     setFeedbackById((prev) => {
       const next = { ...prev };
       delete next[plugin.id];
       return next;
     });
     try {
-      const res = await desktopApi.loginImPlugin(plugin.id, {
-        accountLabel: options?.accountLabel?.trim() || undefined,
-        credential: options?.credential?.trim() || undefined,
-      });
+      const res = await desktopApi.loginImPlugin(plugin.id, payload);
       if (res.plugin) {
         setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? res.plugin! : p)));
       }
       if (res.loginUrl) {
-        window.open(res.loginUrl, "_blank", "noopener,noreferrer");
+        openExternalUrlSafe(res.loginUrl);
       }
       if (res.ok) {
         setFeedbackById((prev) => ({
@@ -260,17 +328,22 @@ function ImPluginsPanel({
               (res.loginUrl ? "已打开授权登录页，完成登录后将自动同步" : "账号已连接"),
           },
         }));
-        setEditingAuthId(null);
-        setAuthLabelDraft("");
-        setCredentialDraft("");
+        if (fromModal) {
+          setLoginModalPluginId(null);
+        }
       } else {
-        setFeedbackById((prev) => ({
-          ...prev,
-          [plugin.id]: {
-            tone: "err",
-            text: res.error || "连接未完成，请稍后重试",
-          },
-        }));
+        const errText = res.error || "连接未完成，请检查配置后重试";
+        if (fromModal) {
+          setModalError(errText);
+        } else {
+          setFeedbackById((prev) => ({
+            ...prev,
+            [plugin.id]: {
+              tone: "err",
+              text: errText,
+            },
+          }));
+        }
       }
       await loadPlugins(true);
       await onMutated();
@@ -294,27 +367,78 @@ function ImPluginsPanel({
     }
   };
 
-  const handleSaveAuth = async (plugin: ImPluginStatus, connected: boolean, customLabel?: string) => {
-    setSavingAuthId(plugin.id);
+  const handleDisconnect = async (plugin: ImPluginStatus) => {
+    if (disconnectingId) return;
+    setDisconnectingId(plugin.id);
     try {
-      const cleanLabel = (customLabel ?? authLabelDraft).trim();
       const res = await desktopApi.updateImPluginAuth(plugin.id, {
-        accountLabel: connected ? cleanLabel || plugin.accountLabel || "默认账号" : null,
-        connected,
+        accountLabel: null,
+        connected: false,
       });
       if (res.plugin) {
         setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? res.plugin! : p)));
       }
-      setEditingAuthId(null);
-      setAuthLabelDraft("");
+      setFeedbackById((prev) => {
+        const next = { ...prev };
+        delete next[plugin.id];
+        return next;
+      });
       await onMutated();
     } finally {
-      setSavingAuthId(null);
+      setDisconnectingId(null);
     }
   };
 
   const enabledCount = useMemo(() => plugins.filter((p) => p.enabled).length, [plugins]);
   const installedCount = useMemo(() => plugins.filter((p) => p.installed).length, [plugins]);
+
+  const loginModalPlugin = loginModalPluginId
+    ? plugins.find((p) => p.id === loginModalPluginId) ?? null
+    : null;
+  const loginModalMeta = getImLoginModalMeta(loginModalPlugin);
+
+  const canSubmitLoginModal = useMemo(() => {
+    if (!loginModalPlugin) return false;
+    if (loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark") {
+      return Boolean(appIdDraft.trim() && appSecretDraft.trim());
+    }
+    if (loginModalPlugin.id === "slack" || loginModalPlugin.id === "discord") {
+      return Boolean(tokenDraft.trim());
+    }
+    if (loginModalPlugin.id === "telegram") {
+      return Boolean(apiIdDraft.trim() && apiHashDraft.trim() && phoneDraft.trim());
+    }
+    return true;
+  }, [loginModalPlugin, appIdDraft, appSecretDraft, tokenDraft, apiIdDraft, apiHashDraft, phoneDraft]);
+
+  const handleSubmitLoginModal = () => {
+    if (!loginModalPlugin || !canSubmitLoginModal || loggingInId) return;
+    if (loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark") {
+      void handleLoginPlugin(
+        loginModalPlugin,
+        { appId: appIdDraft.trim(), appSecret: appSecretDraft.trim() },
+        true,
+      );
+      return;
+    }
+    if (loginModalPlugin.id === "slack" || loginModalPlugin.id === "discord") {
+      void handleLoginPlugin(loginModalPlugin, { token: tokenDraft.trim() }, true);
+      return;
+    }
+    if (loginModalPlugin.id === "telegram") {
+      void handleLoginPlugin(
+        loginModalPlugin,
+        {
+          apiId: apiIdDraft.trim(),
+          apiHash: apiHashDraft.trim(),
+          phone: phoneDraft.trim(),
+        },
+        true,
+      );
+      return;
+    }
+    void handleLoginPlugin(loginModalPlugin, undefined, true);
+  };
 
   return (
     <div className="mx-auto flex w-full max-w-[860px] flex-col gap-5 pt-2">
@@ -322,7 +446,7 @@ function ImPluginsPanel({
       <section
         className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3"
         style={{
-          background: "var(--bg-card)",
+          background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
@@ -354,20 +478,17 @@ function ImPluginsPanel({
         </Button>
       </section>
 
-      {/* 8 Independent On-Demand IM Plugin Cards */}
+      {/* 7 Real IM Plugin Cards */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {plugins.map((plugin) => {
           const { label: transportLabel, Icon: TransportIcon } = getTransportBadgeMeta(plugin.transport);
           const isInstalling = installingId === plugin.id || Boolean(plugin.installing);
           const isLoggingIn = loggingInId === plugin.id;
           const isToggling = togglingId === plugin.id;
-          const isEditingAuth = editingAuthId === plugin.id;
-          const isSavingAuth = savingAuthId === plugin.id;
+          const isDisconnecting = disconnectingId === plugin.id;
           const cardFeedback = feedbackById[plugin.id];
           const isZeroInstall = plugin.id === "imessage";
-          const isOAuthChannel = plugin.id === "feishu" || plugin.id === "lark";
-          const needsCredential =
-            plugin.id === "telegram" || plugin.id === "slack" || plugin.id === "discord";
+          const isOneClickConnect = plugin.id === "imessage" || plugin.id === "whatsapp";
 
           return (
             <div
@@ -433,7 +554,7 @@ function ImPluginsPanel({
                       style={{
                         fontSize: 10.5,
                         fontWeight: 400,
-                        background: "var(--bg-panel)",
+                        background: "var(--bg-subtle)",
                         border: "0.5px solid var(--edge-hairline)",
                         color: "var(--ink-tertiary)",
                       }}
@@ -450,7 +571,7 @@ function ImPluginsPanel({
                       background:
                         plugin.installed || isZeroInstall
                           ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                          : "var(--bg-panel)",
+                          : "var(--bg-subtle)",
                       color:
                         plugin.installed || isZeroInstall
                           ? "var(--status-online)"
@@ -482,7 +603,7 @@ function ImPluginsPanel({
                   </span>
                 </div>
 
-                {/* Clean Consumer Notes (Zero CLI Commands / Raw Logs) */}
+                {/* Clean Consumer Notes */}
                 {plugin.notes ? (
                   <p
                     className="m-0 line-clamp-2"
@@ -507,7 +628,7 @@ function ImPluginsPanel({
                 ) : null}
               </div>
 
-              {/* Footer: Clean 2-Step Consumer Flow (Install -> Login Connect -> Connected) */}
+              {/* Footer: Clean Platform-Specific Connect Flow */}
               <div
                 className="flex flex-col gap-2 pt-2.5"
                 style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
@@ -529,7 +650,9 @@ function ImPluginsPanel({
                       }}
                     >
                       {plugin.connected
-                        ? `已连接 · ${plugin.accountLabel || (isZeroInstall ? "本机 iMessage" : "默认账号")}`
+                        ? plugin.accountLabel
+                          ? `已连接 · ${plugin.accountLabel}`
+                          : "已连接"
                         : plugin.installed || isZeroInstall
                           ? "已就绪，可直接登录连接"
                           : isInstalling
@@ -559,14 +682,10 @@ function ImPluginsPanel({
                         variant="primary"
                         disabled={isLoggingIn}
                         onClick={() => {
-                          if (isZeroInstall) {
-                            void handleLoginPlugin(plugin, { accountLabel: "本机 iMessage" });
-                          } else if (isOAuthChannel) {
+                          if (isOneClickConnect) {
                             void handleLoginPlugin(plugin);
                           } else {
-                            setEditingAuthId(isEditingAuth ? null : plugin.id);
-                            setAuthLabelDraft(plugin.accountLabel ?? "");
-                            setCredentialDraft("");
+                            openLoginModal(plugin);
                           }
                         }}
                       >
@@ -574,133 +693,210 @@ function ImPluginsPanel({
                         <span>
                           {isLoggingIn
                             ? "连接中…"
-                            : isZeroInstall
+                            : plugin.id === "imessage"
                               ? "连接本机 iMessage"
-                              : "登录连接"}
+                              : plugin.id === "whatsapp"
+                                ? "开始扫码配对"
+                                : "登录连接"}
                         </span>
                       </Button>
                     ) : (
                       <Button
                         size="xs"
                         variant="secondary"
-                        onClick={() => {
-                          if (isEditingAuth) {
-                            setEditingAuthId(null);
-                          } else {
-                            setEditingAuthId(plugin.id);
-                            setAuthLabelDraft(plugin.accountLabel ?? "");
-                            setCredentialDraft("");
-                          }
-                        }}
+                        disabled={isDisconnecting}
+                        onClick={() => void handleDisconnect(plugin)}
                       >
-                        <span>{isEditingAuth ? "收起" : "管理账号"}</span>
+                        <span>{isDisconnecting ? "断开中…" : "断开连接"}</span>
                       </Button>
                     )}
                   </div>
                 </div>
-
-                {isEditingAuth ? (
-                  <div
-                    className="flex flex-col gap-2 rounded-[10px] p-2.5"
-                    style={{
-                      background: "var(--bg-panel)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    <input
-                      autoFocus
-                      type="text"
-                      value={authLabelDraft}
-                      disabled={isSavingAuth || isLoggingIn}
-                      onChange={(e) => setAuthLabelDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !needsCredential) {
-                          e.preventDefault();
-                          if (plugin.connected) {
-                            void handleSaveAuth(plugin, true);
-                          } else {
-                            void handleLoginPlugin(plugin, { accountLabel: authLabelDraft });
-                          }
-                        } else if (e.key === "Escape") {
-                          setEditingAuthId(null);
-                        }
-                      }}
-                      placeholder="账号名称（如：工作账号 / 个人号）"
-                      className="h-[28px] w-full rounded-[7px] px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    />
-
-                    {!plugin.connected && needsCredential ? (
-                      <input
-                        type="password"
-                        value={credentialDraft}
-                        disabled={isLoggingIn}
-                        onChange={(e) => setCredentialDraft(e.target.value)}
-                        placeholder="访问令牌 / Bot Token（可选，支持扫码或令牌登录）"
-                        className="h-[28px] w-full rounded-[7px] px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      />
-                    ) : null}
-
-                    <div className="flex items-center justify-end gap-1.5">
-                      {plugin.connected ? (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={isSavingAuth}
-                            onClick={() => void handleSaveAuth(plugin, false)}
-                          >
-                            断开连接
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            disabled={isSavingAuth}
-                            onClick={() => void handleSaveAuth(plugin, true)}
-                          >
-                            {isSavingAuth ? "保存中…" : "保存"}
-                          </Button>
-                        </>
-                      ) : (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={isLoggingIn}
-                            onClick={() => setEditingAuthId(null)}
-                          >
-                            取消
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            disabled={isLoggingIn}
-                            onClick={() =>
-                              void handleLoginPlugin(plugin, {
-                                accountLabel: authLabelDraft || plugin.name,
-                                credential: credentialDraft,
-                              })
-                            }
-                          >
-                            {isLoggingIn ? "连接中…" : "开始连接"}
-                          </Button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ) : null}
               </div>
             </div>
           );
         })}
       </div>
+
+      {/* Platform-Specific Clean White Login Modal */}
+      <Modal
+        open={Boolean(loginModalPlugin)}
+        onClose={closeLoginModal}
+        title={loginModalMeta.title}
+        subtitle={loginModalMeta.subtitle}
+        footer={
+          <>
+            <Button variant="ghost" disabled={Boolean(loggingInId)} onClick={closeLoginModal}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!canSubmitLoginModal || Boolean(loggingInId)}
+              onClick={handleSubmitLoginModal}
+            >
+              {loggingInId ? <Loader2 size={12.5} className="animate-spin" /> : null}
+              <span>{loggingInId ? "连接中…" : loginModalMeta.submitLabel}</span>
+            </Button>
+          </>
+        }
+      >
+        {loginModalPlugin ? (
+          <div className="flex flex-col gap-3.5">
+            {loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark" ? (
+              <>
+                <label className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    App ID
+                  </span>
+                  <input
+                    autoFocus
+                    type="text"
+                    value={appIdDraft}
+                    disabled={Boolean(loggingInId)}
+                    onChange={(e) => setAppIdDraft(e.target.value)}
+                    placeholder="cli_a1b2c3d4e5f6g7h8"
+                    className="tp-input font-mono-code w-full"
+                    style={{ fontSize: 12.5 }}
+                  />
+                </label>
+                <label className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    App Secret
+                  </span>
+                  <input
+                    type="password"
+                    value={appSecretDraft}
+                    disabled={Boolean(loggingInId)}
+                    onChange={(e) => setAppSecretDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && canSubmitLoginModal) {
+                        e.preventDefault();
+                        handleSubmitLoginModal();
+                      }
+                    }}
+                    placeholder="输入应用 App Secret"
+                    className="tp-input font-mono-code w-full"
+                    style={{ fontSize: 12.5 }}
+                  />
+                </label>
+              </>
+            ) : loginModalPlugin.id === "slack" ? (
+              <label className="flex flex-col gap-1.5">
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  OAuth Token (xoxp- / xoxb-)
+                </span>
+                <input
+                  autoFocus
+                  type="password"
+                  value={tokenDraft}
+                  disabled={Boolean(loggingInId)}
+                  onChange={(e) => setTokenDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canSubmitLoginModal) {
+                      e.preventDefault();
+                      handleSubmitLoginModal();
+                    }
+                  }}
+                  placeholder="xoxb-... 或 xoxp-..."
+                  className="tp-input font-mono-code w-full"
+                  style={{ fontSize: 12.5 }}
+                />
+              </label>
+            ) : loginModalPlugin.id === "discord" ? (
+              <label className="flex flex-col gap-1.5">
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  Bot Token
+                </span>
+                <input
+                  autoFocus
+                  type="password"
+                  value={tokenDraft}
+                  disabled={Boolean(loggingInId)}
+                  onChange={(e) => setTokenDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canSubmitLoginModal) {
+                      e.preventDefault();
+                      handleSubmitLoginModal();
+                    }
+                  }}
+                  placeholder="粘贴 Discord Bot Token"
+                  className="tp-input font-mono-code w-full"
+                  style={{ fontSize: 12.5 }}
+                />
+              </label>
+            ) : loginModalPlugin.id === "telegram" ? (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      API ID
+                    </span>
+                    <input
+                      autoFocus
+                      type="text"
+                      value={apiIdDraft}
+                      disabled={Boolean(loggingInId)}
+                      onChange={(e) => setApiIdDraft(e.target.value)}
+                      placeholder="例如：12345678"
+                      className="tp-input font-mono-code w-full"
+                      style={{ fontSize: 12.5 }}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      手机号 (+86...)
+                    </span>
+                    <input
+                      type="tel"
+                      value={phoneDraft}
+                      disabled={Boolean(loggingInId)}
+                      onChange={(e) => setPhoneDraft(e.target.value)}
+                      placeholder="+86 13800138000"
+                      className="tp-input font-mono-code w-full"
+                      style={{ fontSize: 12.5 }}
+                    />
+                  </label>
+                </div>
+                <label className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    API Hash
+                  </span>
+                  <input
+                    type="password"
+                    value={apiHashDraft}
+                    disabled={Boolean(loggingInId)}
+                    onChange={(e) => setApiHashDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && canSubmitLoginModal) {
+                        e.preventDefault();
+                        handleSubmitLoginModal();
+                      }
+                    }}
+                    placeholder="32 位 API Hash"
+                    className="tp-input font-mono-code w-full"
+                    style={{ fontSize: 12.5 }}
+                  />
+                </label>
+              </>
+            ) : null}
+
+            {modalError ? (
+              <div
+                className="rounded-[10px] px-3 py-2"
+                style={{
+                  background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                  fontSize: 12,
+                  fontWeight: 400,
+                  color: "var(--status-danger)",
+                }}
+              >
+                {modalError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 }
@@ -846,7 +1042,7 @@ function SecurityFindingsList({ report }: { report: SkillSecurityReport }) {
     <div
       className="mt-2.5 flex flex-col gap-2 rounded-[10px] p-3"
       style={{
-        background: "var(--bg-panel)",
+        background: "var(--bg-elevated)",
         border: "0.5px solid var(--edge-hairline)",
       }}
     >
@@ -872,7 +1068,7 @@ function SecurityFindingsList({ report }: { report: SkillSecurityReport }) {
                 key={`${finding.category}-${finding.line ?? idx}-${idx}`}
                 className="flex flex-col gap-1 rounded-[8px] px-2.5 py-2"
                 style={{
-                  background: "var(--bg-card)",
+                  background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
@@ -1238,7 +1434,7 @@ function MinimalThinkingAndSkillsPanel({
       <div
         className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
         style={{
-          background: "var(--bg-card)",
+          background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
@@ -1283,7 +1479,7 @@ function MinimalThinkingAndSkillsPanel({
           <div
             className="rounded-[14px] px-5 py-6 text-center"
             style={{
-              background: "var(--bg-card)",
+              background: "var(--bg-elevated)",
               border: "0.5px dashed var(--edge-hairline)",
               fontSize: 12.5,
               fontWeight: 400,
@@ -1315,9 +1511,9 @@ function MinimalThinkingAndSkillsPanel({
                       openPresetModal(preset);
                     }
                   }}
-                  className="flex cursor-pointer flex-col justify-between gap-3 rounded-[14px] p-4 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer flex-col justify-between gap-3 rounded-[14px] p-4 text-left transition-all hover:shadow-[var(--shadow-float)]"
                   style={{
-                    background: "var(--bg-card)",
+                    background: "var(--bg-elevated)",
                     border: active
                       ? "0.5px solid var(--ink-primary)"
                       : "0.5px solid var(--edge-hairline)",
@@ -1511,7 +1707,7 @@ function MinimalThinkingAndSkillsPanel({
 
           <div
             className="flex h-[30px] w-full items-center gap-1.5 rounded-full px-3 sm:w-[216px]"
-            style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <Search size={12.5} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
             <input
@@ -1541,7 +1737,7 @@ function MinimalThinkingAndSkillsPanel({
           <div
             className="rounded-[14px] px-5 py-8 text-center"
             style={{
-              background: "var(--bg-card)",
+              background: "var(--bg-elevated)",
               border: "0.5px dashed var(--edge-hairline)",
               fontSize: 12.5,
               fontWeight: 400,
@@ -1569,7 +1765,7 @@ function MinimalThinkingAndSkillsPanel({
                   key={skill.id}
                   className="flex flex-col justify-between gap-3 rounded-[14px] p-4"
                   style={{
-                    background: "var(--bg-card)",
+                    background: "var(--bg-elevated)",
                     border: "0.5px solid var(--edge-hairline)",
                   }}
                 >
@@ -1821,7 +2017,7 @@ function MinimalThinkingAndSkillsPanel({
             <div
               className="flex max-h-[280px] flex-col divide-y overflow-y-auto rounded-[12px]"
               style={{
-                background: "var(--bg-card)",
+                background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-hairline)",
                 borderColor: "var(--edge-hairline)",
               }}
@@ -1958,7 +2154,7 @@ function MinimalThinkingAndSkillsPanel({
                     }}
                     className="flex flex-col gap-1 rounded-[10px] p-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
                     style={{
-                      background: selected ? "var(--bg-subtle)" : "var(--bg-card)",
+                      background: selected ? "var(--bg-subtle)" : "var(--bg-elevated)",
                       border: selected
                         ? "0.5px solid var(--ink-primary)"
                         : "0.5px solid var(--edge-hairline)",
@@ -2175,7 +2371,7 @@ export function StudioView() {
               <div
                 className="app-no-drag inline-flex items-center gap-2 rounded-full px-3 py-1.5"
                 style={{
-                  background: "var(--bg-card)",
+                  background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
                   fontSize: 12,
                   fontWeight: 400,
@@ -2321,7 +2517,7 @@ export function StudioView() {
             <div
               className="flex flex-col gap-1 rounded-[12px] px-3.5 py-2.5"
               style={{
-                background: "var(--bg-panel)",
+                background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-hairline)",
               }}
             >
@@ -2400,7 +2596,7 @@ export function StudioView() {
           <div
             className="flex max-h-[248px] flex-col divide-y overflow-y-auto rounded-[12px]"
             style={{
-              background: "var(--bg-card)",
+              background: "var(--bg-elevated)",
               border: "0.5px solid var(--edge-hairline)",
               borderColor: "var(--edge-hairline)",
             }}

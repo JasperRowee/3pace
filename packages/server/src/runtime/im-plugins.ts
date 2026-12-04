@@ -9,14 +9,13 @@ import { ensureOpenCodeHarnessOnDemand, resolveCliBinary, resolveUserShellPath }
 const execFileAsync = promisify(execFile);
 
 export const IM_PLUGIN_IDS: readonly ImPluginId[] = [
+  "imessage",
   "feishu",
   "lark",
-  "wechat",
-  "imessage",
-  "whatsapp",
-  "telegram",
   "slack",
   "discord",
+  "telegram",
+  "whatsapp",
 ] as const;
 
 const IM_PLUGIN_ID_SET = new Set<string>(IM_PLUGIN_IDS);
@@ -39,6 +38,15 @@ interface ImPluginDefinition {
 }
 
 const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
+  {
+    id: "imessage",
+    name: "iMessage / 短信",
+    subtitle: "macOS 原生 Messages 数据库只读检索",
+    transport: "local_db",
+    packageName: "macos-messages-db",
+    domain: null,
+    notes: "macOS 零安装即用，直接只读检索 ~/Library/Messages/chat.db（需授予完全磁盘访问权限）",
+  },
   {
     id: "feishu",
     name: "飞书 (Feishu)",
@@ -64,48 +72,6 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     notes: "官方 @larksuite/cli 海外版独立域名 (--domain lark)，可与国内飞书并存，完全独立于 Composio",
   },
   {
-    id: "wechat",
-    name: "微信 (WeChat)",
-    subtitle: "本机只读数据库解析 (chatlog)",
-    transport: "local_db",
-    packageName: "chatlog",
-    domain: null,
-    binaryName: "chatlog",
-    installCommand: "brew install chatlog || go install github.com/sjzar/chatlog@latest",
-    notes: "本机只读数据库解析（路线 A），秒查历史消息与文件",
-  },
-  {
-    id: "imessage",
-    name: "iMessage / 短信",
-    subtitle: "macOS 原生 Messages 数据库只读检索",
-    transport: "local_db",
-    packageName: "macos-messages-db",
-    domain: null,
-    notes: "macOS 零安装即用，直接只读检索 ~/Library/Messages/chat.db（需授予完全磁盘访问权限）",
-  },
-  {
-    id: "whatsapp",
-    name: "WhatsApp",
-    subtitle: "多端扫码配对 MCP 桥接",
-    transport: "mcp",
-    packageName: "whatsapp-mcp",
-    domain: null,
-    npmInstallSpec: "@lharries/whatsapp-mcp",
-    installCommand: "npx -y @lharries/whatsapp-mcp",
-    notes: "多端扫码配对，本机 SQLite 同步消息与媒体",
-  },
-  {
-    id: "telegram",
-    name: "Telegram",
-    subtitle: "MTProto 个人号协议 MCP",
-    transport: "mcp",
-    packageName: "telegram-mcp",
-    domain: null,
-    npmInstallSpec: "telegram-mcp",
-    installCommand: "npx -y telegram-mcp",
-    notes: "MTProto 个人号协议，支持全部私聊/群聊历史与文件",
-  },
-  {
     id: "slack",
     name: "Slack",
     subtitle: "工作区频道与历史消息 MCP",
@@ -127,6 +93,28 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     installCommand: "npx -y discord-mcp",
     notes: "通过 MCP 连接 Discord 服务器频道、私信与历史记录",
   },
+  {
+    id: "telegram",
+    name: "Telegram",
+    subtitle: "MTProto 个人号协议 MCP",
+    transport: "mcp",
+    packageName: "telegram-mcp",
+    domain: null,
+    npmInstallSpec: "telegram-mcp",
+    installCommand: "npx -y telegram-mcp",
+    notes: "MTProto 个人号协议，支持全部私聊/群聊历史与文件",
+  },
+  {
+    id: "whatsapp",
+    name: "WhatsApp",
+    subtitle: "多端扫码配对 MCP 桥接",
+    transport: "mcp",
+    packageName: "whatsapp-mcp",
+    domain: null,
+    npmInstallSpec: "@lharries/whatsapp-mcp",
+    installCommand: "npx -y @lharries/whatsapp-mcp",
+    notes: "多端扫码配对，本机 SQLite 同步消息与媒体",
+  },
 ] as const;
 
 interface PersistedImPluginRecord {
@@ -140,16 +128,43 @@ interface PersistedImPluginRecord {
 }
 
 export interface ImPluginLoginPayload {
+  appId?: string;
+  appSecret?: string;
+  token?: string;
+  apiId?: string;
+  apiHash?: string;
+  phone?: string;
   accountLabel?: string;
   credential?: string;
 }
 
 export interface ImPluginLoginResult {
   ok: boolean;
+  needsConfig?: boolean;
   loginUrl?: string;
   message: string;
   plugin: ImPluginStatus;
   error?: string;
+}
+
+interface ImPluginSecretEntry {
+  appId?: string;
+  appSecret?: string;
+  token?: string;
+  apiId?: string;
+  apiHash?: string;
+  phone?: string;
+  team?: string;
+  user?: string;
+  username?: string;
+  userId?: string;
+  deviceLabel?: string;
+  pairedAt?: number;
+  updatedAt?: number;
+}
+
+interface PersistedImPluginSecretsFile {
+  secrets: Partial<Record<ImPluginId, ImPluginSecretEntry>>;
 }
 
 interface PersistedImPluginsFile {
@@ -222,6 +237,34 @@ export function ensureBundledToolingBackground(dataDir: string): void {
 
 function getImPluginsFilePath(dataDir: string): string {
   return path.join(dataDir, "im-plugins.json");
+}
+
+function getImPluginsSecretsFilePath(dataDir: string): string {
+  return path.join(dataDir, "im-plugins-secrets.json");
+}
+
+function loadImPluginSecrets(dataDir: string): PersistedImPluginSecretsFile {
+  const filePath = getImPluginsSecretsFilePath(dataDir);
+  if (!fs.existsSync(filePath)) return { secrets: {} };
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<PersistedImPluginSecretsFile>;
+    return {
+      secrets: raw.secrets && typeof raw.secrets === "object" ? raw.secrets : {},
+    };
+  } catch {
+    return { secrets: {} };
+  }
+}
+
+function saveImPluginSecrets(dataDir: string, payload: PersistedImPluginSecretsFile): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const filePath = getImPluginsSecretsFilePath(dataDir);
+  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Ignore on platforms without POSIX chmod
+  }
 }
 
 function getMcpPluginPrefixDir(dataDir: string): string {
@@ -505,14 +548,6 @@ export async function installImPlugin(
       const npmBin = resolveCliBinary("npm") ?? "npm";
       result = await runCommandWithOutput(npmBin, ["install", "-g", "@larksuite/cli"], 180_000);
       resolvedPath = resolveBinaryAcrossCommonDirs("lark-cli");
-    } else if (def.id === "wechat") {
-      const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
-      const shellArgs =
-        process.platform === "win32"
-          ? ["/c", "go install github.com/sjzar/chatlog@latest"]
-          : ["-c", "brew install chatlog || go install github.com/sjzar/chatlog@latest"];
-      result = await runCommandWithOutput(shell, shellArgs, 180_000);
-      resolvedPath = resolveBinaryAcrossCommonDirs("chatlog");
     } else {
       // On-demand MCP server package install in isolated dataDir prefix
       const prefixDir = getMcpPluginPrefixDir(dataDir);
@@ -621,17 +656,141 @@ export function updateImPluginAuth(
   return buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
 }
 
+function extractLoginUrlFromOutput(raw: string): string | undefined {
+  const stripped = raw.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+  try {
+    const jsonMatch = stripped.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+      const candidates = [
+        parsed.verification_uri_complete,
+        parsed.verification_uri,
+        parsed.login_url,
+        parsed.loginUrl,
+        parsed.url,
+        (parsed.data as Record<string, unknown> | undefined)?.verification_uri_complete,
+        (parsed.data as Record<string, unknown> | undefined)?.verification_uri,
+      ];
+      for (const c of candidates) {
+        if (typeof c === "string" && /^https?:\/\//i.test(c.trim())) {
+          return c.trim();
+        }
+      }
+    }
+  } catch {
+    // fall back to regex extraction
+  }
+  return extractFirstHttpUrl(stripped);
+}
+
+async function isLarkCliConfigured(
+  binary: string,
+  extraEnv?: Record<string, string>,
+): Promise<boolean> {
+  try {
+    const { stdout, stderr } = await execFileAsync(binary, ["config", "show"], {
+      timeout: 5_000,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: resolveUserShellPath() || process.env.PATH || "",
+        ...extraEnv,
+      },
+    });
+    const combined = `${stdout}\n${stderr}`.trim();
+    if (!combined) return false;
+    if (/not_configured|not configured/i.test(combined)) return false;
+    try {
+      const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      if (parsed.ok === false) return false;
+      if (parsed.ok === true) return true;
+      if (typeof parsed.app_id === "string" && parsed.app_id.trim()) return true;
+      if (typeof parsed.appId === "string" && parsed.appId.trim()) return true;
+    } catch {
+      // non-JSON output
+    }
+    return /cli_[a-zA-Z0-9]+|app[_-]?id/i.test(combined);
+  } catch {
+    return false;
+  }
+}
+
+async function configureLarkCliApp(
+  binary: string,
+  domain: "feishu" | "lark",
+  appId: string,
+  appSecret: string,
+): Promise<void> {
+  const env = {
+    ...process.env,
+    PATH: resolveUserShellPath() || process.env.PATH || "",
+    LARK_APP_ID: appId,
+    LARK_APP_SECRET: appSecret,
+  };
+
+  // Primary: lark-cli config init --app-id <id> --app-secret-stdin --brand <feishu|lark>
+  const initOk = await new Promise<boolean>((resolve) => {
+    const child = spawn(
+      binary,
+      ["config", "init", "--app-id", appId, "--app-secret-stdin", "--brand", domain, "--name", domain, "--force-init"],
+      { env, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }, 10_000);
+    timer.unref?.();
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+    try {
+      child.stdin.write(`${appSecret}\n`);
+      child.stdin.end();
+    } catch {
+      // ignore
+    }
+  });
+
+  if (initOk) return;
+
+  // Fallback for older lark-cli versions supporting `lark-cli config set`
+  try {
+    await execFileAsync(binary, ["config", "set", "--domain", domain], {
+      timeout: 8_000,
+      env,
+    });
+  } catch {
+    // Non-fatal: LARK_APP_ID & LARK_APP_SECRET are still passed in env to auth login
+  }
+}
+
 function launchLarkCliAuthLogin(
   dataDir: string,
   def: ImPluginDefinition,
   binary: string,
   domain: "feishu" | "lark",
-  accountLabelOverride?: string,
-): Promise<{ ok: boolean; loginUrl?: string; message: string; error?: string }> {
+  options?: {
+    accountLabelOverride?: string;
+    appId?: string;
+    appSecret?: string;
+    argsOverride?: string[];
+  },
+): Promise<{ ok: boolean; needsConfig?: boolean; loginUrl?: string; message: string; error?: string }> {
   return new Promise((resolve) => {
-    const env = {
+    const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: resolveUserShellPath() || process.env.PATH || "",
+      ...(options?.appId ? { LARK_APP_ID: options.appId } : {}),
+      ...(options?.appSecret ? { LARK_APP_SECRET: options.appSecret } : {}),
     };
     let settled = false;
     let combined = "";
@@ -647,7 +806,7 @@ function launchLarkCliAuthLogin(
         connected: true,
         binaryPath: binary,
         accountLabel:
-          accountLabelOverride ||
+          options?.accountLabelOverride ||
           prev.accountLabel ||
           (domain === "feishu" ? "飞书已授权账号" : "Lark Authorized"),
         lastCheckedAt: Date.now(),
@@ -655,12 +814,19 @@ function launchLarkCliAuthLogin(
       savePersistedImPlugins(dataDir, persisted);
     };
 
-    const child = spawn(binary, ["auth", "login", "--domain", domain], {
+    const spawnArgs = options?.argsOverride ?? ["auth", "login", "--domain", domain];
+    const child = spawn(binary, spawnArgs, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    const finish = (outcome: { ok: boolean; loginUrl?: string; message: string; error?: string }) => {
+    const finish = (outcome: {
+      ok: boolean;
+      needsConfig?: boolean;
+      loginUrl?: string;
+      message: string;
+      error?: string;
+    }) => {
       if (settled) return;
       settled = true;
       clearTimeout(initialTimer);
@@ -681,7 +847,7 @@ function launchLarkCliAuthLogin(
       combined += chunk.toString("utf8");
       if (combined.length > 8_000) combined = combined.slice(-8_000);
       if (!detectedUrl) {
-        const foundUrl = extractFirstHttpUrl(combined);
+        const foundUrl = extractLoginUrlFromOutput(combined);
         if (foundUrl) {
           detectedUrl = foundUrl;
           finish({
@@ -715,18 +881,45 @@ function launchLarkCliAuthLogin(
           ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
           message: `${def.name} 登录授权成功，已自动连接。`,
         });
-      } else {
-        const cleanErr = sanitizeCliMessage(
-          combined,
-          `登录授权未完成，请重试或在终端执行 lark-cli auth login --domain ${domain}`,
-        );
+        return;
+      }
+
+      // Some newer lark-cli versions treat --domain as business scope (im/calendar/all) rather than brand.
+      if (
+        !options?.argsOverride &&
+        /unknown domain|invalid.*domain|available:.*im/i.test(combined)
+      ) {
+        clearTimeout(initialTimer);
+        if (!settled) {
+          settled = true;
+          void launchLarkCliAuthLogin(dataDir, def, binary, domain, {
+            ...options,
+            argsOverride: ["auth", "login", "--domain", "im"],
+          }).then(resolve);
+        }
+        return;
+      }
+
+      if (/not_configured|not configured|app.?id|app.?secret/i.test(combined)) {
         finish({
           ok: false,
-          ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
-          message: cleanErr,
-          error: cleanErr,
+          needsConfig: true,
+          message: "请先填入飞书/Lark 开放平台应用的 App ID 与 App Secret",
+          error: "lark_cli_not_configured",
         });
+        return;
       }
+
+      const cleanErr = sanitizeCliMessage(
+        combined,
+        `登录授权未完成，请重试或在终端执行 lark-cli auth login --domain ${domain}`,
+      );
+      finish({
+        ok: false,
+        ...(detectedUrl ? { loginUrl: detectedUrl } : {}),
+        message: cleanErr,
+        error: cleanErr,
+      });
     });
 
     // If CLI stays open waiting for browser callback (having opened browser itself), return guided prompt
@@ -752,7 +945,6 @@ export async function startImPluginLogin(
   const def = getDefinitionOrThrow(id);
   const now = Date.now();
   const labelInput = typeof payload?.accountLabel === "string" ? payload.accountLabel.trim() : "";
-  const credentialInput = typeof payload?.credential === "string" ? payload.credential.trim() : "";
 
   if (def.id === "imessage") {
     const persisted = loadPersistedImPlugins(dataDir);
@@ -813,18 +1005,43 @@ export async function startImPluginLogin(
     const domain: "feishu" | "lark" = def.domain ?? def.id;
     const persisted = loadPersistedImPlugins(dataDir);
     const currentStatus = buildPluginStatus(dataDir, def, persisted.plugins[def.id]);
-    const binary = currentStatus.binaryPath || resolveBinaryAcrossCommonDirs("lark-cli");
+    const secretsFile = loadImPluginSecrets(dataDir);
+    const savedSecret = secretsFile.secrets[def.id];
 
-    if (!binary && process.env.THREE_PACE_TEST_MODE !== "1") {
-      return {
-        ok: false,
-        message: `请先点击「安装」完成 ${def.name} 插件安装，再进行登录连接。`,
-        error: "尚未安装 lark-cli",
-        plugin: currentStatus,
+    const appIdInput = typeof payload?.appId === "string" ? payload.appId.trim() : "";
+    const appSecretInput = typeof payload?.appSecret === "string" ? payload.appSecret.trim() : "";
+    const effectiveAppId = appIdInput || savedSecret?.appId?.trim() || "";
+    const effectiveAppSecret = appSecretInput || savedSecret?.appSecret?.trim() || "";
+
+    if (appIdInput || appSecretInput) {
+      if (!effectiveAppId || !effectiveAppSecret) {
+        return {
+          ok: false,
+          needsConfig: true,
+          message: "请先填入飞书/Lark 开放平台应用的 App ID 与 App Secret",
+          error: "missing_lark_app_credentials",
+          plugin: currentStatus,
+        };
+      }
+      secretsFile.secrets[def.id] = {
+        ...savedSecret,
+        appId: effectiveAppId,
+        appSecret: effectiveAppSecret,
+        updatedAt: now,
       };
+      saveImPluginSecrets(dataDir, secretsFile);
     }
 
     if (process.env.THREE_PACE_TEST_MODE === "1") {
+      if (!effectiveAppId || !effectiveAppSecret) {
+        return {
+          ok: false,
+          needsConfig: true,
+          message: "请先填入飞书/Lark 开放平台应用的 App ID 与 App Secret",
+          error: "lark_cli_not_configured",
+          plugin: currentStatus,
+        };
+      }
       const prev = persisted.plugins[def.id] ?? {};
       persisted.plugins[def.id] = {
         ...prev,
@@ -842,10 +1059,40 @@ export async function startImPluginLogin(
       };
     }
 
-    const authOutcome = await launchLarkCliAuthLogin(dataDir, def, binary!, domain, labelInput || undefined);
+    const binary = currentStatus.binaryPath || resolveBinaryAcrossCommonDirs("lark-cli");
+    if (!binary) {
+      return {
+        ok: false,
+        message: `请先点击「安装」完成 ${def.name} 插件安装，再进行登录连接。`,
+        error: "尚未安装 lark-cli",
+        plugin: currentStatus,
+      };
+    }
+
+    if (effectiveAppId && effectiveAppSecret) {
+      await configureLarkCliApp(binary, domain, effectiveAppId, effectiveAppSecret);
+    } else {
+      const configured = await isLarkCliConfigured(binary);
+      if (!configured) {
+        return {
+          ok: false,
+          needsConfig: true,
+          message: "请先填入飞书/Lark 开放平台应用的 App ID 与 App Secret",
+          error: "lark_cli_not_configured",
+          plugin: currentStatus,
+        };
+      }
+    }
+
+    const authOutcome = await launchLarkCliAuthLogin(dataDir, def, binary, domain, {
+      accountLabelOverride: labelInput || undefined,
+      appId: effectiveAppId || undefined,
+      appSecret: effectiveAppSecret || undefined,
+    });
     const refreshed = loadPersistedImPlugins(dataDir);
     return {
       ok: authOutcome.ok,
+      ...(authOutcome.needsConfig ? { needsConfig: true } : {}),
       ...(authOutcome.loginUrl ? { loginUrl: authOutcome.loginUrl } : {}),
       message: authOutcome.message,
       ...(authOutcome.error ? { error: authOutcome.error } : {}),
@@ -853,49 +1100,275 @@ export async function startImPluginLogin(
     };
   }
 
-  // User-friendly pairing / credential setup for wechat, whatsapp, telegram, slack, discord
+  if (def.id === "slack") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    const prev = persisted.plugins.slack ?? {};
+    const token = (
+      typeof payload?.token === "string"
+        ? payload.token
+        : typeof payload?.credential === "string"
+          ? payload.credential
+          : ""
+    ).trim();
+
+    if (!token || (!token.startsWith("xoxp-") && !token.startsWith("xoxb-"))) {
+      return {
+        ok: false,
+        needsConfig: true,
+        message: "请填入有效的 Slack Token（需以 xoxp- 或 xoxb- 开头）。",
+        error: "invalid_slack_token",
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+
+    try {
+      const res = await fetch("https://slack.com/api/auth.test", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        team?: string;
+        user?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        const slackErr = data.error || `HTTP ${res.status}`;
+        return {
+          ok: false,
+          message: `Slack 验证失败：${slackErr}`,
+          error: slackErr,
+          plugin: buildPluginStatus(dataDir, def, prev),
+        };
+      }
+
+      const team = typeof data.team === "string" ? data.team.trim() : "";
+      const user = typeof data.user === "string" ? data.user.trim() : "";
+      const computedLabel =
+        labelInput ||
+        (team && user ? `${team} · ${user}` : team || user || "Slack 工作区");
+
+      const secretsFile = loadImPluginSecrets(dataDir);
+      secretsFile.secrets.slack = {
+        token,
+        team: team || undefined,
+        user: user || undefined,
+        updatedAt: now,
+      };
+      saveImPluginSecrets(dataDir, secretsFile);
+
+      persisted.plugins.slack = {
+        ...prev,
+        enabled: true,
+        connected: true,
+        accountLabel: computedLabel,
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+
+      return {
+        ok: true,
+        message: `Slack Token 验证成功，已连接 ${computedLabel}。`,
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.slack),
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        message: `无法连接 Slack API：${errMsg}`,
+        error: errMsg,
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+  }
+
+  if (def.id === "discord") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    const prev = persisted.plugins.discord ?? {};
+    const token = (
+      typeof payload?.token === "string"
+        ? payload.token
+        : typeof payload?.credential === "string"
+          ? payload.credential
+          : ""
+    ).trim();
+
+    if (!token) {
+      return {
+        ok: false,
+        needsConfig: true,
+        message: "请填入 Discord Bot Token。",
+        error: "missing_discord_token",
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+
+    try {
+      const res = await fetch("https://discord.com/api/v10/users/@me", {
+        method: "GET",
+        headers: {
+          Authorization: `Bot ${token}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        id?: string;
+        username?: string;
+        global_name?: string | null;
+        message?: string;
+      };
+      if (res.status !== 200) {
+        const discordErr =
+          typeof data.message === "string" && data.message.trim()
+            ? data.message.trim()
+            : res.status === 401
+              ? "Unauthorized（Bot Token 无效）"
+              : `HTTP ${res.status}`;
+        return {
+          ok: false,
+          message: `Discord Bot 验证失败：${discordErr}`,
+          error: discordErr,
+          plugin: buildPluginStatus(dataDir, def, prev),
+        };
+      }
+
+      const username =
+        (typeof data.username === "string" && data.username.trim()) ||
+        (typeof data.global_name === "string" && data.global_name.trim()) ||
+        "Discord Bot";
+      const computedLabel = labelInput || username;
+
+      const secretsFile = loadImPluginSecrets(dataDir);
+      secretsFile.secrets.discord = {
+        token,
+        username,
+        userId: typeof data.id === "string" ? data.id : undefined,
+        updatedAt: now,
+      };
+      saveImPluginSecrets(dataDir, secretsFile);
+
+      persisted.plugins.discord = {
+        ...prev,
+        enabled: true,
+        connected: true,
+        accountLabel: computedLabel,
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+
+      return {
+        ok: true,
+        message: `Discord Bot 验证成功，已连接 ${computedLabel}。`,
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.discord),
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        message: `无法连接 Discord API：${errMsg}`,
+        error: errMsg,
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+  }
+
+  if (def.id === "telegram") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    const prev = persisted.plugins.telegram ?? {};
+    const apiId = typeof payload?.apiId === "string" ? payload.apiId.trim() : "";
+    const apiHash = typeof payload?.apiHash === "string" ? payload.apiHash.trim() : "";
+    const phone = typeof payload?.phone === "string" ? payload.phone.trim() : "";
+
+    if (!apiId || !/^\d+$/.test(apiId)) {
+      return {
+        ok: false,
+        needsConfig: true,
+        message: "请填入有效的 Telegram API ID（纯数字，可在 my.telegram.org 获取）。",
+        error: "invalid_telegram_api_id",
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+    if (!/^[0-9a-fA-F]{32}$/.test(apiHash)) {
+      return {
+        ok: false,
+        needsConfig: true,
+        message: "请填入有效的 Telegram API Hash（32 位十六进制字符）。",
+        error: "invalid_telegram_api_hash",
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+    if (!/^\+[1-9]\d{6,14}$/.test(phone)) {
+      return {
+        ok: false,
+        needsConfig: true,
+        message: "请填入 E.164 格式手机号（例如 +8613800138000 或 +14155552671）。",
+        error: "invalid_telegram_phone",
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
+
+    const secretsFile = loadImPluginSecrets(dataDir);
+    secretsFile.secrets.telegram = {
+      apiId,
+      apiHash,
+      phone,
+      updatedAt: now,
+    };
+    saveImPluginSecrets(dataDir, secretsFile);
+
+    const computedLabel = labelInput || phone;
+    persisted.plugins.telegram = {
+      ...prev,
+      enabled: true,
+      connected: true,
+      accountLabel: computedLabel,
+      lastCheckedAt: now,
+    };
+    savePersistedImPlugins(dataDir, persisted);
+
+    return {
+      ok: true,
+      message: `Telegram MTProto 凭据已安全保存（${computedLabel}），配对状态已就绪。`,
+      plugin: buildPluginStatus(dataDir, def, persisted.plugins.telegram),
+    };
+  }
+
+  // WhatsApp local pairing bridge
   const persisted = loadPersistedImPlugins(dataDir);
-  const prev = persisted.plugins[def.id] ?? {};
+  const prev = persisted.plugins.whatsapp ?? {};
+  const bridgePkgPath = resolveInstalledMcpPackagePath(dataDir, def);
+  const deviceLabel = labelInput || prev.accountLabel || "WhatsApp 已配对设备";
 
-  const defaultLabels: Record<string, string> = {
-    wechat: "本机微信 (chatlog)",
-    whatsapp: "WhatsApp 已配对设备",
-    telegram: "Telegram 个人账号",
-    slack: "Slack 工作区",
-    discord: "Discord 服务器",
+  const secretsFile = loadImPluginSecrets(dataDir);
+  secretsFile.secrets.whatsapp = {
+    ...secretsFile.secrets.whatsapp,
+    deviceLabel,
+    pairedAt: now,
+    updatedAt: now,
   };
+  saveImPluginSecrets(dataDir, secretsFile);
 
-  const guidanceMessages: Record<string, string> = {
-    wechat: "微信本机只读连接已就绪，保持 chatlog 本地服务开启即可检索消息与文件。",
-    whatsapp: credentialInput
-      ? "WhatsApp 配对凭据已保存并连接成功。"
-      : "WhatsApp 配对已开启，请在手机端「已关联设备」完成扫码确认。",
-    telegram: credentialInput
-      ? "Telegram 账号凭据已保存并连接成功。"
-      : "Telegram 连接已启用，可通过 MCP 检索私聊与群组历史消息。",
-    slack: credentialInput
-      ? "Slack 工作区凭据已保存并连接成功。"
-      : "Slack 工作区连接已启用，可检索频道与讨论串。",
-    discord: credentialInput
-      ? "Discord 凭据已保存并连接成功。"
-      : "Discord 连接已启用，可检索服务器频道与私信。",
-  };
-
-  const nextAccountLabel = labelInput || prev.accountLabel || defaultLabels[def.id] || def.name;
-  persisted.plugins[def.id] = {
+  persisted.plugins.whatsapp = {
     ...prev,
+    ...(bridgePkgPath ? { installed: true, binaryPath: bridgePkgPath } : {}),
     enabled: true,
     connected: true,
-    accountLabel: nextAccountLabel,
-    ...(credentialInput ? { credential: credentialInput } : {}),
+    accountLabel: deviceLabel,
     lastCheckedAt: now,
   };
   savePersistedImPlugins(dataDir, persisted);
 
   return {
     ok: true,
-    message: guidanceMessages[def.id] ?? `${def.name} 已连接成功。`,
-    plugin: buildPluginStatus(dataDir, def, persisted.plugins[def.id]),
+    message: bridgePkgPath
+      ? `WhatsApp 本地配对桥接已就绪（${deviceLabel}），可在手机端「已关联设备」保持连接。`
+      : `WhatsApp 配对状态已保存（${deviceLabel}）；首次调用时将自动拉起本地 MCP 桥接并等待扫码确认。`,
+    plugin: buildPluginStatus(dataDir, def, persisted.plugins.whatsapp),
   };
 }
 
@@ -1130,33 +1603,6 @@ export async function queryImPluginMessages(
 
   if (def.id === "feishu" || def.id === "lark") {
     return queryLarkCliMessages(status, def.domain ?? def.id, query, limit);
-  }
-
-  if (def.id === "wechat") {
-    if (!status.installed) {
-      return {
-        ok: false,
-        pluginId: "wechat",
-        transport: "local_db",
-        installed: false,
-        enabled: status.enabled,
-        connected: false,
-        messages: [],
-        count: 0,
-        hint: `请先安装 chatlog（${def.installCommand}）并启动本机只读 HTTP/MCP 服务以检索微信历史消息。`,
-      };
-    }
-    return {
-      ok: true,
-      pluginId: "wechat",
-      transport: "local_db",
-      installed: true,
-      enabled: status.enabled,
-      connected: status.connected,
-      messages: [],
-      count: 0,
-      hint: "chatlog 已安装。请运行 `chatlog server` 解密本机微信数据库后通过 MCP / HTTP 检索历史消息与文件。",
-    };
   }
 
   // MCP-based plugins: whatsapp, telegram, slack, discord

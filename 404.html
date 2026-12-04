@@ -3,22 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="page-key" content="404" />
-    <title>找不到这个页面 — 3pace</title>
-    <meta name="theme-color" content="#050505" />
-    <link rel="icon" href="/3pace/favicon.svg" type="image/svg+xml" />
-    <script type="module" crossorigin src="/3pace/assets/main-BN1Q4r8j.js"></script>
-    <link rel="stylesheet" crossorigin href="/3pace/assets/main-_EyRP4CL.css">
+    <title>404 — 3pace</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <style>
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        background: #ffffff;
+        color: #0b0c0f;
+        text-align: center;
+        padding: 24px;
+      }
+      a {
+        padding: 10px 20px;
+        border-radius: 12px;
+        background: #0b0c0f;
+        color: #ffffff;
+        text-decoration: none;
+        font-size: 14px;
+        font-weight: 600;
+      }
+    </style>
   </head>
   <body>
-    <div id="site-header"></div>
-    <main id="main" class="notfound">
-      <div class="wrap">
-        <h1 class="h2" data-i18n="nf.title">这里什么都没有。</h1>
-        <p class="sub" style="margin-left: auto; margin-right: auto" data-i18n="nf.sub">你要找的页面不存在，或者已经搬走了。</p>
-        <div class="cta"><a class="btn btn-primary btn-lg" href="/3pace/" data-i18n="nf.home">回到首页</a></div>
-      </div>
-    </main>
-    <div id="site-footer"></div>
+    <h1 style="margin:0;font-size:42px;letter-spacing:-0.04em;">404</h1>
+    <p style="margin:0;color:#4b505c;font-size:15px;">页面不存在 · Page not found</p>
+    <a href="./index.html">返回 3pace 首页</a>
   </body>
 </html>

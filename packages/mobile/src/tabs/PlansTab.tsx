@@ -44,7 +44,16 @@ export function PlansTab({
 
   const [plans, setPlans] = useState<MobilePlanItem[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
-  const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
+  const [engines, setEngines] = useState<EngineAccountStatus[]>(() => {
+    try {
+      const raw = window.localStorage.getItem("3pace_mobile_engines_cache_v1");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as EngineAccountStatus[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [enginesLoading, setEnginesLoading] = useState(true);
   const [submittingQuick, setSubmittingQuick] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -90,7 +99,14 @@ export function PlansTab({
     setEnginesLoading(true);
     try {
       const list = await api.fetchEngines();
-      setEngines(list);
+      if (list.length > 0) {
+        setEngines(list);
+        try {
+          window.localStorage.setItem("3pace_mobile_engines_cache_v1", JSON.stringify(list));
+        } catch {
+          // ignore storage quota
+        }
+      }
     } finally {
       setEnginesLoading(false);
     }
@@ -100,6 +116,25 @@ export function PlansTab({
     void loadPlans();
     void loadEngines();
   }, [loadPlans, loadEngines]);
+
+  // Auto-sync subscriptions & quotas when Desktop reconnects / snapshot updates or app returns to foreground
+  useEffect(() => {
+    void loadEngines();
+  }, [snapshot, loadEngines]);
+
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState === "visible") {
+        void loadEngines();
+      }
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [loadEngines]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);

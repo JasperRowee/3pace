@@ -983,6 +983,7 @@ export interface EngineAccountProfile {
   monthlyCostUsd?: number | null;
   currency?: string | null;
   billingCycle?: "monthly" | "yearly" | "payg" | null;
+  costSource?: "custom" | "plan" | null;
   createdAt: number;
 }
 

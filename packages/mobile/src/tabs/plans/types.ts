@@ -40,6 +40,7 @@ export interface QuotaResetCardRow {
   monthlyCostUsd: number | null;
   currency: string | null;
   billingCycle: "monthly" | "yearly" | "payg" | null;
+  costSource?: "custom" | "plan" | null;
 }
 
 export interface CalendarQuotaMarker {
@@ -550,6 +551,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
             : null,
         currency: acc.currency ?? "USD",
         billingCycle: acc.billingCycle ?? null,
+        costSource: acc.costSource ?? null,
       });
     }
   }

@@ -31,6 +31,47 @@ interface CacheEntry {
 }
 
 const liveQuotaCache = new Map<string, CacheEntry>();
+const hydratedDataDirs = new Set<string>();
+
+export function hydrateLiveQuotaCache(dataDir: string): void {
+  if (!dataDir || hydratedDataDirs.has(dataDir)) return;
+  hydratedDataDirs.add(dataDir);
+  if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") return;
+  try {
+    const cacheFile = path.join(dataDir, "live-quota-cache.json");
+    if (!fs.existsSync(cacheFile)) return;
+    const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as Record<string, LiveProviderQuotaSnapshot>;
+    if (!raw || typeof raw !== "object") return;
+    for (const [key, snap] of Object.entries(raw)) {
+      if (!snap || typeof snap !== "object") continue;
+      if (!liveQuotaCache.has(key)) {
+        // Hydrate as immediately stale (expiresAt: 0) so UI gets instant data while next refresh updates live
+        liveQuotaCache.set(key, { expiresAt: 0, snapshot: snap });
+      }
+    }
+  } catch {
+    // ignore corrupt cache file
+  }
+}
+
+function persistLiveQuotaCache(dataDir: string): void {
+  if (!dataDir) return;
+  if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") return;
+  try {
+    const out: Record<string, LiveProviderQuotaSnapshot> = {};
+    for (const [key, entry] of liveQuotaCache.entries()) {
+      if (entry.snapshot) out[key] = entry.snapshot;
+    }
+    if (Object.keys(out).length === 0) return;
+    const cacheFile = path.join(dataDir, "live-quota-cache.json");
+    const tmp = `${cacheFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, cacheFile);
+  } catch {
+    // ignore write failures
+  }
+}
 
 export function canonicalQuotaFamily(engine: AiEngineId): "codex" | "claude" | "gemini" | "openai" {
   if (engine === "codex") return "codex";
@@ -617,6 +658,7 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
   if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") {
     return;
   }
+  hydrateLiveQuotaCache(dataDir);
 
   const now = Date.now();
   const homeDir = os.homedir();
@@ -664,13 +706,16 @@ export async function refreshLiveEngineQuotas(dataDir: string): Promise<void> {
       } else if (t.family === "gemini") {
         snapshot = await fetchAntigravityGeminiLiveQuota(t.profileDir);
       }
+      const prevSnap = liveQuotaCache.get(key)?.snapshot ?? null;
+      const mergedSnap = snapshot ?? prevSnap;
       liveQuotaCache.set(key, {
         expiresAt: Date.now() + QUOTA_CACHE_TTL_MS,
-        snapshot,
+        snapshot: mergedSnap,
       });
     });
 
   if (tasks.length > 0) {
     await Promise.allSettled(tasks);
+    persistLiveQuotaCache(dataDir);
   }
 }

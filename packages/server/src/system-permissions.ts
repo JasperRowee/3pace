@@ -9,7 +9,7 @@ import { detectSandboxRuntimes } from "./runtime/linux-sandbox.ts";
 const execFileAsync = promisify(execFile);
 
 const UPGRADE_REBIND_HINT =
-  "如果已在系统设置中开启但仍显示未授权（升级 3pace 后常见），请在 macOS「系统设置 → 隐私与安全性」中先关闭该开关再重新开启，以重新绑定新签名版本。";
+  "如果已在系统设置中看到开关亮着但仍未生效（首次切换正式签名后常见），请在 macOS「系统设置 → 隐私与安全性」中选中旧的 3pace 点左下角「−」号删除，再点「+」号重新添加 /Applications/3pace.app，重启一次后即可永久继承。";
 
 export interface MacPermissionItemWithHint extends MacPermissionItem {
   detail?: string;

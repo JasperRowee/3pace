@@ -14,7 +14,7 @@ import type {
   Message,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
-import { getCachedLiveQuota, refreshLiveEngineQuotas } from "./quota-live.ts";
+import { getCachedLiveQuota, hydrateLiveQuotaCache, refreshLiveEngineQuotas } from "./quota-live.ts";
 
 export { refreshLiveEngineQuotas };
 
@@ -1165,10 +1165,55 @@ function computeQuotaForEngine(
   };
 }
 
+export function inferPlanMonthlyCostUsd(engine: AiEngineId, planLabel?: string | null): number | null {
+  const label = (planLabel ?? "").trim().toLowerCase();
+  if (!label) return null;
+  if (engine === "codex" || engine === "openai") {
+    if (label.includes("pro max") || /\bpro\b/.test(label)) return 200;
+    if (label.includes("team") || label.includes("business")) return 30;
+    if (label.includes("plus")) return 20;
+    return null;
+  }
+  if (engine === "claude") {
+    if (label.includes("20x")) return 200;
+    if (label.includes("5x") || /\bmax\b/.test(label)) return 100;
+    if (label.includes("team")) return 30;
+    if (label.includes("pro") || label.includes("claude code")) return 20;
+    return null;
+  }
+  if (engine === "gemini" || engine === "antigravity" || engine === "antigravity-acp") {
+    if (label.includes("ultra")) return 249.99;
+    if (label.includes("pro") || label.includes("antigravity") || label.includes("one")) return 19.99;
+    return null;
+  }
+  return null;
+}
+
+function applyPlanBillingFallback(profile: EngineAccountProfile): EngineAccountProfile {
+  if (typeof profile.monthlyCostUsd === "number" && Number.isFinite(profile.monthlyCostUsd)) {
+    return { ...profile, costSource: "custom" };
+  }
+  if (profile.billingCycle === "payg") {
+    return { ...profile, costSource: "custom" };
+  }
+  const inferred = inferPlanMonthlyCostUsd(profile.engine, profile.quota?.planLabel);
+  if (inferred !== null) {
+    return {
+      ...profile,
+      monthlyCostUsd: inferred,
+      currency: profile.currency ?? "USD",
+      billingCycle: profile.billingCycle ?? "monthly",
+      costSource: "plan",
+    };
+  }
+  return { ...profile, costSource: null };
+}
+
 export function getEngineStatuses(
   dataDir: string,
   store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
 ): EngineAccountStatus[] {
+  hydrateLiveQuotaCache(dataDir);
   const stored = loadStoredEngines(dataDir);
   const storedAccounts = loadStoredEngineAccounts(dataDir);
   return ENGINE_META.map((meta) => {
@@ -1218,10 +1263,12 @@ export function getEngineStatuses(
     const savedActive = storedAccounts.activeByEngine[meta.engine];
     const activeAccountId =
       savedActive && rawAccounts.some((a) => a.id === savedActive) ? savedActive : defaultAccount.id;
-    const accounts: EngineAccountProfile[] = rawAccounts.map((acc) => ({
-      ...acc,
-      active: acc.id === activeAccountId,
-    }));
+    const accounts: EngineAccountProfile[] = rawAccounts.map((acc) =>
+      applyPlanBillingFallback({
+        ...acc,
+        active: acc.id === activeAccountId,
+      }),
+    );
     const activeProfile = accounts.find((a) => a.id === activeAccountId) ?? accounts[0]!;
 
     return {

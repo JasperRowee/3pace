@@ -565,7 +565,7 @@ export function MobileBillingTab({
                 >
                   <span>
                     {row.monthlyCostUsd !== null && row.monthlyCostUsd > 0
-                      ? `${formatUsd(row.monthlyCostUsd)} / 月`
+                      ? `${formatUsd(row.monthlyCostUsd)} / 月${row.costSource === "plan" ? " · 按套餐" : ""}`
                       : row.billingCycle === "payg"
                         ? "按量计费"
                         : "未填月费"}

@@ -67,6 +67,7 @@ export interface QuotaResetCardRow {
   monthlyCostUsd: number | null;
   currency: "USD" | "CNY";
   billingCycle: BillingCycle | null;
+  costSource?: "custom" | "plan" | null;
 }
 
 export interface QuotaMilestone {
@@ -601,9 +602,10 @@ export function formatAccountCostLabel(row: QuotaResetCardRow): string | null {
     return row.billingCycle === "payg" ? "按量计费" : null;
   }
   const formatted = formatMoneyAmount(row.monthlyCostUsd, row.currency);
-  if (row.billingCycle === "yearly") return `${formatted} / 月（年付折算）`;
+  const planSuffix = row.costSource === "plan" ? " · 按套餐" : "";
+  if (row.billingCycle === "yearly") return `${formatted} / 月（年付折算）${planSuffix}`;
   if (row.billingCycle === "payg") return `约 ${formatted} / 月`;
-  return `${formatted} / 月`;
+  return `${formatted} / 月${planSuffix}`;
 }
 
 export function getRowMonthlyUsd(row: QuotaResetCardRow): number {
@@ -794,6 +796,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         monthlyCostUsd: typeof acc.monthlyCostUsd === "number" && Number.isFinite(acc.monthlyCostUsd) ? acc.monthlyCostUsd : null,
         currency,
         billingCycle,
+        costSource: acc.costSource ?? null,
       });
     }
   }

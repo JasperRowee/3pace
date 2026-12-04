@@ -172,14 +172,15 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [copied, setCopied] = useState(false);
+  const [copiedFile, setCopiedFile] = useState(false);
   const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; tone?: "ok" | "error" } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
+  const showToast = (text: string, tone: "ok" | "error" = "ok") => {
+    setToast({ text, tone });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   };
 
   useEffect(() => {
@@ -214,13 +215,13 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
         }
         return resolveAttachmentUrl(target.attachment.url);
       }
+      if (baseLocalPath) {
+        return resolveApiUrl(`/api/files/raw?path=${encodeURIComponent(baseLocalPath)}`);
+      }
       if (target.attachment?.id && !target.attachment.id.startsWith("local-att-")) {
         return resolveApiUrl(
           `/api/files/raw?attachmentId=${encodeURIComponent(target.attachment.id)}`,
         );
-      }
-      if (baseLocalPath) {
-        return resolveApiUrl(`/api/files/raw?path=${encodeURIComponent(baseLocalPath)}`);
       }
       return "";
     };
@@ -319,7 +320,13 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
 
       try {
         const res = await fetch(initialRawUrl);
-        if (!res.ok) throw new Error(`读取失败 (HTTP ${res.status})`);
+        if (!res.ok) {
+          throw new Error(
+            res.status === 404
+              ? "文件在磁盘上不存在或已被移动"
+              : `读取失败 (HTTP ${res.status})`,
+          );
+        }
         const rawText = await res.text();
         if (!cancelled) {
           const maxBytes = 512 * 1024;
@@ -397,11 +404,20 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
     previewKind !== "pdf" &&
     previewKind !== "binary";
   const canReveal = Boolean(resolvedLocalPath && window.threePace?.revealInFinder);
+  const canCopyFile = Boolean(resolvedLocalPath && window.threePace?.copyFileToClipboard);
 
-  const downloadHref = resolvedRawUrl
-    ? resolvedRawUrl.includes("/api/files/raw?")
-      ? `${resolvedRawUrl}&download=1`
-      : resolvedRawUrl
+  const effectiveRawUrl =
+    resolvedRawUrl ||
+    (resolvedLocalPath
+      ? resolveApiUrl(`/api/files/raw?path=${encodeURIComponent(resolvedLocalPath)}`)
+      : "");
+
+  const downloadHref = effectiveRawUrl
+    ? effectiveRawUrl.includes("/api/files/raw?")
+      ? effectiveRawUrl.includes("download=1")
+        ? effectiveRawUrl
+        : `${effectiveRawUrl}&download=1`
+      : effectiveRawUrl
     : "";
 
   const handleCopyText = () => {
@@ -412,8 +428,41 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
     window.setTimeout(() => setCopied(false), 1400);
   };
 
-  const handleDownload = () => {
+  const handleCopyFile = async () => {
+    if (!resolvedLocalPath || !window.threePace?.copyFileToClipboard) return;
+    try {
+      const ok = await window.threePace.copyFileToClipboard(resolvedLocalPath);
+      if (ok) {
+        setCopiedFile(true);
+        window.setTimeout(() => setCopiedFile(false), 1600);
+        showToast("已复制文件，切到 Telegram / WhatsApp / 微信 按 ⌘V 即可发送");
+      } else {
+        showToast("文件在磁盘上不存在或无法复制", "error");
+      }
+    } catch {
+      showToast("复制文件失败", "error");
+    }
+  };
+
+  const handleDownload = async () => {
     if (downloadHref) {
+      if (downloadHref.includes("/api/files/raw?")) {
+        try {
+          const probe = await fetch(downloadHref, { method: "HEAD" });
+          if (!probe.ok) {
+            showToast(
+              probe.status === 404
+                ? "文件在磁盘上不存在或已被移动，无法下载"
+                : `下载失败 (HTTP ${probe.status})`,
+              "error",
+            );
+            return;
+          }
+        } catch {
+          showToast("无法连接到本地文件服务，下载失败", "error");
+          return;
+        }
+      }
       const a = document.createElement("a");
       a.href = downloadHref;
       a.download = resolvedName || "download";
@@ -442,6 +491,7 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
       artifactId: artifactId ?? undefined,
       attachments: attachment ? [attachment] : undefined,
       title: resolvedName,
+      localPath: resolvedLocalPath || undefined,
     });
   };
 
@@ -493,8 +543,13 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                 </span>
               ) : null}
               {toast ? (
-                <span className="shrink-0 text-[11.5px]" style={{ color: "var(--status-online)" }}>
-                  · {toast}
+                <span
+                  className="shrink-0 text-[11.5px]"
+                  style={{
+                    color: toast.tone === "error" ? "var(--status-danger)" : "var(--status-online)",
+                  }}
+                >
+                  · {toast.text}
                 </span>
               ) : null}
             </div>
@@ -614,6 +669,21 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                 <span>转发</span>
               </button>
 
+              {canCopyFile ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFile()}
+                  className="tp-press inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  style={{
+                    background: "transparent",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {copiedFile ? <Check size={12} /> : <Copy size={12} />}
+                  <span>{copiedFile ? "已复制文件" : "复制文件"}</span>
+                </button>
+              ) : null}
+
               {canReveal ? (
                 <button
                   type="button"
@@ -636,7 +706,7 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
               {downloadHref || textContent !== null ? (
                 <button
                   type="button"
-                  onClick={handleDownload}
+                  onClick={() => void handleDownload()}
                   className="tp-press inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                   style={{
                     background: "transparent",
@@ -694,10 +764,11 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
               </div>
             ) : previewKind === "image" ? (
               <div className="flex flex-1 items-center justify-center overflow-auto p-6">
-                {resolvedRawUrl ? (
+                {effectiveRawUrl ? (
                   <img
-                    src={resolvedRawUrl}
+                    src={effectiveRawUrl}
                     alt={resolvedName}
+                    onError={() => setLoadError("文件在磁盘上不存在或无法加载")}
                     style={
                       zoom === "fit"
                         ? { maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }
@@ -714,10 +785,10 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                 )}
               </div>
             ) : previewKind === "pdf" ? (
-              resolvedRawUrl ? (
+              effectiveRawUrl ? (
                 <iframe
                   title={resolvedName}
-                  src={resolvedRawUrl}
+                  src={effectiveRawUrl}
                   className="h-full w-full flex-1 border-0 bg-white"
                 />
               ) : (
@@ -812,11 +883,11 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                   {resolvedMime}
                   {resolvedSize > 0 ? ` · ${formatFileSize(resolvedSize)}` : ""}
                 </div>
-                <div className="mt-1 flex items-center gap-2">
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   {downloadHref ? (
                     <button
                       type="button"
-                      onClick={handleDownload}
+                      onClick={() => void handleDownload()}
                       className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full border-0 px-3.5 text-[12px] font-medium cursor-pointer"
                       style={{
                         background: "var(--ink-primary)",
@@ -825,6 +896,20 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
                     >
                       <Download size={12.5} />
                       <span>下载文件</span>
+                    </button>
+                  ) : null}
+                  {canCopyFile ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyFile()}
+                      className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full px-3.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{
+                        background: "transparent",
+                        border: "0.5px solid var(--edge-strong)",
+                      }}
+                    >
+                      {copiedFile ? <Check size={12.5} /> : <Copy size={12.5} />}
+                      <span>{copiedFile ? "已复制文件" : "复制文件"}</span>
                     </button>
                   ) : null}
                   {canReveal ? (

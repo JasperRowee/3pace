@@ -90,18 +90,9 @@ const ENGINE_SHORT_LABELS: Record<AiEngineId, string> = {
   glm: "GLM",
 };
 
-const FAMILY_FALLBACK_MODELS: Array<{ engine: AiEngineId; model: string; label: string }> = [
-  { engine: "codex", model: "gpt-6.2-sol", label: "GPT 6.2 Sol" },
-  { engine: "codex", model: "gpt-5.3-codex", label: "GPT 5.3 Codex" },
-  { engine: "claude", model: "claude-opus-4-6", label: "Claude Opus 4.6" },
-  { engine: "claude", model: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-  { engine: "gemini", model: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
-  { engine: "gemini", model: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-];
-
 /**
- * Merges live engines status with fallback benchmark models into a deduplicated, crisp model switcher list.
- * Ensures all three major model families (Claude, GPT, Gemini) always have clean selectable entries.
+ * Builds a deduplicated, crisp model switcher list strictly from actually connected engines.
+ * Falls back to connected benchmark models only if live engines status hasn't loaded yet.
  */
 export function buildLiveModelOptions(
   engines: EngineAccountStatus[],
@@ -110,9 +101,9 @@ export function buildLiveModelOptions(
   const seen = new Set<string>();
   const out: QuickModelOption[] = [];
 
-  const sortedEngines = [...engines].sort((a, b) => Number(b.available) - Number(a.available));
+  const connectedEngines = engines.filter((e) => e.available);
 
-  for (const eng of sortedEngines) {
+  for (const eng of connectedEngines) {
     const engineLabel = ENGINE_SHORT_LABELS[eng.engine] ?? eng.label;
     const candidates =
       eng.models && eng.models.length > 0
@@ -134,45 +125,30 @@ export function buildLiveModelOptions(
         model: modelId,
         label: formatModelLabel(modelId, m.label),
         engineLabel,
-        available: eng.available,
+        available: true,
       });
     }
   }
 
-  for (const fm of fallbackModels) {
-    const modelId = fm.model.trim();
-    if (!modelId) continue;
-    const dedupeKey = modelId.toLowerCase();
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-    out.push({
-      key: `${fm.engine}:${modelId}`,
-      engine: fm.engine,
-      family: detectModelFamily(modelId, fm.engine),
-      model: modelId,
-      label: formatModelLabel(modelId, fm.displayName),
-      engineLabel: ENGINE_SHORT_LABELS[fm.engine] ?? fm.engine,
-      available: fm.connected,
-    });
-  }
-
-  // Ensure every brand family tab in SimpleModelMenu has at least one selectable model
-  const familiesPresent = new Set<ModelFamily>(out.map((o) => o.family));
-  for (const fb of FAMILY_FALLBACK_MODELS) {
-    const fam = detectModelFamily(fb.model, fb.engine);
-    const dedupeKey = fb.model.toLowerCase();
-    if (familiesPresent.has(fam) && out.length > 0) continue;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-    out.push({
-      key: `${fb.engine}:${fb.model}`,
-      engine: fb.engine,
-      family: fam,
-      model: fb.model,
-      label: fb.label,
-      engineLabel: ENGINE_SHORT_LABELS[fb.engine],
-      available: true,
-    });
+  // Only fall back to connected benchmark models if live engines haven't loaded yet
+  if (engines.length === 0) {
+    for (const fm of fallbackModels) {
+      if (!fm.connected) continue;
+      const modelId = fm.model.trim();
+      if (!modelId) continue;
+      const dedupeKey = modelId.toLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push({
+        key: `${fm.engine}:${modelId}`,
+        engine: fm.engine,
+        family: detectModelFamily(modelId, fm.engine),
+        model: modelId,
+        label: formatModelLabel(modelId, fm.displayName),
+        engineLabel: ENGINE_SHORT_LABELS[fm.engine] ?? fm.engine,
+        available: true,
+      });
+    }
   }
 
   return out;

@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppBootstrapSnapshot, Bot, ChatAttachment, Friend, Message } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { Check, Search, Send, X } from "lucide-react";
+import { Check, Loader2, Search, Send, Share2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { shareExternally } from "../lib/nativeShare.ts";
 
 export interface ForwardSourcePayload {
   label: string;
@@ -10,7 +11,12 @@ export interface ForwardSourcePayload {
   sourceThreadId?: string;
   artifactId?: string;
   text?: string;
+  shareText?: string;
   attachments?: ChatAttachment[];
+  rawUrl?: string;
+  fileName?: string;
+  mimeType?: string;
+  localFilePath?: string;
 }
 
 export interface MobileForwardSheetProps {
@@ -32,6 +38,21 @@ export function MobileForwardSheet({
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [sentIds, setSentIds] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sharingExternal, setSharingExternal] = useState(false);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showShareToast = (msg: string) => {
+    setShareToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setShareToast(null), 2200);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const botMap = useMemo(() => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
   const friendMap = useMemo(() => new Map<string, Friend>(snapshot.friends.map((f) => [f.id, f])), [snapshot.friends]);
@@ -55,6 +76,53 @@ export function MobileForwardSheet({
   }, [snapshot.threads, filter, query]);
 
   if (!source) return null;
+
+  const handleExternalShare = async () => {
+    if (sharingExternal) return;
+    setSharingExternal(true);
+    setErrorMsg(null);
+    try {
+      const firstAtt = source.attachments?.[0];
+      let fileUrl =
+        source.rawUrl ||
+        firstAtt?.url ||
+        (firstAtt?.id ? `/api/files/raw?attachmentId=${encodeURIComponent(firstAtt.id)}` : "") ||
+        (source.localFilePath ? `/api/files/raw?path=${encodeURIComponent(source.localFilePath)}` : "");
+      let fileName = source.fileName || firstAtt?.name || undefined;
+      let mimeType = source.mimeType || firstAtt?.mimeType || undefined;
+      let fetchedText: string | undefined;
+
+      if (!fileUrl && source.artifactId) {
+        const meta = await api.fetchArtifactContent(source.artifactId);
+        if (meta?.ok) {
+          if (meta.rawUrl) fileUrl = meta.rawUrl;
+          else if (meta.filePath) fileUrl = `/api/files/raw?path=${encodeURIComponent(meta.filePath)}`;
+          if (!fileName && meta.title) fileName = meta.title;
+          if (!mimeType && meta.mimeType) mimeType = meta.mimeType;
+          if (typeof meta.textContent === "string") fetchedText = meta.textContent;
+        }
+      }
+
+      const textParts = [note.trim(), source.text || source.shareText || fetchedText].filter(
+        (v): v is string => Boolean(v && v.trim()),
+      );
+      const shareText = textParts.length > 0 ? textParts.join("\n\n") : !fileUrl ? source.label : undefined;
+
+      const res = await shareExternally({
+        title: fileName || source.label,
+        fileName: fileName || source.label,
+        mimeType,
+        fileUrl: fileUrl || undefined,
+        text: shareText,
+        apiBase: api.baseUrl,
+      });
+      if (!res.cancelled && res.message) {
+        showShareToast(res.message);
+      }
+    } finally {
+      setSharingExternal(false);
+    }
+  };
 
   const handleSendTo = async (targetThreadId: string) => {
     if (sendingId || sentIds[targetThreadId]) return;
@@ -217,6 +285,56 @@ export function MobileForwardSheet({
           {errorMsg && (
             <div style={{ fontSize: 12, color: "var(--status-danger, #DC2626)" }}>{errorMsg}</div>
           )}
+
+          {/* Native System Share (Telegram / WhatsApp / WeChat / AirDrop) */}
+          <button
+            type="button"
+            disabled={sharingExternal}
+            onClick={() => void handleExternalShare()}
+            className="tp-tap"
+            style={{
+              width: "100%",
+              height: 38,
+              minHeight: 38,
+              padding: "0 12px",
+              borderRadius: 11,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-subtle)",
+              color: "var(--m-ink)",
+              fontSize: 12.5,
+              fontWeight: 500,
+              justifyContent: "center",
+              gap: 6,
+            }}
+          >
+            {sharingExternal ? (
+              <Loader2 size={13.5} className="animate-spin" style={{ flexShrink: 0 }} />
+            ) : (
+              <Share2 size={13.5} style={{ flexShrink: 0 }} />
+            )}
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {sharingExternal
+                ? "正在准备系统分享…"
+                : "分享到其他应用（Telegram / WhatsApp / 微信 / AirDrop）"}
+            </span>
+          </button>
+
+          {shareToast && (
+            <div
+              role="status"
+              style={{
+                padding: "6px 10px",
+                borderRadius: 9,
+                background: "var(--m-capsule-bg, #111315)",
+                color: "var(--m-capsule-ink, #FFFFFF)",
+                fontSize: 12,
+                fontWeight: 500,
+                textAlign: "center",
+              }}
+            >
+              {shareToast}
+            </div>
+          )}
         </div>
 
         {/* Target Thread List */}
@@ -343,6 +461,7 @@ export function buildMessageForwardSource(msg: Message): ForwardSourcePayload {
     messageId: msg.id.startsWith("local-") ? undefined : msg.id,
     sourceThreadId: msg.threadId,
     text: msg.id.startsWith("local-") ? msg.text : undefined,
+    shareText: msg.text || undefined,
     attachments: msg.attachments,
   };
 }

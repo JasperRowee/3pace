@@ -722,6 +722,36 @@ function assembleComposioApps(
   });
 }
 
+async function fetchSessionToolkitsPaginated(
+  base: string,
+  sessionId: string,
+  apiKey: string,
+  maxPages = 5,
+): Promise<Array<Record<string, unknown>>> {
+  const collected: Array<Record<string, unknown>> = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  const endpoint = `${base}/tool_router/session/${encodeURIComponent(sessionId)}/toolkits`;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const query: string = cursor ? `?limit=20&cursor=${encodeURIComponent(cursor)}` : "?limit=20";
+    const res = await composioFetchJson<unknown>(`${endpoint}${query}`, apiKey);
+    collected.push(...unwrapItems(res.data));
+
+    const payload: Record<string, unknown> | null =
+      res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : null;
+    const rawNext: unknown = payload?.next_cursor ?? payload?.nextCursor;
+    const nextCursor: string | null = typeof rawNext === "string" && rawNext.trim() ? rawNext.trim() : null;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return collected;
+}
+
 export async function getComposioStatus(store: ThreePaceStore): Promise<ComposioStatusPayload> {
   const cfg = loadComposioConfig(store);
   const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
@@ -748,7 +778,7 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       // If API key itself is invalid (401), do not mask the auth error unless v3 connected_accounts succeeds
       const [v3AccountsRes, v3ToolkitsRes] = await Promise.all([
         composioFetchJson<unknown>(`${v3Base}/connected_accounts?limit=100`, apiKey).catch(() => null),
-        composioFetchJson<unknown>(`${v3Base}/toolkits?limit=200`, apiKey).catch(() => null),
+        composioFetchJson<unknown>(`${v3Base}/toolkits?limit=50`, apiKey).catch(() => null),
       ]);
       if (!v3AccountsRes) {
         throw sessionErr;
@@ -774,19 +804,16 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       };
     }
 
-    const [toolkitsRes, accountsRes, catalogToolkitsRes] = await Promise.all([
-      composioFetchJson<unknown>(
-        `${base}/tool_router/session/${encodeURIComponent(session.sessionId)}/toolkits?limit=200`,
-        session.apiKey,
-      ),
+    const [toolkitItemsRes, accountsRes, catalogToolkitsRes] = await Promise.all([
+      fetchSessionToolkitsPaginated(base, session.sessionId, session.apiKey, 5).catch(() => null),
       composioFetchJson<unknown>(
         `${base}/connected_accounts?user_ids=${encodeURIComponent(session.userId)}&limit=100`,
         session.apiKey,
       ),
-      composioFetchJson<unknown>(`${v3Base}/toolkits?limit=200`, session.apiKey).catch(() => null),
+      composioFetchJson<unknown>(`${v3Base}/toolkits?limit=50`, session.apiKey).catch(() => null),
     ]);
 
-    const toolkitItems = unwrapItems(toolkitsRes.data);
+    const toolkitItems = toolkitItemsRes ?? [];
     let accountItems = unwrapItems(accountsRes.data);
     const dynamicCatalogItems = catalogToolkitsRes ? unwrapItems(catalogToolkitsRes.data) : [];
     let effectiveMcpUrl: string | null = session.mcpUrl;

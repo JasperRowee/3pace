@@ -1923,8 +1923,11 @@ export function ChatDetailScreen({
               (t.localFilePath ? t.localFilePath.split("/").pop() || "文件" : "文件");
             setForwardSource({
               label,
+              fileName: label,
               ...(t.artifact?.id ? { artifactId: t.artifact.id } : {}),
-              ...(t.attachment ? { attachments: [t.attachment] } : {}),
+              ...(t.attachment ? { attachments: [t.attachment], mimeType: t.attachment.mimeType } : {}),
+              ...(t.resolvedUrl ? { rawUrl: t.resolvedUrl } : t.attachment?.url ? { rawUrl: t.attachment.url } : {}),
+              ...(t.localFilePath ? { localFilePath: t.localFilePath } : {}),
               ...(t.localFilePath && !t.artifact && !t.attachment
                 ? { text: `[${label}](${t.localFilePath})` }
                 : {}),

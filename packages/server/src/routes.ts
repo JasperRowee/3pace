@@ -1032,7 +1032,43 @@ function safeRealpath(p: string): string {
   }
 }
 
-function getAllowedFileRoots(store: ThreePaceStore): string[] {
+const BLOCKED_SENSITIVE_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".gpg",
+  ".kube",
+  ".docker",
+  ".npmrc",
+  ".netrc",
+  ".git-credentials",
+  ".pgpass",
+  ".env",
+  "keychains",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+]);
+
+function getUserCommonFileRoots(): string[] {
+  const home = os.homedir();
+  const roots = new Set<string>();
+  for (const folder of ["Downloads", "Desktop", "Documents"]) {
+    const resolved = path.resolve(path.join(home, folder));
+    roots.add(resolved);
+    if (fs.existsSync(resolved)) {
+      try {
+        roots.add(fs.realpathSync(resolved));
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return Array.from(roots);
+}
+
+function getAllowedFileRoots(store: ThreePaceStore, options?: { includeUserCommonDirs?: boolean }): string[] {
   const roots = new Set<string>();
   const addRoot = (raw: string | undefined) => {
     if (!raw || !raw.trim()) return;
@@ -1051,13 +1087,45 @@ function getAllowedFileRoots(store: ThreePaceStore): string[] {
   for (const folder of snap.mountedFolders) {
     addRoot(folder.rootPath);
   }
+  if (options?.includeUserCommonDirs) {
+    for (const commonRoot of getUserCommonFileRoots()) {
+      roots.add(commonRoot);
+    }
+  }
   return Array.from(roots);
 }
 
-function isPathInsideAnyRoot(targetPath: string, allowedRoots: string[]): boolean {
+function findMatchingRoot(targetPath: string, allowedRoots: string[]): string | null {
   const normalized = path.resolve(targetPath);
+  let best: string | null = null;
   for (const root of allowedRoots) {
     if (normalized === root || normalized.startsWith(root + path.sep)) {
+      if (!best || root.length > best.length) {
+        best = root;
+      }
+    }
+  }
+  return best;
+}
+
+function isPathInsideAnyRoot(targetPath: string, allowedRoots: string[]): boolean {
+  return findMatchingRoot(targetPath, allowedRoots) !== null;
+}
+
+function isBlockedSensitiveFilePath(
+  targetPath: string,
+  matchedRoot: string,
+  isUserCommonRoot: boolean,
+): boolean {
+  const rel = path.relative(matchedRoot, path.resolve(targetPath));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
+  const segments = rel.split(path.sep).filter(Boolean);
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (BLOCKED_SENSITIVE_SEGMENTS.has(lower) || lower.startsWith(".env.")) {
+      return true;
+    }
+    if (isUserCommonRoot && seg.startsWith(".")) {
       return true;
     }
   }
@@ -1107,9 +1175,10 @@ type SafeFileResolution =
 
 function resolveSafeFileTarget(
   store: ThreePaceStore,
-  input: { reqPath?: string; attachmentId?: string },
+  input: { reqPath?: string; attachmentId?: string; includeUserCommonDirs?: boolean },
 ): SafeFileResolution {
-  const allowedRoots = getAllowedFileRoots(store);
+  const allowedRoots = getAllowedFileRoots(store, { includeUserCommonDirs: input.includeUserCommonDirs });
+  const userCommonRootSet = input.includeUserCommonDirs ? new Set(getUserCommonFileRoots()) : null;
   const attachmentId = (input.attachmentId ?? "").trim();
   const reqPath = (input.reqPath ?? "").trim();
 
@@ -1158,8 +1227,18 @@ function resolveSafeFileTarget(
   }
 
   if (!fs.existsSync(candidatePath)) {
-    if (!isPathInsideAnyRoot(candidatePath, allowedRoots)) {
+    const matchedCandidateRoot = findMatchingRoot(candidatePath, allowedRoots);
+    if (!matchedCandidateRoot) {
       return { ok: false, status: 403, error: "Forbidden: path is outside allowed roots" };
+    }
+    if (
+      isBlockedSensitiveFilePath(
+        candidatePath,
+        matchedCandidateRoot,
+        Boolean(userCommonRootSet?.has(matchedCandidateRoot)),
+      )
+    ) {
+      return { ok: false, status: 403, error: "Forbidden: access to sensitive path is blocked" };
     }
     return { ok: false, status: 404, error: "File not found" };
   }
@@ -1171,8 +1250,14 @@ function resolveSafeFileTarget(
     return { ok: false, status: 404, error: "File not found" };
   }
 
-  if (!isPathInsideAnyRoot(realPath, allowedRoots)) {
+  const matchedRealRoot = findMatchingRoot(realPath, allowedRoots);
+  if (!matchedRealRoot) {
     return { ok: false, status: 403, error: "Forbidden: path is outside allowed roots" };
+  }
+
+  const isUserCommonRoot = Boolean(userCommonRootSet?.has(matchedRealRoot));
+  if (isBlockedSensitiveFilePath(realPath, matchedRealRoot, isUserCommonRoot)) {
+    return { ok: false, status: 403, error: "Forbidden: access to sensitive path is blocked" };
   }
 
   const stat = fs.statSync(realPath);
@@ -1199,7 +1284,7 @@ function handleGetRawFile(
   const attachmentId = url.searchParams.get("attachmentId") ?? undefined;
   const download = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
 
-  const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId });
+  const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId, includeUserCommonDirs: true });
   if (!resolved.ok) {
     sendJson(res, resolved.status, { ok: false, error: resolved.error });
     return;
@@ -1210,7 +1295,10 @@ function handleGetRawFile(
   const contentType = inferContentTypeFromName(displayName, mimeHint);
   const disposition = download ? "attachment" : "inline";
   const asciiFallback = displayName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-  const encodedName = encodeURIComponent(displayName);
+  const encodedName = encodeURIComponent(displayName).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
   const contentDisposition = `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`;
 
   const rangeHeader = req.headers.range;

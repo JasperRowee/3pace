@@ -4,7 +4,6 @@ import type {
   EngineAccountProfile,
   EngineAccountStatus,
   EngineQuotaReading,
-  ModelFamily,
 } from "@3pace/shared";
 import { PersonAvatar, cn } from "@3pace/ui";
 import {
@@ -30,12 +29,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
-import { ModelFamilyIcon } from "../views/messages/ComposerControls.tsx";
+import { BrandLogo } from "../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
   clampQuotaPct,
   formatQuotaResetCountdown,
-  getPlatformFamily,
+  getPlatformLogoSlug,
   getPlatformName,
   hasLiveQuotaSignal,
   isGeminiFamilyEngine,
@@ -65,6 +64,11 @@ const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
   "antigravity",
   "gemini",
   "antigravity-acp",
+  "grok",
+  "deepseek",
+  "kimi",
+  "qwen",
+  "glm",
   "openai",
 ];
 
@@ -79,7 +83,7 @@ interface QuotaRow {
   account: EngineAccountProfile;
   accountName: string;
   engineTag: string;
-  family: ModelFamily;
+  logoSlug: string;
   available: boolean;
   hasRealBars: boolean;
   summaryText: string;
@@ -176,7 +180,7 @@ function buildAccountQuotaRow(
   const rawAccountName = (acc.label || (acc.isDefault ? eng.accountName : undefined) || eng.label || eng.engine).trim();
   const accountName = normalizeAccountDisplayName(eng.engine, rawAccountName, acc.isDefault);
   const engineTag = getPlatformName(eng.engine);
-  const family = getPlatformFamily(eng.engine);
+  const logoSlug = getPlatformLogoSlug(eng.engine);
 
   const fiveHourLeft = q?.fiveHourAvailable
     ? clampQuotaPct(q.fiveHourLeftPct ?? 100 - q.fiveHourUsedPct)
@@ -221,7 +225,7 @@ function buildAccountQuotaRow(
     account: acc,
     accountName,
     engineTag,
-    family,
+    logoSlug,
     available,
     hasRealBars: metrics.bars.length > 0,
     summaryText,
@@ -703,7 +707,7 @@ export function LeftNavRail() {
                                     : "var(--status-online)",
                               }}
                             />
-                            <ModelFamilyIcon family={row.family} size={11.5} />
+                            <BrandLogo slug={row.logoSlug} name={row.engineTag} iconSize={13} bare />
                             <span
                               className="truncate"
                               style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-primary)" }}

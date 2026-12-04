@@ -242,9 +242,251 @@ function resolveSimpleIcon(rawSlug: string): SimpleIcon | null {
 
 /**
  * Exact official multi-color / non-simple-icons brand SVGs.
- * Google Workspace & single-color brands use authentic `simple-icons` vector paths directly.
+ * Includes authentic multi-color Google Workspace suite marks and official AI lab marks.
  */
 function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): ReactNode | null {
+  // Official 4-Color Gmail M
+  if (norm === "gmail") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#4285F4"
+          d="M2.5 7.45v10.05c0 .97.78 1.75 1.75 1.75H6.5V11.1L2.5 7.45Z"
+        />
+        <path
+          fill="#34A853"
+          d="M17.5 19.25h2.25c.97 0 1.75-.78 1.75-1.75V7.45L17.5 11.1v8.15Z"
+        />
+        <path
+          fill="#FBBC04"
+          d="M17.5 6.5v4.6l4-3.65V6.6c0-1.6-1.82-2.51-3.1-1.55L17.5 6.5Z"
+        />
+        <path
+          fill="#EA4335"
+          d="M6.5 11.1V6.5L12 10.65 17.5 6.5v4.6L12 15.25 6.5 11.1Z"
+        />
+        <path
+          fill="#C5221F"
+          d="M2.5 6.6v.85l4 3.65V6.5l-.9-1.45C4.32 4.09 2.5 5 2.5 6.6Z"
+        />
+      </svg>
+    );
+  }
+
+  // Official 4-Color Google Calendar with crisp blue "31"
+  if (norm === "googlecalendar" || norm === "gcal") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path fill="#FFFFFF" d="M6.5 6.5h11v11h-11z" />
+        <path
+          fill="#4285F4"
+          d="M6.5 17.5V6.5h11V2.5H5.25A2.75 2.75 0 0 0 2.5 5.25V17.5h4Z"
+        />
+        <path
+          fill="#1967D2"
+          d="M17.5 2.5h1.25A2.75 2.75 0 0 1 21.5 5.25V6.5h-4v-4Z"
+        />
+        <path fill="#FBBC04" d="M17.5 6.5h4v11h-4z" />
+        <path fill="#34A853" d="M6.5 17.5h11v4h-11z" />
+        <path
+          fill="#188038"
+          d="M2.5 17.5h4v4H5.25A2.75 2.75 0 0 1 2.5 18.75V17.5Z"
+        />
+        <path fill="#EA4335" d="M21.5 17.5l-4 4v-4h4Z" />
+        {/* Crisp blue "31" */}
+        <path
+          d="M8.3 9.75c.35-.45.9-.7 1.55-.7.95 0 1.65.5 1.65 1.25 0 .62-.42 1.05-1.05 1.18v.04c.74.12 1.22.62 1.22 1.32 0 .92-.82 1.56-1.92 1.56-.74 0-1.35-.28-1.72-.76"
+          stroke="#4285F4"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M14.05 10.05l1.2-.85v5.15"
+          stroke="#4285F4"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
+  // Official 4-Color Google Drive Ribbon Triangle
+  if (norm === "googledrive" || norm === "gdrive") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path fill="#0066DA" d="M4.35 19.65L7.9 13.5H1.75c-.36 0-.62.36-.46.69l2.06 4.46c.22.46.62.82 1 1Z" />
+        <path fill="#00AC47" d="M8.5 3.65L1.75 15.25c-.22.38-.22.84 0 1.22l1.85 3.18L11.7 5.5 8.5 3.65Z" />
+        <path fill="#EA4335" d="M19.65 19.65c.38-.18.78-.54 1-1l2.06-4.46c.16-.33-.1-.69-.46-.69H16.1l3.55 6.15Z" />
+        <path fill="#00832D" d="M12 10.65L8.5 4.55 11.7 2.7c.19-.11.41-.11.6 0l3.2 1.85-3.5 6.1Z" />
+        <path fill="#2684FC" d="M16.1 13.5H7.9l-3.55 6.15c.27.14.58.22.9.22h13.5c.32 0 .63-.08.9-.22L16.1 13.5Z" />
+        <path fill="#FFBA00" d="M18.9 9.5L15.5 3.65c-.22-.38-.62-.65-1.05-.65h-4.9c-.43 0-.83.27-1.05.65L15.7 16.1l6.55-2.6-3.35-4Z" />
+      </svg>
+    );
+  }
+
+  // Official Google Docs (#4285F4 folded page + #1967D2 fold + 3 white text lines)
+  if (norm === "googledocs" || norm === "gdocs") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#4285F4"
+          d="M6.25 2h8.25L20 7.5V20c0 1.1-.9 2-2 2H6.25c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2Z"
+        />
+        <path fill="#1967D2" d="M14.5 2L20 7.5h-4a1.5 1.5 0 0 1-1.5-1.5V2Z" />
+        <path
+          d="M7.75 11.5h8.5M7.75 14.5h8.5M7.75 17.5h5.5"
+          stroke="#FFFFFF"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+
+  // Official Google Sheets (#0F9D58 folded page + #0B8043 fold + white grid)
+  if (norm === "googlesheets" || norm === "gsheets") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#0F9D58"
+          d="M6.25 2h8.25L20 7.5V20c0 1.1-.9 2-2 2H6.25c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2Z"
+        />
+        <path fill="#0B8043" d="M14.5 2L20 7.5h-4a1.5 1.5 0 0 1-1.5-1.5V2Z" />
+        <rect
+          x="7.5"
+          y="10.8"
+          width="9"
+          height="7.4"
+          rx="0.9"
+          stroke="#FFFFFF"
+          strokeWidth="1.35"
+        />
+        <path
+          d="M7.5 14.5h9M11.6 10.8v7.4"
+          stroke="#FFFFFF"
+          strokeWidth="1.3"
+        />
+      </svg>
+    );
+  }
+
+  // Official Google Slides (#F4B400 folded page + #E37400 fold + white slide frame)
+  if (norm === "googleslides" || norm === "gslides") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#F4B400"
+          d="M6.25 2h8.25L20 7.5V20c0 1.1-.9 2-2 2H6.25c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2Z"
+        />
+        <path fill="#E37400" d="M14.5 2L20 7.5h-4a1.5 1.5 0 0 1-1.5-1.5V2Z" />
+        <rect
+          x="7.5"
+          y="11"
+          width="9"
+          height="6.8"
+          rx="0.9"
+          stroke="#FFFFFF"
+          strokeWidth="1.5"
+        />
+        <rect x="9.3" y="12.8" width="5.4" height="3.2" rx="0.4" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  // Official 4-Color Google Meet Camera
+  if (norm === "googlemeet" || norm === "gmeet") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path fill="#00832D" d="M14 12l4.2 3.35 3.3 2.6c.42.33 1 .03 1-.5V6.55c0-.53-.58-.83-1-.5l-3.3 2.6L14 12Z" />
+        <path fill="#0066DA" d="M2.5 14.5v3.25c0 .97.78 1.75 1.75 1.75H8.5v-5h-6Z" />
+        <path fill="#E94235" d="M8.5 4.5H4.25c-.97 0-1.75.78-1.75 1.75V9.5h6v-5Z" />
+        <path fill="#FFBA00" d="M8.5 4.5h6c.97 0 1.75.78 1.75 1.75V12H8.5V4.5Z" />
+        <path fill="#00AC47" d="M8.5 12h7.75v5.75c0 .97-.78 1.75-1.75 1.75h-6V12Z" />
+        <path fill="#2684FC" d="M2.5 9.5h6v5h-6v-5Z" />
+      </svg>
+    );
+  }
+
+  // Official 4-Petal Google Photos Pinwheel
+  if (norm === "googlephotos") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path fill="#EA4335" d="M12 12H3.5a4.25 4.25 0 0 1 8.5 0Z" />
+        <path fill="#FBBC04" d="M12 12V3.5a4.25 4.25 0 0 1 0 8.5Z" />
+        <path fill="#34A853" d="M12 12h8.5a4.25 4.25 0 0 1-8.5 0Z" />
+        <path fill="#4285F4" d="M12 12v8.5a4.25 4.25 0 0 1 0-8.5Z" />
+      </svg>
+    );
+  }
+
+  // Official 4-Color Google Maps Pin
+  if (norm === "googlemaps") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#EA4335"
+          d="M12 2.25a7.25 7.25 0 0 0-5.85 2.98l3.2 2.68a3.2 3.2 0 0 1 5.05-.35l2.8-3.33A7.22 7.22 0 0 0 12 2.25Z"
+        />
+        <path
+          fill="#1A73E8"
+          d="M17.2 4.23l-2.8 3.33a3.2 3.2 0 0 1 .4 4.17l3.35 2.55a7.24 7.24 0 0 0-.95-10.05Z"
+        />
+        <path
+          fill="#FBBC04"
+          d="M6.15 5.23a7.25 7.25 0 0 0-.2 8.92l3.4-2.85a3.2 3.2 0 0 1 0-3.39l-3.2-2.68Z"
+        />
+        <path
+          fill="#34A853"
+          d="M14.8 11.73a3.2 3.2 0 0 1-5.45-.43l-3.4 2.85c1.58 2.15 4.1 4.65 5.2 6.85.36.72 1.34.72 1.7 0 1.05-2.1 3.35-4.45 5.3-6.72l-3.35-2.55Z"
+        />
+        <circle cx="12" cy="9.5" r="2.35" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+
+  // Official Google Tasks (#4285F4 check circle + #FBBC04 accent dot)
+  if (norm === "googletasks") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" fill="#4285F4" />
+        <path
+          d="M8.1 12.3l2.65 2.65 6.9-6.9"
+          stroke="#FFFFFF"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="17.8" cy="7.8" r="2" fill="#FBBC04" />
+      </svg>
+    );
+  }
+
+  // Official Google Analytics (#F9AB00 / #E37400 3-bar ascending mark)
+  if (norm === "googleanalytics") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="16.2" y="3" width="4.3" height="18" rx="2.15" fill="#F9AB00" />
+        <rect x="9.85" y="9.8" width="4.3" height="11.2" rx="2.15" fill="#E37400" />
+        <circle cx="5.65" cy="18.85" r="2.15" fill="#E37400" />
+      </svg>
+    );
+  }
+
+  // Official YouTube (#FF0000 rounded play rectangle + crisp white triangle)
+  if (norm === "youtube") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          fill="#FF0000"
+          d="M22.54 6.42a2.78 2.78 0 0 0-1.94-1.96C18.88 4 12 4 12 4s-6.88 0-8.6.46a2.78 2.78 0 0 0-1.94 1.96A29 29 0 0 0 1 12a29 29 0 0 0 .46 5.58 2.78 2.78 0 0 0 1.94 1.96C5.12 20 12 20 12 20s6.88 0 8.6-.46a2.78 2.78 0 0 0 1.94-1.96A29 29 0 0 0 23 12a29 29 0 0 0-.46-5.58Z"
+        />
+        <path fill="#FFFFFF" d="M9.75 15.02V8.98L15.5 12l-5.75 3.02Z" />
+      </svg>
+    );
+  }
+
   // Official 4-Color Slack
   if (norm === "slack") {
     return (

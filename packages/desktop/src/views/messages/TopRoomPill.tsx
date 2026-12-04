@@ -1,11 +1,11 @@
 import {
   detectModelFamily,
+  type AiEngineId,
   type AppBootstrapSnapshot,
   type Bot,
   type EngineAccountStatus,
   type Group,
   type MausState,
-  type ModelFamily,
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
@@ -14,13 +14,9 @@ import { AtSign, Check, MonitorPlay, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
-import {
-  buildDedupedFamilyModels,
-  ModelFamilyIcon,
-  resolveConnectedFamilies,
-  SimpleModelMenu,
-} from "./ComposerControls.tsx";
-import type { QuickModelOption } from "./modelHelpers.ts";
+import { BrandLogo } from "../studio/BrandLogo.tsx";
+import { SimpleModelMenu } from "./ComposerControls.tsx";
+import { formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
 
 export type BotTurnLifecyclePhase = "idle" | "queued" | "starting" | "thinking";
 
@@ -80,11 +76,49 @@ interface HoveredBotCardState {
   top: number;
 }
 
-const HOVER_FAMILY_TABS: ReadonlyArray<{ id: ModelFamily; label: string }> = [
-  { id: "gpt", label: "OpenAI" },
-  { id: "claude", label: "Claude" },
-  { id: "gemini", label: "Gemini" },
+type QuickPlatformId =
+  | "openai"
+  | "claude"
+  | "gemini"
+  | "grok"
+  | "deepseek"
+  | "kimi"
+  | "qwen"
+  | "glm";
+
+const ALL_PLATFORM_TABS: ReadonlyArray<{ id: QuickPlatformId; label: string; slug: string }> = [
+  { id: "openai", label: "OpenAI", slug: "openai" },
+  { id: "claude", label: "Claude", slug: "claude" },
+  { id: "gemini", label: "Gemini", slug: "gemini" },
+  { id: "grok", label: "Grok", slug: "grok" },
+  { id: "deepseek", label: "DeepSeek", slug: "deepseek" },
+  { id: "kimi", label: "Kimi", slug: "kimi" },
+  { id: "qwen", label: "Qwen", slug: "qwen" },
+  { id: "glm", label: "GLM", slug: "glm" },
 ];
+
+function resolveQuickPlatformId(
+  model?: string | null,
+  engine?: AiEngineId | string | null,
+): QuickPlatformId {
+  const m = (model ?? "").trim().toLowerCase();
+  const e = (engine ?? "").trim().toLowerCase();
+  if (e === "grok" || /(grok|\bxai\b)/.test(m)) return "grok";
+  if (e === "deepseek" || m.includes("deepseek")) return "deepseek";
+  if (e === "kimi" || /(kimi|moonshot)/.test(m)) return "kimi";
+  if (e === "qwen" || /(qwen|qwq|tongyi)/.test(m)) return "qwen";
+  if (e === "glm" || /(\bglm\b|glm[-_\s.]?\d|chatglm|zhipu)/.test(m)) return "glm";
+  if (e === "claude" || /(claude|opus|sonnet|haiku|fable)/.test(m)) return "claude";
+  if (
+    e === "gemini" ||
+    e === "antigravity" ||
+    e === "antigravity-acp" ||
+    /(gemini|gemma|antigravity)/.test(m)
+  ) {
+    return "gemini";
+  }
+  return "openai";
+}
 
 const EFFORT_OPTIONS: ReadonlyArray<{
   value: NonNullable<Bot["effortLevel"]>;
@@ -121,7 +155,7 @@ export function TopRoomPill({
   onJumpToActiveTask,
 }: TopRoomPillProps) {
   const [hoverCard, setHoverCard] = useState<HoveredBotCardState | null>(null);
-  const [hoverFamilyTab, setHoverFamilyTab] = useState<ModelFamily>("gpt");
+  const [hoverPlatformTab, setHoverPlatformTab] = useState<QuickPlatformId>("openai");
   const [contextModelBot, setContextModelBot] = useState<{
     bot: Bot;
     anchor: { x: number; y: number };
@@ -202,7 +236,7 @@ export function TopRoomPill({
 
     hoverOpenTimerRef.current = window.setTimeout(() => {
       hoverOpenTimerRef.current = null;
-      setHoverFamilyTab(detectModelFamily(bot.model, bot.engine));
+      setHoverPlatformTab(resolveQuickPlatformId(bot.model, bot.engine));
       setHoverCard(nextCard);
     }, HOVER_OPEN_DELAY_MS);
   };
@@ -321,7 +355,7 @@ export function TopRoomPill({
       threadLiveStatus.runningTaskBotIds.has(bot.id) ||
       phase === "thinking" ||
       phase === "starting";
-    const family = detectModelFamily(bot.model, bot.engine);
+    const platformId = resolveQuickPlatformId(bot.model, bot.engine);
     const mascotState = mascotStateForPhase(bot, phase);
 
     return (
@@ -388,13 +422,13 @@ export function TopRoomPill({
 
           <BotAvatar bot={bot} size={28} state={mascotState} title={null} />
 
-          {/* Model Family Corner Badge */}
+          {/* Model Brand Corner Badge */}
           <span
             aria-hidden="true"
             className="pointer-events-none absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--bg-elevated)] shadow-xs"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           >
-            <ModelFamilyIcon family={family} size={9.5} />
+            <BrandLogo slug={platformId} iconSize={9.5} bare />
           </span>
 
           {/* Subtle bottom recipient dot in group chat */}
@@ -438,45 +472,104 @@ export function TopRoomPill({
   const hoveredPhase = hoveredBot
     ? deriveBotTurnPhase(hoveredBot, queuedBotIds.has(hoveredBot.id))
     : "idle";
-  const hoveredBotFamily: ModelFamily | null = hoveredBot
-    ? detectModelFamily(hoveredBot.model, hoveredBot.engine)
+  const hoveredBotPlatform: QuickPlatformId | null = hoveredBot
+    ? resolveQuickPlatformId(hoveredBot.model, hoveredBot.engine)
     : null;
 
-  const connectedFamilies = useMemo(() => resolveConnectedFamilies(liveEngines), [liveEngines]);
+  const connectedPlatforms = useMemo(() => {
+    const set = new Set<QuickPlatformId>();
+    for (const eng of liveEngines) {
+      if (!eng.available) continue;
+      set.add(resolveQuickPlatformId(eng.defaultModel, eng.engine));
+      for (const m of eng.models ?? []) {
+        set.add(resolveQuickPlatformId(m.id, eng.engine));
+      }
+    }
+    if (liveEngines.length === 0) {
+      for (const opt of modelOptions) {
+        if (opt.available) {
+          set.add(resolveQuickPlatformId(opt.model, opt.engine));
+        }
+      }
+    }
+    return set;
+  }, [liveEngines, modelOptions]);
 
-  const visibleHoverFamilyTabs = useMemo(() => {
+  const visibleHoverPlatformTabs = useMemo(() => {
     if (!hoveredBot) return [];
-    if (connectedFamilies.size === 0) return [...HOVER_FAMILY_TABS];
-    return HOVER_FAMILY_TABS.filter(
-      (tab) => connectedFamilies.has(tab.id) || tab.id === hoveredBotFamily,
+    return ALL_PLATFORM_TABS.filter(
+      (tab) => connectedPlatforms.has(tab.id) || tab.id === hoveredBotPlatform,
     );
-  }, [hoveredBot, connectedFamilies, hoveredBotFamily]);
+  }, [hoveredBot, connectedPlatforms, hoveredBotPlatform]);
 
-  const effectiveHoverFamily: ModelFamily = visibleHoverFamilyTabs.some(
-    (t) => t.id === hoverFamilyTab,
+  const effectiveHoverPlatform: QuickPlatformId = visibleHoverPlatformTabs.some(
+    (t) => t.id === hoverPlatformTab,
   )
-    ? hoverFamilyTab
-    : (hoveredBotFamily ?? visibleHoverFamilyTabs[0]?.id ?? "gpt");
+    ? hoverPlatformTab
+    : (hoveredBotPlatform ?? visibleHoverPlatformTabs[0]?.id ?? "openai");
 
   const hoverModelOptions = useMemo(() => {
     if (!hoveredBot) return [];
-    const famConnected = connectedFamilies.has(effectiveHoverFamily);
-    const deduped = buildDedupedFamilyModels(effectiveHoverFamily, modelOptions, liveEngines, {
-      familyConnected: famConnected,
-      preserveBot: hoveredBot,
-    });
     const seen = new Set<string>();
     const list: QuickModelOption[] = [];
-    for (const opt of deduped) {
+
+    const pushIfMatching = (opt: QuickModelOption) => {
+      if (resolveQuickPlatformId(opt.model, opt.engine) !== effectiveHoverPlatform) return;
       const isCurrent = opt.model.toLowerCase() === hoveredBot.model.toLowerCase();
-      if (connectedFamilies.size > 0 && !opt.available && !isCurrent) continue;
-      const key = `${opt.engine}:${opt.model.toLowerCase()}`;
-      if (seen.has(key)) continue;
+      if (!opt.available && !isCurrent) return;
+      const key = opt.model.toLowerCase();
+      if (seen.has(key)) return;
       seen.add(key);
       list.push(opt);
+    };
+
+    for (const opt of modelOptions) {
+      pushIfMatching(opt);
     }
+
+    // Include models directly from connected liveEngines in case modelOptions hasn't refreshed
+    for (const eng of liveEngines) {
+      if (!eng.available) continue;
+      const candidates =
+        eng.models && eng.models.length > 0
+          ? eng.models
+          : eng.defaultModel
+            ? [{ id: eng.defaultModel, label: eng.defaultModelLabel ?? formatModelLabel(eng.defaultModel) }]
+            : [];
+      for (const m of candidates) {
+        const modelId = m.id.trim();
+        if (!modelId) continue;
+        pushIfMatching({
+          key: `${eng.engine}:${modelId}`,
+          engine: eng.engine,
+          family: detectModelFamily(modelId, eng.engine),
+          model: modelId,
+          label: formatModelLabel(modelId, m.label),
+          engineLabel: eng.label,
+          available: true,
+        });
+      }
+    }
+
+    // Preserve current bot model if it belongs to this platform
+    if (
+      hoveredBotPlatform === effectiveHoverPlatform &&
+      hoveredBot.model &&
+      !seen.has(hoveredBot.model.toLowerCase())
+    ) {
+      list.unshift({
+        key: `${hoveredBot.engine}:${hoveredBot.model}`,
+        engine: hoveredBot.engine,
+        family: detectModelFamily(hoveredBot.model, hoveredBot.engine),
+        model: hoveredBot.model,
+        label: formatModelLabel(hoveredBot.model),
+        engineLabel: hoveredBot.engine,
+        available: true,
+      });
+    }
+
     return list;
-  }, [hoveredBot, effectiveHoverFamily, connectedFamilies, modelOptions, liveEngines]);
+  }, [hoveredBot, hoveredBotPlatform, effectiveHoverPlatform, modelOptions, liveEngines]);
 
   const hoveredEffort: NonNullable<Bot["effortLevel"]> = hoveredBot?.effortLevel ?? "medium";
 
@@ -648,19 +741,19 @@ export function TopRoomPill({
                 style={{ background: "var(--edge-hairline)" }}
               />
 
-              {/* Model Family Segmented Tabs */}
-              {visibleHoverFamilyTabs.length > 1 ? (
+              {/* Dynamic Connected Platform Segmented Tabs */}
+              {visibleHoverPlatformTabs.length > 1 ? (
                 <div
                   role="tablist"
                   aria-label="模型品牌切换"
                   className="grid gap-0.5 rounded-[9px] p-0.5"
                   style={{
                     background: "var(--bg-subtle)",
-                    gridTemplateColumns: `repeat(${visibleHoverFamilyTabs.length}, minmax(0, 1fr))`,
+                    gridTemplateColumns: `repeat(${Math.min(visibleHoverPlatformTabs.length, 4)}, minmax(0, 1fr))`,
                   }}
                 >
-                  {visibleHoverFamilyTabs.map((tab) => {
-                    const active = effectiveHoverFamily === tab.id;
+                  {visibleHoverPlatformTabs.map((tab) => {
+                    const active = effectiveHoverPlatform === tab.id;
                     return (
                       <button
                         key={tab.id}
@@ -670,7 +763,7 @@ export function TopRoomPill({
                         onMouseDown={(e) => {
                           if (composerActive) e.preventDefault();
                         }}
-                        onClick={() => setHoverFamilyTab(tab.id)}
+                        onClick={() => setHoverPlatformTab(tab.id)}
                         className={cn(
                           "tp-press flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11.5px] outline-none transition-all",
                           active
@@ -678,7 +771,7 @@ export function TopRoomPill({
                             : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                         )}
                       >
-                        <ModelFamilyIcon family={tab.id} size={11} />
+                        <BrandLogo slug={tab.slug} iconSize={11} bare />
                         <span className="truncate">{tab.label}</span>
                       </button>
                     );
@@ -719,7 +812,7 @@ export function TopRoomPill({
                             : undefined
                         }
                       >
-                        <ModelFamilyIcon family={opt.family} size={12} />
+                        <BrandLogo slug={resolveQuickPlatformId(opt.model, opt.engine)} iconSize={12} bare />
                         <span className="min-w-0 flex-1 truncate">{opt.label}</span>
                         {isCurrent ? (
                           <Check

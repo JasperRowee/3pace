@@ -36,7 +36,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type DragEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ModelLabCandidateInput,
   type ModelLabCandidateResult,
@@ -1437,10 +1437,10 @@ function resolveAiBrandIdentity(
     return { kind: "kimi", brandLogoSlug: "kimi", vendorLabel: "Moonshot" };
   }
   if (/(grok|\bxai\b|x\.ai)/.test(mvHay)) {
-    return { kind: "grok", brandLogoSlug: null, vendorLabel: "xAI" };
+    return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "xAI" };
   }
   if (/(zhipu|\bglm\b|glm[-_\s.]?\d|chatglm|\bz\.ai\b|\bzai\b|bigmodel)/.test(mvHay)) {
-    return { kind: "zhipu", brandLogoSlug: null, vendorLabel: "Zhipu" };
+    return { kind: "zhipu", brandLogoSlug: "glm", vendorLabel: "Zhipu" };
   }
   if (mvHay.includes("minimax")) {
     return { kind: "minimax", brandLogoSlug: "minimax", vendorLabel: vendor?.trim() || "MiniMax" };
@@ -1488,13 +1488,13 @@ function resolveAiBrandIdentity(
     return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
   }
   if (/(\bopenai\b|\bchatgpt\b|\bgpt\b|gpt[-_\s.]?\d|\bo1\b|\bo3\b|\bo4\b|\bcodex\b)/.test(mvHay)) {
-    return { kind: "openai", brandLogoSlug: null, vendorLabel: "OpenAI" };
+    return { kind: "openai", brandLogoSlug: "openai", vendorLabel: "OpenAI" };
   }
   if (/(\bgemini\b|gemini[-_\s]|antigravity)/.test(mvHay)) {
-    return { kind: "gemini", brandLogoSlug: null, vendorLabel: "Google" };
+    return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Google" };
   }
   if (/(\bgoogle\b|\bgemma\b|deepmind)/.test(mvHay)) {
-    return { kind: "google", brandLogoSlug: null, vendorLabel: "Google" };
+    return { kind: "google", brandLogoSlug: "gemini", vendorLabel: "Google" };
   }
 
   // 3. Engine-based fallback ONLY for dedicated first-party engines (NEVER engine === "openai"!)
@@ -1505,13 +1505,13 @@ function resolveAiBrandIdentity(
       return { kind: "claude", brandLogoSlug: "claude", vendorLabel: "Anthropic" };
     }
     if (engineText === "gemini" || engineText === "antigravity" || engineText === "antigravity-acp") {
-      return { kind: "gemini", brandLogoSlug: null, vendorLabel: "Google" };
+      return { kind: "gemini", brandLogoSlug: "gemini", vendorLabel: "Google" };
     }
     if (engineText === "codex") {
-      return { kind: "openai", brandLogoSlug: null, vendorLabel: "OpenAI" };
+      return { kind: "openai", brandLogoSlug: "openai", vendorLabel: "OpenAI" };
     }
     if (engineText === "grok") {
-      return { kind: "grok", brandLogoSlug: null, vendorLabel: "xAI" };
+      return { kind: "grok", brandLogoSlug: "grok", vendorLabel: "xAI" };
     }
     if (engineText === "deepseek") {
       return { kind: "deepseek", brandLogoSlug: "deepseek", vendorLabel: "DeepSeek" };
@@ -1523,7 +1523,7 @@ function resolveAiBrandIdentity(
       return { kind: "qwen", brandLogoSlug: "qwen", vendorLabel: "Alibaba" };
     }
     if (engineText === "glm") {
-      return { kind: "zhipu", brandLogoSlug: null, vendorLabel: "Zhipu" };
+      return { kind: "zhipu", brandLogoSlug: "glm", vendorLabel: "Zhipu" };
     }
   }
 
@@ -1554,31 +1554,26 @@ function ModelBrandLogo({
   engine?: string | null;
   size?: "sm" | "md";
 }) {
-  const gradId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const identity = resolveAiBrandIdentity(model, vendor, engine);
   const px = size === "sm" ? 20 : 34;
   const radius = size === "sm" ? 6 : 9.5;
   const iconPx = size === "sm" ? 12.5 : 18;
 
   if (identity.brandLogoSlug) {
-    const scale = px / 36;
     return (
       <span
-        className="relative inline-flex shrink-0 overflow-hidden"
-        style={{ width: px, height: px, borderRadius: radius }}
+        className="inline-flex shrink-0 items-center justify-center"
+        style={{
+          width: px,
+          height: px,
+          borderRadius: radius,
+          background: "#ffffff",
+          border: "0.5px solid var(--edge-hairline)",
+          boxShadow: "0 1px 2px rgba(13, 13, 13, 0.04)",
+        }}
         title={identity.vendorLabel}
       >
-        <span
-          style={{
-            width: 36,
-            height: 36,
-            transform: `scale(${scale})`,
-            transformOrigin: "top left",
-            display: "inline-flex",
-          }}
-        >
-          <BrandLogo slug={identity.brandLogoSlug} name={identity.vendorLabel} />
-        </span>
+        <BrandLogo slug={identity.brandLogoSlug} name={identity.vendorLabel} iconSize={iconPx} bare />
       </span>
     );
   }
@@ -1596,78 +1591,7 @@ function ModelBrandLogo({
       }}
       title={identity.vendorLabel}
     >
-      {identity.kind === "openai" ? (
-        <svg
-          width={iconPx}
-          height={iconPx}
-          viewBox="0 0 24 24"
-          fill="currentColor"
-          aria-hidden="true"
-          style={{ color: "#111315" }}
-        >
-          <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
-        </svg>
-      ) : identity.kind === "gemini" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id={`gem_${gradId}`} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#1A73E8" />
-              <stop offset="52%" stopColor="#8E75FF" />
-              <stop offset="100%" stopColor="#D96570" />
-            </linearGradient>
-          </defs>
-          <path
-            fill={`url(#gem_${gradId})`}
-            d="M12 2.2c.55 5.25 4.55 9.25 9.8 9.8-5.25.55-9.25 4.55-9.8 9.8-.55-5.25-4.55-9.25-9.8-9.8 5.25-.55 9.25-4.55 9.8-9.8Z"
-          />
-        </svg>
-      ) : identity.kind === "google" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            fill="#4285F4"
-            d="M21.6 12.23c0-.71-.06-1.4-.18-2.05H12v3.88h5.38a4.6 4.6 0 0 1-2 3.02v2.5h3.24c1.89-1.74 2.98-4.3 2.98-7.35Z"
-          />
-          <path
-            fill="#34A853"
-            d="M12 22c2.7 0 4.96-.9 6.62-2.42l-3.24-2.5c-.9.6-2.04.95-3.38.95-2.6 0-4.8-1.76-5.59-4.12H3.06v2.58A9.99 9.99 0 0 0 12 22Z"
-          />
-          <path
-            fill="#FBBC05"
-            d="M6.41 13.91a6.01 6.01 0 0 1 0-3.82V7.51H3.06a9.99 9.99 0 0 0 0 8.98l3.35-2.58Z"
-          />
-          <path
-            fill="#EA4335"
-            d="M12 5.97c1.47 0 2.78.5 3.82 1.5l2.86-2.86C16.95 2.99 14.7 2 12 2A9.99 9.99 0 0 0 3.06 7.51l3.35 2.58C7.2 7.73 9.4 5.97 12 5.97Z"
-          />
-        </svg>
-      ) : identity.kind === "grok" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M6.2 16.9A7.2 7.2 0 1 1 17.3 8.1"
-            stroke="#111315"
-            strokeWidth="2.05"
-            strokeLinecap="round"
-          />
-          <path
-            d="M16.8 11.4A5.8 5.8 0 0 1 8.9 18.2"
-            stroke="#111315"
-            strokeWidth="2.05"
-            strokeLinecap="round"
-          />
-          <path d="M5.2 19L19 5.2" stroke="#111315" strokeWidth="2.2" strokeLinecap="round" />
-        </svg>
-      ) : identity.kind === "zhipu" ? (
-        <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="3.5" y="3.5" width="17" height="17" rx="4.5" fill="#2563EB" />
-          <path
-            d="M8 8.3h8L8.4 15.7H16"
-            stroke="#FFFFFF"
-            strokeWidth="2.15"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      ) : identity.kind === "cohere" ? (
+      {identity.kind === "cohere" ? (
         <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <rect x="3.2" y="4.8" width="13.2" height="6.2" rx="3.1" fill="#39594D" />
           <rect x="7.6" y="13" width="13.2" height="6.2" rx="3.1" fill="#D18EE2" />
@@ -2227,6 +2151,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const [aaFilter, setAaFilter] = useState<AaFilterMode>("all");
   const [aaFamilyFilter, setAaFamilyFilter] = useState<ModelFamilyFilter>("all");
   const [showAllEffortTiers, setShowAllEffortTiers] = useState(false);
+  const [showUnboundModels, setShowUnboundModels] = useState(false);
   const [syncingAa, setSyncingAa] = useState(false);
   const [aaMeta, setAaMeta] = useState<{ source?: string; updatedAt?: string; hasApiKey?: boolean }>({});
 
@@ -2633,7 +2558,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       });
     }
 
-    if (byCanonicalId.size < 2) {
+    if (byCanonicalId.size === 0 && engineStatuses.length === 0 && unifiedScoreboardEntries.length === 0) {
       for (const fb of FALLBACK_LOCAL_MODELS) {
         const canonicalId = fb.model.trim().toLowerCase();
         const familyBucket = resolveSupportedPlatformBucket(fb.model, fb.vendor, fb.engine);
@@ -2660,6 +2585,61 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       return a.label.localeCompare(b.label);
     });
   }, [engineStatuses, unifiedScoreboardEntries]);
+
+  /** Dynamically compute the user's actually connected platforms from live engine statuses. */
+  const connectedPlatforms = useMemo<Set<SupportedPlatformBucket>>(() => {
+    const set = new Set<SupportedPlatformBucket>();
+    for (const eng of engineStatuses) {
+      if (!eng.available) continue;
+      const defaultBucket = resolveSupportedPlatformBucket(eng.defaultModel ?? "", null, eng.engine);
+      if (defaultBucket) set.add(defaultBucket);
+      for (const m of eng.models ?? []) {
+        const bucket = resolveSupportedPlatformBucket(m.id, null, eng.engine);
+        if (bucket) set.add(bucket);
+      }
+    }
+    if (engineStatuses.length === 0) {
+      for (const m of unifiedScoreboardEntries) {
+        if (!m.connected) continue;
+        const bucket = resolveSupportedPlatformBucket(m.model || m.displayName, m.vendor, m.engine);
+        if (bucket) set.add(bucket);
+      }
+    }
+    return set;
+  }, [engineStatuses, unifiedScoreboardEntries]);
+
+  /** Dynamic platform filter pills: only connected platforms by default, or all 8 when showUnboundModels is toggled on. */
+  const visibleFamilyFilters = useMemo(() => {
+    if (showUnboundModels || connectedPlatforms.size === 0) {
+      return MODEL_FAMILY_FILTERS;
+    }
+    return MODEL_FAMILY_FILTERS.filter(
+      (f) => f.id === "all" || connectedPlatforms.has(f.id),
+    );
+  }, [showUnboundModels, connectedPlatforms]);
+
+  useEffect(() => {
+    if (showUnboundModels || connectedPlatforms.size === 0) return;
+    if (aaFamilyFilter !== "all" && !connectedPlatforms.has(aaFamilyFilter)) {
+      setAaFamilyFilter("all");
+    }
+    if (tierPickerFamily !== "all" && !connectedPlatforms.has(tierPickerFamily)) {
+      setTierPickerFamily("all");
+    }
+    if (contenderFamilyFilter !== "all" && !connectedPlatforms.has(contenderFamilyFilter)) {
+      setContenderFamilyFilter("all");
+    }
+    if (judgeFamilyFilter !== "all" && !connectedPlatforms.has(judgeFamilyFilter)) {
+      setJudgeFamilyFilter("all");
+    }
+  }, [
+    showUnboundModels,
+    connectedPlatforms,
+    aaFamilyFilter,
+    tierPickerFamily,
+    contenderFamilyFilter,
+    judgeFamilyFilter,
+  ]);
 
   // Prune any contender slot whose model no longer exists (never auto-populate default contenders)
   useEffect(() => {
@@ -2812,6 +2792,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   const displayedDomainRows = useMemo<ScoreboardComputedRow[]>(() => {
     let rows = globalOrderedDomainRows;
+    if (!showUnboundModels && connectedPlatforms.size > 0) {
+      rows = rows.filter((r) => connectedPlatforms.has(r.familyBucket));
+    }
     if (aaFilter === "local") {
       rows = rows.filter((r) => r.entry.connected);
     }
@@ -2829,7 +2812,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
       rows = topOnly;
     }
     return rows;
-  }, [globalOrderedDomainRows, aaFilter, aaFamilyFilter, showAllEffortTiers]);
+  }, [globalOrderedDomainRows, showUnboundModels, connectedPlatforms, aaFilter, aaFamilyFilter, showAllEffortTiers]);
 
   const firstConnectedKeyInDomain = useMemo(
     () => globalOrderedDomainRows.find((r) => r.entry.connected)?.canonicalKey ?? null,
@@ -3154,6 +3137,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const filteredContenderOptions = useMemo(() => {
     const q = contenderSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
+      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+        return false;
+      }
       if (contenderFamilyFilter !== "all" && m.familyBucket !== contenderFamilyFilter) {
         return false;
       }
@@ -3164,11 +3150,14 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, contenderSearch, contenderFamilyFilter]);
+  }, [selectableModels, showUnboundModels, connectedPlatforms, contenderSearch, contenderFamilyFilter]);
 
   const filteredJudgeOptions = useMemo(() => {
     const q = judgeSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
+      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+        return false;
+      }
       if (judgeFamilyFilter !== "all" && m.familyBucket !== judgeFamilyFilter) {
         return false;
       }
@@ -3179,7 +3168,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, judgeSearch, judgeFamilyFilter]);
+  }, [selectableModels, showUnboundModels, connectedPlatforms, judgeSearch, judgeFamilyFilter]);
 
   const makeSlot = (
     modelOptionId: string,
@@ -3212,24 +3201,23 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
     if (pool.length === 0) return;
 
     if (template === "flagships") {
-      const pickFamily = (bucket: Exclude<ModelFamilyFilter, "all">) =>
-        pool.find((m) => m.familyBucket === bucket) ??
-        selectableModels.find((m) => m.familyBucket === bucket) ??
-        null;
-      const picks = [pickFamily("openai"), pickFamily("anthropic"), pickFamily("google")].filter(
-        (m): m is SelectableModelOption => Boolean(m),
-      );
-      const finalPicks = picks.length >= 2 ? picks : pool.slice(0, Math.min(3, pool.length));
+      const targetBuckets: SupportedPlatformBucket[] =
+        connectedPlatforms.size > 0
+          ? Array.from(connectedPlatforms)
+          : Array.from(new Set(pool.map((m) => m.familyBucket)));
+      const picks = targetBuckets
+        .map((bucket) => pool.find((m) => m.familyBucket === bucket) ?? null)
+        .filter((m): m is SelectableModelOption => Boolean(m));
+      const finalPicks = picks.length >= 2 ? picks.slice(0, 4) : pool.slice(0, Math.min(3, pool.length));
       setContenderSlots(finalPicks.map((m) => makeSlot(m.id, { effortLevel: null, systemPromptMode: "none" })));
-      showToast("已填充「三家旗舰对比」（裸模型 · 默认思考档）");
+      showToast(`已填充「已连接平台旗舰对比（${finalPicks.length} 家）」（裸模型 · 默认思考档）`);
       return;
     }
 
     const flagship =
-      pool.find((m) => m.familyBucket === "openai") ??
-      pool.find((m) => m.familyBucket === "anthropic") ??
-      pool.find((m) => m.familyBucket === "google") ??
-      pool[0]!;
+      (connectedPlatforms.size > 0
+        ? pool.find((m) => connectedPlatforms.has(m.familyBucket))
+        : undefined) ?? pool[0]!;
 
     if (template === "effort_ab") {
       setContenderSlots([
@@ -4101,6 +4089,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
   const filteredTierPickerModels = useMemo(() => {
     const q = tierPickerSearch.trim().toLowerCase();
     return selectableModels.filter((m) => {
+      if (!showUnboundModels && connectedPlatforms.size > 0 && !connectedPlatforms.has(m.familyBucket)) {
+        return false;
+      }
       if (tierPickerTierId && !canModelCompeteInTier(m.priceTier, tierPickerTierId)) {
         return false;
       }
@@ -4115,7 +4106,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         (m.vendor ?? "").toLowerCase().includes(q)
       );
     });
-  }, [selectableModels, tierPickerTierId, tierPickerSearch, tierPickerFamily]);
+  }, [selectableModels, showUnboundModels, connectedPlatforms, tierPickerTierId, tierPickerSearch, tierPickerFamily]);
 
   const activeRoutingDomainMeta = useMemo(
     () => ROUTING_DOMAINS.find((d) => d.id === routingDomain) ?? ROUTING_DOMAINS[0]!,
@@ -4154,7 +4145,22 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               </p>
             </div>
 
-            <div className="app-no-drag flex items-center gap-2">
+            <div className="app-no-drag flex flex-wrap items-center gap-2">
+              <div
+                className="inline-flex h-[28px] items-center rounded-full px-3"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+                title="默认仅展示已连接平台的模型；开启后可在榜单中查看未绑定平台参考分"
+              >
+                <Switch
+                  checked={showUnboundModels}
+                  onChange={setShowUnboundModels}
+                  label="显示未绑定模型"
+                />
+              </div>
+
               {toastMessage ? (
                 <span
                   className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-3"
@@ -4563,9 +4569,9 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   />
                                 </div>
 
-                                {/* Platform Filter Pills (All 8 Official Platforms) */}
+                                {/* Platform Filter Pills (Connected Platforms by Default) */}
                                 <div className="flex flex-wrap items-center gap-1">
-                                  {MODEL_FAMILY_FILTERS.map((fam) => {
+                                  {visibleFamilyFilters.map((fam) => {
                                     const famActive = tierPickerFamily === fam.id;
                                     return (
                                       <button
@@ -5301,7 +5307,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               {/* Filter Strip: Family Filter + Local Toggle + Effort Tiers Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex flex-wrap items-center gap-1" role="group" aria-label="模型家族筛选">
-                  {MODEL_FAMILY_FILTERS.map((fam) => {
+                  {visibleFamilyFilters.map((fam) => {
                     const active = aaFamilyFilter === fam.id;
                     return (
                       <button
@@ -5629,6 +5635,24 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                                   >
                                     {TIER_LABEL_MAP[basePriceTier]}
                                   </span>
+
+                                  {showUnboundModels &&
+                                  connectedPlatforms.size > 0 &&
+                                  !connectedPlatforms.has(row.familyBucket) ? (
+                                    <span
+                                      className="shrink-0 rounded-full px-1.5 py-0.5"
+                                      style={{
+                                        fontSize: 9.5,
+                                        fontWeight: 400,
+                                        lineHeight: 1.1,
+                                        background: "var(--bg-subtle)",
+                                        color: "var(--ink-muted)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                    >
+                                      未绑定
+                                    </span>
+                                  ) : null}
 
                                   {effortTier ? (
                                     <span
@@ -6707,7 +6731,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                           {/* Family Filter Tabs */}
                           <div className="flex flex-wrap items-center gap-1">
-                            {MODEL_FAMILY_FILTERS.map((fam) => {
+                            {visibleFamilyFilters.map((fam) => {
                               const active = contenderFamilyFilter === fam.id;
                               return (
                                 <button
@@ -6904,7 +6928,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
                           {/* Family Filter Tabs */}
                           <div className="flex flex-wrap items-center gap-1">
-                            {MODEL_FAMILY_FILTERS.map((fam) => {
+                            {visibleFamilyFilters.map((fam) => {
                               const active = judgeFamilyFilter === fam.id;
                               return (
                                 <button

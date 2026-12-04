@@ -1112,6 +1112,55 @@ function registerIpcHandlers() {
     }
   });
 
+  ipcMain.handle("threePace:openExternalPath", async (_event, absPath) => {
+    if (typeof absPath !== "string" || !absPath.trim()) {
+      return { ok: false, error: "Invalid path" };
+    }
+    const resolvedPath = path.resolve(absPath.trim());
+    if (!fs.existsSync(resolvedPath)) {
+      return { ok: false, error: "File not found" };
+    }
+    try {
+      const errMsg = await shell.openPath(resolvedPath);
+      if (errMsg) {
+        return { ok: false, error: errMsg };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  const ALLOWED_SHARE_APPS = {
+    telegram: "Telegram",
+    whatsapp: "WhatsApp",
+    wechat: "WeChat",
+    mail: "Mail",
+  };
+
+  ipcMain.handle("threePace:openWithApp", async (_event, absPath, appName) => {
+    if (process.platform !== "darwin") {
+      return { ok: false, error: "Unsupported platform" };
+    }
+    if (typeof absPath !== "string" || !absPath.trim()) {
+      return { ok: false, error: "Invalid path" };
+    }
+    const normalizedApp = typeof appName === "string" ? ALLOWED_SHARE_APPS[appName.trim().toLowerCase()] : undefined;
+    if (!normalizedApp) {
+      return { ok: false, error: "Unsupported application" };
+    }
+    const resolvedPath = path.resolve(absPath.trim());
+    if (!fs.existsSync(resolvedPath)) {
+      return { ok: false, error: "File not found" };
+    }
+    try {
+      await execFileAsync("/usr/bin/open", ["-a", normalizedApp, resolvedPath], { timeout: 5000 });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
   ipcMain.handle("threePace:getMacPermissions", async () => {
     return probeNativeMacPermissions();
   });

@@ -1,11 +1,17 @@
 import type { ChatAttachment, ThreadSummary } from "@3pace/shared";
 import { cn } from "@3pace/ui";
-import { Check, FileText, Forward, Loader2, Search, X } from "lucide-react";
+import { Check, Copy, ExternalLink, FileText, FolderOpen, Forward, Loader2, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { BrandLogo } from "../studio/BrandLogo.tsx";
+
+type ExternalBridge = NonNullable<Window["threePace"]> & {
+  openWithApp?: (absPath: string, appName: string) => Promise<boolean>;
+  openExternalPath?: (absPath: string) => Promise<boolean>;
+};
 
 export interface ForwardMessageTarget {
   sourceThreadId?: string;
@@ -14,6 +20,7 @@ export interface ForwardMessageTarget {
   text?: string;
   attachments?: ChatAttachment[];
   title?: string;
+  localPath?: string;
 }
 
 export interface ForwardMessageModalProps {
@@ -111,7 +118,111 @@ export function ForwardMessageModal({
     [filteredThreads, selectedThreadId],
   );
 
+  const resolvedLocalPath = useMemo(() => {
+    if (!target) return "";
+    if (target.localPath?.trim()) return target.localPath.trim();
+    const attPath = target.attachments?.find((a) => a.localPath?.trim())?.localPath?.trim();
+    if (attPath) return attPath;
+    if (target.artifactId) {
+      const matched = snapshot.artifacts?.find((a) => a.id === target.artifactId);
+      if (matched?.localFilePath?.trim()) return matched.localFilePath.trim();
+    }
+    return "";
+  }, [target, snapshot.artifacts]);
+
+  const hasFilePayload = Boolean(
+    resolvedLocalPath ||
+      target?.artifactId ||
+      (target?.attachments && target.attachments.length > 0),
+  );
+
   if (!target || typeof document === "undefined") return null;
+
+  const getExternalBridge = (): ExternalBridge | undefined =>
+    typeof window !== "undefined" ? (window.threePace as ExternalBridge | undefined) : undefined;
+
+  const handleCopyFileToClipboard = async (customFallbackPrefix?: string) => {
+    if (!resolvedLocalPath) {
+      setToast({ kind: "error", text: "未找到本地文件路径" });
+      return;
+    }
+    const bridge = getExternalBridge();
+    try {
+      if (bridge?.copyFileToClipboard) {
+        const ok = await bridge.copyFileToClipboard(resolvedLocalPath);
+        if (ok) {
+          setToast({
+            kind: "ok",
+            text: customFallbackPrefix
+              ? `${customFallbackPrefix}，已复制文件，切到应用按 ⌘V 即可发送`
+              : "已复制文件，切到 Telegram / WhatsApp / 微信 按 ⌘V 即可发送",
+          });
+          return;
+        }
+      }
+      await navigator.clipboard.writeText(resolvedLocalPath);
+      setToast({ kind: "ok", text: "已复制文件路径到剪贴板" });
+    } catch {
+      setToast({ kind: "error", text: "复制文件失败，请检查文件是否存在" });
+    }
+  };
+
+  const handleOpenWithExternalApp = async (appName: string, displayLabel: string) => {
+    if (!resolvedLocalPath) {
+      setToast({ kind: "error", text: "未找到本地文件路径" });
+      return;
+    }
+    const bridge = getExternalBridge();
+    try {
+      if (bridge?.openWithApp) {
+        const ok = await bridge.openWithApp(resolvedLocalPath, appName);
+        if (ok) {
+          setToast({ kind: "ok", text: `已在 ${displayLabel} 中打开文件` });
+          return;
+        }
+      }
+    } catch {
+      // Fall through to clipboard copy fallback
+    }
+    await handleCopyFileToClipboard(`未检测到 ${displayLabel}`);
+  };
+
+  const handleOpenDefaultExternalApp = async () => {
+    if (!resolvedLocalPath) {
+      setToast({ kind: "error", text: "未找到本地文件路径" });
+      return;
+    }
+    const bridge = getExternalBridge();
+    try {
+      if (bridge?.openExternalPath) {
+        const ok = await bridge.openExternalPath(resolvedLocalPath);
+        if (ok) {
+          setToast({ kind: "ok", text: "已使用默认应用打开" });
+          return;
+        }
+      }
+    } catch {
+      // Fall through to clipboard copy fallback
+    }
+    await handleCopyFileToClipboard("无法调用默认应用");
+  };
+
+  const handleRevealInFinder = async () => {
+    if (!resolvedLocalPath) return;
+    const bridge = getExternalBridge();
+    try {
+      if (bridge?.revealInFinder) {
+        const ok = await bridge.revealInFinder(resolvedLocalPath);
+        if (ok) {
+          setToast({ kind: "ok", text: "已在访达中定位该文件" });
+          return;
+        }
+      }
+      setToast({ kind: "error", text: "文件在磁盘上不存在或已被移动" });
+    } catch {
+      setToast({ kind: "error", text: "无法在访达中显示" });
+    }
+  };
 
   const summaryLabel = (() => {
     if (target.title?.trim()) return target.title.trim();
@@ -319,6 +430,105 @@ export function ForwardMessageModal({
             })
           )}
         </div>
+
+        {/* External App Forwarding Section (when forwarding a local file/attachment) */}
+        {hasFilePayload && resolvedLocalPath ? (
+          <div
+            className="flex flex-col gap-2 px-4 py-2.5"
+            style={{
+              background: "var(--bg-subtle)",
+              borderTop: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                转发到外部应用
+              </span>
+              <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
+                支持一键复制文件 ⌘V 粘贴发送
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyFileToClipboard()}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                }}
+              >
+                <Copy size={11.5} />
+                <span>复制文件到剪贴板</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenWithExternalApp("Telegram", "Telegram")}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <BrandLogo slug="telegram" iconSize={12} bare />
+                <span>Telegram</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenWithExternalApp("WhatsApp", "WhatsApp")}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <BrandLogo slug="whatsapp" iconSize={12} bare />
+                <span>WhatsApp</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenWithExternalApp("WeChat", "微信")}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <BrandLogo slug="wechat" iconSize={12} bare />
+                <span>微信</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleOpenDefaultExternalApp()}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <ExternalLink size={11.5} />
+                <span>默认应用打开</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleRevealInFinder()}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <FolderOpen size={11.5} />
+                <span>在访达中显示</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {/* Optional Note + Footer */}
         <div

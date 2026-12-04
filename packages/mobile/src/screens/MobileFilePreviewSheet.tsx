@@ -1,13 +1,24 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ArtifactItem, ChatAttachment } from "@3pace/shared";
-import { ArrowLeft, Check, Copy, ExternalLink, FileCode2, FileText, Forward, Loader2 } from "lucide-react";
 import {
-  appendAuthTokenToUrl,
+  ArrowLeft,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  Forward,
+  Loader2,
+  Share2,
+} from "lucide-react";
+import {
   getAuthHeaders,
   type ArtifactPreviewMeta,
   type MobileApiClient,
 } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
+import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
 
 export interface MobileFilePreviewTarget {
   attachment?: ChatAttachment;
@@ -34,16 +45,6 @@ function formatBytes(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function resolveFullUrl(rawUrl: string | undefined, apiBase: string): string {
-  if (!rawUrl) return "";
-  if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) return rawUrl;
-  const abs =
-    /^https?:\/\//i.test(rawUrl)
-      ? rawUrl
-      : `${apiBase.replace(/\/+$/, "")}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`;
-  return appendAuthTokenToUrl(abs);
 }
 
 function classifyPreview(
@@ -78,6 +79,21 @@ export function MobileFilePreviewSheet({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showShareToast = (msg: string) => {
+    setShareToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setShareToast(null), 2200);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const fileName =
     target?.attachment?.name ||
@@ -89,10 +105,16 @@ export function MobileFilePreviewSheet({
 
   const effectiveMime = meta?.mimeType || initialMime;
   const effectiveSize = meta?.sizeBytes ?? target?.attachment?.sizeBytes;
-  const rawUrl = useMemo(() => {
-    const candidate = meta?.rawUrl || target?.resolvedUrl || target?.attachment?.url;
-    return resolveFullUrl(candidate, api.baseUrl);
-  }, [meta?.rawUrl, target?.resolvedUrl, target?.attachment?.url, api.baseUrl]);
+  const rawCandidate = useMemo(() => {
+    if (meta?.rawUrl) return meta.rawUrl;
+    if (target?.resolvedUrl) return target.resolvedUrl;
+    if (target?.attachment?.url) return target.attachment.url;
+    if (target?.localFilePath) return `/api/files/raw?path=${encodeURIComponent(target.localFilePath)}`;
+    if (target?.attachment?.id) return `/api/files/raw?attachmentId=${encodeURIComponent(target.attachment.id)}`;
+    return "";
+  }, [meta?.rawUrl, target?.resolvedUrl, target?.attachment?.url, target?.attachment?.id, target?.localFilePath]);
+  const rawUrl = useMemo(() => resolveMobileFileUrl(rawCandidate, api.baseUrl), [rawCandidate, api.baseUrl]);
+  const downloadUrl = useMemo(() => buildMobileDownloadUrl(rawCandidate, api.baseUrl), [rawCandidate, api.baseUrl]);
 
   const previewKind = useMemo(() => {
     if (target?.localFilePath && !target.attachment && !target.artifact) {
@@ -152,7 +174,7 @@ export function MobileFilePreviewSheet({
           if (target.attachment?.textPreview && !rawUrl) {
             setTextBody(target.attachment.textPreview);
           } else {
-            const directUrl = resolveFullUrl(target.resolvedUrl || target.attachment?.url, api.baseUrl);
+            const directUrl = resolveMobileFileUrl(target.resolvedUrl || target.attachment?.url, api.baseUrl);
             if (directUrl) {
               const res = await fetch(directUrl, { headers: { ...getAuthHeaders() } });
               if (!cancelled && res.ok) {
@@ -200,6 +222,26 @@ export function MobileFilePreviewSheet({
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleExternalShare = async () => {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const res = await shareExternally({
+        title: fileName,
+        fileName,
+        mimeType: effectiveMime || undefined,
+        fileUrl: rawCandidate || undefined,
+        text: !rawCandidate && formattedText ? formattedText : undefined,
+        apiBase: api.baseUrl,
+      });
+      if (!res.cancelled && res.message) {
+        showShareToast(res.message);
+      }
+    } finally {
+      setSharing(false);
     }
   };
 
@@ -329,7 +371,7 @@ export function MobileFilePreviewSheet({
 
         {/* Body */}
         <div
-          className="tp-scroll-y tp-safe-bottom"
+          className="tp-scroll-y"
           style={{
             flex: 1,
             minHeight: 0,
@@ -419,7 +461,8 @@ export function MobileFilePreviewSheet({
               >
                 <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>如 PDF 未完整渲染，可在系统浏览器打开</span>
                 <a
-                  href={rawUrl}
+                  href={downloadUrl || rawUrl}
+                  download={fileName}
                   target="_blank"
                   rel="noreferrer"
                   style={{
@@ -432,7 +475,7 @@ export function MobileFilePreviewSheet({
                     textDecoration: "none",
                   }}
                 >
-                  <span>打开原文件</span>
+                  <span>下载原文件</span>
                   <ExternalLink size={12} />
                 </a>
               </div>
@@ -502,9 +545,10 @@ export function MobileFilePreviewSheet({
               <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", maxWidth: 260, lineHeight: 1.5 }}>
                 暂不支持内嵌预览此二进制格式，你可以转发给好友或下载原文件。
               </div>
-              {rawUrl && (
+              {(downloadUrl || rawUrl) && (
                 <a
-                  href={rawUrl}
+                  href={downloadUrl || rawUrl}
+                  download={fileName}
                   target="_blank"
                   rel="noreferrer"
                   className="tp-tap"
@@ -522,11 +566,104 @@ export function MobileFilePreviewSheet({
                     gap: 6,
                   }}
                 >
-                  <ExternalLink size={13.5} />
-                  <span>打开 / 下载原文件</span>
+                  <Download size={13.5} />
+                  <span>下载原文件</span>
                 </a>
               )}
             </div>
+          )}
+        </div>
+
+        {/* Share Toast */}
+        {shareToast && (
+          <div
+            role="status"
+            style={{
+              position: "fixed",
+              left: "50%",
+              bottom: 84,
+              transform: "translateX(-50%)",
+              zIndex: 140,
+              padding: "8px 14px",
+              borderRadius: 999,
+              background: "var(--m-capsule-bg, #111315)",
+              color: "var(--m-capsule-ink, #FFFFFF)",
+              fontSize: 12.5,
+              fontWeight: 500,
+              boxShadow: "0 6px 20px rgba(0,0,0,0.18)",
+              whiteSpace: "nowrap",
+              pointerEvents: "none",
+            }}
+          >
+            {shareToast}
+          </div>
+        )}
+
+        {/* Bottom Action Bar: Native System Share + Download */}
+        <div
+          className="tp-hairline-t tp-safe-bottom"
+          style={{
+            background: "var(--m-surface)",
+            padding: "10px 14px",
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            disabled={sharing}
+            onClick={() => void handleExternalShare()}
+            className="tp-tap"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 40,
+              minHeight: 40,
+              padding: "0 14px",
+              borderRadius: 12,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-subtle)",
+              color: "var(--m-ink)",
+              fontSize: 13,
+              fontWeight: 500,
+              gap: 6,
+              overflow: "hidden",
+            }}
+          >
+            {sharing ? <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} /> : <Share2 size={14} style={{ flexShrink: 0 }} />}
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {sharing ? "正在准备分享…" : "分享到其他应用（Telegram / WhatsApp / 微信 / AirDrop）"}
+            </span>
+          </button>
+
+          {downloadUrl && (
+            <a
+              href={downloadUrl}
+              download={fileName}
+              target="_blank"
+              rel="noreferrer"
+              aria-label="下载文件"
+              className="tp-tap"
+              style={{
+                height: 40,
+                minHeight: 40,
+                padding: "0 14px",
+                borderRadius: 12,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 13,
+                fontWeight: 500,
+                textDecoration: "none",
+                gap: 5,
+                flexShrink: 0,
+              }}
+            >
+              <Download size={14} />
+              <span>下载</span>
+            </a>
           )}
         </div>
       </div>

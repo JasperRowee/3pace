@@ -21,13 +21,13 @@ export interface UnifiedBrandGroup {
 export function engineToBrand(engineId: string): UnifiedBrandId | null {
   const id = engineId.toLowerCase();
   if (id.includes("claude") || id.includes("anthropic")) return "claude";
+  if (id.includes("grok") || id === "xai" || id.startsWith("xai-") || id.startsWith("xai_")) return "grok";
   if (id.includes("codex") || id.includes("openai") || id.includes("chatgpt")) return "chatgpt";
-  if (id.includes("gemini") || id.includes("antigravity")) return "gemini";
-  if (id.includes("grok") || id === "xai") return "grok";
+  if (id.includes("gemini") || id.includes("antigravity") || id.includes("google")) return "gemini";
   if (id.includes("deepseek")) return "deepseek";
   if (id.includes("kimi") || id.includes("moonshot")) return "kimi";
-  if (id.includes("qwen") || id.includes("tongyi")) return "qwen";
-  if (id.includes("glm") || id.includes("zhipu")) return "glm";
+  if (id.includes("qwen") || id.includes("tongyi") || id.includes("alibaba")) return "qwen";
+  if (id.includes("glm") || id.includes("zhipu") || id.includes("chatglm")) return "glm";
   if (id.includes("feishu") || id.includes("lark")) return "feishu";
   return null;
 }
@@ -204,18 +204,30 @@ export function BrandLogoIcon({ brand, size = 15 }: { brand: UnifiedBrandId; siz
     );
   }
 
-  // Gemini — exact official 4-point sparkle with 4-color gradient (#1BA1E3 → #5489D6 → #9B72CB → #D96570)
+  // Gemini — exact official 4-color Google Gemini sparkle (#3186FF / #08B962 / #F94543 / #FABC12)
+  const g0 = `gem_g0_${gradId}`;
+  const g1 = `gem_g1_${gradId}`;
+  const g2 = `gem_g2_${gradId}`;
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" style={{ flexShrink: 0 }}>
       <defs>
-        <linearGradient id={`gem_${gradId}`} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1BA1E3" />
-          <stop offset="35%" stopColor="#5489D6" />
-          <stop offset="70%" stopColor="#9B72CB" />
-          <stop offset="100%" stopColor="#D96570" />
+        <linearGradient id={g0} x1="7" y1="15.5" x2="11" y2="12" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#08B962" />
+          <stop offset="1" stopColor="#08B962" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={g1} x1="8" y1="5.5" x2="11.5" y2="11" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#F94543" />
+          <stop offset="1" stopColor="#F94543" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={g2} x1="3.5" y1="13.5" x2="17.5" y2="12" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#FABC12" />
+          <stop offset="0.46" stopColor="#FABC12" stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path fill={`url(#gem_${gradId})`} d={GEMINI_PATH} />
+      <path d={GEMINI_PATH} fill="#3186FF" />
+      <path d={GEMINI_PATH} fill={`url(#${g0})`} />
+      <path d={GEMINI_PATH} fill={`url(#${g1})`} />
+      <path d={GEMINI_PATH} fill={`url(#${g2})`} />
     </svg>
   );
 }

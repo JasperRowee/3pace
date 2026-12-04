@@ -76,6 +76,7 @@ export interface MessageBubbleRowProps {
     surface: "file" | "terminal" | "web",
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
   ) => void;
+  onSendToTerminal?: (command: string) => void;
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -1028,6 +1029,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onResolveReview,
   onPreviewDiff,
   onFocusLiveSurface,
+  onSendToTerminal,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
@@ -1624,6 +1626,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                   isStreaming={isStreaming}
                   onPreviewLocalFile={handlePreviewLocalFile}
                   onForwardLocalFile={handleForwardLocalFile}
+                  onSendToTerminal={onSendToTerminal}
                 />
               ) : null}
               {msg.workflowSteps && msg.workflowSteps.length > 0 ? (

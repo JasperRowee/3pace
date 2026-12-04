@@ -8,8 +8,9 @@ import type {
   ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
-import { ArrowRight, Bot as BotIcon, Mail, Plus, Search, UserPlus, Users, X } from "lucide-react";
+import { ArrowRight, Bot as BotIcon, Mail, Pin, Plus, Search, UserPlus, Users, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 import { ChatThreadRow } from "./ChatThreadRow.tsx";
 import { ConnectionStatusDot, type ConnectionState } from "../MobileHeader.tsx";
@@ -22,6 +23,7 @@ export interface ChatsTabProps {
   connectionState?: ConnectionState;
   hiddenOverrides: Record<string, boolean>;
   pinnedOverrides: Record<string, boolean>;
+  cardStatusOverrides?: Record<string, ActionCardPayload["status"]>;
   activeThreadId?: string | null;
   onToggleHiddenLocal: (threadId: string, hidden: boolean) => void;
   onTogglePinnedLocal: (threadId: string, pinned: boolean) => void;
@@ -52,6 +54,7 @@ export function ChatsTab({
   connectionState,
   hiddenOverrides,
   pinnedOverrides,
+  cardStatusOverrides = {},
   activeThreadId,
   onToggleHiddenLocal,
   onTogglePinnedLocal,
@@ -59,6 +62,7 @@ export function ChatsTab({
   onResolveCardLocal,
   onRefresh,
 }: ChatsTabProps) {
+  const { t } = useMobileI18n();
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [kindFilter, setKindFilter] = useState<"all" | "group" | "friend_dm" | "bot_dm">("all");
@@ -82,10 +86,23 @@ export function ChatsTab({
   );
   const groupMap = useMemo(() => new Map(snapshot.groups.map((g) => [g.id, g])), [snapshot.groups]);
 
-  const inboxUnreadCount = useMemo(
-    () => (snapshot.inbox ?? []).filter((i) => !i.read || i.status === "pending").length,
-    [snapshot.inbox],
+  const pendingApprovals = useMemo(
+    () => snapshot.needsYou.filter((n) => !n.actionCardId || !cardStatusOverrides[n.actionCardId]),
+    [snapshot.needsYou, cardStatusOverrides],
   );
+
+  const inboxUnreadCount = useMemo(() => {
+    const activeCardIds = new Set(
+      pendingApprovals.map((n) => n.actionCardId).filter((x): x is string => Boolean(x)),
+    );
+    const inboxOnly = (snapshot.inbox ?? []).filter((i) => {
+      if (i.id.startsWith("hb_rem_card_") && activeCardIds.has(i.id.slice("hb_rem_card_".length))) {
+        return false;
+      }
+      return !i.read || i.status === "pending";
+    }).length;
+    return pendingApprovals.length + inboxOnly;
+  }, [snapshot.inbox, pendingApprovals]);
 
   const normalizedThreads = useMemo(() => {
     return snapshot.threads
@@ -219,7 +236,7 @@ export function ChatsTab({
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
             <button
               type="button"
-              aria-label="收件箱"
+              aria-label={t("inbox.title", "收件箱")}
               onClick={() => {
                 setPlusMenuOpen(false);
                 setInboxOpen(true);
@@ -505,7 +522,7 @@ export function ChatsTab({
                 <span
                   style={{
                     fontSize: 10.5,
-                    fontWeight: 600,
+                    fontWeight: 500,
                     padding: "1.5px 7px",
                     borderRadius: 999,
                     background: assistantBot.busy ? "rgba(22, 163, 74, 0.12)" : "var(--m-surface)",
@@ -515,6 +532,14 @@ export function ChatsTab({
                 >
                   {assistantBot.busy ? "处理中" : "主助理"}
                 </span>
+                {assistantThread?.pinned && (
+                  <Pin
+                    size={11.5}
+                    strokeWidth={1.85}
+                    aria-label={t("settings.pin_chat", "置顶聊天")}
+                    style={{ color: "var(--m-ink-3)", flexShrink: 0 }}
+                  />
+                )}
               </div>
 
               <div
@@ -534,12 +559,12 @@ export function ChatsTab({
           </div>
         )}
 
-        {/* Compact Slim Pending Approval Strip (ONLY when needsYou.length > 0) */}
-        {snapshot.needsYou.length > 0 && (
+        {/* Compact Slim Pending Approval Strip (ONLY when pendingApprovals.length > 0) */}
+        {pendingApprovals.length > 0 && (
           <div className="tp-hairline-b" style={{ padding: "9px 16px", background: "var(--m-canvas)" }}>
             <button
               type="button"
-              onClick={() => setNeedsYouOpen(true)}
+              onClick={() => setInboxOpen(true)}
               style={{
                 width: "100%",
                 border: "1px solid var(--m-border)",
@@ -567,12 +592,12 @@ export function ChatsTab({
                 <span
                   style={{
                     fontSize: 12.5,
-                    fontWeight: 650,
+                    fontWeight: 500,
                     color: "var(--m-ink)",
                     flexShrink: 0,
                   }}
                 >
-                  待拍板 · {snapshot.needsYou.length}
+                  {t("inbox.approvals_count", "待处理审批")} · {pendingApprovals.length}
                 </span>
                 <span
                   style={{
@@ -583,8 +608,8 @@ export function ChatsTab({
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {snapshot.needsYou[0]?.botName ? `${snapshot.needsYou[0].botName}：` : ""}
-                  {snapshot.needsYou[0]?.summary}
+                  {pendingApprovals[0]?.botName ? `${pendingApprovals[0].botName}：` : ""}
+                  {pendingApprovals[0]?.summary}
                 </span>
               </div>
 
@@ -596,7 +621,7 @@ export function ChatsTab({
                   background: "var(--m-capsule-bg)",
                   color: "var(--m-capsule-ink)",
                   fontSize: 11.5,
-                  fontWeight: 600,
+                  fontWeight: 500,
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 3,
@@ -693,6 +718,8 @@ export function ChatsTab({
         <InboxSheet
           snapshot={snapshot}
           api={api}
+          cardStatusOverrides={cardStatusOverrides}
+          onResolveCardLocal={onResolveCardLocal}
           onOpenThread={openThreadAndMarkRead}
           onClose={() => setInboxOpen(false)}
           onRefresh={onRefresh}

@@ -8,6 +8,7 @@ import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileM
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { desktopApi } from "./lib/api.ts";
 import { useAppState } from "./state/AppStateContext.tsx";
+import { I18nProvider } from "./state/I18nContext.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
 import {
@@ -24,6 +25,14 @@ const RoutinesView = lazy(() => import("./views/RoutinesView.tsx").then((m) => (
 const StudioView = lazy(() => import("./views/StudioView.tsx").then((m) => ({ default: m.StudioView })));
 
 export function App() {
+  return (
+    <I18nProvider>
+      <AppShell />
+    </I18nProvider>
+  );
+}
+
+function AppShell() {
   const {
     snapshot,
     theme,

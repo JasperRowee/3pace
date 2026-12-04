@@ -4,10 +4,13 @@ import type {
   ActionCardPayload,
   AiEngineId,
   AppBootstrapSnapshot,
+  AppLocale,
   ArenaContestantSpec,
   ArenaJudgeSpec,
   ArenaMediaKind,
+  ArenaPromptBankItem,
   ArenaV2Session,
+  AssistantHeartbeatConfig,
   Bot,
   ChatAttachment,
   ComposioAccountSlot,
@@ -20,7 +23,12 @@ import type {
   Group,
   GroupRecipientRouting,
   GroupSharedScreenState,
+  I18nStateSnapshot,
+  ImPluginId,
+  ImPluginStatus,
+  LanguagePackPayload,
   SharedScreenKind,
+  TerminalActivityItem,
   LiveTaskCardPayload,
   LocalFileNode,
   McpServerItem,
@@ -1421,7 +1429,7 @@ export const desktopApi = {
 
   async createArenaV2Session(payload: {
     prompt: string;
-    mediaKind?: ArenaMediaKind;
+    mediaKind?: ArenaMediaKind | "auto";
     contestants: ArenaContestantSpec[];
     judges: ArenaJudgeSpec[];
   }): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
@@ -1470,6 +1478,187 @@ export const desktopApi = {
   async deleteArenaV2Session(sessionId: string): Promise<boolean> {
     const res = await reqJson<{ ok?: boolean }>(`/api/arena/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
     return res.ok;
+  },
+
+  async fetchArenaPromptBank(): Promise<ArenaPromptBankItem[]> {
+    const res = await reqJson<{ ok?: boolean; items?: ArenaPromptBankItem[] }>("/api/arena/prompt-bank");
+    return res.ok && Array.isArray(res.data?.items) ? res.data.items : [];
+  },
+
+  async addArenaPromptBankItem(payload: { title: string; prompt: string; category?: string }): Promise<{ ok: boolean; item?: ArenaPromptBankItem }> {
+    const res = await reqJson<{ ok?: boolean; item?: ArenaPromptBankItem }>("/api/arena/prompt-bank", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { ok: res.ok && res.data?.ok !== false, item: res.data?.item };
+  },
+
+  async deleteArenaPromptBankItem(id: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(`/api/arena/prompt-bank/${encodeURIComponent(id)}`, { method: "DELETE" });
+    return res.ok;
+  },
+
+  async fetchAssistantHeartbeat(): Promise<AssistantHeartbeatConfig | null> {
+    const res = await reqJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>("/api/assistant/heartbeat");
+    return res.ok && res.data?.config ? res.data.config : null;
+  },
+
+  async updateAssistantHeartbeat(patch: Partial<AssistantHeartbeatConfig>): Promise<{ ok: boolean; config?: AssistantHeartbeatConfig }> {
+    const res = await reqJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>("/api/assistant/heartbeat", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    return { ok: res.ok && res.data?.ok !== false, config: res.data?.config };
+  },
+
+  async runAssistantHeartbeatNow(): Promise<{ ok: boolean; config?: AssistantHeartbeatConfig; createdCount?: number; summary?: string }> {
+    const res = await reqJson<{ ok?: boolean; config?: AssistantHeartbeatConfig; createdCount?: number; summary?: string }>(
+      "/api/assistant/heartbeat/run",
+      { method: "POST", body: "{}" },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      config: res.data?.config,
+      createdCount: res.data?.createdCount,
+      summary: res.data?.summary,
+    };
+  },
+
+  async submitInboxFeedback(itemId: string, feedback: "always" | "less"): Promise<{ ok: boolean; config?: AssistantHeartbeatConfig }> {
+    const res = await reqJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
+      `/api/inbox/${encodeURIComponent(itemId)}/feedback`,
+      { method: "POST", body: JSON.stringify({ feedback }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, config: res.data?.config };
+  },
+
+  async markInboxRead(payload: { ids?: string[]; bucket?: "reminders" | "mailbox" | "all" }): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>("/api/inbox/mark-read", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  },
+
+  async fetchImPlugins(): Promise<ImPluginStatus[]> {
+    const res = await reqJson<{ ok?: boolean; plugins?: ImPluginStatus[] }>("/api/im-plugins");
+    return res.ok && Array.isArray(res.data?.plugins) ? res.data.plugins : [];
+  },
+
+  async installImPlugin(id: ImPluginId): Promise<{ ok: boolean; plugin?: ImPluginStatus; output?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus; output?: string; error?: string }>(
+      `/api/im-plugins/${encodeURIComponent(id)}/install`,
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, plugin: res.data?.plugin, output: res.data?.output, error: res.data?.error };
+  },
+
+  async toggleImPlugin(id: ImPluginId, enabled: boolean): Promise<{ ok: boolean; plugin?: ImPluginStatus }> {
+    const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus }>(
+      `/api/im-plugins/${encodeURIComponent(id)}/toggle`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, plugin: res.data?.plugin };
+  },
+
+  async updateImPluginAuth(
+    id: ImPluginId,
+    payload: { accountLabel?: string | null; connected: boolean },
+  ): Promise<{ ok: boolean; plugin?: ImPluginStatus }> {
+    const res = await reqJson<{ ok?: boolean; plugin?: ImPluginStatus }>(
+      `/api/im-plugins/${encodeURIComponent(id)}/auth`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, plugin: res.data?.plugin };
+  },
+
+  async fetchI18nState(): Promise<I18nStateSnapshot | null> {
+    const res = await reqJson<{ ok?: boolean } & Partial<I18nStateSnapshot>>("/api/i18n/state");
+    if (!res.ok || !res.data?.locale) return null;
+    return {
+      locale: res.data.locale,
+      packs: res.data.packs ?? [],
+      activeStrings: res.data.activeStrings ?? {},
+    };
+  },
+
+  async setAppLocale(locale: AppLocale): Promise<I18nStateSnapshot | null> {
+    const res = await reqJson<{ ok?: boolean } & Partial<I18nStateSnapshot>>("/api/i18n/locale", {
+      method: "PATCH",
+      body: JSON.stringify({ locale }),
+    });
+    if (!res.ok || !res.data?.locale) return null;
+    return {
+      locale: res.data.locale,
+      packs: res.data.packs ?? [],
+      activeStrings: res.data.activeStrings ?? {},
+    };
+  },
+
+  async installLanguagePack(locale: string): Promise<I18nStateSnapshot | null> {
+    const res = await reqJson<{ ok?: boolean } & Partial<I18nStateSnapshot>>("/api/i18n/packs/install", {
+      method: "POST",
+      body: JSON.stringify({ locale }),
+    });
+    if (!res.ok || !res.data?.locale) return null;
+    return {
+      locale: res.data.locale,
+      packs: res.data.packs ?? [],
+      activeStrings: res.data.activeStrings ?? {},
+    };
+  },
+
+  async importLanguagePack(payload: LanguagePackPayload): Promise<{ ok: boolean; state?: I18nStateSnapshot; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string } & Partial<I18nStateSnapshot>>("/api/i18n/packs/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      state: res.data?.locale ? { locale: res.data.locale, packs: res.data.packs ?? [], activeStrings: res.data.activeStrings ?? {} } : undefined,
+      error: res.data?.error,
+    };
+  },
+
+  async deleteLanguagePack(locale: string): Promise<I18nStateSnapshot | null> {
+    const res = await reqJson<{ ok?: boolean } & Partial<I18nStateSnapshot>>(
+      `/api/i18n/packs/${encodeURIComponent(locale)}`,
+      { method: "DELETE" },
+    );
+    if (!res.ok || !res.data?.locale) return null;
+    return {
+      locale: res.data.locale,
+      packs: res.data.packs ?? [],
+      activeStrings: res.data.activeStrings ?? {},
+    };
+  },
+
+  async fetchThreadTerminalActivity(threadId: string): Promise<TerminalActivityItem[]> {
+    const res = await reqJson<{ ok?: boolean; activities?: TerminalActivityItem[] }>(
+      `/api/threads/${encodeURIComponent(threadId)}/terminal-activity`,
+    );
+    return res.ok && Array.isArray(res.data?.activities) ? res.data.activities : [];
+  },
+
+  async fetchOpenCodeHarnessStatus(): Promise<{ installed: boolean; binaryPath: string | null; installing: boolean; lastError: string | null } | null> {
+    const res = await reqJson<{ ok?: boolean; installed?: boolean; binaryPath?: string | null; installing?: boolean; lastError?: string | null }>(
+      "/api/engines/harness/status",
+    );
+    if (!res.ok || !res.data) return null;
+    return {
+      installed: Boolean(res.data.installed),
+      binaryPath: res.data.binaryPath ?? null,
+      installing: Boolean(res.data.installing),
+      lastError: res.data.lastError ?? null,
+    };
+  },
+
+  async installOpenCodeHarness(): Promise<{ ok: boolean; installed?: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; installed?: boolean; error?: string }>(
+      "/api/engines/harness/install",
+      { method: "POST", body: "{}" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, installed: res.data?.installed, error: res.data?.error };
   },
 
   async connectComposioAccount(payload: {
@@ -1735,6 +1924,9 @@ export interface InboxItemClient {
   resourceId?: string;
   resourceTitle?: string;
   summary?: string;
+  bucket?: "reminders" | "mailbox";
+  sourceChannel?: "internal" | "gmail" | "feishu" | "lark" | "wechat" | "whatsapp" | "telegram" | "imessage" | "slack" | "discord";
+  feedback?: "always" | "less" | null;
   syncedProjectCount?: number;
   syncedDocCount?: number;
   syncedMiniAppCount?: number;

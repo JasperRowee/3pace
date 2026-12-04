@@ -214,12 +214,38 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
   return (
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
-      {/* Selected members strip */}
+      {/* Selected members strip (Humans ALWAYS First) */}
       {totalSelected > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[#EBECEF] bg-white p-2.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
           <span className="mr-1" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
             已选 {totalSelected}
           </span>
+          {selectedFriendObjs.map((f) => {
+            const isExt = Boolean(selectedProject && !projectFriendSet.has(f.id));
+            return (
+              <span
+                key={f.id}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
+              >
+                <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={18} />
+                <span>{f.name}</span>
+                {isExt ? (
+                  <span className="rounded border border-[#EBECEF] bg-white px-1 text-[10px] text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent">
+                    外部
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label={`移除 ${f.name}`}
+                  onClick={() => setPickedFriends((prev) => prev.filter((id) => id !== f.id))}
+                  className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            );
+          })}
           {selectedBotObjs.map((b) => {
             const isOwnExclusive = Boolean(selectedProject && isExclusiveBot(b));
             return (
@@ -245,32 +271,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                   type="button"
                   aria-label={`移除 ${b.name}`}
                   onClick={() => setPickedBots((prev) => prev.filter((id) => id !== b.id))}
-                  className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--ink-tertiary)" }}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            );
-          })}
-          {selectedFriendObjs.map((f) => {
-            const isExt = Boolean(selectedProject && !projectFriendSet.has(f.id));
-            return (
-              <span
-                key={f.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
-              >
-                <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={18} />
-                <span>{f.name}</span>
-                {isExt ? (
-                  <span className="rounded border border-[#EBECEF] bg-white px-1 text-[10px] text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent">
-                    外部
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  aria-label={`移除 ${f.name}`}
-                  onClick={() => setPickedFriends((prev) => prev.filter((id) => id !== f.id))}
                   className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ color: "var(--ink-tertiary)" }}
                 >
@@ -360,11 +360,46 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
         ) : null}
       </div>
 
-      {/* Group Bots */}
+      {/* Section 1: 好友 (Humans ALWAYS First) */}
+      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
+        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+          好友{selectedProject ? `（项目内 ${inProjectFriends.length}）` : ""}
+        </span>
+        {inProjectFriends.length === 0 ? (
+          <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+            {selectedProject ? "该项目暂未添加好友成员，可在下方添加项目外成员" : "暂无好友"}
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {inProjectFriends.map((f) => {
+              const selected = pickedFriends.includes(f.id);
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => toggleFriend(f, false)}
+                  className={cn(
+                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
+                    selected
+                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={20} />
+                  <span>{f.name}</span>
+                  {selected ? <Check size={12} strokeWidth={2.4} /> : null}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section 2: 机器人 (AI Bots SECOND) */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between gap-2">
           <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            群内机器人{selectedProject ? `（可用 ${inProjectBots.length}）` : ""}
+            机器人{selectedProject ? `（可用 ${inProjectBots.length}）` : ""}
           </span>
           <button
             type="button"
@@ -429,41 +464,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
         )}
       </div>
 
-      {/* Group Friends */}
-      <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
-        <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-          好友成员{selectedProject ? `（项目内 ${inProjectFriends.length}）` : ""}
-        </span>
-        {inProjectFriends.length === 0 ? (
-          <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-            {selectedProject ? "该项目暂未添加好友成员，可在下方添加项目外成员" : "暂无好友"}
-          </div>
-        ) : (
-          <div className="flex flex-wrap gap-1.5">
-            {inProjectFriends.map((f) => {
-              const selected = pickedFriends.includes(f.id);
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => toggleFriend(f, false)}
-                  className={cn(
-                    "tp-press inline-flex items-center gap-1.5 rounded-full border py-1 pr-2.5 pl-1.5 text-[12.5px] transition-colors cursor-pointer",
-                    selected
-                      ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                      : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={20} />
-                  <span>{f.name}</span>
-                  {selected ? <Check size={12} strokeWidth={2.4} /> : null}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
       {/* External members section when a Project is selected */}
       {selectedProject && hasExternalMembers ? (
         <div className="rounded-[12px] border border-[#EBECEF] bg-white p-3 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
@@ -503,38 +503,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                 </div>
               ) : null}
 
-              {externalBots.length > 0 ? (
-                <div className="flex flex-col gap-1.5">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>项目外机器人</span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {externalBots.map((b) => {
-                      const selected = pickedBots.includes(b.id);
-                      return (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => toggleBot(b, true)}
-                          className={cn(
-                            "tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 text-[12px] text-[var(--ink-primary)] transition-colors cursor-pointer",
-                            selected
-                              ? "border border-[#111315] bg-white font-medium [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
-                              : "border border-dashed border-[#D1D5DB] bg-white hover:border-[#9CA3AF] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent",
-                          )}
-                        >
-                          <BotAvatar bot={b} size={18} staticOnly />
-                          <span>{b.name}</span>
-                          {selected ? (
-                            <span className="rounded border border-[#EBECEF] px-1 text-[10px] text-[var(--ink-secondary)] [.dark_&]:border-[var(--edge-hairline)]">
-                              外部
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-
               {externalFriends.length > 0 ? (
                 <div className="flex flex-col gap-1.5">
                   <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>项目外好友</span>
@@ -555,6 +523,38 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                         >
                           <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={18} />
                           <span>{f.name}</span>
+                          {selected ? (
+                            <span className="rounded border border-[#EBECEF] px-1 text-[10px] text-[var(--ink-secondary)] [.dark_&]:border-[var(--edge-hairline)]">
+                              外部
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {externalBots.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>项目外机器人</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {externalBots.map((b) => {
+                      const selected = pickedBots.includes(b.id);
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => toggleBot(b, true)}
+                          className={cn(
+                            "tp-press inline-flex items-center gap-1.5 rounded-full py-1 pr-2.5 pl-1.5 text-[12px] text-[var(--ink-primary)] transition-colors cursor-pointer",
+                            selected
+                              ? "border border-[#111315] bg-white font-medium [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
+                              : "border border-dashed border-[#D1D5DB] bg-white hover:border-[#9CA3AF] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-transparent",
+                          )}
+                        >
+                          <BotAvatar bot={b} size={18} staticOnly />
+                          <span>{b.name}</span>
                           {selected ? (
                             <span className="rounded border border-[#EBECEF] px-1 text-[10px] text-[var(--ink-secondary)] [.dark_&]:border-[var(--edge-hairline)]">
                               外部

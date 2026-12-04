@@ -1,4 +1,4 @@
-import type { AboutMeCategory, AboutMeMemoryItem } from "@3pace/shared";
+import type { AboutMeCategory, AboutMeMemoryItem, LanguagePackPayload } from "@3pace/shared";
 import { Button, SegmentedControl, Switch, cn } from "@3pace/ui";
 import {
   Check,
@@ -7,14 +7,17 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Globe,
+  Loader2,
   PackageOpen,
   Pencil,
   Plus,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   desktopApi,
   type UpdaterDownloadState,
@@ -22,6 +25,7 @@ import {
   type UserSettingsClient,
 } from "../../lib/api.ts";
 import type { ThemeMode } from "../../state/AppStateContext.tsx";
+import { useI18n } from "../../state/I18nContext.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 const CATEGORIES: Array<{
@@ -139,6 +143,116 @@ export function GeneralSettingsTab({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [savedToast, setSavedToast] = useState(false);
+
+  // Language & Foreign Language Pack Plugins state
+  const { locale, packs, switchLocale, installPack, importPack, deletePack } = useI18n();
+  const [switchingLocale, setSwitchingLocale] = useState<string | null>(null);
+  const [busyPackLocale, setBusyPackLocale] = useState<string | null>(null);
+  const [importingPack, setImportingPack] = useState(false);
+  const [langFeedback, setLangFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const packFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const installedLanguagePacks = useMemo(
+    () => packs.filter((p) => p.installed || p.builtin),
+    [packs],
+  );
+  const pluginLanguagePacks = useMemo(
+    () => packs.filter((p) => !p.builtin),
+    [packs],
+  );
+
+  const handleSelectLocale = async (targetLocale: string) => {
+    if (switchingLocale || targetLocale === locale) return;
+    setSwitchingLocale(targetLocale);
+    setLangFeedback(null);
+    try {
+      const ok = await switchLocale(targetLocale);
+      if (ok) {
+        setLangFeedback({
+          tone: "ok",
+          text: `已切换界面与助理语言至 ${targetLocale}`,
+        });
+      } else {
+        setLangFeedback({ tone: "err", text: "切换语言失败，请稍后重试" });
+      }
+    } finally {
+      setSwitchingLocale(null);
+    }
+  };
+
+  const handleInstallPack = async (packLocale: string, nativeName: string) => {
+    if (busyPackLocale) return;
+    setBusyPackLocale(packLocale);
+    setLangFeedback(null);
+    try {
+      const ok = await installPack(packLocale);
+      setLangFeedback(
+        ok
+          ? { tone: "ok", text: `已安装语言包「${nativeName} (${packLocale})」，点击上方即可启用` }
+          : { tone: "err", text: `安装 ${packLocale} 语言包失败` },
+      );
+    } finally {
+      setBusyPackLocale(null);
+    }
+  };
+
+  const handleDeletePack = async (packLocale: string, nativeName: string) => {
+    if (busyPackLocale) return;
+    setBusyPackLocale(packLocale);
+    setLangFeedback(null);
+    try {
+      const ok = await deletePack(packLocale);
+      setLangFeedback(
+        ok
+          ? { tone: "ok", text: `已卸载语言包「${nativeName} (${packLocale})」` }
+          : { tone: "err", text: `卸载 ${packLocale} 语言包失败` },
+      );
+    } finally {
+      setBusyPackLocale(null);
+    }
+  };
+
+  const handleImportPackFile = async (file: File | null) => {
+    if (!file || importingPack) return;
+    setImportingPack(true);
+    setLangFeedback(null);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as Partial<LanguagePackPayload>;
+      if (!parsed || typeof parsed !== "object" || !parsed.locale || !parsed.strings || typeof parsed.strings !== "object") {
+        setLangFeedback({
+          tone: "err",
+          text: "语言包格式无效：需包含 locale 与 strings 字段的 JSON 文件",
+        });
+        return;
+      }
+      const payload: LanguagePackPayload = {
+        locale: String(parsed.locale).trim(),
+        name: String(parsed.name ?? parsed.locale).trim(),
+        nativeName: String(parsed.nativeName ?? parsed.name ?? parsed.locale).trim(),
+        author: typeof parsed.author === "string" ? parsed.author : "Custom",
+        version: typeof parsed.version === "string" ? parsed.version : "1.0.0",
+        ttsLang: typeof parsed.ttsLang === "string" ? parsed.ttsLang : String(parsed.locale).trim(),
+        strings: parsed.strings,
+      };
+      const res = await importPack(payload);
+      if (res.ok) {
+        setLangFeedback({
+          tone: "ok",
+          text: `已导入自定义语言包「${payload.nativeName} (${payload.locale})」`,
+        });
+      } else {
+        setLangFeedback({ tone: "err", text: res.error ?? "导入语言包失败" });
+      }
+    } catch {
+      setLangFeedback({ tone: "err", text: "无法解析 JSON 文件，请检查语言包内容" });
+    } finally {
+      setImportingPack(false);
+      if (packFileInputRef.current) {
+        packFileInputRef.current.value = "";
+      }
+    }
+  };
 
   // Software Updater state
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusResponse | null>(null);
@@ -524,6 +638,219 @@ export function GeneralSettingsTab({
               })}
             </div>
           )}
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="语言与外语插件"
+        hint="切换语言后将自动同步界面文案、System Prompts、内置技能与多语种 Edge Neural 语音"
+      >
+        {/* Active Installed Language Selector */}
+        <SettingsRow
+          title="界面语言"
+          description="默认内置简体中文与 English，安装外语插件包后可在此即时切换"
+          control={
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {installedLanguagePacks.map((pack) => {
+                const active = locale === pack.locale;
+                const isSwitching = switchingLocale === pack.locale;
+                return (
+                  <button
+                    key={pack.locale}
+                    type="button"
+                    disabled={Boolean(switchingLocale)}
+                    onClick={() => void handleSelectLocale(pack.locale)}
+                    className="tp-press inline-flex h-[28px] items-center gap-1.5 rounded-full px-3 transition-colors cursor-pointer disabled:opacity-60"
+                    style={{
+                      fontSize: 12,
+                      fontWeight: active ? 500 : 400,
+                      background: active ? "var(--ink-primary)" : "var(--bg-card)",
+                      color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                      border: active
+                        ? "0.5px solid var(--ink-primary)"
+                        : "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {isSwitching ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : active ? (
+                      <Check size={11} strokeWidth={2.2} />
+                    ) : null}
+                    <span>{pack.nativeName}</span>
+                    <span
+                      className="font-mono-code"
+                      style={{ fontSize: 10.5, opacity: active ? 0.8 : 0.65 }}
+                    >
+                      {pack.locale}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          }
+        />
+
+        {/* Foreign Language Pack Plugins List + Custom JSON Import */}
+        <div className="flex flex-col gap-3 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <Globe size={13.5} style={{ color: "var(--ink-secondary)" }} />
+                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                  外语插件包
+                </span>
+                <span
+                  className="tp-tabular rounded-full px-2 py-0.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    fontSize: 11,
+                    fontWeight: 400,
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  已安装 {pluginLanguagePacks.filter((p) => p.installed).length} / {pluginLanguagePacks.length}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", marginTop: 2 }}>
+                一键安装官方 Starter 外语包，或导入任意自定义 JSON 语言包插件
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                ref={packFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => void handleImportPackFile(e.target.files?.[0] ?? null)}
+              />
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={importingPack}
+                onClick={() => packFileInputRef.current?.click()}
+              >
+                {importingPack ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Upload size={12} />
+                )}
+                <span>{importingPack ? "导入中…" : "导入自定义语言包 (.json)"}</span>
+              </Button>
+            </div>
+          </div>
+
+          {langFeedback ? (
+            <div
+              className="rounded-[10px] px-3 py-2"
+              style={{
+                background: "var(--bg-card)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                fontWeight: 400,
+                color: langFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+              }}
+            >
+              {langFeedback.text}
+            </div>
+          ) : null}
+
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-card)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {pluginLanguagePacks.map((pack) => {
+              const isBusy = busyPackLocale === pack.locale;
+              const isActive = locale === pack.locale;
+              return (
+                <div
+                  key={pack.locale}
+                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {pack.nativeName}
+                      </span>
+                      <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                        {pack.name}
+                      </span>
+                      <span
+                        className="font-mono-code rounded-full px-2 py-0.5"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 400,
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {pack.locale}
+                      </span>
+                      {isActive ? (
+                        <span
+                          className="rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            background: "var(--ink-primary)",
+                            color: "var(--bg-canvas)",
+                          }}
+                        >
+                          当前使用
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+                      {pack.entryCount} 条词条
+                      {pack.ttsLang ? ` · TTS ${pack.ttsLang}` : ""}
+                      {pack.author ? ` · ${pack.author}` : ""}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {pack.installed ? (
+                      <>
+                        {!isActive ? (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={Boolean(switchingLocale) || isBusy}
+                            onClick={() => void handleSelectLocale(pack.locale)}
+                          >
+                            启用
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={isBusy}
+                          onClick={() => void handleDeletePack(pack.locale, pack.nativeName)}
+                        >
+                          {isBusy ? <Loader2 size={11.5} className="animate-spin" /> : <Trash2 size={11.5} />}
+                          <span>卸载</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={isBusy}
+                        onClick={() => void handleInstallPack(pack.locale, pack.nativeName)}
+                      >
+                        {isBusy ? <Loader2 size={11.5} className="animate-spin" /> : <Download size={11.5} />}
+                        <span>{isBusy ? "安装中…" : "安装"}</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </SettingsGroup>
 

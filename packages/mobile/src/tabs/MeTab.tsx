@@ -5,7 +5,7 @@ import type {
   ModelBenchmarkEntry,
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Laptop, Monitor, Moon, Pencil, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
+import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, Pencil, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
@@ -18,6 +18,7 @@ import {
   resolveModelBrand,
   type UnifiedBrandId,
 } from "../lib/brandModels.tsx";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
@@ -188,6 +189,7 @@ function isPushSynced(status: NativePushStatus | null): boolean {
 }
 
 export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, onRefresh }: MeTabProps) {
+  const { locale, packs, busyLocale, t, setLocale, installPack, refreshI18n } = useMobileI18n();
   const [copied, setCopied] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [heatmapRefreshSeq, setHeatmapRefreshSeq] = useState(0);
@@ -529,11 +531,26 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
     window.setTimeout(() => setCopied(false), 1500);
   };
 
+  const installedLanguagePacks = useMemo(
+    () => packs.filter((p) => p.installed || p.builtin),
+    [packs],
+  );
+  const installableLanguagePacks = useMemo(
+    () => packs.filter((p) => !p.installed && !p.builtin),
+    [packs],
+  );
+  const activeLanguagePack = useMemo(
+    () =>
+      installedLanguagePacks.find((p) => p.locale.toLowerCase() === locale.toLowerCase()) ??
+      installedLanguagePacks[0],
+    [installedLanguagePacks, locale],
+  );
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setHeatmapRefreshSeq((n) => n + 1);
     try {
-      await Promise.all([onRefresh(), fetchEngines()]);
+      await Promise.all([onRefresh(), fetchEngines(), refreshI18n()]);
       if (hasNativeIosBridge) {
         postNativeBridge({ action: "requestPushStatus" });
       }
@@ -596,7 +613,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
       }}
     >
       <MobileRootHeader
-        title="我的"
+        title={t("nav.me", "我的")}
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         connectionState={connectionState}
@@ -609,7 +626,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                 void handleRefresh();
                 void fetchMobileConnectInfo();
               }}
-              aria-label="同步数据"
+              aria-label={t("common.refresh", "同步数据")}
               className="tp-tap"
               style={{
                 width: 34,
@@ -627,7 +644,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              aria-label="设置"
+              aria-label={t("nav.settings", "设置")}
               className="tp-tap"
               style={{
                 width: 34,
@@ -903,9 +920,11 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
             </div>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 660, letterSpacing: "-0.015em" }}>模型实验室</div>
+              <div style={{ fontSize: 14, fontWeight: 500, letterSpacing: "-0.015em" }}>
+                {t("nav.modellab", "模型实验室")}
+              </div>
               <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                能力榜单 · {snapshot.models.length} 个模型
+                {t("modellab.leaderboard", "榜单")} · {snapshot.models.length}
               </div>
             </div>
           </button>
@@ -1437,7 +1456,7 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               gap: 10,
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 600 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
               <span
                 style={{
                   width: 32,
@@ -1452,10 +1471,10 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               >
                 <Settings size={15.5} strokeWidth={1.9} />
               </span>
-              <span>设置</span>
+              <span>{t("nav.settings", "设置")}</span>
             </span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
-              <span>通知 · 外观 · 已配对设备</span>
+              <span>{activeLanguagePack?.nativeName ?? "简体中文"} · {theme === "dark" ? "Dark" : "Light"}</span>
               <ChevronRight size={15} />
             </span>
           </button>
@@ -1538,7 +1557,9 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
               >
                 <ArrowLeft size={19} strokeWidth={2.1} />
               </button>
-              <span style={{ fontSize: 17, fontWeight: 700, color: "var(--m-ink)" }}>设置</span>
+              <span style={{ fontSize: 16, fontWeight: 500, color: "var(--m-ink)" }}>
+                {t("nav.settings", "设置")}
+              </span>
             </div>
           </div>
 
@@ -1619,6 +1640,168 @@ export function MeTab({ snapshot, api, connectionState, theme, onToggleTheme, on
                     {theme === "dark" ? "深色" : "浅色"}
                   </span>
                 </button>
+              </div>
+
+              {/* Group 1b: Language & Foreign Language Packs */}
+              <div
+                style={{
+                  borderRadius: 20,
+                  border: "0.5px solid var(--m-hairline)",
+                  background: "var(--m-surface)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    padding: "12px 16px 10px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 7,
+                      fontSize: 12,
+                      fontWeight: 500,
+                      color: "var(--m-ink-3)",
+                    }}
+                  >
+                    <Globe size={13.5} strokeWidth={1.8} />
+                    <span>{t("settings.language", "界面语言")}</span>
+                  </span>
+                  <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                    {activeLanguagePack?.nativeName ?? locale}
+                  </span>
+                </div>
+
+                {/* Installed Languages Switcher */}
+                <div
+                  className="tp-hairline-t"
+                  style={{
+                    padding: "10px 14px 12px",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 7,
+                  }}
+                >
+                  {installedLanguagePacks.map((pack) => {
+                    const isActive = pack.locale.toLowerCase() === locale.toLowerCase();
+                    const isBusy = busyLocale === pack.locale;
+                    return (
+                      <button
+                        key={pack.locale}
+                        type="button"
+                        disabled={Boolean(busyLocale)}
+                        onClick={() => void setLocale(pack.locale)}
+                        className="tp-tap"
+                        style={{
+                          height: 34,
+                          minHeight: 34,
+                          padding: "0 12px",
+                          borderRadius: 999,
+                          border: isActive ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                          background: isActive ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                          color: isActive ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                          fontSize: 12.5,
+                          fontWeight: isActive ? 500 : 400,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          opacity: busyLocale && !isBusy ? 0.55 : 1,
+                        }}
+                      >
+                        {isBusy ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : isActive ? (
+                          <Check size={12} strokeWidth={2.2} />
+                        ) : null}
+                        <span>{pack.nativeName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Starter Foreign Language Packs 1-Click Install */}
+                {installableLanguagePacks.length > 0 && (
+                  <div className="tp-hairline-t" style={{ padding: "10px 16px 12px" }}>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 400,
+                        color: "var(--m-ink-3)",
+                        marginBottom: 8,
+                      }}
+                    >
+                      {t("settings.language_packs", "语言包插件")}
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {installableLanguagePacks.map((pack) => {
+                        const isBusy = busyLocale === pack.locale;
+                        return (
+                          <div
+                            key={pack.locale}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 12,
+                              border: "1px solid var(--m-border)",
+                              background: "var(--m-card-soft)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--m-ink)" }}>
+                                {pack.nativeName}
+                              </div>
+                              <div style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                                {pack.name} · {pack.locale}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={Boolean(busyLocale)}
+                              onClick={() => void installPack(pack.locale)}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 11px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                flexShrink: 0,
+                                opacity: busyLocale && !isBusy ? 0.55 : 1,
+                              }}
+                            >
+                              {isBusy ? (
+                                <Loader2 size={11.5} className="animate-spin" />
+                              ) : (
+                                <Download size={11.5} strokeWidth={1.8} />
+                              )}
+                              <span>
+                                {isBusy
+                                  ? t("studio.installing", "安装中...")
+                                  : t("studio.install", "安装")}
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Group 2: Host Connection & Pairing */}

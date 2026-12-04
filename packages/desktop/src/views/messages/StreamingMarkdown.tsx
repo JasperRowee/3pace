@@ -1,4 +1,4 @@
-import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Terminal } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
 
@@ -52,6 +52,37 @@ function revealPathSafely(absPath: string) {
 interface LocalFileHandlers {
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
+  onSendToTerminal?: (command: string) => void;
+}
+
+const RUNNABLE_TERMINAL_LANG_RE =
+  /^(?:sh|shell|bash|zsh|console|cmd|powershell|ps1|fish|terminal|shellsession)$/i;
+
+const SHELL_CMD_LINE_RE =
+  /^(?:\$\s+|(?:git|npm|pnpm|yarn|bun|npx|node|python3?|pip3?|uv|curl|wget|cd|ls|ll|pwd|cat|echo|printf|mkdir|rm|cp|mv|touch|chmod|chown|export|source|brew|docker|podman|kubectl|cargo|go|make|cmake|ssh|scp|rsync|tar|zip|unzip|grep|rg|find|sed|awk|tail|head|ps|kill|lsof|open|pbcopy|env|sudo|which|whoami|uname)\b)/;
+
+function isRunnableTerminalBlock(lang: string, code: string): boolean {
+  const trimmedCode = code.trim();
+  if (!trimmedCode) return false;
+  const cleanLang = lang.trim();
+  if (cleanLang && RUNNABLE_TERMINAL_LANG_RE.test(cleanLang)) return true;
+  if (!cleanLang || cleanLang.toLowerCase() === "text" || cleanLang.toLowerCase() === "txt") {
+    const activeLines = trimmedCode
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith("#"));
+    return activeLines.length > 0 && SHELL_CMD_LINE_RE.test(activeLines[0]!);
+  }
+  return false;
+}
+
+function normalizeCommandForTerminal(raw: string): string {
+  const lines = raw.replace(/\r\n/g, "\n").trim().split("\n");
+  const activeLines = lines.filter((l) => l.trim().length > 0 && !l.trim().startsWith("#"));
+  const allPrefixedWithDollar =
+    activeLines.length > 0 && activeLines.every((l) => /^\s*\$\s+/.test(l));
+  if (!allPrefixedWithDollar) return lines.join("\n");
+  return lines.map((l) => l.replace(/^\s*\$\s+/, "")).join("\n");
 }
 
 function InlineLocalFileChip({
@@ -129,36 +160,71 @@ function InlineLocalFileChip({
   );
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  onSendToTerminal,
+}: {
+  lang: string;
+  code: string;
+  onSendToTerminal?: (command: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
+  const [sent, setSent] = useState(false);
+  const canSendToTerminal = Boolean(onSendToTerminal && isRunnableTerminalBlock(lang, code));
+
   const copy = () => {
     void navigator.clipboard.writeText(code);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   };
+
+  const sendToTerminal = () => {
+    if (!onSendToTerminal) return;
+    const normalized = normalizeCommandForTerminal(code);
+    if (!normalized.trim()) return;
+    onSendToTerminal(normalized);
+    setSent(true);
+    window.setTimeout(() => setSent(false), 1400);
+  };
+
   return (
     <div
       className="my-2 overflow-hidden rounded-[12px]"
       style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
     >
       <div
-        className="flex h-[30px] items-center justify-between px-3"
+        className="flex h-[30px] items-center justify-between gap-2 px-3"
         style={{
           borderBottom: "0.5px solid var(--edge-hairline)",
           fontSize: 11,
           color: "var(--ink-tertiary)",
         }}
       >
-        <span className="font-mono-code">{lang || "code"}</span>
-        <button
-          type="button"
-          onClick={copy}
-          className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
-          style={{ fontSize: 11 }}
-        >
-          {copied ? <Check size={11} /> : <Copy size={11} />}
-          {copied ? "已复制" : "复制"}
-        </button>
+        <span className="font-mono-code truncate">{lang || "code"}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          {canSendToTerminal ? (
+            <button
+              type="button"
+              onClick={sendToTerminal}
+              title="发送到右侧终端"
+              className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
+              style={{ fontSize: 11, color: sent ? "var(--ink-primary)" : undefined }}
+            >
+              {sent ? <Check size={11} /> : <Terminal size={11} />}
+              {sent ? "已发送" : "发送到终端"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={copy}
+            className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
+            style={{ fontSize: 11 }}
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            {copied ? "已复制" : "复制"}
+          </button>
+        </div>
       </div>
       <pre
         className="font-mono-code"
@@ -344,8 +410,9 @@ function RichMarkdownWithLocalFiles({
   text,
   onPreviewLocalFile,
   onForwardLocalFile,
+  onSendToTerminal,
 }: { text: string } & LocalFileHandlers) {
-  const handlers: LocalFileHandlers = { onPreviewLocalFile, onForwardLocalFile };
+  const handlers: LocalFileHandlers = { onPreviewLocalFile, onForwardLocalFile, onSendToTerminal };
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let para: string[] = [];
@@ -386,7 +453,14 @@ function RichMarkdownWithLocalFiles({
       const code: string[] = [];
       i++;
       while (i < lines.length && !/^\s*```/.test(lines[i]!)) code.push(lines[i++]!);
-      blocks.push(<CodeBlock key={`c${k++}`} lang={lang} code={code.join("\n")} />);
+      blocks.push(
+        <CodeBlock
+          key={`c${k++}`}
+          lang={lang}
+          code={code.join("\n")}
+          onSendToTerminal={onSendToTerminal}
+        />,
+      );
       continue;
     }
 
@@ -535,13 +609,15 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   text,
   onPreviewLocalFile,
   onForwardLocalFile,
+  onSendToTerminal,
 }: { text: string } & LocalFileHandlers) {
-  if (onPreviewLocalFile || onForwardLocalFile) {
+  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal) {
     return (
       <RichMarkdownWithLocalFiles
         text={text}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
+        onSendToTerminal={onSendToTerminal}
       />
     );
   }
@@ -627,6 +703,7 @@ export interface StreamingMarkdownProps {
   isStreaming?: boolean;
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
+  onSendToTerminal?: (command: string) => void;
 }
 
 export function StreamingMarkdown({
@@ -634,6 +711,7 @@ export function StreamingMarkdown({
   isStreaming = false,
   onPreviewLocalFile,
   onForwardLocalFile,
+  onSendToTerminal,
 }: StreamingMarkdownProps) {
   const [revealState, setRevealState] = useState<{
     displayedLen: number;
@@ -738,6 +816,7 @@ export function StreamingMarkdown({
         text={text}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
+        onSendToTerminal={onSendToTerminal}
       />
     );
   }
@@ -754,6 +833,7 @@ export function StreamingMarkdown({
           text={block}
           onPreviewLocalFile={onPreviewLocalFile}
           onForwardLocalFile={onForwardLocalFile}
+          onSendToTerminal={onSendToTerminal}
         />
       ))}
       {active ? (
@@ -772,6 +852,7 @@ export function StreamingMarkdown({
               text={active}
               onPreviewLocalFile={onPreviewLocalFile}
               onForwardLocalFile={onForwardLocalFile}
+              onSendToTerminal={onSendToTerminal}
             />
           </div>
         )

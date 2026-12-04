@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -415,12 +415,122 @@ export function isOpenCodeInstalled(): boolean {
   return Boolean(resolveOpenCodeBinary());
 }
 
-export function getOpenCodeHarnessStatus(): { openCodeInstalled: boolean; openCodePath: string | null } {
-  const openCodePath = resolveOpenCodeBinary();
+export interface OpenCodeHarnessStatus {
+  installed: boolean;
+  binaryPath: string | null;
+  installing: boolean;
+  lastError: string | null;
+}
+
+let openCodeInstalling = false;
+let openCodeLastError: string | null = null;
+let openCodeInstallAttempted = false;
+let openCodeInstallInFlight: Promise<OpenCodeHarnessStatus> | null = null;
+
+export function getOpenCodeHarnessStatus(): OpenCodeHarnessStatus {
+  const binaryPath = resolveOpenCodeBinary();
   return {
-    openCodeInstalled: Boolean(openCodePath),
-    openCodePath,
+    installed: Boolean(binaryPath),
+    binaryPath,
+    installing: openCodeInstalling,
+    lastError: openCodeLastError,
   };
+}
+
+export function ensureOpenCodeHarnessOnDemand(
+  opts?: { force?: boolean },
+): Promise<OpenCodeHarnessStatus> {
+  const existing = resolveOpenCodeBinary();
+  if (existing && !opts?.force) {
+    openCodeLastError = null;
+    return Promise.resolve({
+      installed: true,
+      binaryPath: existing,
+      installing: false,
+      lastError: null,
+    });
+  }
+
+  if (openCodeInstallInFlight) {
+    return openCodeInstallInFlight;
+  }
+
+  if (!opts?.force && openCodeInstallAttempted) {
+    return Promise.resolve(getOpenCodeHarnessStatus());
+  }
+
+  if (!opts?.force && process.env.THREE_PACE_TEST_MODE === "1") {
+    return Promise.resolve(getOpenCodeHarnessStatus());
+  }
+
+  openCodeInstallAttempted = true;
+  openCodeInstalling = true;
+  openCodeLastError = null;
+
+  openCodeInstallInFlight = new Promise<OpenCodeHarnessStatus>((resolve) => {
+    const npmBin = resolveCliBinary("npm") ?? "npm";
+    const env = {
+      ...process.env,
+      PATH: resolveUserShellPath() || process.env.PATH || "",
+    };
+
+    let stderrTail = "";
+    let settled = false;
+    const finish = (errorMsg?: string | null) => {
+      if (settled) return;
+      settled = true;
+      cachedUserShellPath = null;
+      const detectedPath = resolveOpenCodeBinary();
+      openCodeInstalling = false;
+      openCodeInstallInFlight = null;
+      openCodeLastError = detectedPath ? null : (errorMsg || null);
+      resolve({
+        installed: Boolean(detectedPath),
+        binaryPath: detectedPath,
+        installing: false,
+        lastError: openCodeLastError,
+      });
+    };
+
+    try {
+      const child = spawn(npmBin, ["install", "-g", "opencode-ai"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        finish("OpenCode harness install timed out after 180s");
+      }, 180_000);
+      timer.unref?.();
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrTail += chunk.toString("utf8");
+        if (stderrTail.length > 4000) stderrTail = stderrTail.slice(-4000);
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        finish(err instanceof Error ? err.message : String(err));
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0) {
+          finish(null);
+        } else {
+          const detail = stderrTail.trim() || `npm install -g opencode-ai exited with code ${code ?? "unknown"}`;
+          finish(detail.slice(0, 800));
+        }
+      });
+    } catch (err) {
+      finish(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  return openCodeInstallInFlight;
 }
 
 export function getEnginesConfigPath(dataDir: string): string {
@@ -613,6 +723,9 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
   const filePath = getEnginesConfigPath(dataDir);
   fs.writeFileSync(filePath, JSON.stringify(current, null, 2), { encoding: "utf8", mode: 0o600 });
   try { fs.chmodSync(filePath, 0o600); } catch { /* ignore on non-posix */ }
+  if (input.engine && typeof input.apiKey === "string" && input.apiKey.trim().length > 0) {
+    void ensureOpenCodeHarnessOnDemand();
+  }
   return getEngineStatuses(dataDir);
 }
 
@@ -900,6 +1013,10 @@ export function addEngineAccount(
   }
   writeStoredEngineAccounts(dataDir, stored);
 
+  if (apiKey) {
+    void ensureOpenCodeHarnessOnDemand();
+  }
+
   return {
     ok: true,
     account: toPublicAccountProfile(record),
@@ -1034,6 +1151,9 @@ export function updateEngineAccount(
   if (guardPatch !== undefined) target.quotaGuard = guardPatch;
 
   writeStoredEngineAccounts(dataDir, stored);
+  if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
+    void ensureOpenCodeHarnessOnDemand();
+  }
   const engines = getEngineStatuses(dataDir, store);
   const account = engines
     .find((e) => e.engine === target.engine)

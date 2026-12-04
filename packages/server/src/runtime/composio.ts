@@ -76,7 +76,6 @@ export const CURATED_APPS: readonly CuratedComposioApp[] = [
   { slug: "notion", name: "Notion", category: "办公协作", description: "检索知识库页面、同步笔记块与读写数据库条目" },
   { slug: "airtable", name: "Airtable", category: "办公协作", description: "查询多维数据表视图、筛选记录与自动化字段更新" },
   { slug: "dropbox", name: "Dropbox", category: "办公协作", description: "同步云端文件夹、搜索共享文件与生成访问链接" },
-  { slug: "lark", name: "飞书 / Lark", category: "办公协作", description: "连接飞书文档、多维表格、日历与群组消息通知" },
   { slug: "asana", name: "Asana", category: "办公协作", description: "追踪项目任务、更新负责人节点与同步里程碑进度" },
   { slug: "trello", name: "Trello", category: "办公协作", description: "读取看板列表、移动任务卡片与管理检查清单" },
   { slug: "zapier", name: "Zapier", category: "办公协作", description: "触发跨应用自动化工作流与外部 Webhook 动作" },
@@ -163,7 +162,6 @@ export const CURATED_APPS: readonly CuratedComposioApp[] = [
 
 const SLUG_ALIASES: Record<string, string> = {
   x: "twitter",
-  feishu: "lark",
   gcal: "googlecalendar",
   gsheets: "googlesheets",
   gdocs: "googledocs",
@@ -173,6 +171,14 @@ const SLUG_ALIASES: Record<string, string> = {
   teams: "microsoftteams",
   postgresql: "postgres",
 };
+
+const EXCLUDED_COMPOSIO_SLUGS = new Set(["feishu", "lark", "feishu_cn", "larksuite"]);
+
+export function isExcludedComposioSlug(rawSlug: string): boolean {
+  const clean = rawSlug.trim().toLowerCase();
+  if (!clean) return false;
+  return EXCLUDED_COMPOSIO_SLUGS.has(clean);
+}
 
 export function composioApiBase(): string {
   return (process.env.THREE_PACE_COMPOSIO_API ?? "https://backend.composio.dev/api/v3.1").replace(/\/$/, "");
@@ -770,7 +776,7 @@ function assembleComposioApps(
   // 1. Seed visible accounts from persisted accountSlots (connected + pending)
   for (const slot of accountSlots) {
     const slug = canonicalizeToolkitSlug(slot.appSlug);
-    if (!slug || slot.status === "disconnected") continue;
+    if (!slug || isExcludedComposioSlug(slug) || slot.status === "disconnected") continue;
     const remoteMeta = slot.connectedAccountId ? remoteAccountMetaById.get(slot.connectedAccountId) : undefined;
     const list = accountsBySlug.get(slug) ?? [];
     if (!list.some((existing) => existing.id === slot.id)) {
@@ -795,7 +801,7 @@ function assembleComposioApps(
   for (const rawAcc of accountItems) {
     const slug = extractAccountSlug(rawAcc);
     const id = String(rawAcc.id ?? rawAcc.nanoid ?? "").trim();
-    if (!slug || !id) continue;
+    if (!slug || !id || isExcludedComposioSlug(slug)) continue;
     const rawStatus = String(rawAcc.status ?? "UNKNOWN").toUpperCase();
     const slotStatus = normalizeRemoteSlotStatus(rawStatus);
     if (slotStatus === "disconnected") continue;
@@ -829,6 +835,7 @@ function assembleComposioApps(
     const rawSlug = String(rawTk.slug ?? rawTk.toolkit ?? rawTk.name ?? "").trim();
     if (!rawSlug) continue;
     const slug = canonicalizeToolkitSlug(rawSlug);
+    if (isExcludedComposioSlug(rawSlug) || isExcludedComposioSlug(slug)) continue;
     const connObj = rawTk.connection && typeof rawTk.connection === "object" ? (rawTk.connection as Record<string, unknown>) : undefined;
     const connAcc =
       (rawTk.connected_account && typeof rawTk.connected_account === "object"
@@ -874,13 +881,13 @@ function assembleComposioApps(
     });
   }
 
-  const mergedSeeds: CuratedComposioApp[] = [...CURATED_APPS];
-  const seenSlugs = new Set<string>(CURATED_APPS.map((a) => a.slug));
+  const mergedSeeds: CuratedComposioApp[] = CURATED_APPS.filter((a) => !isExcludedComposioSlug(a.slug));
+  const seenSlugs = new Set<string>(mergedSeeds.map((a) => a.slug));
   for (const rawTk of dynamicCatalogItems) {
     const rawSlug = String(rawTk.slug ?? rawTk.toolkit ?? "").trim();
     if (!rawSlug) continue;
     const slug = canonicalizeToolkitSlug(rawSlug);
-    if (!slug || !/^[a-z0-9_-]+$/.test(slug) || seenSlugs.has(slug)) continue;
+    if (!slug || isExcludedComposioSlug(rawSlug) || isExcludedComposioSlug(slug) || !/^[a-z0-9_-]+$/.test(slug) || seenSlugs.has(slug)) continue;
     seenSlugs.add(slug);
     mergedSeeds.push(formatDynamicToolkitApp(rawTk, slug));
   }
@@ -1168,6 +1175,9 @@ export async function connectComposioApp(
   const canonicalSlug = canonicalizeToolkitSlug(input.appSlug);
   if (!canonicalSlug || !/^[a-z0-9_-]+$/.test(canonicalSlug)) {
     throw new Error("无效的应用标识 (slug)");
+  }
+  if (isExcludedComposioSlug(input.appSlug) || isExcludedComposioSlug(canonicalSlug)) {
+    throw new Error("飞书与 Lark 已独立为原生 lark-cli IM 渠道插件，请在「工作台 → IM 渠道插件」中直接安装并连接。");
   }
 
   const session = await ensureComposioSession(store);

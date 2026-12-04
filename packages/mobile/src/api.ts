@@ -1,5 +1,6 @@
 import type {
   ActionCardPayload,
+  AssistantHeartbeatConfig,
   BotCallPolicy,
   ChatAttachment,
   DefaultResponderMode,
@@ -7,6 +8,7 @@ import type {
   EngineAccountStatus,
   FileContextCapsule,
   GroupRecipientRouting,
+  I18nStateSnapshot,
   LocalFileNode,
   ProjectContentPolicy,
   SheetTab,
@@ -197,7 +199,29 @@ export interface MobileApiClient {
   togglePinMessage: (threadId: string, messageId: string, pinned: boolean) => Promise<boolean>;
   deleteMessage: (threadId: string, messageId: string) => Promise<boolean>;
   markInboxRead: (itemId: string) => Promise<boolean>;
+  markInboxReadBatch: (payload: {
+    ids?: string[];
+    bucket?: "reminders" | "mailbox" | "all";
+  }) => Promise<boolean>;
   respondInboxItem: (itemId: string, action: "accept" | "ignore") => Promise<boolean>;
+  submitInboxFeedback: (
+    itemId: string,
+    feedback: "always" | "less",
+    ruleText?: string,
+  ) => Promise<{ ok: boolean; config?: AssistantHeartbeatConfig }>;
+  fetchAssistantHeartbeat: () => Promise<AssistantHeartbeatConfig | null>;
+  updateAssistantHeartbeat: (
+    patch: Partial<AssistantHeartbeatConfig>,
+  ) => Promise<AssistantHeartbeatConfig | null>;
+  runAssistantHeartbeat: () => Promise<{
+    ok: boolean;
+    config?: AssistantHeartbeatConfig;
+    createdCount?: number;
+    summary?: string;
+  }>;
+  fetchI18nState: () => Promise<I18nStateSnapshot | null>;
+  setLocale: (locale: string) => Promise<I18nStateSnapshot | null>;
+  installLanguagePack: (locale: string) => Promise<I18nStateSnapshot | null>;
   fetchEngines: () => Promise<EngineAccountStatus[]>;
   fetchAiEngines: () => Promise<EngineAccountStatus[]>;
   fetchPlans: () => Promise<MobilePlanItem[]>;
@@ -800,9 +824,18 @@ export function createMobileApi(
     },
 
     async markInboxRead(itemId) {
-      const res = await requestJson(`${base}/api/inbox/${encodeURIComponent(itemId)}/respond`, {
+      const res = await requestJson(`${base}/api/inbox/mark-read`, {
         method: "POST",
-        body: JSON.stringify({ action: "read" }),
+        body: JSON.stringify({ ids: [itemId] }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async markInboxReadBatch(payload) {
+      const res = await requestJson(`${base}/api/inbox/mark-read`, {
+        method: "POST",
+        body: JSON.stringify(payload),
       });
       await refresh();
       return res.ok;
@@ -815,6 +848,112 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async submitInboxFeedback(itemId, feedback, ruleText) {
+      const res = await requestJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
+        `${base}/api/inbox/${encodeURIComponent(itemId)}/feedback`,
+        {
+          method: "POST",
+          body: JSON.stringify({ feedback, ...(ruleText ? { ruleText } : {}) }),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.config ? { config: res.data.config } : {}),
+      };
+    },
+
+    async fetchAssistantHeartbeat() {
+      const res = await requestJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
+        `${base}/api/assistant/heartbeat`,
+      );
+      return res.ok && res.data?.config ? res.data.config : null;
+    },
+
+    async updateAssistantHeartbeat(patch) {
+      const res = await requestJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
+        `${base}/api/assistant/heartbeat`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      await refresh();
+      return res.ok && res.data?.config ? res.data.config : null;
+    },
+
+    async runAssistantHeartbeat() {
+      const res = await requestJson<{
+        ok?: boolean;
+        config?: AssistantHeartbeatConfig;
+        createdCount?: number;
+        summary?: string;
+      }>(`${base}/api/assistant/heartbeat/run`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.config ? { config: res.data.config } : {}),
+        ...(typeof res.data?.createdCount === "number" ? { createdCount: res.data.createdCount } : {}),
+        ...(res.data?.summary ? { summary: res.data.summary } : {}),
+      };
+    },
+
+    async fetchI18nState() {
+      const res = await requestJson<{ ok?: boolean } & I18nStateSnapshot>(`${base}/api/i18n/state`);
+      if (res.ok && res.data && typeof res.data.locale === "string") {
+        return {
+          locale: res.data.locale,
+          packs: Array.isArray(res.data.packs) ? res.data.packs : [],
+          activeStrings:
+            res.data.activeStrings && typeof res.data.activeStrings === "object"
+              ? res.data.activeStrings
+              : {},
+        };
+      }
+      return null;
+    },
+
+    async setLocale(locale) {
+      const res = await requestJson<{ ok?: boolean } & I18nStateSnapshot>(`${base}/api/i18n/locale`, {
+        method: "PATCH",
+        body: JSON.stringify({ locale }),
+      });
+      await refresh();
+      if (res.ok && res.data && typeof res.data.locale === "string") {
+        return {
+          locale: res.data.locale,
+          packs: Array.isArray(res.data.packs) ? res.data.packs : [],
+          activeStrings:
+            res.data.activeStrings && typeof res.data.activeStrings === "object"
+              ? res.data.activeStrings
+              : {},
+        };
+      }
+      return null;
+    },
+
+    async installLanguagePack(locale) {
+      const res = await requestJson<{ ok?: boolean } & I18nStateSnapshot>(`${base}/api/i18n/packs/install`, {
+        method: "POST",
+        body: JSON.stringify({ locale }),
+      });
+      await refresh();
+      if (res.ok && res.data && typeof res.data.locale === "string") {
+        return {
+          locale: res.data.locale,
+          packs: Array.isArray(res.data.packs) ? res.data.packs : [],
+          activeStrings:
+            res.data.activeStrings && typeof res.data.activeStrings === "object"
+              ? res.data.activeStrings
+              : {},
+        };
+      }
+      return null;
     },
 
     async fetchEngines() {

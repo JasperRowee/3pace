@@ -1,11 +1,91 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { BackgroundProcessItem } from "@3pace/shared";
+import type { BackgroundProcessItem, TerminalActivityItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 
 const activeChildren = new Map<string, ChildProcess>();
+
+const MAX_TERMINAL_ACTIVITIES_PER_THREAD = 100;
+const MAX_TERMINAL_ACTIVITY_OUTPUT_CHARS = 16_000;
+const terminalActivitiesByThread = new Map<string, TerminalActivityItem[]>();
+
+function normalizeShellScript(raw: string): string {
+  return raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(/\u00A0/g, " ")
+    .trim();
+}
+
+function deriveShellTitleBin(script: string): string {
+  const firstExecutableLine = script
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("#"));
+  const token = firstExecutableLine?.split(/\s+/)[0]?.trim();
+  return token || "shell";
+}
+
+function clipActivityOutput(output: string): string {
+  if (output.length <= MAX_TERMINAL_ACTIVITY_OUTPUT_CHARS) return output;
+  return output.slice(-MAX_TERMINAL_ACTIVITY_OUTPUT_CHARS);
+}
+
+export function getThreadTerminalActivities(threadId: string): TerminalActivityItem[] {
+  const key = threadId.trim();
+  if (!key) return [];
+  const list = terminalActivitiesByThread.get(key) ?? [];
+  return structuredClone(list);
+}
+
+export function recordTerminalActivity(
+  store: Pick<ThreePaceStore, "broadcast"> | null | undefined,
+  input: Omit<TerminalActivityItem, "id" | "at"> & { id?: string; at?: number },
+): TerminalActivityItem {
+  const threadId = input.threadId.trim() || "__global__";
+  const now = typeof input.at === "number" && Number.isFinite(input.at) ? input.at : Date.now();
+  const id = input.id?.trim() || makeId("termact");
+  const saved: TerminalActivityItem = {
+    id,
+    threadId,
+    actor: input.actor === "agent" ? "agent" : "user",
+    actorName: input.actorName.trim() || (input.actor === "agent" ? "Agent" : "User"),
+    command: input.command,
+    output: clipActivityOutput(input.output ?? ""),
+    exitCode: typeof input.exitCode === "number" && Number.isFinite(input.exitCode) ? input.exitCode : null,
+    status: input.status === "done" || input.status === "error" ? input.status : "running",
+    at: now,
+  };
+
+  const list = terminalActivitiesByThread.get(threadId) ?? [];
+  const existingIdx = list.findIndex((item) => item.id === saved.id);
+  if (existingIdx >= 0) {
+    list[existingIdx] = saved;
+  } else {
+    list.push(saved);
+    if (list.length > MAX_TERMINAL_ACTIVITIES_PER_THREAD) {
+      list.splice(0, list.length - MAX_TERMINAL_ACTIVITIES_PER_THREAD);
+    }
+  }
+  terminalActivitiesByThread.set(threadId, list);
+
+  if (store) {
+    try {
+      store.broadcast({
+        type: "terminal_activity",
+        activity: structuredClone(saved),
+        at: now,
+      });
+    } catch {
+      // ignore broadcast errors during shutdown
+    }
+  }
+
+  return structuredClone(saved);
+}
 
 function appendProcessLog(
   store: ThreePaceStore,
@@ -41,37 +121,79 @@ function killChild(processId: string, child: ChildProcess): void {
   timer.unref?.();
 }
 
+interface SpawnActivityContext {
+  id: string;
+  threadId: string;
+  actor: "user" | "agent";
+  actorName: string;
+}
+
+interface SpawnProcessResult {
+  output: string;
+  exitCode: number | null;
+  status: "running" | "done" | "error";
+  activity?: TerminalActivityItem;
+}
+
 function spawnIntoProcess(
   store: ThreePaceStore,
   procId: string,
-  command: string,
+  rawCommand: string,
   cwd: string,
-): Promise<string> {
+  activityCtx?: SpawnActivityContext,
+): Promise<SpawnProcessResult> {
   const existing = activeChildren.get(procId);
   if (existing) killChild(procId, existing);
 
-  const shellBin = fs.existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/sh";
-  const child = spawn(shellBin, ["-lc", command], {
+  const command = normalizeShellScript(rawCommand);
+  const useZsh = fs.existsSync("/bin/zsh");
+  const shellBin = useZsh ? "/bin/zsh" : "/bin/sh";
+  const shellArgs = useZsh ? ["-l", "-o", "interactivecomments", "-c", command] : ["-lc", command];
+  const child = spawn(shellBin, shellArgs, {
     cwd,
     env: { ...process.env, NO_COLOR: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   activeChildren.set(procId, child);
 
+  const cmdLines = command.split("\n");
+  const formattedCmdLines = cmdLines.map((line, idx) => (idx === 0 ? `$ ${line}` : `> ${line}`));
+  const startedAt = Date.now();
+
   store.mutate("process_started", (snap) => {
     const p = snap.processes.find((x) => x.id === procId);
     if (p) {
       p.pid = child.pid;
       p.status = "running";
-      p.startedAt = Date.now();
-      p.logs.push(`$ ${command}`);
+      p.startedAt = startedAt;
+      p.logs.push(...formattedCmdLines);
+      if (p.logs.length > 400) p.logs = p.logs.slice(-400);
     }
   });
-  store.broadcast({ type: "process_log", processId: procId, line: `$ ${command}`, status: "running", at: Date.now() });
+  for (const logLine of formattedCmdLines) {
+    store.broadcast({ type: "process_log", processId: procId, line: logLine, status: "running", at: startedAt });
+  }
+
+  let latestActivity: TerminalActivityItem | undefined;
+  if (activityCtx) {
+    latestActivity = recordTerminalActivity(store, {
+      id: activityCtx.id,
+      threadId: activityCtx.threadId,
+      actor: activityCtx.actor,
+      actorName: activityCtx.actorName,
+      command,
+      output: "",
+      exitCode: null,
+      status: "running",
+      at: startedAt,
+    });
+  }
 
   const collected: string[] = [];
   let outBuf = "";
   let errBuf = "";
+  let finalExitCode: number | null = null;
+  let finalStatus: "running" | "done" | "error" = "running";
 
   const flushLines = (chunk: string, isErr: boolean) => {
     const combined = (isErr ? errBuf : outBuf) + chunk;
@@ -86,12 +208,30 @@ function spawnIntoProcess(
     }
   };
 
-  return new Promise<string>((resolve) => {
+  return new Promise<SpawnProcessResult>((resolve) => {
     let settled = false;
     const done = () => {
       if (settled) return;
       settled = true;
-      resolve(collected.join("\n").trim());
+      const snapshotOutput = collected.join("\n").trim();
+      if (activityCtx && finalStatus === "running" && snapshotOutput) {
+        latestActivity = recordTerminalActivity(store, {
+          id: activityCtx.id,
+          threadId: activityCtx.threadId,
+          actor: activityCtx.actor,
+          actorName: activityCtx.actorName,
+          command,
+          output: snapshotOutput,
+          exitCode: null,
+          status: "running",
+        });
+      }
+      resolve({
+        output: snapshotOutput,
+        exitCode: finalExitCode,
+        status: finalStatus,
+        ...(latestActivity ? { activity: latestActivity } : {}),
+      });
     };
 
     const waitTimer = setTimeout(done, 1800);
@@ -104,7 +244,21 @@ function spawnIntoProcess(
       activeChildren.delete(procId);
       const msg = `[error] ${err.message}`;
       collected.push(msg);
+      finalExitCode = -1;
+      finalStatus = "error";
       appendProcessLog(store, procId, msg, "failed");
+      if (activityCtx) {
+        latestActivity = recordTerminalActivity(store, {
+          id: activityCtx.id,
+          threadId: activityCtx.threadId,
+          actor: activityCtx.actor,
+          actorName: activityCtx.actorName,
+          command,
+          output: collected.join("\n").trim(),
+          exitCode: -1,
+          status: "error",
+        });
+      }
       clearTimeout(waitTimer);
       done();
     });
@@ -114,9 +268,24 @@ function spawnIntoProcess(
       if (errBuf.trim()) { collected.push(errBuf.trim()); appendProcessLog(store, procId, `[stderr] ${errBuf.trim()}`); }
       const stillCurrent = activeChildren.get(procId) === child;
       if (stillCurrent) activeChildren.delete(procId);
-      const nextStatus: "stopped" | "failed" = code === 0 || signal === "SIGTERM" ? "stopped" : "failed";
+      const succeeded = code === 0 || signal === "SIGTERM";
+      const nextStatus: "stopped" | "failed" = succeeded ? "stopped" : "failed";
+      finalExitCode = typeof code === "number" ? code : succeeded ? 0 : 1;
+      finalStatus = succeeded ? "done" : "error";
       const exitLine = `[exit ${code ?? signal ?? 0}]`;
       if (stillCurrent) appendProcessLog(store, procId, exitLine, nextStatus);
+      if (activityCtx) {
+        latestActivity = recordTerminalActivity(store, {
+          id: activityCtx.id,
+          threadId: activityCtx.threadId,
+          actor: activityCtx.actor,
+          actorName: activityCtx.actorName,
+          command,
+          output: collected.join("\n").trim(),
+          exitCode: finalExitCode,
+          status: finalStatus,
+        });
+      }
       clearTimeout(waitTimer);
       done();
     });
@@ -125,9 +294,23 @@ function spawnIntoProcess(
 
 export async function execRealProcessCommand(
   store: ThreePaceStore,
-  input: { command: string; processId?: string; cwd?: string; title?: string; threadId?: string | null },
-): Promise<{ ok: boolean; output: string; process: BackgroundProcessItem }> {
-  const command = input.command.trim();
+  input: {
+    command: string;
+    processId?: string;
+    cwd?: string;
+    title?: string;
+    threadId?: string | null;
+    actor?: "user" | "agent";
+    actorName?: string;
+  },
+): Promise<{
+  ok: boolean;
+  output: string;
+  exitCode: number | null;
+  process: BackgroundProcessItem;
+  activity?: TerminalActivityItem;
+}> {
+  const command = normalizeShellScript(input.command);
   if (!command) throw new Error("Command cannot be empty");
 
   const snap = store.getSnapshot();
@@ -135,12 +318,18 @@ export async function execRealProcessCommand(
   const cwd = input.cwd && fs.existsSync(input.cwd) ? path.resolve(input.cwd) : (fs.existsSync(defaultCwd) ? defaultCwd : process.cwd());
 
   let procId = input.processId;
-  if (!procId || !snap.processes.some((p) => p.id === procId)) {
+  const existingProc = procId ? snap.processes.find((p) => p.id === procId) : undefined;
+  const resolvedThreadId =
+    (typeof input.threadId === "string" && input.threadId.trim()) ||
+    (typeof existingProc?.threadId === "string" && existingProc.threadId.trim()) ||
+    null;
+
+  if (!procId || !existingProc) {
     const created = store.mutate("process_created", (draft) => {
-      const bin = command.split(/\s+/)[0] ?? "shell";
+      const bin = deriveShellTitleBin(command);
       const proc: BackgroundProcessItem = {
         id: procId ?? makeId("proc"),
-        threadId: input.threadId ?? null,
+        threadId: resolvedThreadId,
         title: input.title ?? `Shell (${bin})`,
         command,
         cwd,
@@ -157,13 +346,34 @@ export async function execRealProcessCommand(
   } else {
     store.mutate("process_updated", (draft) => {
       const existing = draft.processes.find((p) => p.id === procId);
-      if (existing) { existing.command = command; existing.cwd = cwd; }
+      if (existing) {
+        existing.command = command;
+        existing.cwd = cwd;
+        if (resolvedThreadId) existing.threadId = resolvedThreadId;
+      }
     });
   }
 
-  const output = await spawnIntoProcess(store, procId, command, cwd);
+  const actor: "user" | "agent" = input.actor === "agent" ? "agent" : "user";
+  const actorName =
+    (typeof input.actorName === "string" && input.actorName.trim()) ||
+    (actor === "agent" ? "Agent" : snap.me?.name?.trim() || "用户");
+  const activityCtx: SpawnActivityContext = {
+    id: makeId("termact"),
+    threadId: resolvedThreadId ?? "__global__",
+    actor,
+    actorName,
+  };
+
+  const spawned = await spawnIntoProcess(store, procId, command, cwd, activityCtx);
   const finalProc = store.getSnapshot().processes.find((p) => p.id === procId)!;
-  return { ok: true, output, process: finalProc };
+  return {
+    ok: true,
+    output: spawned.output,
+    exitCode: spawned.exitCode,
+    process: finalProc,
+    ...(spawned.activity ? { activity: spawned.activity } : {}),
+  };
 }
 
 export async function controlRealProcess(

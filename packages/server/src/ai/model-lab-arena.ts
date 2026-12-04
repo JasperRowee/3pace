@@ -11,6 +11,7 @@ import {
   type ArenaJudgeScore,
   type ArenaJudgeSpec,
   type ArenaMediaKind,
+  type ArenaPromptBankItem,
   type ArenaV2Session,
   type Bot,
   type CoreWorkflowRhythm,
@@ -970,9 +971,61 @@ export interface CreateArenaV2JudgeInput {
 
 export interface CreateArenaV2SessionInput {
   prompt: string;
-  mediaKind?: ArenaMediaKind;
+  mediaKind?: ArenaMediaKind | "auto";
   contestants: CreateArenaV2ContestantInput[];
   judges?: CreateArenaV2JudgeInput[];
+}
+
+const VIDEO_MODEL_RE = /\b(sora|veo|seedance|hailuo|cogvideo|kling|runway|luma|pika|wan[-_]?video)\b/i;
+const IMAGE_MODEL_RE = /\b(dall-?e|gpt-image|imagen|flux|midjourney|sdxl|stable-diffusion|seedream|cogview|kolors|ideogram)\b/i;
+
+export function inferArenaMediaKind(
+  prompt: string,
+  contestants?: ReadonlyArray<Pick<CreateArenaV2ContestantInput, "model">>,
+): ArenaMediaKind {
+  const models = (contestants ?? []).map((c) => String(c.model ?? "").trim()).filter(Boolean);
+  if (models.length > 0 && models.every((m) => VIDEO_MODEL_RE.test(m))) {
+    return "video";
+  }
+  if (models.length > 0 && models.every((m) => IMAGE_MODEL_RE.test(m))) {
+    return "image";
+  }
+
+  const text = (prompt ?? "").trim();
+  if (!text) return "text";
+
+  // Video generation intent (actual video rendering, not purely text scriptwriting)
+  const isScriptOnly = /(脚本|分镜|台词|文案|storyboard|script)/i.test(text) && !/(生成.*视频|渲染.*视频|导出.*mp4|generate\s+(?:a\s+)?video)/i.test(text);
+  if (
+    !isScriptOnly &&
+    (/(生成|制作|拍摄|渲染).{0,20}(视频|短片|动画|宣传片|镜头|vlog)/i.test(text) ||
+      /\b(generate|create|render)\s+(a\s+)?(\d+\s*s(ec)?\s+)?(video|clip|animation|promo\s+film)\b/i.test(text))
+  ) {
+    return "video";
+  }
+
+  // Image generation intent
+  if (
+    /(生成|绘制|画一张|创作|设计).{0,20}(海报|概念图|插画|配图|图片|壁纸|封面图|logo|图标|渲染图)/i.test(text) ||
+    /(海报\s*\/\s*概念图|概念图生成|文生图|text-to-image)/i.test(text) ||
+    /\b(generate|create|draw|render)\s+(an?\s+)?(image|poster|illustration|concept\s+art|artwork|wallpaper|photo|logo)\b/i.test(text)
+  ) {
+    return "image";
+  }
+
+  // Code / Web UI / Algorithm implementation intent
+  if (
+    /(web\s*应用|单页应用|落地页|landing\s*page|前端|页面设计|组件|html|css|react|vue|svelte|typescript|javascript|python|golang|rust|sql|算法实现|编写.{0,8}(代码|程序|函数|脚本|接口|应用|工具)|实现.{0,12}(应用|页面|组件|番茄钟|游戏|算法|数据结构|api|cli)|源码|可预览|code\s*diff|single-file\s+html)/i.test(
+      text,
+    ) ||
+    /\b(build|implement|code|develop|create)\s+(a\s+|an\s+)?(web\s*app|app|page|component|ui|dashboard|calculator|timer|game|api|cli|algorithm|script|function)\b/i.test(
+      text,
+    )
+  ) {
+    return "code";
+  }
+
+  return "text";
 }
 
 interface DynamicMediaGenModule {
@@ -2388,9 +2441,11 @@ export function createAndStartArenaV2Session(
     throw new Error(`单次 Arena 最多支持 ${MAX_ARENA_CANDIDATES} 个参赛者`);
   }
 
-  const rawMediaKind = input.mediaKind ?? "text";
+  const rawMediaKind = input.mediaKind;
   const mediaKind: ArenaMediaKind =
-    rawMediaKind === "code" || rawMediaKind === "image" || rawMediaKind === "video" ? rawMediaKind : "text";
+    rawMediaKind === "code" || rawMediaKind === "image" || rawMediaKind === "video" || rawMediaKind === "text"
+      ? rawMediaKind
+      : inferArenaMediaKind(prompt, input.contestants);
 
   const now = Date.now();
   const sessionId = makeId("arena2");
@@ -2719,4 +2774,196 @@ export function revealArenaV2Session(store: ThreePaceStore, sessionId: string): 
   session.phase = "revealed";
   persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
   return structuredClone(session);
+}
+
+// ============================================================================
+// Arena Prompt Bank — Curated Built-in Prompts + Custom User Persistence
+// ============================================================================
+
+export const ARENA_PROMPT_BANK_FILENAME = "arena-prompt-bank.json";
+
+const BUILTIN_PROMPT_BASE_TS = 1_700_000_000_000;
+
+export const BUILTIN_ARENA_PROMPT_BANK: ReadonlyArray<ArenaPromptBankItem> = [
+  {
+    id: "pb_builtin_pomodoro",
+    title: "极简番茄钟 Web 应用",
+    category: "前端交互",
+    prompt:
+      "使用单个自包含 HTML 文件（内联 CSS 与原生 JS）实现一个极简高质感番茄钟 Web 应用：支持 25/5/15 分钟模式切换、SVG 圆形倒计时进度环、开始/暂停/重置、今日完成番茄数统计与轻量化任务清单（支持 localStorage 持久化）、以及计时结束时的 Web Audio 柔和提示音。界面采用克制的黑白灰瑞士排版风格，并适配移动端。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 1,
+  },
+  {
+    id: "pb_builtin_prd_arch",
+    title: "产品需求拆解与架构评审",
+    category: "架构设计",
+    prompt:
+      "我们要为一款面向中小团队的多人实时协作文档产品上线「离线编辑 + 断网重连自动合并 + 细粒度权限审计」能力。请作为首席架构师输出完整的评审方案：1）拆解核心产品需求与非功能指标（延迟、冲突率、合规审计）；2）对比 CRDT 与 OT 的选型权衡；3）给出客户端本地存储、同步协议、权限校验与灰度回滚的分层架构；4）列出 5 个最容易踩坑的边界场景及应对策略。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 2,
+  },
+  {
+    id: "pb_builtin_algo_edge",
+    title: "复杂算法与边界排查",
+    category: "算法工程",
+    prompt:
+      "请用 TypeScript 实现一个支持「滑动时间窗口 + 令牌桶突发 + 动态权重降级」的分布式限流器核心引擎（单机内存版，接口可无缝对接 Redis Lua）。要求：1）提供完整可运行的类与类型定义；2）严格处理时钟回拨、并发抢占、零配额、超大突发流量与冷启动边界；3）给出时间与空间复杂度分析；4）编写覆盖 8 个关键边界用例的自验证测试脚本。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 3,
+  },
+  {
+    id: "pb_builtin_biz_onepager",
+    title: "商业策略与一页纸提案",
+    category: "深度写作",
+    prompt:
+      "假设你是一家 AI 开发者工具公司的战略负责人，需要向 CEO 与董事会提交一份一页纸（One-Pager）商业提案：如何从当前「个人免费 + 月度订阅」模式，平滑切入「中大型研发团队 Seat + 用量混合定价」并实现 12 个月内 ARR 翻倍。请包含：核心痛点与市场定位、三档定价矩阵与毛利测算假设、冷启动标杆客户打法、渠道与 PLG 转化漏斗、以及前 90 天里程碑与关键风险对冲。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 4,
+  },
+  {
+    id: "pb_builtin_saas_landing",
+    title: "跨国 SaaS 落地页设计",
+    category: "视觉代码",
+    prompt:
+      "用单个完整可预览的 HTML 文件设计一款面向全球研发团队的 AI Workflow 跨国 SaaS 官网落地页（英文主文案 + 中英切换按钮）。包含：极简导航栏、具备视觉冲击力的 Hero 区（带交互式产品工作流预览卡片）、客户信任 Logo 墙、3 大核心能力 Bento Grid、透明三档定价卡片（支持月付/年付切换动画）、FAQ 折叠区与页脚。拒绝模板感，追求 Linear / Stripe 级别的留白、层次与微交互细节。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 5,
+  },
+  {
+    id: "pb_builtin_incident_rca",
+    title: "故障根因定位与止血方案",
+    category: "排障推演",
+    prompt:
+      "生产环境告警：某电商核心结算服务在晚高峰 20:05 突现 P99 延迟从 120ms 飙升至 6.8s，数据库连接池打满，同时 Redis 命中率从 98% 跌至 61%，但 CPU 仅 35%、近期无结算代码发布（仅 19:50 上线了一项营销活动缓存预热脚本）。请按一线 SRE 应急视角给出：1）5 分钟内紧急止血动作（按优先级排序）；2）最可能的 3 个根因假设与逐条验证命令/指标；3）长期架构防呆改造与复盘 Action Items。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 6,
+  },
+  {
+    id: "pb_builtin_tech_poster",
+    title: "科技感海报 / 概念图生成",
+    category: "视觉创作",
+    prompt:
+      "生成一张极简未来主义科技感主视觉海报概念图：主题为「多智能体协作中枢（Multi-Agent Workspace）」，画面中央是一枚悬浮的磨砂玻璃与深空钛金属构成的多面体光棱核心，周围环绕纤细的银白与冰蓝色光线轨迹，在深邃雾面炭黑背景上呈现出苹果发布会级别的克制光影、微距景深与超精细工业设计质感，构图留白充足，无杂乱文字。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 7,
+  },
+  {
+    id: "pb_builtin_promo_video",
+    title: "产品 10 秒宣传短片脚本与分镜",
+    category: "视频创意",
+    prompt:
+      "为一款主打「一人指挥一支 AI 专家团队」的桌面端协作产品，撰写一支 10 秒高密度产品宣传短片脚本与逐秒分镜表（0–2s 钩子、2–5s 多模型并行协作爆发、5–8s 实时审阅与一键交付、8–10s 品牌定帧与 Slogan）。每个镜头需明确：画面构图与运镜、屏幕 UI 动效细节、音效/BGM 节拍点、精炼中英双语字幕，以及可直接喂给视频生成模型的英文 Prompt。",
+    isBuiltin: true,
+    createdAt: BUILTIN_PROMPT_BASE_TS + 8,
+  },
+];
+
+const BUILTIN_PROMPT_IDS = new Set(BUILTIN_ARENA_PROMPT_BANK.map((p) => p.id));
+
+function getArenaPromptBankFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), ARENA_PROMPT_BANK_FILENAME);
+}
+
+function readCustomArenaPromptBank(dataDir: string): ArenaPromptBankItem[] {
+  try {
+    const filePath = getArenaPromptBankFilePath(dataDir);
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ArenaPromptBankItem =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof (item as ArenaPromptBankItem).id === "string" &&
+              typeof (item as ArenaPromptBankItem).title === "string" &&
+              typeof (item as ArenaPromptBankItem).prompt === "string" &&
+              !BUILTIN_PROMPT_IDS.has((item as ArenaPromptBankItem).id),
+          ),
+      )
+      .map((item) => ({
+        id: item.id,
+        title: item.title.trim(),
+        prompt: item.prompt.trim(),
+        category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "自定义",
+        isBuiltin: false,
+        createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomArenaPromptBank(dataDir: string, items: ArenaPromptBankItem[]): void {
+  const dirKey = path.resolve(dataDir);
+  const filePath = getArenaPromptBankFilePath(dirKey);
+  const tmpPath = path.join(
+    dirKey,
+    `.${ARENA_PROMPT_BANK_FILENAME}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`,
+  );
+  const bounded = items
+    .filter((i) => !BUILTIN_PROMPT_IDS.has(i.id))
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 200);
+  try {
+    fs.mkdirSync(dirKey, { recursive: true });
+    fs.writeFileSync(tmpPath, JSON.stringify(bounded, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+export function listArenaPromptBank(dataDir: string): ArenaPromptBankItem[] {
+  const custom = readCustomArenaPromptBank(dataDir);
+  return [...custom, ...BUILTIN_ARENA_PROMPT_BANK.map((item) => ({ ...item }))];
+}
+
+export function addArenaPromptBankItem(
+  dataDir: string,
+  input: { title: string; prompt: string; category?: string },
+): ArenaPromptBankItem {
+  const title = String(input.title ?? "").trim();
+  const prompt = String(input.prompt ?? "").trim();
+  const category = typeof input.category === "string" && input.category.trim() ? input.category.trim() : "自定义";
+
+  if (!title) {
+    throw new Error("题目名称 (title) 不能为空");
+  }
+  if (!prompt) {
+    throw new Error("题目提示词 (prompt) 不能为空");
+  }
+
+  const item: ArenaPromptBankItem = {
+    id: makeId("pb"),
+    title: title.slice(0, 120),
+    prompt: prompt.slice(0, 8000),
+    category: category.slice(0, 40),
+    isBuiltin: false,
+    createdAt: Date.now(),
+  };
+
+  const existing = readCustomArenaPromptBank(dataDir);
+  existing.unshift(item);
+  writeCustomArenaPromptBank(dataDir, existing);
+  return item;
+}
+
+export function deleteArenaPromptBankItem(dataDir: string, id: string): boolean {
+  const cleanId = id.trim();
+  if (!cleanId || BUILTIN_PROMPT_IDS.has(cleanId)) return false;
+  const existing = readCustomArenaPromptBank(dataDir);
+  const next = existing.filter((item) => item.id !== cleanId);
+  if (next.length === existing.length) return false;
+  writeCustomArenaPromptBank(dataDir, next);
+  return true;
 }

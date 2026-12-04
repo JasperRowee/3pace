@@ -342,18 +342,19 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     upsertVaultKey(store.dataDir, { name: "COMPOSIO_API_KEY", value: "ak_vault_key_7788" });
     activeAccounts = [
       {
-        id: "ca_lark_001",
+        id: "ca_notion_001",
         user_id: "3pace_u_me",
-        toolkit: { slug: "lark" },
+        toolkit: { slug: "notion" },
         status: "ACTIVE",
-        alias: "Feishu Team",
+        alias: "Workspace Docs",
       },
     ];
 
     const statusFromVault = await getComposioStatus(store);
     expect(statusFromVault.configured).toBe(true);
     expect(statusFromVault.keyHint).toBe("ak_••••7788");
-    expect(statusFromVault.apps.find((a) => a.slug === "lark")?.connected).toBe(true);
+    expect(statusFromVault.apps.find((a) => a.slug === "notion")?.connected).toBe(true);
+    expect(statusFromVault.apps.find((a) => a.slug === "lark")).toBeUndefined();
 
     // 2) Fresh key save triggers POST /tool_router/session with require_explicit_selection: true
     const saved = await saveComposioConfig(store, { apiKey: "ak_manual_fresh_9900" });

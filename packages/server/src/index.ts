@@ -9,6 +9,7 @@ import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
 import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
+import { AssistantHeartbeatScheduler } from "./runtime/assistant-heartbeat.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
 import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
@@ -34,6 +35,7 @@ export interface RunningThreePaceServer {
   store: ThreePaceStore;
   p2p: IrohP2pEngine;
   scheduler: RoutineScheduler;
+  heartbeatScheduler: AssistantHeartbeatScheduler;
   remoteAccess: RemoteAccessManager;
   host: string;
   port: number;
@@ -48,6 +50,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   const store = new ThreePaceStore(dataDir);
   const p2p = new IrohP2pEngine(store);
   const scheduler = new RoutineScheduler(store);
+  const heartbeatScheduler = new AssistantHeartbeatScheduler(store, dataDir);
 
   const desktopDistDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../desktop/dist");
   const MIME: Record<string, string> = {
@@ -114,6 +117,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   });
 
   scheduler.start();
+  heartbeatScheduler.start();
   remoteAccess.syncRuntimeState();
   recoverInterruptedRunsOnStartup(store);
   void p2p.start();
@@ -123,12 +127,14 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     store,
     p2p,
     scheduler,
+    heartbeatScheduler,
     remoteAccess,
     host,
     port: activePort,
     baseUrl: `http://${host}:${activePort}`,
     close: async () => {
       scheduler.stop();
+      heartbeatScheduler.stop();
       remoteAccess.stop();
       stopAllAiRuns();
       stopAllProcesses();

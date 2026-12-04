@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   type AiEngineId,
   type AppBootstrapSnapshot,
+  BUILTIN_SKILL_I18N,
   type Bot,
   type CoreWorkflowRhythm,
   type FileContextCapsule,
@@ -36,6 +37,7 @@ import {
   spawnWorkers,
   upsertTaskNeedsYouInDraft,
 } from "../runtime/assignments.ts";
+import { getActiveLocale, getI18nState } from "../runtime/i18n-packs.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
 import {
@@ -1088,11 +1090,30 @@ export function buildSystemContext(
   workflowSnapshot?: TurnWorkflowSnapshot,
 ): string {
   const settings = store ? loadUserSettings(store) : null;
+  const activeLocale = store ? getActiveLocale(store.dataDir) : (snap.locale ?? "zh-CN");
+  const localizeSkillMeta = (skill: { id: string; slug: string; name: string; description?: string }) => {
+    const entry = BUILTIN_SKILL_I18N[skill.id] ?? BUILTIN_SKILL_I18N[skill.slug];
+    if (activeLocale === "en-US" && entry) {
+      return { name: entry.enName, description: entry.enDesc };
+    }
+    return { name: skill.name, description: skill.description ?? "" };
+  };
   const parts: string[] = [
     `You are ${bot.name} (${bot.title}).`,
     bot.systemPrompt,
     bot.memoryGeneral ? `[General Memory]\n${bot.memoryGeneral}` : "",
   ];
+
+  if (activeLocale === "en-US") {
+    parts.push(
+      "[Workspace Language: English (en-US) — reply, plan, and format summaries in English unless the user explicitly writes in another language.]",
+    );
+  } else if (activeLocale && activeLocale !== "zh-CN") {
+    const packs = store ? getI18nState(store.dataDir).packs : (snap.languagePacks ?? []);
+    const matchedPack = packs.find((p) => p.locale === activeLocale);
+    const nativeName = matchedPack?.nativeName || matchedPack?.name || activeLocale;
+    parts.push(`[Workspace Language: ${nativeName} (${activeLocale})]`);
+  }
 
   const shieldPrivateInGroup = settings ? settings.security.shieldPrivateMem : false;
   const allowPrivateMem = !isGroup || (!shieldPrivateInGroup && bot.callPolicy.exposeOwnerPrivateMemoryInGroups);
@@ -1204,13 +1225,20 @@ export function buildSystemContext(
         .filter((s): s is NonNullable<typeof s> => Boolean(s));
       const skillLabels =
         resolvedSkills.length > 0
-          ? resolvedSkills.map((s) => `${s.name} (/${s.slug})`).join(", ")
+          ? resolvedSkills
+              .map((s) => {
+                const loc = localizeSkillMeta(s);
+                return `${loc.name} (/${s.slug})`;
+              })
+              .join(", ")
           : roomActiveSkillIds.join(", ");
       wfLines.push(`- activeSkillIds: ${skillLabels}`);
       for (const sk of resolvedSkills) {
         const compiled = compileSkillForModel(sk, bot.model, bot.engine);
         if (compiled) {
-          wfLines.push(`\n### Active Room Skill: ${sk.name}\n${compiled.slice(0, 2400)}`);
+          const loc = localizeSkillMeta(sk);
+          const descSuffix = activeLocale === "en-US" && loc.description ? ` — ${loc.description}` : "";
+          wfLines.push(`\n### Active Room Skill: ${loc.name}${descSuffix}\n${compiled.slice(0, 2400)}`);
         }
       }
     }
@@ -1338,7 +1366,9 @@ export function buildSystemContext(
         if (!skill) continue;
         const compiled = compileSkillForModel(skill, bot.model, bot.engine);
         if (compiled.trim()) {
-          compiledModules.push(`### [${slotName}] ${skill.name}\n${compiled}`);
+          const loc = localizeSkillMeta(skill);
+          const descSuffix = activeLocale === "en-US" && loc.description ? ` — ${loc.description}` : "";
+          compiledModules.push(`### [${slotName}] ${loc.name}${descSuffix}\n${compiled}`);
         }
       }
       if (compiledModules.length > 0) {
@@ -1354,7 +1384,9 @@ export function buildSystemContext(
       if (!skill) continue;
       const compiled = compileSkillForModel(skill, bot.model, bot.engine);
       if (compiled.trim()) {
-        compiledEquipped.push(`### ${skill.name}\n${compiled}`);
+        const loc = localizeSkillMeta(skill);
+        const descSuffix = activeLocale === "en-US" && loc.description ? ` — ${loc.description}` : "";
+        compiledEquipped.push(`### ${loc.name}${descSuffix}\n${compiled}`);
       }
     }
     if (compiledEquipped.length > 0) {

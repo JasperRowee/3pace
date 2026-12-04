@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import type {
   AppBootstrapSnapshot,
   ArtifactItem,
+  AssistantHeartbeatConfig,
   DefaultResponderMode,
   Group,
   Project,
@@ -9,34 +10,55 @@ import type {
   ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, SelectMenu } from "@3pace/ui";
-import { Check, Minimize2, Pin, Trash2, UserMinus, UserPlus, X } from "lucide-react";
+import { Activity, Check, Loader2, Minimize2, Pin, RefreshCw, Trash2, UserMinus, UserPlus, Users, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { InspectorTasksView } from "./InspectorTasksView.tsx";
 
 export interface ChatInspectorSheetProps {
   thread: ThreadSummary;
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  pinnedOverride?: boolean;
   diffStatusOverrides: Record<string, ReviewDiffItem["status"]>;
+  onTogglePinnedLocal?: (threadId: string, pinned: boolean) => void;
   onUpdateDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
+  onOpenThread?: (threadId: string) => void;
   onPreviewArtifact?: (artifact: ArtifactItem) => void;
   onThreadCleared?: () => void;
   onGroupDeleted?: () => void;
   onClose: () => void;
 }
 
+const DEFAULT_HEARTBEAT_FALLBACK: AssistantHeartbeatConfig = {
+  enabled: false,
+  intervalMinutes: 30,
+  quietHoursStart: "23:00",
+  quietHoursEnd: "08:00",
+  includeRules: [],
+  excludeRules: [],
+  lastRunAt: null,
+  lastSummary: null,
+};
+
 export function ChatInspectorSheet({
   thread,
   snapshot,
   api,
+  pinnedOverride,
   diffStatusOverrides,
+  onTogglePinnedLocal,
   onUpdateDiffLocal,
+  onOpenThread,
   onPreviewArtifact,
   onThreadCleared,
   onGroupDeleted,
   onClose,
 }: ChatInspectorSheetProps) {
+  const { locale, t } = useMobileI18n();
+  const isZhCn = locale.toLowerCase() === "zh-cn";
+
   const group: Group | undefined =
     thread.kind === "group"
       ? snapshot.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id)
@@ -44,6 +66,19 @@ export function ChatInspectorSheet({
   const project: Project | undefined = snapshot.projects.find(
     (p) => p.id === (group?.projectId ?? thread.projectId),
   );
+  const targetDmBot =
+    thread.kind === "bot_dm"
+      ? snapshot.bots.find((b) => b.id === thread.targetId || b.dmThreadId === thread.id)
+      : undefined;
+  const targetDmFriend =
+    thread.kind === "friend_dm"
+      ? snapshot.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id)
+      : undefined;
+  const assistantBotId = snapshot.me.assistantBotId ?? snapshot.bots[0]?.id;
+  const isPersonalAssistantDm =
+    thread.kind === "bot_dm" &&
+    Boolean(assistantBotId) &&
+    (thread.targetId === assistantBotId || targetDmBot?.id === assistantBotId);
 
   const [tab, setTab] = useState<"members" | "project" | "tasks" | "settings">("members");
   const [friendIds, setFriendIds] = useState<string[]>(group?.memberFriendIds ?? []);
@@ -51,11 +86,18 @@ export function ChatInspectorSheet({
   const [mdDraft, setMdDraft] = useState(project?.sharedMarkdown ?? "");
   const [mdSaved, setMdSaved] = useState(false);
 
+  // DM -> auto-create group member picker state
+  const [dmGroupNameDraft, setDmGroupNameDraft] = useState("");
+  const [dmPickedFriendIds, setDmPickedFriendIds] = useState<string[]>([]);
+  const [dmPickedBotIds, setDmPickedBotIds] = useState<string[]>([]);
+  const [creatingDmGroup, setCreatingDmGroup] = useState(false);
+  const [dmGroupError, setDmGroupError] = useState<string | null>(null);
+
   // Settings tab state
   const [groupNameDraft, setGroupNameDraft] = useState(group?.name ?? thread.title);
   const [nameSaving, setNameSaving] = useState(false);
   const [nameSaved, setNameSaved] = useState(false);
-  const [pinnedLocal, setPinnedLocal] = useState(thread.pinned);
+  const [pinnedLocal, setPinnedLocal] = useState(pinnedOverride ?? thread.pinned);
   const [compacting, setCompacting] = useState(false);
   const [compactedHint, setCompactedHint] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -63,6 +105,31 @@ export function ChatInspectorSheet({
   const [clearedHint, setClearedHint] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // Personal Assistant Heartbeat state
+  const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
+    () => snapshot.assistantHeartbeat ?? DEFAULT_HEARTBEAT_FALLBACK,
+  );
+  const [heartbeatSaving, setHeartbeatSaving] = useState(false);
+  const [heartbeatRunning, setHeartbeatRunning] = useState(false);
+  const [heartbeatRunNotice, setHeartbeatRunNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (snapshot.assistantHeartbeat) {
+      setHeartbeat(snapshot.assistantHeartbeat);
+    }
+  }, [snapshot.assistantHeartbeat]);
+
+  useEffect(() => {
+    if (!isPersonalAssistantDm || tab !== "settings") return;
+    let active = true;
+    void api.fetchAssistantHeartbeat().then((cfg) => {
+      if (active && cfg) setHeartbeat(cfg);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isPersonalAssistantDm, tab, api]);
 
   useEffect(() => {
     setFriendIds(group?.memberFriendIds ?? []);
@@ -74,12 +141,19 @@ export function ChatInspectorSheet({
   }, [group?.id, group?.name, thread.title]);
 
   useEffect(() => {
-    setPinnedLocal(thread.pinned);
-  }, [thread.id, thread.pinned]);
+    setPinnedLocal(pinnedOverride ?? thread.pinned);
+  }, [thread.id, thread.pinned, pinnedOverride]);
 
   useEffect(() => {
     setMdDraft(project?.sharedMarkdown ?? "");
   }, [project?.id, project?.sharedMarkdown]);
+
+  useEffect(() => {
+    setDmGroupNameDraft("");
+    setDmPickedFriendIds([]);
+    setDmPickedBotIds([]);
+    setDmGroupError(null);
+  }, [thread.id]);
 
   const threadTasks = snapshot.taskLines.filter((t) => t.threadId === thread.id);
   const threadArtifacts = snapshot.artifacts.filter((a) => a.threadId === thread.id);
@@ -145,7 +219,110 @@ export function ChatInspectorSheet({
   const handleTogglePin = async () => {
     const next = !pinnedLocal;
     setPinnedLocal(next);
+    onTogglePinnedLocal?.(thread.id, next);
     await api.updateThreadFlags(thread.id, { pinned: next });
+  };
+
+  const handleToggleHeartbeat = async () => {
+    if (heartbeatSaving) return;
+    const nextEnabled = !heartbeat.enabled;
+    setHeartbeat((prev) => ({ ...prev, enabled: nextEnabled }));
+    setHeartbeatSaving(true);
+    try {
+      const updated = await api.updateAssistantHeartbeat({ enabled: nextEnabled });
+      if (updated) setHeartbeat(updated);
+    } finally {
+      setHeartbeatSaving(false);
+    }
+  };
+
+  const handleHeartbeatInterval = async (intervalMinutes: number) => {
+    if (heartbeatSaving || heartbeat.intervalMinutes === intervalMinutes) return;
+    setHeartbeat((prev) => ({ ...prev, intervalMinutes }));
+    setHeartbeatSaving(true);
+    try {
+      const updated = await api.updateAssistantHeartbeat({ intervalMinutes });
+      if (updated) setHeartbeat(updated);
+    } finally {
+      setHeartbeatSaving(false);
+    }
+  };
+
+  const handleRunHeartbeatNow = async () => {
+    if (heartbeatRunning) return;
+    setHeartbeatRunning(true);
+    setHeartbeatRunNotice(null);
+    try {
+      const res = await api.runAssistantHeartbeat();
+      if (res.config) setHeartbeat(res.config);
+      if (res.summary) {
+        setHeartbeatRunNotice(res.summary);
+      } else if (res.ok) {
+        setHeartbeatRunNotice("巡检已完成");
+      }
+    } finally {
+      setHeartbeatRunning(false);
+    }
+  };
+
+  const toggleDmFriend = (id: string) => {
+    setDmPickedFriendIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setDmGroupError(null);
+  };
+
+  const toggleDmBot = (id: string) => {
+    setDmPickedBotIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setDmGroupError(null);
+  };
+
+  const handleCreateGroupFromDm = async () => {
+    if (creatingDmGroup) return;
+    if (dmPickedFriendIds.length === 0 && dmPickedBotIds.length === 0) return;
+
+    const memberFriendIds = Array.from(
+      new Set([
+        ...(targetDmFriend ? [targetDmFriend.id] : []),
+        ...dmPickedFriendIds,
+      ]),
+    );
+    const memberBotIds = Array.from(
+      new Set([
+        ...(targetDmBot ? [targetDmBot.id] : []),
+        ...dmPickedBotIds,
+      ]),
+    );
+
+    const friendNameMap = new Map(snapshot.friends.map((f) => [f.id, f.name]));
+    const botNameMap = new Map(snapshot.bots.map((b) => [b.id, b.name]));
+    const autoParticipants = [
+      ...memberFriendIds.map((id) => friendNameMap.get(id)).filter((x): x is string => Boolean(x)),
+      ...memberBotIds.map((id) => botNameMap.get(id)).filter((x): x is string => Boolean(x)),
+    ];
+    const resolvedName =
+      dmGroupNameDraft.trim() ||
+      (autoParticipants.length > 0 ? `${autoParticipants.slice(0, 3).join("、")} 群聊` : `${thread.title} 群聊`);
+
+    setCreatingDmGroup(true);
+    setDmGroupError(null);
+    try {
+      const res = await api.createGroup({
+        name: resolvedName,
+        memberFriendIds,
+        memberBotIds,
+      });
+      if (!res.ok) {
+        setDmGroupError("创建群聊失败，请重试");
+        return;
+      }
+      onClose();
+      if (res.threadId) {
+        onOpenThread?.(res.threadId);
+      }
+    } catch {
+      setDmGroupError("网络连接失败，请稍后重试");
+    } finally {
+      setCreatingDmGroup(false);
+    }
   };
 
   const handleCompactThread = async () => {
@@ -213,12 +390,10 @@ export function ChatInspectorSheet({
       ? group.defaultResponder.botId
       : (group?.defaultResponder.kind ?? "auto");
 
-  const targetDmBot =
-    thread.kind === "bot_dm"
-      ? snapshot.bots.find((b) => b.id === thread.targetId || b.dmThreadId === thread.id)
-      : undefined;
-
   const activeFriends = snapshot.friends.filter((f) => !f.removedByPeer);
+  const dmCandidateFriends = activeFriends.filter((f) => f.id !== targetDmFriend?.id);
+  const dmCandidateBots = snapshot.bots.filter((b) => b.id !== targetDmBot?.id);
+  const totalDmPicked = dmPickedFriendIds.length + dmPickedBotIds.length;
 
   return (
     <div className="tp-sheet-backdrop" onClick={onClose}>
@@ -261,7 +436,7 @@ export function ChatInspectorSheet({
                 onClick={() => setTab("members")}
                 className={`tp-capsule-pill ${tab === "members" ? "is-active" : ""}`}
               >
-                成员
+                {t("dock.members", "成员")}
               </button>
               <button
                 type="button"
@@ -275,14 +450,14 @@ export function ChatInspectorSheet({
                 onClick={() => setTab("tasks")}
                 className={`tp-capsule-pill ${tab === "tasks" ? "is-active" : ""}`}
               >
-                任务 {threadTasks.length + threadDiffs.length > 0 ? `· ${threadTasks.length + threadDiffs.length}` : ""}
+                {t("dock.tasks", "任务")} {threadTasks.length + threadDiffs.length > 0 ? `· ${threadTasks.length + threadDiffs.length}` : ""}
               </button>
               <button
                 type="button"
                 onClick={() => setTab("settings")}
                 className={`tp-capsule-pill ${tab === "settings" ? "is-active" : ""}`}
               >
-                设置
+                {t("dock.settings", "设置")}
               </button>
             </div>
           </div>
@@ -290,14 +465,146 @@ export function ChatInspectorSheet({
 
         {/* Scrollable Body */}
         <div className="tp-scroll-y" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* TAB 1: MEMBERS */}
+          {/* TAB 1: MEMBERS (Humans Always First!) */}
           {tab === "members" && (
             <>
               {group ? (
                 <>
-                  {/* AI Bots in Group + Add/Remove */}
+                  {/* 1. Human Members & P2P Friends FIRST */}
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)", marginBottom: 8 }}>
+                    <div style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-3)", marginBottom: 8 }}>
+                      群内人类成员（{friendIds.length + 1}）
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div
+                        style={{
+                          padding: "9px 11px",
+                          borderRadius: 13,
+                          border: "1px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 9,
+                        }}
+                      >
+                        <PersonAvatar name={snapshot.me.name} avatarUrl={snapshot.me.avatarUrl} size={26} online />
+                        <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                          {snapshot.me.name}（我 · {snapshot.me.deviceName}）
+                        </span>
+                      </div>
+
+                      {snapshot.friends
+                        .filter((f) => friendIds.includes(f.id))
+                        .map((f) => (
+                          <div
+                            key={f.id}
+                            style={{
+                              padding: "9px 11px",
+                              borderRadius: 13,
+                              border: "1px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                              <PersonAvatar
+                                name={f.name}
+                                avatarUrl={f.avatarUrl}
+                                size={26}
+                                online={f.status === "online"}
+                              />
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>{f.name}</div>
+                                <div style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                                  {f.status === "online"
+                                    ? "P2P 在线"
+                                    : f.lastSeenAt
+                                      ? `离线 · 最后在线 ${formatShortTime(f.lastSeenAt)}`
+                                      : "离线"}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void removeFriend(f.id)}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink-2)",
+                                fontSize: 11.5,
+                                fontWeight: 400,
+                                gap: 4,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <UserMinus size={11.5} />
+                              <span>移出</span>
+                            </button>
+                          </div>
+                        ))}
+
+                      {activeFriends
+                        .filter((f) => !friendIds.includes(f.id) && (!project || project.memberFriendIds.includes(f.id)))
+                        .map((f) => (
+                          <div
+                            key={f.id}
+                            style={{
+                              padding: "9px 11px",
+                              borderRadius: 13,
+                              border: "1px dashed var(--m-border)",
+                              background: "var(--m-surface)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                              <PersonAvatar
+                                name={f.name}
+                                avatarUrl={f.avatarUrl}
+                                size={24}
+                                online={f.status === "online"}
+                              />
+                              <span style={{ fontSize: 13.5, fontWeight: 400, color: "var(--m-ink)" }}>{f.name}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void pullFriend(f.id)}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "none",
+                                background: "var(--m-capsule-bg)",
+                                color: "var(--m-capsule-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                gap: 4,
+                                flexShrink: 0,
+                              }}
+                            >
+                              <UserPlus size={11.5} />
+                              <span>邀请</span>
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+
+                  {/* 2. AI Bots in Group SECOND */}
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-3)", marginBottom: 8 }}>
                       群内 AI 成员（{botIds.length}）
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -337,7 +644,7 @@ export function ChatInspectorSheet({
                                     <span
                                       style={{
                                         fontSize: 10,
-                                        fontWeight: 500,
+                                        fontWeight: 400,
                                         padding: "1px 6px",
                                         borderRadius: 999,
                                         border: "0.5px solid var(--m-border)",
@@ -353,6 +660,7 @@ export function ChatInspectorSheet({
                                 <div
                                   style={{
                                     fontSize: 11.5,
+                                    fontWeight: 400,
                                     color: "var(--m-ink-3)",
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
@@ -376,7 +684,7 @@ export function ChatInspectorSheet({
                                     background: "var(--m-surface)",
                                     color: "var(--m-ink-2)",
                                     fontSize: 11.5,
-                                    fontWeight: 500,
+                                    fontWeight: 400,
                                     gap: 4,
                                     flexShrink: 0,
                                   }}
@@ -416,7 +724,7 @@ export function ChatInspectorSheet({
                                       <span
                                         style={{
                                           fontSize: 10,
-                                          fontWeight: 500,
+                                          fontWeight: 400,
                                           padding: "1px 6px",
                                           borderRadius: 999,
                                           border: "0.5px solid var(--m-border)",
@@ -429,7 +737,7 @@ export function ChatInspectorSheet({
                                       </span>
                                     )}
                                   </div>
-                                  <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>{b.model || b.engine}</div>
+                                  <div style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>{b.model || b.engine}</div>
                                 </div>
                               </div>
                               <button
@@ -458,13 +766,30 @@ export function ChatInspectorSheet({
                         })}
                     </div>
                   </div>
-
-                  {/* Human Members & P2P Friends + Invite/Remove */}
-                  <div>
-                    <div style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)", marginBottom: 8 }}>
-                      群内人类成员（{friendIds.length + 1}）
+                </>
+              ) : (
+                /* DM View: Current Participant + Add Members to Auto-Create Group (Humans First) */
+                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-3)" }}>当前会话成员</div>
+                    <div
+                      style={{
+                        padding: "9px 11px",
+                        borderRadius: 13,
+                        border: "1px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 9,
+                      }}
+                    >
+                      <PersonAvatar name={snapshot.me.name} avatarUrl={snapshot.me.avatarUrl} size={26} online />
+                      <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        {snapshot.me.name}（我）
+                      </span>
                     </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+
+                    {targetDmFriend && (
                       <div
                         style={{
                           padding: "9px 11px",
@@ -476,170 +801,234 @@ export function ChatInspectorSheet({
                           gap: 9,
                         }}
                       >
-                        <PersonAvatar name={snapshot.me.name} avatarUrl={snapshot.me.avatarUrl} size={26} online />
-                        <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--m-ink)" }}>
-                          {snapshot.me.name}（我 · {snapshot.me.deviceName}）
+                        <PersonAvatar
+                          name={targetDmFriend.name}
+                          avatarUrl={targetDmFriend.avatarUrl}
+                          size={28}
+                          online={targetDmFriend.status === "online"}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                            {targetDmFriend.name}
+                          </div>
+                          <div style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                            {targetDmFriend.status === "online" ? "P2P 在线" : "离线"}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {targetDmBot && (
+                      <div
+                        style={{
+                          padding: "9px 11px",
+                          borderRadius: 13,
+                          border: "1px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <BotAvatar bot={targetDmBot} size={28} showBusyDot />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                              {targetDmBot.name}
+                            </span>
+                            {targetDmBot.isRemoteFriendBot === true && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 400,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  border: "0.5px solid var(--m-border)",
+                                  background: "var(--m-subtle)",
+                                  color: "var(--m-ink-2)",
+                                }}
+                              >
+                                来自 {targetDmBot.ownerName || "好友"}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            {targetDmBot.model || targetDmBot.engine} · {targetDmBot.ownerDeviceName}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Add Members from DM -> Auto-Create Group */}
+                  {(dmCandidateFriends.length > 0 || dmCandidateBots.length > 0) && (
+                    <div
+                      style={{
+                        padding: 12,
+                        borderRadius: 14,
+                        border: "1px solid var(--m-border)",
+                        background: "var(--m-card-soft)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 11,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontSize: 12.5,
+                            fontWeight: 500,
+                            color: "var(--m-ink)",
+                          }}
+                        >
+                          <Users size={13.5} strokeWidth={1.8} />
+                          <span>拉人建群</span>
+                        </span>
+                        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                          选择成员自动创建群聊
                         </span>
                       </div>
 
-                      {snapshot.friends
-                        .filter((f) => friendIds.includes(f.id))
-                        .map((f) => (
-                          <div
-                            key={f.id}
-                            style={{
-                              padding: "9px 11px",
-                              borderRadius: 13,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                              <PersonAvatar
-                                name={f.name}
-                                avatarUrl={f.avatarUrl}
-                                size={26}
-                                online={f.status === "online"}
-                              />
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--m-ink)" }}>{f.name}</div>
-                                <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
-                                  {f.status === "online"
-                                    ? "P2P 在线"
-                                    : f.lastSeenAt
-                                      ? `离线 · 最后在线 ${formatShortTime(f.lastSeenAt)}`
-                                      : "离线"}
-                                </div>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void removeFriend(f.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-surface)",
-                                color: "var(--m-ink-2)",
-                                fontSize: 11.5,
-                                fontWeight: 550,
-                                gap: 4,
-                                flexShrink: 0,
-                              }}
-                            >
-                              <UserMinus size={11.5} />
-                              <span>移出</span>
-                            </button>
+                      {/* Real Human Friends FIRST */}
+                      {dmCandidateFriends.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink-3)" }}>
+                            真实好友（已选 {dmPickedFriendIds.length}）
                           </div>
-                        ))}
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {dmCandidateFriends.map((f) => {
+                              const picked = dmPickedFriendIds.includes(f.id);
+                              return (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  onClick={() => toggleDmFriend(f.id)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 32,
+                                    minHeight: 32,
+                                    padding: "0 10px 0 5px",
+                                    borderRadius: 999,
+                                    border: picked ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                    background: picked ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                    color: picked ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                    fontSize: 12,
+                                    fontWeight: picked ? 500 : 400,
+                                    gap: 6,
+                                  }}
+                                >
+                                  <PersonAvatar
+                                    name={f.name}
+                                    avatarUrl={f.avatarUrl}
+                                    size={20}
+                                    online={f.status === "online"}
+                                  />
+                                  <span>{f.name}</span>
+                                  {picked && <Check size={11.5} strokeWidth={2.2} />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
-                      {activeFriends
-                        .filter((f) => !friendIds.includes(f.id) && (!project || project.memberFriendIds.includes(f.id)))
-                        .map((f) => (
-                          <div
-                            key={f.id}
-                            style={{
-                              padding: "9px 11px",
-                              borderRadius: 13,
-                              border: "1px dashed var(--m-border)",
-                              background: "var(--m-surface)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                              <PersonAvatar
-                                name={f.name}
-                                avatarUrl={f.avatarUrl}
-                                size={24}
-                                online={f.status === "online"}
-                              />
-                              <span style={{ fontSize: 13.5, color: "var(--m-ink)" }}>{f.name}</span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void pullFriend(f.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-surface)",
-                                color: "var(--m-ink)",
-                                fontSize: 11.5,
-                                fontWeight: 600,
-                                gap: 4,
-                                flexShrink: 0,
-                              }}
-                            >
-                              <UserPlus size={11.5} />
-                              <span>邀请</span>
-                            </button>
+                      {/* AI Bots SECOND */}
+                      {dmCandidateBots.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink-3)" }}>
+                            AI 成员（已选 {dmPickedBotIds.length}）
                           </div>
-                        ))}
-                    </div>
-                  </div>
-                </>
-              ) : targetDmBot ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div
-                    style={{
-                      padding: "11px 12px",
-                      borderRadius: 13,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 10,
-                    }}
-                  >
-                    <BotAvatar bot={targetDmBot} size={32} showBusyDot />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 14, fontWeight: 500, color: "var(--m-ink)" }}>
-                          {targetDmBot.name}
-                        </span>
-                        {targetDmBot.isRemoteFriendBot === true && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              border: "0.5px solid var(--m-border)",
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-2)",
-                            }}
-                          >
-                            来自 {targetDmBot.ownerName || "好友"}
-                          </span>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {dmCandidateBots.map((b) => {
+                              const picked = dmPickedBotIds.includes(b.id);
+                              return (
+                                <button
+                                  key={b.id}
+                                  type="button"
+                                  onClick={() => toggleDmBot(b.id)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 32,
+                                    minHeight: 32,
+                                    padding: "0 10px 0 5px",
+                                    borderRadius: 999,
+                                    border: picked ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                    background: picked ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                    color: picked ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                    fontSize: 12,
+                                    fontWeight: picked ? 500 : 400,
+                                    gap: 6,
+                                  }}
+                                >
+                                  <BotAvatar bot={b} size={20} />
+                                  <span>{b.name}</span>
+                                  {picked && <Check size={11.5} strokeWidth={2.2} />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {totalDmPicked > 0 && (
+                        <input
+                          value={dmGroupNameDraft}
+                          onChange={(e) => setDmGroupNameDraft(e.target.value)}
+                          placeholder="群聊名称（选填，留空自动命名）"
+                          style={{
+                            width: "100%",
+                            height: 36,
+                            borderRadius: 10,
+                            padding: "0 11px",
+                            border: "1px solid var(--m-border)",
+                            background: "var(--m-surface)",
+                            color: "var(--m-ink)",
+                            fontSize: 13,
+                            outline: "none",
+                          }}
+                        />
+                      )}
+
+                      {dmGroupError && (
+                        <div style={{ fontSize: 12, color: "#DC2626", fontWeight: 400 }}>{dmGroupError}</div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={totalDmPicked === 0 || creatingDmGroup}
+                        onClick={() => void handleCreateGroupFromDm()}
+                        className="tp-tap"
+                        style={{
+                          height: 36,
+                          minHeight: 36,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 13,
+                          fontWeight: 500,
+                          gap: 6,
+                          opacity: totalDmPicked > 0 && !creatingDmGroup ? 1 : 0.4,
+                        }}
+                      >
+                        {creatingDmGroup ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <UserPlus size={13} strokeWidth={1.9} />
                         )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                        {targetDmBot.model || targetDmBot.engine} · {targetDmBot.ownerDeviceName}
-                      </div>
+                        <span>
+                          {creatingDmGroup
+                            ? "正在创建群聊…"
+                            : totalDmPicked > 0
+                              ? `创建群聊（+${totalDmPicked}）`
+                              : "选择成员后自动建群"}
+                        </span>
+                      </button>
                     </div>
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", lineHeight: 1.55 }}>
-                    {targetDmBot.isRemoteFriendBot === true
-                      ? `该机器人来自好友 ${targetDmBot.ownerName || ""}，仅支持查看与对话，无法编辑或删除。`
-                      : `当前为与 ${targetDmBot.name} 的直连私聊会话。如需多人或多 AI 协同，可新建群聊并拉入成员。`}
-                  </div>
-                </div>
-              ) : (
-                <div style={{ fontSize: 13.5, color: "var(--m-ink-2)", lineHeight: 1.6 }}>
-                  当前为直连私聊会话（{thread.title}）。如需多人或多 AI 协同，可新建群聊并拉入成员。
+                  )}
                 </div>
               )}
             </>
@@ -817,7 +1206,9 @@ export function ChatInspectorSheet({
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Pin size={15} style={{ color: "var(--m-ink-2)" }} />
-                  <span style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>置顶该会话</span>
+                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                    {t("settings.pin_chat", "置顶聊天")}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -849,6 +1240,164 @@ export function ChatInspectorSheet({
                   />
                 </button>
               </div>
+
+              {/* Personal Assistant Proactive Heartbeat (ONLY on Personal Assistant DM) */}
+              {isPersonalAssistantDm && (
+                <div
+                  style={{
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    padding: "12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <Activity size={15} strokeWidth={1.85} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                      <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        {isZhCn ? "主动心跳" : t("settings.heartbeat", "Assistant Heartbeat")}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={heartbeat.enabled}
+                      disabled={heartbeatSaving}
+                      onClick={() => void handleToggleHeartbeat()}
+                      style={{
+                        width: 44,
+                        height: 26,
+                        borderRadius: 999,
+                        border: "none",
+                        padding: 3,
+                        background: heartbeat.enabled ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: heartbeat.enabled ? "flex-end" : "flex-start",
+                        cursor: "pointer",
+                        transition: "background-color 140ms ease",
+                        opacity: heartbeatSaving ? 0.65 : 1,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 999,
+                          background: heartbeat.enabled ? "var(--m-capsule-ink)" : "var(--m-surface)",
+                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                        }}
+                      />
+                    </button>
+                  </div>
+
+                  <div style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                    {t(
+                      "settings.heartbeat_desc",
+                      "按固定频率巡检收件箱与已连接渠道，仅汇总真正需要你处理的事项",
+                    )}
+                  </div>
+
+                  {/* Interval selector */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-2)" }}>
+                      {t("settings.interval_minutes", "巡检间隔（分钟）")}
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      {[15, 30, 60, 120].map((min) => {
+                        const active = heartbeat.intervalMinutes === min;
+                        return (
+                          <button
+                            key={min}
+                            type="button"
+                            disabled={heartbeatSaving}
+                            onClick={() => void handleHeartbeatInterval(min)}
+                            className="tp-tap tp-tabular"
+                            style={{
+                              height: 26,
+                              minHeight: 26,
+                              padding: "0 9px",
+                              borderRadius: 999,
+                              border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                              background: active ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
+                              color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                              fontSize: 11.5,
+                              fontWeight: active ? 500 : 400,
+                            }}
+                          >
+                            {min}m
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {heartbeat.quietHoursStart && heartbeat.quietHoursEnd && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12, color: "var(--m-ink-3)" }}>
+                      <span>{t("settings.quiet_hours", "免打扰时段")}</span>
+                      <span className="tp-tabular">
+                        {heartbeat.quietHoursStart}–{heartbeat.quietHoursEnd}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Run Heartbeat Now trigger */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
+                    <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                      {heartbeat.lastRunAt ? `上次巡检 ${formatShortTime(heartbeat.lastRunAt)}` : "尚未运行巡检"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={heartbeatRunning}
+                      onClick={() => void handleRunHeartbeatNow()}
+                      className="tp-tap"
+                      style={{
+                        height: 30,
+                        minHeight: 30,
+                        padding: "0 12px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: "var(--m-capsule-bg)",
+                        color: "var(--m-capsule-ink)",
+                        fontSize: 12,
+                        fontWeight: 500,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        opacity: heartbeatRunning ? 0.6 : 1,
+                      }}
+                    >
+                      {heartbeatRunning ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <RefreshCw size={12} strokeWidth={1.8} />
+                      )}
+                      <span>{isZhCn ? "立即巡检" : t("inbox.run_scan", "Scan Now")}</span>
+                    </button>
+                  </div>
+
+                  {(heartbeatRunNotice || heartbeat.lastSummary) && (
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 10,
+                        background: "var(--m-card-soft)",
+                        border: "0.5px solid var(--m-hairline)",
+                        fontSize: 12,
+                        fontWeight: 400,
+                        color: "var(--m-ink-2)",
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {heartbeatRunNotice || heartbeat.lastSummary}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Compact Context */}
               <button

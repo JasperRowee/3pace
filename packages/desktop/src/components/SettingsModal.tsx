@@ -15,6 +15,7 @@ import {
 } from "../lib/api.ts";
 import { applyTtsPrefs } from "../lib/tts.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { useI18n } from "../state/I18nContext.tsx";
 import { AiSettingsTab } from "./settings/AiSettingsTab.tsx";
 import { ConnectSettingsTab } from "./settings/ConnectSettingsTab.tsx";
 import { DataSettingsTab } from "./settings/DataSettingsTab.tsx";
@@ -61,6 +62,7 @@ function applyAppearancePrefs(appearance: UserSettingsClient["appearance"]): voi
 
 export function SettingsModal() {
   const { snapshot, settingsOpen, setSettingsOpen, setMobilePreviewOpen, theme, setTheme, refreshSnapshot } = useAppState();
+  const { t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>("general");
 
   const [settings, setSettings] = useState<UserSettingsClient>({
@@ -285,7 +287,7 @@ export function SettingsModal() {
   };
 
   return (
-    <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} title="设置" widthClass="max-w-[880px]">
+    <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} title={t("nav.settings", "设置")} widthClass="max-w-[880px]">
       <div className="flex h-[600px] max-h-[80vh] gap-6 overflow-hidden">
         <nav
           className="flex w-[196px] shrink-0 flex-col gap-0.5 pr-4"
@@ -293,6 +295,7 @@ export function SettingsModal() {
         >
           {TABS.map(({ id, label, Icon }) => {
             const active = tab === id;
+            const localizedLabel = id === "general" ? t("settings.general", label) : label;
             return (
               <button
                 key={id}
@@ -306,7 +309,7 @@ export function SettingsModal() {
                 }}
               >
                 <Icon size={15} strokeWidth={1.65} />
-                <span>{label}</span>
+                <span>{localizedLabel}</span>
               </button>
             );
           })}

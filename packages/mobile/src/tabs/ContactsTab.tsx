@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { AddFriendSheet, type LookedUpPeerProfile } from "./AddFriendSheet.tsx";
@@ -121,6 +122,7 @@ export function ContactsTab({
   onOpenThread,
   onOpenMe,
 }: ContactsTabProps) {
+  const { t } = useMobileI18n();
   const [section, setSection] = useState<"friends" | "bots" | "projects">("friends");
   const [addFriendOpen, setAddFriendOpen] = useState(false);
 
@@ -348,7 +350,7 @@ export function ContactsTab({
       }}
     >
       <MobileRootHeader
-        title="通讯录"
+        title={t("nav.contacts", "通讯录")}
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         connectionState={connectionState}

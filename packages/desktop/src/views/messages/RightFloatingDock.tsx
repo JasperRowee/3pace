@@ -1,6 +1,8 @@
 import type {
   ArtifactItem,
+  AssistantHeartbeatConfig,
   Bot,
+  DefaultResponderMode,
   DocItem,
   GroupSharedScreenState,
   ReviewDiffItem,
@@ -8,11 +10,24 @@ import type {
   SharedScreenKind,
   SubagentRun,
   TaskLineItem,
+  TerminalActivityItem,
 } from "@3pace/shared";
-import { BotAvatar, GroupAvatar, cn } from "@3pace/ui";
 import {
+  Badge,
+  BotAvatar,
+  Button,
+  Checkbox,
+  GroupAvatar,
+  PersonAvatar,
+  SelectMenu,
+  Switch,
+  cn,
+} from "@3pace/ui";
+import {
+  Activity,
   AlertCircle,
   ArrowLeft,
+  AtSign,
   BookOpen,
   Check,
   CheckCircle2,
@@ -21,6 +36,7 @@ import {
   Circle,
   Clock,
   Compass,
+  EyeOff,
   FileCode2,
   FileSpreadsheet,
   FileText,
@@ -28,23 +44,31 @@ import {
   Loader2,
   Lock,
   Maximize2,
+  Minimize2,
   Monitor,
   PanelRight,
+  Pencil,
   PictureInPicture2,
   Play,
+  Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Square,
   Terminal,
+  Trash2,
+  UserMinus,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { DockMembersTab, DockSettingsTab } from "./DockTaskAndLive.tsx";
+import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
 import { stripMarkdownFileLinks } from "./LiveTaskCard.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import {
@@ -52,6 +76,11 @@ import {
   SharedScreenSurface,
   type ScreenDisplayMode,
 } from "./SharedScreenSurface.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:"
+    ? "http://127.0.0.1:19300"
+    : "";
 
 export type DockSection = "screen" | "files" | "members" | "settings" | "tasks" | "terminal";
 
@@ -306,64 +335,208 @@ export function StandaloneFileSidebar({
 }
 
 /* -------------------------------------------------------------------------- */
-/* Inline Terminal Panel (ONLY 重置 button — NO fullscreen/sidebar buttons)    */
+/* Inline Terminal Panel (Light Surface · Multi-line · Agent Takeover Stream) */
 /* -------------------------------------------------------------------------- */
 
-function InlineTerminalPanel({ threadId }: { threadId: string }) {
+function InlineTerminalPanel({
+  threadId,
+  pendingCommand,
+  onConsumePendingCommand,
+}: {
+  threadId: string;
+  pendingCommand?: { id: number; command: string } | null;
+  onConsumePendingCommand?: () => void;
+}) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [cmdInput, setCmdInput] = useState("");
   const [runningCmd, setRunningCmd] = useState(false);
   const [resetEpoch, setResetEpoch] = useState(0);
-  const [localLines, setLocalLines] = useState<string[]>([]);
-  const logViewportRef = useRef<HTMLPreElement | null>(null);
+  const [activities, setActivities] = useState<TerminalActivityItem[]>([]);
+  const logViewportRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const orderedProcesses = useMemo(() => {
-    return [...snapshot.processes]
-      .filter((p) => p.startedAt >= resetEpoch)
-      .sort((a, b) => {
-        const aMatch = a.threadId === threadId ? 1 : 0;
-        const bMatch = b.threadId === threadId ? 1 : 0;
-        if (aMatch !== bMatch) return bMatch - aMatch;
-        const aRun = a.status === "running" ? 1 : 0;
-        const bRun = b.status === "running" ? 1 : 0;
-        if (aRun !== bRun) return bRun - aRun;
-        return b.startedAt - a.startedAt;
-      });
-  }, [snapshot.processes, threadId, resetEpoch]);
-
-  const activeProc = orderedProcesses[0];
-
-  const outputText = useMemo(() => {
-    const parts: string[] = [];
-    if (activeProc) {
-      parts.push(`$ ${activeProc.command}`);
-      if (activeProc.logs.length > 0) {
-        parts.push(...activeProc.logs.slice(-80));
-      } else {
-        parts.push("(等待输出…)");
+  const upsertActivity = useCallback((incoming: TerminalActivityItem) => {
+    setActivities((prev) => {
+      const idx = prev.findIndex((item) => item.id === incoming.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = incoming;
+        return next;
       }
-    }
-    if (localLines.length > 0) {
-      parts.push(...localLines);
-    }
-    return parts.join("\n");
-  }, [activeProc, localLines]);
+      return [...prev, incoming].slice(-80);
+    });
+  }, []);
+
+  // Load thread terminal activities on mount & thread switch
+  useEffect(() => {
+    let cancelled = false;
+    setResetEpoch(0);
+    void desktopApi.fetchThreadTerminalActivity(threadId).then((items) => {
+      if (!cancelled) {
+        setActivities(items);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId]);
+
+  // Live SSE subscription for Agent/User terminal_activity events
+  useEffect(() => {
+    const unsubscribe = desktopApi.subscribeEvents((ev) => {
+      if (ev.type === "terminal_activity" && ev.activity.threadId === threadId) {
+        upsertActivity(ev.activity);
+      }
+    });
+    return () => unsubscribe();
+  }, [threadId, upsertActivity]);
+
+  // Consume one-click "发送到终端" command from chat code blocks
+  useEffect(() => {
+    if (!pendingCommand) return;
+    setCmdInput(pendingCommand.command);
+    onConsumePendingCommand?.();
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  }, [pendingCommand, onConsumePendingCommand]);
+
+  // Auto-size multi-line textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(22, Math.min(116, el.scrollHeight))}px`;
+  }, [cmdInput]);
+
+  const visibleActivities = useMemo(
+    () =>
+      activities
+        .filter((item) => item.at >= resetEpoch)
+        .sort((a, b) => a.at - b.at),
+    [activities, resetEpoch],
+  );
+
+  const fallbackProcesses = useMemo(() => {
+    if (visibleActivities.length > 0) return [];
+    return [...snapshot.processes]
+      .filter((p) => p.threadId === threadId && p.startedAt >= resetEpoch)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .slice(-6);
+  }, [visibleActivities.length, snapshot.processes, threadId, resetEpoch]);
+
+  const agentRunning = useMemo(
+    () => visibleActivities.some((a) => a.actor === "agent" && a.status === "running"),
+    [visibleActivities],
+  );
+  const hasAgentHistory = useMemo(
+    () => visibleActivities.some((a) => a.actor === "agent"),
+    [visibleActivities],
+  );
+
+  // Gentle fallback sync while an agent command is actively running
+  useEffect(() => {
+    if (!agentRunning) return;
+    const timer = window.setInterval(() => {
+      void desktopApi.fetchThreadTerminalActivity(threadId).then((items) => {
+        if (items.length > 0) setActivities(items);
+      });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [agentRunning, threadId]);
 
   useEffect(() => {
     const el = logViewportRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [outputText]);
+  }, [visibleActivities, fallbackProcesses]);
 
   const handleExec = async () => {
-    const cmd = cmdInput.trim();
-    if (!cmd || runningCmd) return;
+    const raw = cmdInput.trim();
+    if (!raw || runningCmd) return;
     setCmdInput("");
     setRunningCmd(true);
+
+    const firstNonComment =
+      raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0 && !l.startsWith("#")) ?? raw.split(/\r?\n/)[0] ?? raw;
+    const tempId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const actorName = snapshot.me?.name?.trim() || "用户";
+
+    upsertActivity({
+      id: tempId,
+      threadId,
+      actor: "user",
+      actorName,
+      command: raw,
+      output: "",
+      exitCode: null,
+      status: "running",
+      at: Date.now(),
+    });
+
     try {
-      await desktopApi.execProcess({ command: cmd, threadId, title: cmd });
+      const res = await fetch(`${API_ORIGIN}/api/processes/exec`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command: raw,
+          threadId,
+          title: firstNonComment.slice(0, 80),
+          actor: "user",
+          actorName,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        output?: string;
+        exitCode?: number | null;
+        error?: string;
+        activity?: TerminalActivityItem;
+      } | null;
+
+      if (data?.activity) {
+        setActivities((prev) => {
+          const withoutTemp = prev.filter((item) => item.id !== tempId);
+          const existingIdx = withoutTemp.findIndex((item) => item.id === data.activity!.id);
+          if (existingIdx >= 0) {
+            const copy = [...withoutTemp];
+            copy[existingIdx] = data.activity!;
+            return copy;
+          }
+          return [...withoutTemp, data.activity!].slice(-80);
+        });
+      } else {
+        upsertActivity({
+          id: tempId,
+          threadId,
+          actor: "user",
+          actorName,
+          command: raw,
+          output: data?.output || data?.error || (res.ok ? "" : "命令执行失败"),
+          exitCode: typeof data?.exitCode === "number" ? data.exitCode : res.ok ? 0 : 1,
+          status: res.ok && data?.ok !== false ? "done" : "error",
+          at: Date.now(),
+        });
+      }
       await refreshSnapshot();
     } catch {
-      setLocalLines((prev) => [...prev, `$ ${cmd}`, "命令执行失败"]);
+      upsertActivity({
+        id: tempId,
+        threadId,
+        actor: "user",
+        actorName,
+        command: raw,
+        output: "命令执行失败，请检查本地服务连接",
+        exitCode: 1,
+        status: "error",
+        at: Date.now(),
+      });
     } finally {
       setRunningCmd(false);
     }
@@ -371,28 +544,49 @@ function InlineTerminalPanel({ threadId }: { threadId: string }) {
 
   const handleReset = () => {
     setResetEpoch(Date.now());
-    setLocalLines([]);
     setCmdInput("");
   };
 
+  const isMultiLine = cmdInput.includes("\n");
+
   return (
     <div className="flex flex-col gap-2 px-2.5 pb-2.5 pt-2">
-      {/* Header with ONLY 重置 button */}
+      {/* Header with ONLY 重置 button + live Agent takeover indicator */}
       <div className="flex items-center justify-between gap-2 px-0.5">
-        <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-          <Terminal size={12.5} strokeWidth={1.75} className="text-[var(--ink-tertiary)]" />
-          <span>终端</span>
-          {activeProc?.status === "running" ? (
+        <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          <Terminal size={12.5} strokeWidth={1.75} className="shrink-0 text-[var(--ink-tertiary)]" />
+          <span className="shrink-0">终端</span>
+          {agentRunning ? (
             <span
-              className="h-1.5 w-1.5 rounded-full animate-pulse"
-              style={{ background: "var(--status-online)" }}
-            />
+              className="inline-flex min-w-0 items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px] font-normal text-[var(--ink-primary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                style={{ background: "var(--status-online)" }}
+              />
+              <span className="truncate">Agent 正在操作终端</span>
+            </span>
+          ) : hasAgentHistory ? (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-[1px] text-[10px] font-normal text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              Agent 执行记录
+            </span>
           ) : null}
         </span>
+
         <button
           type="button"
           onClick={handleReset}
-          className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
           style={{
             background: "var(--bg-subtle)",
             border: "0.5px solid var(--edge-hairline)",
@@ -403,51 +597,152 @@ function InlineTerminalPanel({ threadId }: { threadId: string }) {
         </button>
       </div>
 
-      {/* Console Log Viewport */}
-      <pre
+      {/* Crisp Light/White Monochrome Terminal Log Surface */}
+      <div
         ref={logViewportRef}
-        className="font-mono-code m-0 h-[210px] w-full overflow-y-auto rounded-[10px] p-2.5 text-[10.5px] leading-[1.55] whitespace-pre-wrap break-words"
+        className="font-mono-code flex h-[220px] w-full flex-col gap-2 overflow-y-auto rounded-[10px] p-2.5 text-[11px] leading-[1.55]"
         style={{
-          background: "#141416",
-          color: "#dcdce0",
-          border: "0.5px solid var(--edge-strong)",
+          background: "var(--bg-canvas)",
+          color: "var(--ink-primary)",
+          border: "0.5px solid var(--edge-hairline)",
         }}
       >
-        {outputText || "$ 就绪 · 输入命令并回车运行"}
-      </pre>
+        {visibleActivities.length === 0 && fallbackProcesses.length === 0 ? (
+          <div className="flex h-full flex-col items-start justify-start gap-1 text-[11px] text-[var(--ink-muted)] select-none">
+            <span>$ 就绪 · 支持粘贴多行命令与 # 注释</span>
+            <span className="text-[10px]">Agent 在当前会话执行命令时也会实时同步显示</span>
+          </div>
+        ) : visibleActivities.length > 0 ? (
+          visibleActivities.map((item) => {
+            const isAgent = item.actor === "agent";
+            return (
+              <div
+                key={item.id}
+                className="flex flex-col gap-1 pb-2 last:pb-0"
+                style={{
+                  borderBottom: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {isAgent ? (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-[1px] font-sans text-[9.5px] font-medium text-[var(--ink-primary)]"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <Activity size={9} />
+                        <span>Agent · {item.actorName}</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-medium text-[var(--ink-tertiary)]">$</span>
+                    )}
+                    <span className="tp-tabular text-[9.5px] text-[var(--ink-muted)]">
+                      {formatRelativeTime(item.at)}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 text-[9.5px]">
+                    {item.status === "running" ? (
+                      <span className="inline-flex items-center gap-1 text-[var(--ink-secondary)]">
+                        <Loader2 size={9.5} className="animate-spin" />
+                        <span>执行中</span>
+                      </span>
+                    ) : item.status === "error" || (item.exitCode !== null && item.exitCode !== 0) ? (
+                      <span style={{ color: "var(--status-danger)" }}>
+                        exit {item.exitCode ?? 1}
+                      </span>
+                    ) : (
+                      <span className="text-[var(--ink-muted)]">完成</span>
+                    )}
+                  </span>
+                </div>
 
-      {/* Command Input Bar */}
+                <pre className="m-0 whitespace-pre-wrap break-all text-[11px] font-medium text-[var(--ink-primary)]">
+                  {isAgent ? `$ ${item.command}` : item.command}
+                </pre>
+
+                {item.output ? (
+                  <pre className="m-0 whitespace-pre-wrap break-words text-[10.5px] leading-[1.5] text-[var(--ink-secondary)]">
+                    {item.output}
+                  </pre>
+                ) : item.status === "running" ? (
+                  <span className="text-[10px] text-[var(--ink-muted)]">(等待输出…)</span>
+                ) : null}
+              </div>
+            );
+          })
+        ) : (
+          fallbackProcesses.map((proc) => (
+            <div
+              key={proc.id}
+              className="flex flex-col gap-1 pb-2 last:pb-0"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <pre className="m-0 whitespace-pre-wrap break-all text-[11px] font-medium text-[var(--ink-primary)]">
+                $ {proc.command}
+              </pre>
+              <pre className="m-0 whitespace-pre-wrap break-words text-[10.5px] leading-[1.5] text-[var(--ink-secondary)]">
+                {proc.logs.length > 0 ? proc.logs.slice(-60).join("\n") : "(等待输出…)"}
+              </pre>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Multi-Line Command Input Surface */}
       <div
-        className="flex items-center gap-1.5 rounded-[9px] px-2.5 py-1.5"
+        className="flex flex-col gap-1.5 rounded-[10px] px-2.5 py-2"
         style={{
           background: "var(--bg-canvas)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
-        <span className="font-mono-code shrink-0 text-[11.5px] text-[var(--ink-muted)]">$</span>
-        <input
-          type="text"
-          value={cmdInput}
-          onChange={(e) => setCmdInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void handleExec();
-          }}
-          placeholder="输入命令并回车…"
-          className="font-mono-code min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--ink-primary)] outline-none"
-        />
-        <button
-          type="button"
-          disabled={!cmdInput.trim() || runningCmd}
-          onClick={() => void handleExec()}
-          className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[10.5px] font-medium transition-opacity disabled:opacity-40"
-          style={{
-            background: "var(--ink-primary)",
-            color: "var(--bg-canvas)",
-          }}
-        >
-          <Play size={9.5} />
-          <span>运行</span>
-        </button>
+        <div className="flex items-start gap-1.5">
+          <span className="font-mono-code mt-[2px] shrink-0 text-[11.5px] text-[var(--ink-muted)]">
+            $
+          </span>
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={cmdInput}
+            onChange={(e) => setCmdInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") {
+                if (e.metaKey || e.ctrlKey) {
+                  e.preventDefault();
+                  void handleExec();
+                } else if (!e.shiftKey && !isMultiLine) {
+                  e.preventDefault();
+                  void handleExec();
+                }
+              }
+            }}
+            placeholder="输入或粘贴多行命令（支持 # 注释）…"
+            className="font-mono-code min-w-0 flex-1 resize-none bg-transparent text-[11.5px] leading-[1.5] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <span className="text-[10px] text-[var(--ink-muted)] select-none">
+            {isMultiLine ? "⌘/Ctrl+Enter 运行多行脚本" : "Enter 运行 · Shift+Enter 换行"}
+          </span>
+          <button
+            type="button"
+            disabled={!cmdInput.trim() || runningCmd}
+            onClick={() => void handleExec()}
+            className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[10.5px] font-medium transition-opacity disabled:opacity-40"
+            style={{
+              background: "var(--ink-primary)",
+              color: "var(--bg-canvas)",
+            }}
+          >
+            {runningCmd ? <Loader2 size={9.5} className="animate-spin" /> : <Play size={9.5} />}
+            <span>{runningCmd ? "运行中" : "运行"}</span>
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -806,9 +1101,9 @@ function InlineScreenPanel({
 
   return (
     <div className="flex flex-col gap-2.5 px-2.5 pb-2.5 pt-2">
-      {/* Top: Compact Screen Viewport Box (aspect-video / ~166px tall) */}
+      {/* Top: Compact Screen Viewport Box (aspect-video / ~166px tall) with hover-only inner controls */}
       <div
-        className="relative aspect-video w-full overflow-hidden rounded-[11px]"
+        className="group/screen relative aspect-video w-full overflow-hidden rounded-[11px]"
         style={{
           background: activeKind ? "var(--bg-canvas)" : "var(--bg-subtle)",
           border: "0.5px solid var(--edge-hairline)",
@@ -851,12 +1146,16 @@ function InlineScreenPanel({
             onUpdateSharedScreen={onUpdateSharedScreen}
           />
         )}
-      </div>
 
-      {/* 3 Compact View-Mode Buttons + Subtle Close (when a screen is active) */}
-      {activeKind ? (
-        <div className="flex items-center justify-between gap-1">
-          <div className="grid flex-1 grid-cols-3 gap-1">
+        {/* Hover-only translucent controls inside the screen frame (hidden at rest, never blocks content) */}
+        {activeKind ? (
+          <div
+            className="pointer-events-none absolute top-1.5 right-1.5 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/screen:pointer-events-auto group-hover/screen:opacity-100"
+            style={{
+              background: "rgba(18, 18, 20, 0.78)",
+              border: "0.5px solid rgba(255, 255, 255, 0.16)",
+            }}
+          >
             {(
               [
                 { id: "floating" as const, label: "悬浮", Icon: PictureInPicture2 },
@@ -869,31 +1168,40 @@ function InlineScreenPanel({
                 <button
                   key={id}
                   type="button"
-                  onClick={() => onChangeDisplayMode(active ? "dock" : id)}
+                  title={label}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onChangeDisplayMode(active ? "dock" : id);
+                  }}
                   className={cn(
-                    "tp-press inline-flex h-[26px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] outline-none transition-colors",
+                    "tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 px-1.5 text-[10px] outline-none transition-colors",
                     active
-                      ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                      : "bg-[var(--bg-subtle)] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                      ? "bg-white font-medium text-[#111315]"
+                      : "bg-transparent font-normal text-white/85 hover:bg-white/15 hover:text-white",
                   )}
                 >
-                  <Icon size={11} strokeWidth={1.75} />
+                  <Icon size={10} strokeWidth={1.85} />
                   <span>{label}</span>
                 </button>
               );
             })}
+            <span className="mx-0.5 h-3 w-px bg-white/15" aria-hidden="true" />
+            <button
+              type="button"
+              title="关闭共享屏幕"
+              aria-label="关闭共享屏幕"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectScreenKind(null);
+              }}
+              className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 bg-transparent px-1.5 text-[10px] font-normal text-white/80 outline-none transition-colors hover:bg-white/15 hover:text-white"
+            >
+              <X size={10.5} strokeWidth={1.9} />
+              <span>关闭</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onSelectScreenKind(null)}
-            title="关闭共享屏幕"
-            className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 px-2 text-[11px] font-normal text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-            style={{ background: "var(--bg-subtle)" }}
-          >
-            关闭
-          </button>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
 
       {/* Bottom: 5 Vertically Stacked Screen Options */}
       <div className="flex flex-col gap-1">
@@ -1588,6 +1896,1594 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* DockMembersTab (Humans ALWAYS First + DM Add Member -> Auto-Create Group)  */
+/* -------------------------------------------------------------------------- */
+
+function DockMembersTab({
+  threadId,
+  onMentionBot,
+}: {
+  threadId: string;
+  onMentionBot?: (botName: string) => void;
+}) {
+  const { snapshot, updateGroup, refreshSnapshot, openThread } = useAppState();
+  const [showAddExisting, setShowAddExisting] = useState(false);
+  const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
+
+  // DM -> Auto-Create Group picker state
+  const [dmPickerOpen, setDmPickerOpen] = useState(false);
+  const [dmSelectedFriendIds, setDmSelectedFriendIds] = useState<string[]>([]);
+  const [dmSelectedBotIds, setDmSelectedBotIds] = useState<string[]>([]);
+  const [dmGroupNameDraft, setDmGroupNameDraft] = useState("");
+  const [creatingGroup, setCreatingGroup] = useState(false);
+
+  useEffect(() => {
+    setShowAddExisting(false);
+    setDmPickerOpen(false);
+    setDmSelectedFriendIds([]);
+    setDmSelectedBotIds([]);
+    setDmGroupNameDraft("");
+  }, [threadId]);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === threadId),
+    [snapshot.threads, threadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+  const dmFriend = useMemo(
+    () => (thread?.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
+    [thread, snapshot.friends],
+  );
+
+  const resolvedProjectId = group?.projectId ?? thread?.projectId ?? null;
+  const botMap = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
+
+  const memberBots = useMemo(
+    () =>
+      group
+        ? group.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b))
+        : dmBot
+          ? [dmBot]
+          : [],
+    [group, dmBot, botMap],
+  );
+
+  const ownMemberBots = useMemo(
+    () => memberBots.filter((b) => !b.isRemoteFriendBot),
+    [memberBots],
+  );
+  const remoteMemberBots = useMemo(
+    () => memberBots.filter((b) => Boolean(b.isRemoteFriendBot)),
+    [memberBots],
+  );
+
+  const groupFriends = useMemo(
+    () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
+    [group, snapshot.friends],
+  );
+
+  const availableFriendsToPull = useMemo(() => {
+    if (!group) return [];
+    return snapshot.friends.filter((f) => !group.memberFriendIds.includes(f.id));
+  }, [group, snapshot.friends]);
+
+  const availableBotsToPull = useMemo(() => {
+    if (!group) return [];
+    const allowed = snapshot.bots.filter(
+      (b) =>
+        !b.isRemoteFriendBot &&
+        !group.memberBotIds.includes(b.id) &&
+        isBotAllowedInProject(b, resolvedProjectId),
+    );
+    const resident = allowed.filter((b) => !isExclusiveBot(b));
+    const exclusive = allowed.filter((b) => isExclusiveBot(b));
+    return [...resident, ...exclusive];
+  }, [group, snapshot.bots, resolvedProjectId]);
+
+  // DM candidate pools (Humans FIRST, excluding current DM target)
+  const dmCandidateFriends = useMemo(
+    () => snapshot.friends.filter((f) => f.id !== dmFriend?.id),
+    [snapshot.friends, dmFriend?.id],
+  );
+  const dmCandidateBots = useMemo(
+    () => snapshot.bots.filter((b) => !b.isRemoteFriendBot && b.id !== dmBot?.id),
+    [snapshot.bots, dmBot?.id],
+  );
+
+  const handleCreateGroupFromDm = async () => {
+    if (creatingGroup) return;
+    const totalAdded = dmSelectedFriendIds.length + dmSelectedBotIds.length;
+    if (totalAdded === 0) return;
+
+    const memberFriendIds = Array.from(
+      new Set([...(dmFriend ? [dmFriend.id] : []), ...dmSelectedFriendIds]),
+    );
+    const memberBotIds = Array.from(
+      new Set([...(dmBot ? [dmBot.id] : []), ...dmSelectedBotIds]),
+    );
+
+    const participantNames: string[] = [];
+    if (dmFriend) participantNames.push(dmFriend.name);
+    for (const fid of dmSelectedFriendIds) {
+      const f = snapshot.friends.find((x) => x.id === fid);
+      if (f) participantNames.push(f.name);
+    }
+    if (dmBot) participantNames.push(dmBot.name);
+    for (const bid of dmSelectedBotIds) {
+      const b = botMap.get(bid);
+      if (b) participantNames.push(b.name);
+    }
+
+    const defaultName =
+      participantNames.length <= 3
+        ? participantNames.join("、")
+        : `${participantNames.slice(0, 3).join("、")} 等`;
+    const finalName = dmGroupNameDraft.trim() || defaultName || "协作群聊";
+
+    setCreatingGroup(true);
+    try {
+      const res = await desktopApi.createGroup({
+        name: finalName,
+        projectId: null,
+        memberFriendIds,
+        memberBotIds,
+      });
+      await refreshSnapshot();
+      setDmPickerOpen(false);
+      setDmSelectedFriendIds([]);
+      setDmSelectedBotIds([]);
+      setDmGroupNameDraft("");
+      if (res.threadId) {
+        openThread(res.threadId);
+      }
+    } finally {
+      setCreatingGroup(false);
+    }
+  };
+
+  if (!group) {
+    const dmTotalPicked = dmSelectedFriendIds.length + dmSelectedBotIds.length;
+
+    return (
+      <div className="flex flex-col gap-3">
+        {dmBot ? (
+          <div
+            className="flex flex-col gap-2.5 rounded-[13px] p-3"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <BotAvatar bot={dmBot} size={36} />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                      {dmBot.name}
+                    </span>
+                    {dmBot.isRemoteFriendBot ? (
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        来自 {dmBot.ownerName || "好友"}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                    {dmBot.title} · {formatModelLabel(dmBot.model)}
+                  </div>
+                </div>
+              </div>
+              <Badge tone={dmBot.busy ? "online" : "neutral"}>
+                {dmBot.busy ? "思考中" : "在线"}
+              </Badge>
+            </div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
+            </div>
+          </div>
+        ) : dmFriend ? (
+          <div
+            className="flex items-center justify-between gap-3 rounded-[13px] p-3"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <PersonAvatar
+                name={dmFriend.name}
+                avatarUrl={dmFriend.avatarUrl}
+                size={36}
+                online={dmFriend.status === "online"}
+              />
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {dmFriend.name}
+                </div>
+                <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                  {dmFriend.irohNodeId}
+                </div>
+              </div>
+            </div>
+            <Badge tone={dmFriend.status === "online" ? "online" : "neutral"}>
+              {dmFriend.status === "online" ? "在线" : "离线"}
+            </Badge>
+          </div>
+        ) : null}
+
+        {/* DM Add Member -> Auto-Create Group */}
+        {dmBot || dmFriend ? (
+          <div className="flex flex-col gap-2">
+            <Button
+              size="sm"
+              variant={dmPickerOpen ? "primary" : "secondary"}
+              onClick={() => setDmPickerOpen((v) => !v)}
+              className="w-full"
+            >
+              <UserPlus size={12.5} />
+              <span>{dmPickerOpen ? "收起添加成员" : "+ 添加成员（发起群聊）"}</span>
+            </Button>
+
+            {dmPickerOpen ? (
+              <div
+                className="flex flex-col gap-3 rounded-[12px] p-2.5"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
+                  选择好友或机器人后将自动包含「{dmFriend?.name ?? dmBot?.name}」创建新群聊
+                </div>
+
+                {/* Section 1: 好友 (Humans ALWAYS First) */}
+                <div className="flex flex-col gap-1">
+                  <span className="px-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                    好友 ({dmCandidateFriends.length})
+                  </span>
+                  {dmCandidateFriends.length === 0 ? (
+                    <span className="px-0.5 text-[11px] text-[var(--ink-muted)]">
+                      暂无可添加的好友
+                    </span>
+                  ) : (
+                    <div className="flex flex-col gap-0.5">
+                      {dmCandidateFriends.map((fr) => {
+                        const checked = dmSelectedFriendIds.includes(fr.id);
+                        return (
+                          <button
+                            key={fr.id}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            onClick={() =>
+                              setDmSelectedFriendIds((prev) =>
+                                checked ? prev.filter((id) => id !== fr.id) : [...prev, fr.id],
+                              )
+                            }
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-1.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-subtle)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span
+                                aria-hidden="true"
+                                className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[4px] transition-colors"
+                                style={{
+                                  background: checked ? "var(--ink-primary)" : "transparent",
+                                  border: checked
+                                    ? "1px solid var(--ink-primary)"
+                                    : "1px solid var(--edge-strong)",
+                                  color: "var(--bg-canvas)",
+                                }}
+                              >
+                                {checked ? <Check size={10} strokeWidth={2.5} /> : null}
+                              </span>
+                              <PersonAvatar
+                                name={fr.name}
+                                avatarUrl={fr.avatarUrl}
+                                size={22}
+                                online={fr.status === "online"}
+                              />
+                              <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                                {fr.name}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">
+                              {fr.status === "online" ? "在线" : "离线"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Section 2: 机器人 */}
+                <div
+                  className="flex flex-col gap-1 pt-2"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span className="px-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
+                    机器人 ({dmCandidateBots.length})
+                  </span>
+                  {dmCandidateBots.length === 0 ? (
+                    <span className="px-0.5 text-[11px] text-[var(--ink-muted)]">
+                      暂无可添加的机器人
+                    </span>
+                  ) : (
+                    <div className="flex flex-col gap-0.5">
+                      {dmCandidateBots.map((b) => {
+                        const checked = dmSelectedBotIds.includes(b.id);
+                        return (
+                          <button
+                            key={b.id}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            onClick={() =>
+                              setDmSelectedBotIds((prev) =>
+                                checked ? prev.filter((id) => id !== b.id) : [...prev, b.id],
+                              )
+                            }
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-1.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-subtle)]"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span
+                                aria-hidden="true"
+                                className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[4px] transition-colors"
+                                style={{
+                                  background: checked ? "var(--ink-primary)" : "transparent",
+                                  border: checked
+                                    ? "1px solid var(--ink-primary)"
+                                    : "1px solid var(--edge-strong)",
+                                  color: "var(--bg-canvas)",
+                                }}
+                              >
+                                {checked ? <Check size={10} strokeWidth={2.5} /> : null}
+                              </span>
+                              <BotAvatar bot={b} size={22} staticOnly />
+                              <span className="min-w-0">
+                                <span className="block truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                                  {b.name}
+                                </span>
+                                <span className="block truncate text-[10px] text-[var(--ink-tertiary)]">
+                                  {formatModelLabel(b.model)}
+                                </span>
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {dmTotalPicked > 0 ? (
+                  <div
+                    className="flex flex-col gap-1.5 pt-2"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <input
+                      type="text"
+                      value={dmGroupNameDraft}
+                      onChange={(e) => setDmGroupNameDraft(e.target.value)}
+                      placeholder="群名称（留空自动生成）"
+                      className="h-[28px] w-full rounded-[7px] px-2 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={creatingGroup}
+                      onClick={() => void handleCreateGroupFromDm()}
+                      className="w-full"
+                    >
+                      {creatingGroup ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Plus size={12} />
+                      )}
+                      <span>
+                        {creatingGroup ? "创建中…" : `创建群聊（已选 ${dmTotalPicked + 1} 位）`}
+                      </span>
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Primary Action Strip: + 添加已有成员 & + 快捷新建机器人 */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <Button
+          size="sm"
+          variant={showAddExisting ? "primary" : "secondary"}
+          onClick={() => setShowAddExisting((v) => !v)}
+        >
+          <UserPlus size={12.5} />
+          <span>{showAddExisting ? "收起添加" : "+ 添加已有成员"}</span>
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => setQuickCreateBotOpen(true)}>
+          <Plus size={12.5} />
+          <span>+ 快捷新建机器人</span>
+        </Button>
+      </div>
+
+      {/* Collapsible Picker for Existing Members (Humans FIRST, then Bots) */}
+      {showAddExisting ? (
+        <div
+          className="flex flex-col gap-3 rounded-[12px] p-3"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px dashed var(--edge-strong)",
+          }}
+        >
+          {/* Section 1: 好友 */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+              好友 ({availableFriendsToPull.length})
+            </span>
+            {availableFriendsToPull.length === 0 ? (
+              <span className="text-[11.5px] text-[var(--ink-muted)]">
+                暂无可邀请的其他好友
+              </span>
+            ) : (
+              availableFriendsToPull.map((fr) => (
+                <div key={fr.id} className="flex items-center justify-between gap-2 py-1">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <PersonAvatar
+                      name={fr.name}
+                      avatarUrl={fr.avatarUrl}
+                      size={24}
+                      online={fr.status === "online"}
+                    />
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {fr.name}
+                    </span>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      void updateGroup(group.id, {
+                        memberFriendIds: [...group.memberFriendIds, fr.id],
+                      })
+                    }
+                  >
+                    <Plus size={11} /> 邀请
+                  </Button>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Section 2: 机器人 */}
+          <div
+            className="flex flex-col gap-1.5 pt-2.5"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+              机器人 ({availableBotsToPull.length})
+            </span>
+            {availableBotsToPull.length === 0 ? (
+              <span className="text-[11.5px] text-[var(--ink-muted)]">
+                所有可用机器人均已在本群，可点击「+ 快捷新建机器人」创建。
+              </span>
+            ) : (
+              availableBotsToPull.map((b) => {
+                const isOwnExclusive = Boolean(resolvedProjectId && isExclusiveBot(b));
+                return (
+                  <div key={b.id} className="flex items-center justify-between gap-2 py-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <BotAvatar bot={b} size={24} staticOnly />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {b.name}
+                          </span>
+                          {resolvedProjectId ? (
+                            <span
+                              className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+                              style={{
+                                background: isOwnExclusive
+                                  ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                                  : "var(--bg-subtle)",
+                                color: isOwnExclusive
+                                  ? "var(--status-online)"
+                                  : "var(--ink-tertiary)",
+                              }}
+                            >
+                              {isOwnExclusive ? "本项目专属" : "常驻"}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {formatModelLabel(b.model)}
+                        </div>
+                      </div>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      onClick={() =>
+                        void updateGroup(group.id, {
+                          memberBotIds: [...group.memberBotIds, b.id],
+                        })
+                      }
+                    >
+                      <Plus size={11} /> 拉入
+                    </Button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Section 1: 好友 (Humans ALWAYS First) */}
+      <div className="flex flex-col gap-1.5">
+        <span className="px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          好友 ({groupFriends.length})
+        </span>
+        {snapshot.friends.length === 0 ? (
+          <div className="px-1 text-[12px] text-[var(--ink-tertiary)]">通讯录暂无好友</div>
+        ) : (
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {snapshot.friends.map((fr) => {
+              const checked = group.memberFriendIds.includes(fr.id);
+              return (
+                <div
+                  key={fr.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Checkbox
+                      checked={checked}
+                      onChange={(next) => {
+                        const ids = next
+                          ? [...group.memberFriendIds, fr.id]
+                          : group.memberFriendIds.filter((id) => id !== fr.id);
+                        void updateGroup(group.id, { memberFriendIds: ids });
+                      }}
+                    />
+                    <PersonAvatar
+                      name={fr.name}
+                      avatarUrl={fr.avatarUrl}
+                      size={24}
+                      online={fr.status === "online"}
+                    />
+                    <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                      {fr.name}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {checked && onMentionBot ? (
+                      <Button size="xs" variant="ghost" onClick={() => onMentionBot(fr.name)}>
+                        <AtSign size={11} />
+                      </Button>
+                    ) : null}
+                    <Badge tone={fr.status === "online" ? "online" : "neutral"}>
+                      {fr.status === "online" ? "在线" : "离线"}
+                    </Badge>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section 2: 机器人 (AI Bots SECOND) */}
+      <div className="flex flex-col gap-1.5">
+        <span className="px-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          机器人 ({ownMemberBots.length})
+        </span>
+        <div
+          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
+        >
+          {ownMemberBots.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[12px] text-[var(--ink-tertiary)]">
+              尚未拉入本机机器人
+            </div>
+          ) : (
+            ownMemberBots.map((bot) => (
+              <div
+                key={bot.id}
+                className="flex items-center justify-between gap-2 px-3 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar bot={bot} size={28} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                        {bot.name}
+                      </span>
+                      {bot.busy ? <Badge tone="online">思考中</Badge> : null}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                      {formatModelLabel(bot.model)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {onMentionBot ? (
+                    <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
+                      <AtSign size={11} /> TA
+                    </Button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={`移出 ${bot.name}`}
+                    title="移出群聊"
+                    onClick={() =>
+                      void updateGroup(group.id, {
+                        memberBotIds: group.memberBotIds.filter((id) => id !== bot.id),
+                      })
+                    }
+                    className="tp-icon-btn tp-icon-btn-sm"
+                  >
+                    <UserMinus size={13} />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Read-Only Remote Friend Bots */}
+      {remoteMemberBots.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              好友的机器人 ({remoteMemberBots.length})
+            </span>
+            <span className="text-[10.5px] text-[var(--ink-muted)]">只读协作</span>
+          </div>
+          <div
+            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            {remoteMemberBots.map((bot) => (
+              <div
+                key={bot.id}
+                className="flex items-center justify-between gap-2 px-3 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar bot={bot} size={28} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                        {bot.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        来自 {bot.ownerName || "好友"}
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                      {formatModelLabel(bot.model)} · 只读
+                    </div>
+                  </div>
+                </div>
+
+                {onMentionBot ? (
+                  <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
+                    <AtSign size={11} /> TA
+                  </Button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <QuickCreateBotModal
+        open={quickCreateBotOpen}
+        onClose={() => setQuickCreateBotOpen(false)}
+        exclusiveProjectId={resolvedProjectId}
+        subtitle={`创建完成后将自动加入「${group.name}」。`}
+        onCreated={async (newBot) => {
+          if (!group.memberBotIds.includes(newBot.id)) {
+            await updateGroup(group.id, {
+              memberBotIds: [...group.memberBotIds, newBot.id],
+            });
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* DockSettingsTab (Pin Chat for All Threads + Assistant Proactive Heartbeat) */
+/* -------------------------------------------------------------------------- */
+
+const HEARTBEAT_INTERVALS = [15, 30, 60, 120] as const;
+
+const DEFAULT_HEARTBEAT_CONFIG: AssistantHeartbeatConfig = {
+  enabled: false,
+  intervalMinutes: 30,
+  quietHoursStart: "23:00",
+  quietHoursEnd: "08:00",
+  includeRules: [],
+  excludeRules: [],
+  lastRunAt: null,
+  lastSummary: null,
+};
+
+function DockSettingsTab({
+  threadId,
+  onClose,
+}: {
+  threadId: string;
+  onClose: () => void;
+}) {
+  const {
+    snapshot,
+    updateGroup,
+    updateBot,
+    updateThreadFlags,
+    openThread,
+    refreshSnapshot,
+  } = useAppState();
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  const [compacting, setCompacting] = useState(false);
+  const [compactDone, setCompactDone] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+
+  // Personal Assistant Proactive Heartbeat state
+  const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
+    () => snapshot.assistantHeartbeat ?? DEFAULT_HEARTBEAT_CONFIG,
+  );
+  const [savingHeartbeat, setSavingHeartbeat] = useState(false);
+  const [runningHeartbeat, setRunningHeartbeat] = useState(false);
+  const [includeRuleDraft, setIncludeRuleDraft] = useState("");
+  const [excludeRuleDraft, setExcludeRuleDraft] = useState("");
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setConfirmClear(false);
+    setConfirmDeleteGroup(false);
+  }, [threadId]);
+
+  const thread = useMemo(
+    () => snapshot.threads.find((t) => t.id === threadId),
+    [snapshot.threads, threadId],
+  );
+  const group = useMemo(
+    () => (thread?.kind === "group" ? snapshot.groups.find((g) => g.id === thread.targetId) : undefined),
+    [thread, snapshot.groups],
+  );
+  const dmBot = useMemo(
+    () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
+    [thread, snapshot.bots],
+  );
+
+  const personalAssistantBot = useMemo(
+    () =>
+      snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId) ??
+      snapshot.bots.find((b) => !b.isRemoteFriendBot) ??
+      snapshot.bots[0],
+    [snapshot.bots, snapshot.me.assistantBotId],
+  );
+
+  const isPersonalAssistantDm = Boolean(
+    dmBot && !dmBot.isRemoteFriendBot && personalAssistantBot && dmBot.id === personalAssistantBot.id,
+  );
+
+  useEffect(() => {
+    if (snapshot.assistantHeartbeat) {
+      setHeartbeat(snapshot.assistantHeartbeat);
+    }
+  }, [snapshot.assistantHeartbeat]);
+
+  useEffect(() => {
+    if (!isPersonalAssistantDm) return;
+    let cancelled = false;
+    void desktopApi.fetchAssistantHeartbeat().then((cfg) => {
+      if (!cancelled && cfg) setHeartbeat(cfg);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPersonalAssistantDm]);
+
+  if (!thread) return null;
+
+  const resolvedProjectId = group?.projectId ?? thread.projectId ?? null;
+  const memberBots = group
+    ? group.memberBotIds
+        .map((id) => snapshot.bots.find((b) => b.id === id))
+        .filter((b): b is Bot => Boolean(b))
+    : dmBot
+      ? [dmBot]
+      : [];
+
+  const canRename = Boolean(group || (dmBot && !dmBot.isRemoteFriendBot));
+  const displayTitle = group ? group.name : dmBot ? dmBot.name : thread.title;
+
+  const commitRename = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed || trimmed === displayTitle) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      if (group) {
+        await updateGroup(group.id, { name: trimmed });
+      } else if (dmBot && !dmBot.isRemoteFriendBot) {
+        await updateBot(dmBot.id, { name: trimmed });
+      }
+      setEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const patchHeartbeat = async (patch: Partial<AssistantHeartbeatConfig>) => {
+    setHeartbeat((prev) => ({ ...prev, ...patch }));
+    setSavingHeartbeat(true);
+    try {
+      const res = await desktopApi.updateAssistantHeartbeat(patch);
+      if (res.config) setHeartbeat(res.config);
+      await refreshSnapshot();
+    } finally {
+      setSavingHeartbeat(false);
+    }
+  };
+
+  const handleRunHeartbeatNow = async () => {
+    if (runningHeartbeat) return;
+    setRunningHeartbeat(true);
+    try {
+      const res = await desktopApi.runAssistantHeartbeatNow();
+      if (res.config) {
+        setHeartbeat(res.config);
+      } else if (res.summary) {
+        setHeartbeat((prev) => ({
+          ...prev,
+          lastRunAt: Date.now(),
+          lastSummary: res.summary ?? prev.lastSummary,
+        }));
+      }
+      await refreshSnapshot();
+    } finally {
+      setRunningHeartbeat(false);
+    }
+  };
+
+  const handleAddIncludeRule = () => {
+    const clean = includeRuleDraft.trim();
+    if (!clean) return;
+    setIncludeRuleDraft("");
+    if (heartbeat.includeRules.includes(clean)) return;
+    void patchHeartbeat({ includeRules: [...heartbeat.includeRules, clean] });
+  };
+
+  const handleAddExcludeRule = () => {
+    const clean = excludeRuleDraft.trim();
+    if (!clean) return;
+    setExcludeRuleDraft("");
+    if (heartbeat.excludeRules.includes(clean)) return;
+    void patchHeartbeat({ excludeRules: [...heartbeat.excludeRules, clean] });
+  };
+
+  const responderValue = group
+    ? group.defaultResponder.kind === "bot"
+      ? `bot:${group.defaultResponder.botId}`
+      : group.defaultResponder.kind
+    : "auto";
+
+  const responderOptions = [
+    { value: "auto", label: "按模型匹配（智能分配响应）" },
+    { value: "mention_only", label: "仅 @ 响应（点名时发言）" },
+    ...(memberBots.length > 0
+      ? memberBots
+      : snapshot.bots.filter((b) => isBotAllowedInProject(b, resolvedProjectId))
+    ).map((b) => ({
+      value: `bot:${b.id}`,
+      label: `指定主理 Bot · ${b.name}`,
+      description: formatModelLabel(b.model),
+    })),
+  ];
+
+  const handleResponderChange = (val: string) => {
+    if (!group) return;
+    let next: DefaultResponderMode;
+    if (val.startsWith("bot:")) {
+      next = { kind: "bot", botId: val.slice(4) };
+    } else if (val === "mention_only") {
+      next = { kind: "mention_only" };
+    } else {
+      next = { kind: "auto" };
+    }
+    void updateGroup(group.id, { defaultResponder: next });
+  };
+
+  const thinkingPresets = snapshot.thinkingPresets ?? [];
+  const globalPresetName = snapshot.activeThinkingPresetId
+    ? thinkingPresets.find((p) => p.id === snapshot.activeThinkingPresetId)?.name ?? "默认"
+    : "无";
+
+  const currentPresetSelection = (() => {
+    if (!group) return snapshot.activeThinkingPresetId ?? "none";
+    if (group.thinkingPresetId === "none") return "none";
+    if (!group.thinkingPresetId) return "follow_global";
+    return group.thinkingPresetId;
+  })();
+
+  const handleSelectThinkingPreset = async (choice: string) => {
+    if (group) {
+      if (choice === "follow_global") {
+        await updateGroup(group.id, {
+          thinkingPresetId: snapshot.activeThinkingPresetId ?? null,
+        });
+      } else if (choice === "none") {
+        await updateGroup(group.id, { thinkingPresetId: "none" });
+      } else {
+        await updateGroup(group.id, { thinkingPresetId: choice });
+      }
+    } else {
+      const nextGlobal = choice === "none" || choice === "follow_global" ? null : choice;
+      await desktopApi.saveThinkingPresets({
+        presets: snapshot.thinkingPresets,
+        activeThinkingPresetId: nextGlobal,
+      });
+      await refreshSnapshot();
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      {/* Identity & Name Editor */}
+      <div
+        className="flex items-center gap-3 rounded-[13px] p-3"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        {group ? (
+          <GroupAvatar members={memberBots} size={40} label={group.name} />
+        ) : (
+          <ThreadFace thread={thread} snapshot={snapshot} size={40} showOnline />
+        )}
+
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          {editingTitle ? (
+            <div
+              className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitRename();
+                  if (e.key === "Escape") setEditingTitle(false);
+                }}
+                disabled={savingTitle}
+                className="min-w-0 flex-1 bg-transparent text-[13px] font-medium text-[var(--ink-primary)] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="保存名称"
+                onClick={() => void commitRename()}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <Check size={12.5} />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                {displayTitle}
+              </span>
+              {canRename ? (
+                <button
+                  type="button"
+                  aria-label="修改名称"
+                  title="修改名称"
+                  onClick={() => {
+                    setTitleDraft(displayTitle);
+                    setEditingTitle(true);
+                  }}
+                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                >
+                  <Pencil size={11.5} />
+                </button>
+              ) : null}
+            </div>
+          )}
+          <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
+            {group
+              ? `${group.memberFriendIds.length > 0 ? `${group.memberFriendIds.length} 位好友 · ` : ""}${memberBots.length} 位机器人`
+              : dmBot
+                ? `${dmBot.title || "AI 成员"} · ${formatModelLabel(dmBot.model)}`
+                : "协作会话"}
+          </span>
+        </div>
+      </div>
+
+      {/* Pin Chat & Visibility (Available for BOTH DMs including Personal Assistant AND Groups) */}
+      <div
+        className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          borderColor: "var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">置顶聊天</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">固定在左侧消息列表顶部</div>
+          </div>
+          <Switch
+            checked={Boolean(thread.pinned)}
+            onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
+          />
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 px-3 py-2.5"
+          style={{ borderColor: "var(--edge-hairline)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">不显示该聊天</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              暂时折叠隐藏，收到新消息或搜索时恢复
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={async () => {
+              await updateThreadFlags(thread.id, { hidden: true });
+              const fallback = snapshot.threads.find((t) => t.id !== thread.id && !t.hidden);
+              if (fallback) openThread(fallback.id);
+            }}
+          >
+            <EyeOff size={11} /> 隐藏
+          </Button>
+        </div>
+      </div>
+
+      {/* Personal Assistant Proactive Heartbeat Controls */}
+      {isPersonalAssistantDm ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-[13px] p-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Activity size={12.5} strokeWidth={1.8} className="text-[var(--ink-secondary)]" />
+              <span className="text-[12px] font-medium text-[var(--ink-primary)]">主动心跳</span>
+            </div>
+            <span className="text-[10.5px] text-[var(--ink-muted)]">
+              {savingHeartbeat ? "保存中…" : heartbeat.enabled ? "运行中" : "已关闭"}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[12px] font-medium text-[var(--ink-primary)]">开启主动心跳</div>
+              <div className="text-[10.5px] text-[var(--ink-tertiary)]">
+                定时巡检动态并汇总重要事项至收件箱
+              </div>
+            </div>
+            <Switch
+              checked={heartbeat.enabled}
+              onChange={(next) => void patchHeartbeat({ enabled: next })}
+            />
+          </div>
+
+          {/* Interval Selector */}
+          <div className="flex flex-col gap-1.5 pt-0.5">
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">巡检间隔</span>
+            <div
+              className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {HEARTBEAT_INTERVALS.map((mins) => {
+                const active = heartbeat.intervalMinutes === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => void patchHeartbeat({ intervalMinutes: mins })}
+                    className={cn(
+                      "h-[22px] cursor-pointer rounded-[6px] border-0 px-1 text-[10.5px] outline-none transition-colors",
+                      active
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {mins} 分钟
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Quiet Hours */}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">免打扰时段</span>
+            <div className="flex items-center gap-1">
+              <input
+                type="time"
+                aria-label="免打扰开始时间"
+                value={heartbeat.quietHoursStart || "23:00"}
+                onChange={(e) => void patchHeartbeat({ quietHoursStart: e.target.value })}
+                className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+              <span className="text-[10.5px] text-[var(--ink-muted)]">-</span>
+              <input
+                type="time"
+                aria-label="免打扰结束时间"
+                value={heartbeat.quietHoursEnd || "08:00"}
+                onChange={(e) => void patchHeartbeat({ quietHoursEnd: e.target.value })}
+                className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Editable 关注规则 (放进邮箱) */}
+          <div
+            className="flex flex-col gap-1.5 pt-2"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+              关注规则 (放进邮箱)
+            </span>
+            {heartbeat.includeRules.length > 0 ? (
+              <div className="flex flex-wrap gap-1">
+                {heartbeat.includeRules.map((rule) => (
+                  <span
+                    key={rule}
+                    className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-[2px] text-[10.5px] text-[var(--ink-primary)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <span className="truncate">{rule}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除规则 ${rule}`}
+                      onClick={() =>
+                        void patchHeartbeat({
+                          includeRules: heartbeat.includeRules.filter((r) => r !== rule),
+                        })
+                      }
+                      className="inline-flex cursor-pointer items-center border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={includeRuleDraft}
+                onChange={(e) => setIncludeRuleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddIncludeRule();
+                  }
+                }}
+                placeholder="添加关键词或来源…"
+                className="h-[26px] min-w-0 flex-1 rounded-[7px] px-2 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+              <button
+                type="button"
+                disabled={!includeRuleDraft.trim()}
+                onClick={handleAddIncludeRule}
+                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 text-[var(--ink-primary)] disabled:opacity-40"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <Plus size={11.5} />
+              </button>
+            </div>
+          </div>
+
+          {/* Editable 过滤规则 (忽略) */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+              过滤规则 (忽略)
+            </span>
+            {heartbeat.excludeRules.length > 0 ? (
+              <div className="flex flex-wrap gap-1">
+                {heartbeat.excludeRules.map((rule) => (
+                  <span
+                    key={rule}
+                    className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-[2px] text-[10.5px] text-[var(--ink-secondary)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <span className="truncate">{rule}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除过滤 ${rule}`}
+                      onClick={() =>
+                        void patchHeartbeat({
+                          excludeRules: heartbeat.excludeRules.filter((r) => r !== rule),
+                        })
+                      }
+                      className="inline-flex cursor-pointer items-center border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={excludeRuleDraft}
+                onChange={(e) => setExcludeRuleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddExcludeRule();
+                  }
+                }}
+                placeholder="添加忽略词（如促销、验证码）…"
+                className="h-[26px] min-w-0 flex-1 rounded-[7px] px-2 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+              <button
+                type="button"
+                disabled={!excludeRuleDraft.trim()}
+                onClick={handleAddExcludeRule}
+                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 text-[var(--ink-primary)] disabled:opacity-40"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <Plus size={11.5} />
+              </button>
+            </div>
+          </div>
+
+          {/* 立即巡检一次 + lastSummary */}
+          <div
+            className="flex flex-col gap-1.5 pt-2"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={runningHeartbeat}
+              onClick={() => void handleRunHeartbeatNow()}
+              className="w-full"
+            >
+              <RefreshCw size={11.5} className={runningHeartbeat ? "animate-spin" : ""} />
+              <span>{runningHeartbeat ? "正在巡检…" : "立即巡检一次"}</span>
+            </Button>
+
+            {heartbeat.lastSummary ? (
+              <div
+                className="rounded-[8px] px-2.5 py-2 text-[11px] leading-[1.45] text-[var(--ink-secondary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--ink-muted)]">
+                  <span>最近巡检摘要</span>
+                  {heartbeat.lastRunAt ? (
+                    <span className="tp-tabular">{formatRelativeTime(heartbeat.lastRunAt)}</span>
+                  ) : null}
+                </div>
+                <div className="mt-0.5 text-[var(--ink-primary)]">{heartbeat.lastSummary}</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Group Default Responder & Routing */}
+      {group ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-[13px] p-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            默认响应与路由机制
+          </span>
+          {group.memberFriendIds.length > 0 ? (
+            <div
+              className="rounded-[9px] px-2.5 py-2 text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              多人共享群已关闭默认回复人 · 需要 AI 协助时请 @指定成员 或点击消息「唤醒成员」
+            </div>
+          ) : (
+            <SelectMenu
+              value={responderValue}
+              onChange={handleResponderChange}
+              options={responderOptions}
+              className="w-full"
+            />
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[12px] text-[var(--ink-secondary)]">群内路由模式</span>
+            <div
+              className="inline-flex rounded-[8px] p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(
+                [
+                  { id: "auto" as const, label: "智能匹配" },
+                  { id: "by_member" as const, label: "按成员" },
+                ]
+              ).map((opt) => {
+                const active = (group.recipientRouting ?? "auto") === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => void updateGroup(group.id, { recipientRouting: opt.id })}
+                    className={cn(
+                      "h-[22px] cursor-pointer rounded-[6px] border-0 px-2 text-[11px] outline-none transition-colors",
+                      active
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Thinking Module Preset */}
+      {thinkingPresets.length > 0 ? (
+        <div
+          className="flex flex-col gap-1.5 rounded-[13px] p-3"
+          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+            {group ? "本群思维预设" : "全局思维预设"}
+          </span>
+          <SelectMenu
+            value={currentPresetSelection}
+            onChange={(val) => void handleSelectThinkingPreset(val)}
+            options={[
+              ...(group
+                ? [{ value: "follow_global", label: `跟随全局（${globalPresetName}）` }]
+                : []),
+              { value: "none", label: "无（仅手动 /skill 时触发）" },
+              ...thinkingPresets.map((p) => ({
+                value: p.id,
+                label: p.name,
+                description: p.description,
+              })),
+            ]}
+            className="w-full"
+          />
+        </div>
+      ) : null}
+
+      {/* Context Maintenance */}
+      <div
+        className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          borderColor: "var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">压缩对话上下文</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              提炼历史摘要以释放上下文窗口
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={compacting}
+            onClick={async () => {
+              setCompacting(true);
+              try {
+                await desktopApi.clearOrCompactThread(thread.id, "compact");
+                await refreshSnapshot();
+                setCompactDone(true);
+                window.setTimeout(() => setCompactDone(false), 1600);
+              } finally {
+                setCompacting(false);
+              }
+            }}
+          >
+            <Minimize2 size={11} />
+            {compacting ? "压缩中…" : compactDone ? "已压缩" : "压缩"}
+          </Button>
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 px-3 py-2.5"
+          style={{ borderColor: "var(--edge-hairline)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">清空聊天记录</div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              清除当前消息流（保留文档与成员）
+            </div>
+          </div>
+          {confirmClear ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="xs" variant="ghost" onClick={() => setConfirmClear(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={clearing}
+                onClick={async () => {
+                  setClearing(true);
+                  try {
+                    await desktopApi.clearOrCompactThread(thread.id, "clear");
+                    await refreshSnapshot();
+                    setConfirmClear(false);
+                  } finally {
+                    setClearing(false);
+                  }
+                }}
+              >
+                确认清空
+              </Button>
+            </div>
+          ) : (
+            <Button size="xs" variant="secondary" onClick={() => setConfirmClear(true)}>
+              <Trash2 size={11} /> 清空
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Danger Zone: Delete Group */}
+      {group ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-[13px] px-3 py-2.5"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, var(--edge-hairline))",
+          }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium" style={{ color: "var(--status-danger)" }}>
+              删除并解散群聊
+            </div>
+            <div className="text-[11px] text-[var(--ink-tertiary)]">
+              永久移除该群聊会话（项目文档不受影响）
+            </div>
+          </div>
+          {confirmDeleteGroup ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteGroup(false)}>
+                取消
+              </Button>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={deletingGroup}
+                onClick={async () => {
+                  setDeletingGroup(true);
+                  try {
+                    await desktopApi.deleteGroup(group.id);
+                    await refreshSnapshot();
+                    onClose();
+                  } finally {
+                    setDeletingGroup(false);
+                  }
+                }}
+              >
+                确认删除
+              </Button>
+            </div>
+          ) : (
+            <Button size="xs" variant="danger" onClick={() => setConfirmDeleteGroup(true)}>
+              删除群聊
+            </Button>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* RightFloatingDock: Top Card (Avatar + Name + 3×2 Grid) + Bottom Inline Card */
 /* -------------------------------------------------------------------------- */
 
@@ -1609,6 +3505,8 @@ export interface RightFloatingDockProps {
   onMentionBot?: (botName: string) => void;
   focusedBotId?: string | null;
   focusedDocId?: string | null;
+  pendingTerminalCommand?: { id: number; command: string } | null;
+  onConsumePendingTerminalCommand?: () => void;
 }
 
 export function RightFloatingDock({
@@ -1624,6 +3522,8 @@ export function RightFloatingDock({
   onMentionBot,
   focusedBotId,
   focusedDocId,
+  pendingTerminalCommand,
+  onConsumePendingTerminalCommand,
 }: RightFloatingDockProps) {
   const { snapshot, activeThreadId } = useAppState();
 
@@ -1838,7 +3738,13 @@ export function RightFloatingDock({
           </div>
         ) : null}
 
-        {activeSection === "terminal" ? <InlineTerminalPanel threadId={thread.id} /> : null}
+        {activeSection === "terminal" ? (
+          <InlineTerminalPanel
+            threadId={thread.id}
+            pendingCommand={pendingTerminalCommand}
+            onConsumePendingCommand={onConsumePendingTerminalCommand}
+          />
+        ) : null}
       </div>
     </aside>
   );

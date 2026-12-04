@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
@@ -140,6 +141,7 @@ export function HubTab({
   onOpenThread,
   onOpenMe,
 }: HubTabProps) {
+  const { t } = useMobileI18n();
   const [docFilter, setDocFilter] = useState<DocFilter>("all");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null);
@@ -359,7 +361,7 @@ export function HubTab({
       }}
     >
       <MobileRootHeader
-        title="工作台"
+        title={t("nav.studio", "工作台")}
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         connectionState={connectionState}

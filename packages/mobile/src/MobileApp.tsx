@@ -12,6 +12,7 @@ import type {
 import { cn } from "@3pace/ui";
 import { MessageCircle } from "lucide-react";
 import { createMobileApi } from "./api.ts";
+import { MobileI18nProvider } from "./lib/i18n.tsx";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar.tsx";
 import { ChatDetailScreen } from "./screens/ChatDetailScreen.tsx";
 import { DocAndCodeViewer } from "./screens/DocAndCodeViewer.tsx";
@@ -264,109 +265,117 @@ export function MobileApp({
     topScreen?.kind === "mini_app" ? snapshot.miniApps.find((a) => a.id === topScreen.appId) : undefined;
 
   return (
-    <div
-      data-theme={theme}
-      className={cn(
-        "tp-mobile-root",
-        embeddedPreview && "tp-embedded",
-        isDuoWide && "tp-duo-wide",
-        railEdge === "right" && "tp-duo-rail-right",
-        railEdge === "left" && "tp-duo-rail-left",
-      )}
-    >
-      <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}>
-        {activeTab === "chats" &&
-          (isSplitWide ? (
-            <div className="tp-duo-split-shell">
-              <div className="tp-duo-split-list">
-                <ChatsTab
-                  snapshot={snapshot}
-                  api={api}
-                  connectionState={connectionState}
-                  hiddenOverrides={hiddenOverrides}
-                  pinnedOverrides={pinnedOverrides}
-                  activeThreadId={effectiveSplitThreadId}
-                  onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
-                  onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
-                  onOpenThread={openThread}
-                  onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
-                  onOpenMe={openMeTab}
-                />
-              </div>
-              <div className="tp-duo-split-detail">
-                {splitActiveThread ? (
-                  <ChatDetailScreen
-                    key={splitActiveThread.id}
-                    inline
-                    thread={splitActiveThread}
+    <MobileI18nProvider api={api} snapshot={snapshot}>
+      <div
+        data-theme={theme}
+        className={cn(
+          "tp-mobile-root",
+          embeddedPreview && "tp-embedded",
+          isDuoWide && "tp-duo-wide",
+          railEdge === "right" && "tp-duo-rail-right",
+          railEdge === "left" && "tp-duo-rail-left",
+        )}
+      >
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}>
+          {activeTab === "chats" &&
+            (isSplitWide ? (
+              <div className="tp-duo-split-shell">
+                <div className="tp-duo-split-list">
+                  <ChatsTab
                     snapshot={snapshot}
                     api={api}
-                    isOffline={isOffline}
-                    localMessages={localMessagesByThread[splitActiveThread.id] ?? []}
+                    connectionState={connectionState}
+                    hiddenOverrides={hiddenOverrides}
+                    pinnedOverrides={pinnedOverrides}
                     cardStatusOverrides={cardStatusOverrides}
-                    installedSkillOverrides={installedSkillOverrides}
-                    diffStatusOverrides={diffStatusOverrides}
-                    onAppendLocalMessage={(msg) =>
-                      setLocalMessagesByThread((p) => ({
-                        ...p,
-                        [splitActiveThread.id]: [...(p[splitActiveThread.id] ?? []), msg],
-                      }))
-                    }
+                    activeThreadId={effectiveSplitThreadId}
+                    onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
+                    onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+                    onOpenThread={openThread}
                     onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
-                    onInstallSkillLocal={(skillId) => setInstalledSkillOverrides((p) => ({ ...p, [skillId]: true }))}
-                    onUpdateDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
-                    onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
-                    onOpenLocalFile={(filePath, title) => pushScreen({ kind: "local_file", filePath, title })}
-                    onBack={() => setSelectedSplitThreadId(null)}
+                    onOpenMe={openMeTab}
+                    onRefresh={onRefresh}
                   />
-                ) : (
-                  <div
-                    style={{
-                      flex: 1,
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 10,
-                      padding: 24,
-                      color: "var(--m-ink-3)",
-                    }}
-                  >
-                    <span
+                </div>
+                <div className="tp-duo-split-detail">
+                  {splitActiveThread ? (
+                    <ChatDetailScreen
+                      key={splitActiveThread.id}
+                      inline
+                      thread={splitActiveThread}
+                      snapshot={snapshot}
+                      api={api}
+                      isOffline={isOffline}
+                      localMessages={localMessagesByThread[splitActiveThread.id] ?? []}
+                      cardStatusOverrides={cardStatusOverrides}
+                      installedSkillOverrides={installedSkillOverrides}
+                      diffStatusOverrides={diffStatusOverrides}
+                      pinnedOverride={pinnedOverrides[splitActiveThread.id]}
+                      onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+                      onOpenThread={openThread}
+                      onAppendLocalMessage={(msg) =>
+                        setLocalMessagesByThread((p) => ({
+                          ...p,
+                          [splitActiveThread.id]: [...(p[splitActiveThread.id] ?? []), msg],
+                        }))
+                      }
+                      onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+                      onInstallSkillLocal={(skillId) => setInstalledSkillOverrides((p) => ({ ...p, [skillId]: true }))}
+                      onUpdateDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
+                      onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
+                      onOpenLocalFile={(filePath, title) => pushScreen({ kind: "local_file", filePath, title })}
+                      onBack={() => setSelectedSplitThreadId(null)}
+                    />
+                  ) : (
+                    <div
                       style={{
-                        width: 44,
-                        height: 44,
-                        borderRadius: 14,
-                        background: "var(--m-subtle)",
-                        display: "inline-flex",
+                        flex: 1,
+                        display: "flex",
+                        flexDirection: "column",
                         alignItems: "center",
                         justifyContent: "center",
-                        color: "var(--m-ink-2)",
+                        gap: 10,
+                        padding: 24,
+                        color: "var(--m-ink-3)",
                       }}
                     >
-                      <MessageCircle size={20} strokeWidth={1.75} />
-                    </span>
-                    <span style={{ fontSize: 14, fontWeight: 550, color: "var(--m-ink-2)" }}>
-                      选择一个会话开始聊天
-                    </span>
-                  </div>
-                )}
+                      <span
+                        style={{
+                          width: 44,
+                          height: 44,
+                          borderRadius: 14,
+                          background: "var(--m-subtle)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          color: "var(--m-ink-2)",
+                        }}
+                      >
+                        <MessageCircle size={20} strokeWidth={1.75} />
+                      </span>
+                      <span style={{ fontSize: 14, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                        选择一个会话开始聊天
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ) : (
-            <ChatsTab
-              snapshot={snapshot}
-              api={api}
-              connectionState={connectionState}
-              hiddenOverrides={hiddenOverrides}
-              pinnedOverrides={pinnedOverrides}
-              onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
-              onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
-              onOpenThread={openThread}
-              onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
-              onOpenMe={openMeTab}
-            />
-          ))}
+            ) : (
+              <ChatsTab
+                snapshot={snapshot}
+                api={api}
+                connectionState={connectionState}
+                hiddenOverrides={hiddenOverrides}
+                pinnedOverrides={pinnedOverrides}
+                cardStatusOverrides={cardStatusOverrides}
+                onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
+                onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+                onOpenThread={openThread}
+                onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+                onOpenMe={openMeTab}
+                onRefresh={onRefresh}
+              />
+            ))}
         {activeTab === "plans" && (
           <PlansTab
             snapshot={snapshot}
@@ -453,6 +462,11 @@ export function MobileApp({
           cardStatusOverrides={cardStatusOverrides}
           installedSkillOverrides={installedSkillOverrides}
           diffStatusOverrides={diffStatusOverrides}
+          pinnedOverride={pinnedOverrides[activeThread.id]}
+          onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+          onOpenThread={(nextId) => {
+            setStack([{ kind: "thread", threadId: nextId }]);
+          }}
           onAppendLocalMessage={(msg) =>
             setLocalMessagesByThread((p) => ({ ...p, [activeThread.id]: [...(p[activeThread.id] ?? []), msg] }))
           }
@@ -513,6 +527,7 @@ export function MobileApp({
           onBack={popScreen}
         />
       )}
-    </div>
+      </div>
+    </MobileI18nProvider>
   );
 }

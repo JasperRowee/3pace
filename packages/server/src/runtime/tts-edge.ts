@@ -9,6 +9,8 @@ import type { TtsVoiceOption } from "@3pace/shared";
 
 export const DEFAULT_CHINESE_TTS_VOICE = "zh-CN-XiaoxiaoNeural";
 export const DEFAULT_ENGLISH_TTS_VOICE = "en-US-AriaNeural";
+export const DEFAULT_JAPANESE_TTS_VOICE = "ja-JP-NanamiNeural";
+export const DEFAULT_KOREAN_TTS_VOICE = "ko-KR-SunHiNeural";
 export const MACOS_MANDARIN_VOICE_ID = "macos:Tingting";
 
 export const TTS_VOICES: TtsVoiceOption[] = [
@@ -59,6 +61,62 @@ export const TTS_VOICES: TtsVoiceOption[] = [
     gender: "male",
     provider: "edge",
     description: "自然英文男声",
+  },
+  {
+    id: "zh-TW-HsiaoChenNeural",
+    name: "曉臻",
+    lang: "zh-TW",
+    gender: "female",
+    provider: "edge",
+    description: "曉臻 · 繁體中文",
+  },
+  {
+    id: "zh-HK-HiuMaanNeural",
+    name: "曉曼",
+    lang: "zh-HK",
+    gender: "female",
+    provider: "edge",
+    description: "曉曼 · 粵語",
+  },
+  {
+    id: "ja-JP-NanamiNeural",
+    name: "Nanami",
+    lang: "ja-JP",
+    gender: "female",
+    provider: "edge",
+    description: "Nanami · 日本語",
+  },
+  {
+    id: "ko-KR-SunHiNeural",
+    name: "SunHi",
+    lang: "ko-KR",
+    gender: "female",
+    provider: "edge",
+    description: "SunHi · 한국어",
+  },
+  {
+    id: "fr-FR-DeniseNeural",
+    name: "Denise",
+    lang: "fr-FR",
+    gender: "female",
+    provider: "edge",
+    description: "Denise · Français",
+  },
+  {
+    id: "de-DE-KatjaNeural",
+    name: "Katja",
+    lang: "de-DE",
+    gender: "female",
+    provider: "edge",
+    description: "Katja · Deutsch",
+  },
+  {
+    id: "es-ES-ElviraNeural",
+    name: "Elvira",
+    lang: "es-ES",
+    gender: "female",
+    provider: "edge",
+    description: "Elvira · Español",
   },
   {
     id: MACOS_MANDARIN_VOICE_ID,
@@ -432,7 +490,7 @@ function splitIntoChunks(text: string, maxChars = MAX_CHUNK_CHARS): string[] {
   return chunks;
 }
 
-function resolveVoice(text: string, requestedVoice?: string): { voice: string; isMacOs: boolean } {
+export function resolveVoice(text: string, requestedVoice?: string): { voice: string; isMacOs: boolean } {
   const trimmed = (requestedVoice ?? "").trim();
   if (trimmed === MACOS_MANDARIN_VOICE_ID || trimmed.startsWith("macos:")) {
     return { voice: MACOS_MANDARIN_VOICE_ID, isMacOs: true };
@@ -447,9 +505,20 @@ function resolveVoice(text: string, requestedVoice?: string): { voice: string; i
       return { voice: trimmed, isMacOs: false };
     }
   }
-  const hasChinese = /[\u4e00-\u9fff]/.test(text);
+  // Auto-detect Japanese (Hiragana / Katakana) before CJK because Japanese also uses Kanji
+  if (/[\u3040-\u309f\u30a0-\u30ff]/.test(text)) {
+    return { voice: DEFAULT_JAPANESE_TTS_VOICE, isMacOs: false };
+  }
+  // Auto-detect Korean (Hangul syllables & Jamo)
+  if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(text)) {
+    return { voice: DEFAULT_KOREAN_TTS_VOICE, isMacOs: false };
+  }
+  // Auto-detect Chinese (CJK Unified Ideographs)
+  if (/[\u4e00-\u9fff]/.test(text)) {
+    return { voice: DEFAULT_CHINESE_TTS_VOICE, isMacOs: false };
+  }
   return {
-    voice: hasChinese ? DEFAULT_CHINESE_TTS_VOICE : DEFAULT_ENGLISH_TTS_VOICE,
+    voice: DEFAULT_ENGLISH_TTS_VOICE,
     isMacOs: false,
   };
 }

@@ -72,6 +72,11 @@ export function MessagesView() {
     mentionName?: string;
   } | null>(null);
 
+  const [pendingTerminalCommand, setPendingTerminalCommand] = useState<{
+    id: number;
+    command: string;
+  } | null>(null);
+
   const thread = useMemo(
     () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
     [snapshot.threads, activeThreadId],
@@ -209,9 +214,17 @@ export function MessagesView() {
       handleUpdateSharedScreen({
         activeKind: kind,
         computerUseEnabled: kind === "host_screen" ? true : undefined,
+        ...(kind === "miniapp"
+          ? {
+              miniAppId:
+                effectiveSharedScreen?.activeKind === "miniapp"
+                  ? (effectiveSharedScreen.miniAppId ?? null)
+                  : null,
+            }
+          : {}),
       });
     },
-    [handleUpdateSharedScreen],
+    [handleUpdateSharedScreen, effectiveSharedScreen?.activeKind, effectiveSharedScreen?.miniAppId],
   );
 
   const handleChangeScreenDisplayMode = useCallback((mode: ScreenDisplayMode) => {
@@ -235,15 +248,19 @@ export function MessagesView() {
     }
   }, [standaloneSidebarOpen]);
 
-  const handleToggleMenu = useCallback(() => {
-    if (standaloneSidebarOpen) {
-      setExpandedFile(null);
-      setScreenDisplayMode("dock");
-      setFloatingDockVisible(true);
-    } else {
-      setFloatingDockVisible((prev) => !prev);
-    }
-  }, [standaloneSidebarOpen]);
+  const handleSendToTerminal = useCallback((command: string) => {
+    const trimmed = command.trim();
+    if (!trimmed) return;
+    setExpandedFile(null);
+    setScreenDisplayMode("dock");
+    setFloatingDockVisible(true);
+    setActiveDockSection("terminal");
+    setPendingTerminalCommand({ id: Date.now(), command: trimmed });
+  }, []);
+
+  const consumePendingTerminalCommand = useCallback(() => {
+    setPendingTerminalCommand(null);
+  }, []);
 
   const handleSidebarWidthChange = useCallback((w: number) => {
     const clamped = Math.min(SIDEBAR_MAX_W, Math.max(SIDEBAR_MIN_W, w));
@@ -323,13 +340,13 @@ export function MessagesView() {
           onToggleDock={handleToggleDock}
           menuOpen={false}
           menuMuted={!standaloneSidebarOpen && !floatingDockVisible}
-          onToggleMenu={handleToggleMenu}
           menuTriggerRef={menuTriggerRef}
           menuPendingCount={menuCounts.pendingApprovalCount}
           menuHasActive={hasActiveBadge}
           rightFloatingInset={floatingRightInset}
           onOpenRoomPanel={handleOpenRoomPanel}
           onFocusLiveSurface={handleFocusLiveSurface}
+          onSendToTerminal={handleSendToTerminal}
           onOpenThreadInfo={handleOpenThreadInfo}
           pendingInsert={pendingInsert}
           onConsumeInsert={consumePendingInsert}
@@ -349,6 +366,8 @@ export function MessagesView() {
           onMentionBot={handleMentionBot}
           focusedBotId={focusedBotId}
           focusedDocId={focusedDocId}
+          pendingTerminalCommand={pendingTerminalCommand}
+          onConsumePendingTerminalCommand={consumePendingTerminalCommand}
         />
       </div>
 

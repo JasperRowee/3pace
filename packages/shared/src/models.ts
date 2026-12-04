@@ -1008,6 +1008,10 @@ export interface AppBootstrapSnapshot {
   modelDomainPrefs?: ModelDomainPreferences;
   mcpServers: McpServerItem[];
   models: ModelBenchmarkEntry[];
+  locale?: AppLocale;
+  languagePacks?: LanguagePackMeta[];
+  assistantHeartbeat?: AssistantHeartbeatConfig;
+  imPlugins?: ImPluginStatus[];
 }
 
 export interface EngineModelOption {
@@ -1251,4 +1255,102 @@ export type ServerEvent =
       remindBeforeMin: number;
       linkedThreadId?: string | null;
       at: number;
+    }
+  | {
+      type: "terminal_activity";
+      activity: TerminalActivityItem;
+      at: number;
     };
+
+/** 6. i18n, Language Pack Plugins, Assistant Heartbeat, IM Plugins, Prompt Bank & Terminal Activity */
+export type BuiltinLocale = "zh-CN" | "en-US";
+export type AppLocale = BuiltinLocale | (string & {});
+
+export interface LanguagePackMeta {
+  locale: string;
+  name: string;
+  nativeName: string;
+  builtin: boolean;
+  installed: boolean;
+  author?: string;
+  version?: string;
+  entryCount: number;
+  ttsLang?: string;
+  updatedAt?: number;
+}
+
+export interface LanguagePackPayload {
+  locale: string;
+  name: string;
+  nativeName: string;
+  author?: string;
+  version?: string;
+  ttsLang?: string;
+  strings: Record<string, string>;
+}
+
+export interface I18nStateSnapshot {
+  locale: AppLocale;
+  packs: LanguagePackMeta[];
+  activeStrings: Record<string, string>;
+}
+
+export interface AssistantHeartbeatConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  quietHoursStart?: string | null; // e.g. "23:00"
+  quietHoursEnd?: string | null;   // e.g. "08:00"
+  includeRules: string[];
+  excludeRules: string[];
+  lastRunAt?: number | null;
+  lastSummary?: string | null;
+}
+
+export type ImPluginId =
+  | "feishu"
+  | "lark"
+  | "wechat"
+  | "whatsapp"
+  | "telegram"
+  | "imessage"
+  | "slack"
+  | "discord";
+
+export interface ImPluginStatus {
+  id: ImPluginId;
+  name: string;
+  subtitle: string;
+  transport: "cli" | "mcp" | "local_db";
+  packageName: string;
+  installed: boolean;
+  enabled: boolean;
+  connected: boolean;
+  installing?: boolean;
+  binaryPath?: string | null;
+  domain?: "feishu" | "lark" | null;
+  accountLabel?: string | null;
+  notes?: string;
+  installCommand?: string;
+  lastCheckedAt?: number;
+}
+
+export interface ArenaPromptBankItem {
+  id: string;
+  title: string;
+  prompt: string;
+  category: string;
+  isBuiltin?: boolean;
+  createdAt: number;
+}
+
+export interface TerminalActivityItem {
+  id: string;
+  threadId: string;
+  actor: "user" | "agent";
+  actorName: string;
+  command: string;
+  output: string;
+  exitCode: number | null;
+  status: "running" | "done" | "error";
+  at: number;
+}

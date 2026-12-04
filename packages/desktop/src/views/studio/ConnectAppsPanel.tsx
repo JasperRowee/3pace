@@ -58,6 +58,14 @@ function normalizeAppAccountSlots(app: ComposioAppItem): NormalizedComposioSlot[
 const QUICK_ACCOUNT_LABELS = ["工作", "个人", "测试"] as const;
 
 const COMPOSIO_ROUTER_MCP_ID = "mcp_composio_router";
+const EXCLUDED_IM_PLUGIN_SLUG_RE = /^(?:feishu|lark)(?:[_-].*)?$|^larksuite$/i;
+
+function isExcludedImPluginApp(app: ComposioAppItem): boolean {
+  const slug = String(app.slug ?? "").trim().toLowerCase();
+  if (EXCLUDED_IM_PLUGIN_SLUG_RE.test(slug)) return true;
+  const name = String(app.name ?? "").trim().toLowerCase();
+  return name === "feishu" || name === "lark" || name.startsWith("飞书");
+}
 
 function openExternalUrl(url: string): void {
   const bridge = (window as Window & { threePace?: { openExternal?: (u: string) => unknown } }).threePace;
@@ -324,14 +332,19 @@ export function ConnectAppsPanel() {
     }
   };
 
-  const connectedCount = useMemo(
-    () => status.apps.filter((a) => a.connected).length,
+  const visibleApps = useMemo(
+    () => status.apps.filter((app) => !isExcludedImPluginApp(app)),
     [status.apps],
+  );
+
+  const connectedCount = useMemo(
+    () => visibleApps.filter((a) => a.connected).length,
+    [visibleApps],
   );
 
   const filterTabs = useMemo(() => {
     const presentCategories = new Set<string>(
-      status.apps.map((a) => String(a.category || "").trim()).filter(Boolean),
+      visibleApps.map((a) => String(a.category || "").trim()).filter(Boolean),
     );
     const ordered: string[] = ["全部", "已连接"];
     for (const cat of BASE_CATEGORIES) {
@@ -345,11 +358,11 @@ export function ConnectAppsPanel() {
       }
     }
     return ordered;
-  }, [status.apps]);
+  }, [visibleApps]);
 
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return status.apps.filter((app) => {
+    return visibleApps.filter((app) => {
       const appCategory = String(app.category || "");
       if (activeFilter === "已连接" && !app.connected) return false;
       if (activeFilter !== "全部" && activeFilter !== "已连接" && appCategory !== activeFilter) {
@@ -363,7 +376,7 @@ export function ConnectAppsPanel() {
         appCategory.toLowerCase().includes(q)
       );
     });
-  }, [status.apps, activeFilter, query]);
+  }, [visibleApps, activeFilter, query]);
 
   const groupedSections = useMemo(() => {
     const byCat = new Map<string, ComposioAppItem[]>();
@@ -396,7 +409,7 @@ export function ConnectAppsPanel() {
 
   const showKeySetup = !status.configured || editingKey;
   const visibleError = actionError ?? status.error ?? null;
-  const totalCatalogCount = status.apps.length || 88;
+  const totalCatalogCount = visibleApps.length || 86;
 
   return (
     <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6 pt-2">
@@ -577,7 +590,7 @@ export function ConnectAppsPanel() {
             const active = activeFilter === tabName;
             const label =
               tabName === "全部"
-                ? `全部 (${status.apps.length})`
+                ? `全部 (${visibleApps.length})`
                 : tabName === "已连接" && connectedCount > 0
                   ? `已连接 (${connectedCount})`
                   : tabName;

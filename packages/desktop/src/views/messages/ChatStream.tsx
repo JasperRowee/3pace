@@ -23,7 +23,6 @@ import {
   ChevronUp,
   Clock3,
   FolderOpen,
-  LayoutList,
   Mic,
   MoreHorizontal,
   PanelRight,
@@ -81,6 +80,7 @@ export interface ChatStreamProps {
     surface: "file" | "terminal" | "web",
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
   ) => void;
+  onSendToTerminal?: (command: string) => void;
   onOpenThreadInfo?: (tab: "overview" | "members") => void;
   pendingInsert?: { id: number; text: string; mentionName?: string } | null;
   onConsumeInsert?: () => void;
@@ -302,6 +302,7 @@ export function ChatStream({
   rightFloatingInset = 0,
   onOpenRoomPanel,
   onFocusLiveSurface,
+  onSendToTerminal,
   onOpenThreadInfo,
   pendingInsert,
   onConsumeInsert,
@@ -1018,31 +1019,39 @@ export function ChatStream({
     el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
   }, [draft]);
 
-  // Mention candidates for @ autocomplete & + menu
+  // Mention candidates for @ autocomplete & + menu (Humans ALWAYS first)
   const mentionCandidates = useMemo<MentionCandidateItem[]>(() => {
     if (group) {
       const friends = snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id));
       return [
-        ...memberBots.map((b) => ({
-          id: b.id,
-          name: b.name,
-          subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
-          bot: b,
-        })),
         ...friends.map((f) => ({
           id: f.id,
           name: f.name,
           subtitle: f.note || "好友",
           friend: f,
         })),
+        ...memberBots.map((b) => ({
+          id: b.id,
+          name: b.name,
+          subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
+          bot: b,
+        })),
       ];
     }
-    return snapshot.bots.map((b) => ({
-      id: b.id,
-      name: b.name,
-      subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
-      bot: b,
-    }));
+    return [
+      ...snapshot.friends.map((f) => ({
+        id: f.id,
+        name: f.name,
+        subtitle: f.note || "好友",
+        friend: f,
+      })),
+      ...snapshot.bots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
+        bot: b,
+      })),
+    ];
   }, [group, memberBots, snapshot.bots, snapshot.friends]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
@@ -2036,48 +2045,34 @@ export function ChatStream({
             </button>
           )}
 
-          {onToggleMenu ? (
-            <button
-              ref={menuTriggerRef}
-              type="button"
-              aria-label={menuMuted ? "显示菜单" : menuOpen ? "收起菜单" : "菜单"}
-              aria-expanded={menuOpen}
-              title="菜单（终端 · 屏幕 · 文件 · 小程序 · 任务）"
-              onClick={onToggleMenu}
-              className={cn(
-                "tp-icon-btn tp-icon-btn-md relative",
-                menuOpen && "tp-is-active",
-                menuMuted && "opacity-45",
-              )}
-            >
-              <LayoutList size={15.5} strokeWidth={1.65} />
-              {menuPendingCount > 0 ? (
-                <span
-                  className="tp-tabular absolute -top-0.5 -right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] font-medium leading-none"
-                  style={{
-                    background: "var(--accent)",
-                    color: "var(--accent-ink)",
-                  }}
-                >
-                  {menuPendingCount}
-                </span>
-              ) : menuHasActive && !menuOpen ? (
-                <span
-                  className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full animate-pulse"
-                  style={{ background: "var(--status-online)" }}
-                />
-              ) : null}
-            </button>
-          ) : null}
-
           <button
+            ref={menuTriggerRef}
             type="button"
-            aria-label={dockOpen ? "收起侧边栏" : "展开侧边栏"}
-            title={dockOpen ? "收起侧边栏" : "展开侧边栏"}
-            onClick={onToggleDock}
-            className={cn("tp-icon-btn tp-icon-btn-md relative", dockOpen && "tp-is-active")}
+            aria-label={dockOpen || !menuMuted ? "收起右侧面板" : "展开右侧面板"}
+            title={dockOpen || !menuMuted ? "收起右侧面板" : "展开右侧面板"}
+            onClick={onToggleDock ?? onToggleMenu}
+            className={cn(
+              "tp-icon-btn tp-icon-btn-md relative",
+              (dockOpen || menuOpen || !menuMuted) && "tp-is-active",
+            )}
           >
             <PanelRight size={15.5} strokeWidth={1.65} />
+            {menuPendingCount > 0 ? (
+              <span
+                className="tp-tabular absolute -top-0.5 -right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] font-medium leading-none"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-ink)",
+                }}
+              >
+                {menuPendingCount}
+              </span>
+            ) : menuHasActive && menuMuted ? (
+              <span
+                className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full animate-pulse"
+                style={{ background: "var(--status-online)" }}
+              />
+            ) : null}
           </button>
         </div>
       </header>
@@ -2163,6 +2158,7 @@ export function ChatStream({
               onResolveReview={handleResolveReviewCallback}
               onPreviewDiff={handlePreviewDiffCallback}
               onFocusLiveSurface={focusLiveSurface}
+              onSendToTerminal={onSendToTerminal}
               onOpenDoc={handleOpenDocCallback}
               onRefresh={refreshSnapshot}
             />

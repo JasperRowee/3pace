@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
-import { saveAaApiKey } from "./ai/engines.ts";
+import { ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
 import { type ModelLabArenaInput, runModelLabArena } from "./ai/runner.ts";
 import { saveUploadedAttachment, serveAttachmentFile } from "./attachments.ts";
 import {
@@ -33,8 +33,12 @@ import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
 import { registerP2pAndMiniAppRoutes } from "./routes-p2p-miniapp.ts";
+import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./routes-plugins-i18n.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
+import { loadAssistantHeartbeatConfig } from "./runtime/assistant-heartbeat.ts";
+import { getI18nState } from "./runtime/i18n-packs.ts";
+import { listImPlugins } from "./runtime/im-plugins.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import {
   listMobilePushDevices,
@@ -181,7 +185,14 @@ export function createRequestHandler(
       }
 
       if (method === "GET" && pathname === "/api/bootstrap") {
-        sendJson(res, 200, store.getSnapshot());
+        const i18nState = getI18nState(store.dataDir);
+        sendJson(res, 200, {
+          ...store.getSnapshot(),
+          locale: i18nState.locale,
+          languagePacks: i18nState.packs,
+          assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
+          imPlugins: listImPlugins(store.dataDir),
+        });
         return;
       }
 
@@ -342,6 +353,8 @@ export function createRequestHandler(
         if (settingsGet.handled) return sendJson(res, settingsGet.status ?? 200, settingsGet.payload);
         const composioGet = await handleComposioGetRoute(store, pathname);
         if (composioGet.handled) return sendJson(res, composioGet.status ?? 200, composioGet.payload);
+        const pluginsI18nGet = await handlePluginsI18nGetRoute(store, pathname, url.searchParams, matchPath);
+        if (pluginsI18nGet.handled) return sendJson(res, pluginsI18nGet.status ?? 200, pluginsI18nGet.payload);
         const p2pGet = await p2pMiniApp.handleGet(pathname, url.searchParams);
         if (p2pGet.handled) return sendJson(res, p2pGet.status ?? 200, p2pGet.payload);
       }
@@ -387,13 +400,28 @@ export function createRequestHandler(
       }
 
       const extMut = await handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath);
-      if (extMut.handled) return sendJson(res, extMut.status ?? 200, extMut.payload);
+      if (extMut.handled) {
+        if (
+          (extMut.status ?? 200) < 400 &&
+          typeof body.apiKey === "string" &&
+          body.apiKey.trim().length > 0 &&
+          (pathname === "/api/engines/config" ||
+            pathname === "/api/engines/accounts" ||
+            pathname.startsWith("/api/engines/accounts/") ||
+            pathname.startsWith("/api/ai/accounts/"))
+        ) {
+          void ensureOpenCodeHarnessOnDemand();
+        }
+        return sendJson(res, extMut.status ?? 200, extMut.payload);
+      }
       const voiceUpdMut = await handleVoiceAndUpdaterMutationRoute(method, pathname, body, { store, updaterBaseDir: store.dataDir });
       if (voiceUpdMut.handled) return sendJson(res, voiceUpdMut.status ?? 200, voiceUpdMut.payload);
       const settingsMut = await handleSettingsMutationRoute(store, method, pathname, body, matchPath);
       if (settingsMut.handled) return sendJson(res, settingsMut.status ?? 200, settingsMut.payload);
       const composioMut = await handleComposioMutationRoute(store, method, pathname, body, matchPath);
       if (composioMut.handled) return sendJson(res, composioMut.status ?? 200, composioMut.payload);
+      const pluginsI18nMut = await handlePluginsI18nMutationRoute(store, method, pathname, body, matchPath);
+      if (pluginsI18nMut.handled) return sendJson(res, pluginsI18nMut.status ?? 200, pluginsI18nMut.payload);
       const p2pMut = await p2pMiniApp.handleMutation(method, pathname, body, matchPath);
       if (p2pMut.handled) return sendJson(res, p2pMut.status ?? 200, p2pMut.payload);
 

@@ -6,7 +6,7 @@ import type {
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
-import { Box, Check, ChevronDown, ChevronRight, KeyRound, Laptop, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
+import { Box, Check, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
@@ -317,6 +317,9 @@ export function AiSettingsTab({
   const [showCustomApi, setShowCustomApi] = useState(false);
   const [showMoreApiPlatforms, setShowMoreApiPlatforms] = useState(false);
   const [openCodeInstalled, setOpenCodeInstalled] = useState(false);
+  const [openCodeBinaryPath, setOpenCodeBinaryPath] = useState<string | null>(null);
+  const [openCodeInstalling, setOpenCodeInstalling] = useState(false);
+  const [openCodeFeedback, setOpenCodeFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [fallbackModel, setFallbackModel] = useState(settings.ai.fallbackModel);
   const [savedFallback, setSavedFallback] = useState(false);
 
@@ -378,10 +381,44 @@ export function AiSettingsTab({
         setOpenCodeInstalled(true);
       }
     });
+    void desktopApi.fetchOpenCodeHarnessStatus().then((status) => {
+      if (!active || !status) return;
+      setOpenCodeInstalled(status.installed);
+      setOpenCodeBinaryPath(status.binaryPath);
+      setOpenCodeInstalling(status.installing);
+      if (status.lastError) {
+        setOpenCodeFeedback({ tone: "err", text: status.lastError });
+      }
+    });
     return () => {
       active = false;
     };
   }, []);
+
+  const handleInstallOpenCodeHarness = async () => {
+    if (openCodeInstalling) return;
+    setOpenCodeInstalling(true);
+    setOpenCodeFeedback(null);
+    try {
+      const res = await desktopApi.installOpenCodeHarness();
+      if (res.ok || res.installed) {
+        setOpenCodeInstalled(true);
+        setOpenCodeFeedback({ tone: "ok", text: "OpenCode Harness 已安装就绪" });
+        const fresh = await desktopApi.fetchOpenCodeHarnessStatus();
+        if (fresh) {
+          setOpenCodeInstalled(fresh.installed);
+          setOpenCodeBinaryPath(fresh.binaryPath);
+        }
+      } else {
+        setOpenCodeFeedback({
+          tone: "err",
+          text: res.error ?? "安装 OpenCode 失败，请检查本机 npm / 网络环境",
+        });
+      }
+    } finally {
+      setOpenCodeInstalling(false);
+    }
+  };
 
   // Build unified platform sections: ChatGPT (codex), Claude (claude), Gemini (antigravity + gemini unified),
   // plus OpenAI API only when explicitly configured.
@@ -1197,6 +1234,83 @@ export function AiSettingsTab({
 
         {/* Section 2: More API Platforms (Collapsible, quiet below + OpenCode Harness Status Badge) */}
         <section className="flex flex-col gap-2.5 pt-1">
+          {/* Compact On-Demand API Harness (OpenCode) Indicator */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+            style={{
+              background: "var(--bg-panel)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <div
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: openCodeInstalled ? "var(--status-online)" : "var(--ink-secondary)",
+                }}
+              >
+                <Terminal size={13} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    API Harness (OpenCode)
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 500,
+                      background: openCodeInstalled
+                        ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                        : "var(--bg-subtle)",
+                      color: openCodeInstalled ? "var(--status-online)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{
+                        background: openCodeInstalled ? "var(--status-online)" : "var(--edge-strong)",
+                      }}
+                    />
+                    <span>{openCodeInstalled ? "已安装" : "按需自动安装"}</span>
+                  </span>
+                </div>
+                <div
+                  className="mt-0.5 truncate"
+                  title={openCodeBinaryPath ?? undefined}
+                  style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
+                >
+                  {openCodeFeedback
+                    ? openCodeFeedback.text
+                    : openCodeInstalled
+                      ? openCodeBinaryPath
+                        ? `已就绪 · ${openCodeBinaryPath}`
+                        : "已安装，绑定纯 API 模型时自动启用完整工程工具能力"
+                      : "按需自动安装（仅在绑定纯 API 模型时启用）"}
+                </div>
+              </div>
+            </div>
+
+            {!openCodeInstalled ? (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={openCodeInstalling}
+                onClick={() => void handleInstallOpenCodeHarness()}
+              >
+                {openCodeInstalling ? (
+                  <Loader2 size={11.5} className="animate-spin" />
+                ) : (
+                  <Download size={11.5} />
+                )}
+                <span>{openCodeInstalling ? "安装中…" : "立即安装 OpenCode"}</span>
+              </Button>
+            ) : null}
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
             <button
               type="button"
@@ -1218,31 +1332,6 @@ export function AiSettingsTab({
                 {unboundApiItems.length} 个未绑定
               </span>
             </button>
-
-            <span
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
-              style={{
-                fontSize: 10.5,
-                fontWeight: 500,
-                background: openCodeInstalled
-                  ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                  : "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-                color: openCodeInstalled ? "var(--status-online)" : "var(--ink-tertiary)",
-              }}
-              title={
-                openCodeInstalled
-                  ? "检测到本机 OpenCode CLI，API 平台工程任务将自动启用 OpenCode Harness"
-                  : "可选安装 opencode CLI 增强 API 工程能力，当前内置工具循环可用"
-              }
-            >
-              <Terminal size={10.5} />
-              <span>
-                {openCodeInstalled
-                  ? "OpenCode 已就绪"
-                  : "可安装 OpenCode 增强 API 工程能力，当前内置工具循环可用"}
-              </span>
-            </span>
           </div>
 
           {!showMoreApiPlatforms && unboundApiItems.length > 0 ? (

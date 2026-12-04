@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
+import { useI18n } from "../state/I18nContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
@@ -45,18 +46,19 @@ import {
 
 const RAIL_ITEMS: Array<{
   id: NavSection;
-  label: string;
+  labelKey: string;
+  fallbackLabel: string;
   shortcut?: string;
   Icon: typeof MessageSquare;
 }> = [
-  { id: "messages", label: "消息", Icon: MessageSquare },
-  { id: "inbox", label: "收件箱", Icon: Mail },
-  { id: "docs", label: "文档与代码", Icon: FileText },
-  { id: "apps", label: "小程序", Icon: AppWindow },
-  { id: "routines", label: "计划", Icon: CalendarCheck2 },
-  { id: "contacts", label: "通讯录", Icon: Users },
-  { id: "modellab", label: "模型实验室", Icon: FlaskConical },
-  { id: "studio", label: "连接应用与技能", Icon: Puzzle },
+  { id: "messages", labelKey: "nav.messages", fallbackLabel: "消息", Icon: MessageSquare },
+  { id: "inbox", labelKey: "nav.inbox", fallbackLabel: "收件箱", Icon: Mail },
+  { id: "docs", labelKey: "nav.docs", fallbackLabel: "文档与代码", Icon: FileText },
+  { id: "apps", labelKey: "nav.apps", fallbackLabel: "小程序", Icon: AppWindow },
+  { id: "routines", labelKey: "nav.routines", fallbackLabel: "计划", Icon: CalendarCheck2 },
+  { id: "contacts", labelKey: "nav.contacts", fallbackLabel: "通讯录", Icon: Users },
+  { id: "modellab", labelKey: "nav.modellab", fallbackLabel: "模型实验室", Icon: FlaskConical },
+  { id: "studio", labelKey: "nav.studio", fallbackLabel: "连接应用与技能", Icon: Puzzle },
 ];
 
 const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
@@ -260,6 +262,7 @@ interface HoveredQuotaTooltip {
 
 /** Permanent 72px leftmost navigation rail (centers macOS traffic lights cleanly inside the rail). */
 export function LeftNavRail() {
+  const { t } = useI18n();
   const {
     snapshot,
     serverConnected,
@@ -553,8 +556,9 @@ export function LeftNavRail() {
     >
       {/* Primary navigation icons */}
       <div className="app-no-drag flex flex-col items-center gap-1.5">
-        {RAIL_ITEMS.map(({ id, label, shortcut, Icon }) => {
+        {RAIL_ITEMS.map(({ id, labelKey, fallbackLabel, shortcut, Icon }) => {
           const active = activeSection === id;
+          const label = t(labelKey, fallbackLabel);
           const dynamicShortcut =
             id === "messages" && activeSection === "messages" && sidebarCollapsed ? "⌘\\" : shortcut;
 

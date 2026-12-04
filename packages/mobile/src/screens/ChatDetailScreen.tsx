@@ -56,6 +56,9 @@ export interface ChatDetailScreenProps {
   cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
   installedSkillOverrides: Record<string, boolean>;
   diffStatusOverrides: Record<string, ReviewDiffItem["status"]>;
+  pinnedOverride?: boolean;
+  onTogglePinnedLocal?: (threadId: string, pinned: boolean) => void;
+  onOpenThread?: (threadId: string) => void;
   onAppendLocalMessage: (msg: Message) => void;
   onResolveCardLocal: (cardId: string, status: Exclude<ActionCardPayload["status"], "pending">) => void;
   onInstallSkillLocal: (skillId: string) => void;
@@ -75,6 +78,9 @@ export function ChatDetailScreen({
   cardStatusOverrides,
   installedSkillOverrides,
   diffStatusOverrides,
+  pinnedOverride,
+  onTogglePinnedLocal,
+  onOpenThread,
   onAppendLocalMessage,
   onResolveCardLocal,
   onInstallSkillLocal,
@@ -1893,8 +1899,14 @@ export function ChatDetailScreen({
           thread={thread}
           snapshot={snapshot}
           api={api}
+          pinnedOverride={pinnedOverride}
           diffStatusOverrides={diffStatusOverrides}
+          onTogglePinnedLocal={onTogglePinnedLocal}
           onUpdateDiffLocal={onUpdateDiffLocal}
+          onOpenThread={(nextThreadId) => {
+            setInspectorOpen(false);
+            onOpenThread?.(nextThreadId);
+          }}
           onPreviewArtifact={(art) => {
             setInspectorOpen(false);
             setPreviewTarget({ artifact: art });

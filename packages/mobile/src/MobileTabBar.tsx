@@ -1,5 +1,6 @@
 import React from "react";
 import { AppWindow, CalendarCheck2, MessageSquare, User, Users } from "lucide-react";
+import { useMobileI18n } from "./lib/i18n.tsx";
 
 export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
 
@@ -41,12 +42,13 @@ export function MobileTabBar({
   orientation = "bottom",
   onSelectTab,
 }: MobileTabBarProps) {
+  const { t } = useMobileI18n();
   const items = [
-    { id: "chats", label: "消息", Icon: MessageSquare, badge: totalUnread },
-    { id: "plans", label: "计划", Icon: CalendarCheck2, badge: 0 },
-    { id: "hub", label: "工作台", Icon: AppWindow, badge: needsYouCount },
-    { id: "contacts", label: "通讯录", Icon: Users, badge: 0 },
-    { id: "me", label: "我的", Icon: User, badge: 0 },
+    { id: "chats", label: t("nav.messages", "消息"), Icon: MessageSquare, badge: totalUnread },
+    { id: "plans", label: t("nav.routines", "计划"), Icon: CalendarCheck2, badge: 0 },
+    { id: "hub", label: t("nav.studio", "工作台"), Icon: AppWindow, badge: needsYouCount },
+    { id: "contacts", label: t("nav.contacts", "通讯录"), Icon: Users, badge: 0 },
+    { id: "me", label: t("nav.me", "我的"), Icon: User, badge: 0 },
   ] as const;
 
   if (orientation === "right" || orientation === "left") {
@@ -159,10 +161,13 @@ export function MobileTabBar({
               <span
                 style={{
                   fontSize: 11,
-                  fontWeight: active ? 640 : 520,
+                  fontWeight: active ? 500 : 400,
                   lineHeight: 1.15,
                   letterSpacing: "-0.01em",
                   whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  maxWidth: "100%",
                 }}
               >
                 {label}
@@ -289,9 +294,13 @@ export function MobileTabBar({
             <span
               style={{
                 fontSize: 10.5,
-                fontWeight: active ? 650 : 500,
+                fontWeight: active ? 500 : 400,
                 lineHeight: 1.15,
                 letterSpacing: "-0.01em",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                maxWidth: "100%",
               }}
             >
               {label}

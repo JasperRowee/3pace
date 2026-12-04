@@ -4,7 +4,9 @@ import type {
   AccountQuotaGuard,
   AiEngineId,
   ArenaMediaKind,
+  AssistantHeartbeatConfig,
   DocItem,
+  InboxItem,
   LiveTaskCardPayload,
   LiveTaskWorkerSlot,
   Message,
@@ -31,11 +33,14 @@ import {
 } from "./ai/aa-sync.ts";
 import {
   type CreateArenaV2SessionInput,
+  addArenaPromptBankItem,
   approveArenaV2Contestant,
   createAndStartArenaV2Session,
+  deleteArenaPromptBankItem,
   deleteArenaV2Session,
   deleteModelLabRun,
   getArenaV2Session,
+  listArenaPromptBank,
   listArenaV2Sessions,
   listModelLabRuns,
   revealArenaV2Session,
@@ -48,6 +53,18 @@ import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import type { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
+import {
+  addHeartbeatFeedbackRule,
+  loadAssistantHeartbeatConfig,
+  normalizeInboxItemBucket,
+  runAssistantHeartbeatOnce,
+  saveAssistantHeartbeatConfig,
+} from "./runtime/assistant-heartbeat.ts";
+import {
+  execRealProcessCommand,
+  getThreadTerminalActivities,
+  recordTerminalActivity,
+} from "./runtime/process-runner.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
@@ -618,6 +635,47 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
+  if (cleanPath === "/api/inbox") {
+    const rawInbox = store.getSnapshot().inbox ?? [];
+    const normalized = rawInbox.map((item) => normalizeInboxItemBucket(item));
+    const bucketParam = query?.get("bucket")?.trim().toLowerCase();
+    const items =
+      bucketParam === "reminders" || bucketParam === "mailbox"
+        ? normalized.filter((item) => item.bucket === bucketParam)
+        : normalized;
+    const reminders = normalized.filter((item) => item.bucket === "reminders");
+    const mailbox = normalized.filter((item) => item.bucket === "mailbox");
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        items,
+        reminders,
+        mailbox,
+        unreadReminders: reminders.filter((item) => !item.read).length,
+        unreadMailbox: mailbox.filter((item) => !item.read).length,
+      },
+    };
+  }
+
+  if (cleanPath === "/api/assistant/heartbeat") {
+    const config = loadAssistantHeartbeatConfig(store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (cleanPath === "/api/arena/prompt-bank") {
+    const items = listArenaPromptBank(store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, items } };
+  }
+
+  const threadTermActMatch = cleanPath?.match(/^\/api\/threads\/([^/]+)\/terminal-activity$/);
+  if (threadTermActMatch?.[1]) {
+    const threadId = decodeURIComponent(threadTermActMatch[1]);
+    const activities = getThreadTerminalActivities(threadId);
+    return { handled: true, status: 200, payload: { ok: true, threadId, activities } };
+  }
+
   if (cleanPath === "/api/arena/sessions") {
     const sessions = listArenaV2Sessions(store.dataDir);
     return { handled: true, status: 200, payload: { ok: true, sessions } };
@@ -1009,8 +1067,12 @@ export async function handleExtendedMutationRoute(
       const session = createAndStartArenaV2Session(store, {
         prompt: typeof body.prompt === "string" ? body.prompt : "",
         mediaKind:
-          body.mediaKind === "code" || body.mediaKind === "image" || body.mediaKind === "video" || body.mediaKind === "text"
-            ? (body.mediaKind as ArenaMediaKind)
+          body.mediaKind === "code" ||
+          body.mediaKind === "image" ||
+          body.mediaKind === "video" ||
+          body.mediaKind === "text" ||
+          body.mediaKind === "auto"
+            ? (body.mediaKind as ArenaMediaKind | "auto")
             : undefined,
         contestants: Array.isArray(body.contestants) ? (body.contestants as CreateArenaV2SessionInput["contestants"]) : [],
         judges: Array.isArray(body.judges) ? (body.judges as CreateArenaV2SessionInput["judges"]) : [],
@@ -1020,6 +1082,37 @@ export async function handleExtendedMutationRoute(
       const msg = err instanceof Error ? err.message : String(err);
       return { handled: true, status: 400, payload: { ok: false, error: msg } };
     }
+  }
+
+  if (method === "POST" && pathname === "/api/arena/prompt-bank") {
+    try {
+      const item = addArenaPromptBankItem(store.dataDir, {
+        title: typeof body.title === "string" ? body.title : "",
+        prompt: typeof body.prompt === "string" ? body.prompt : "",
+        category: typeof body.category === "string" ? body.category : undefined,
+      });
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, item, items: listArenaPromptBank(store.dataDir) },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status: 400, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const delPromptBankParams = method === "DELETE" ? matchPath(pathname, "/api/arena/prompt-bank/:id") : null;
+  if (delPromptBankParams?.id) {
+    const deleted = deleteArenaPromptBankItem(store.dataDir, delPromptBankParams.id);
+    if (!deleted) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Prompt bank item not found or is built-in: ${delPromptBankParams.id}` },
+      };
+    }
+    return { handled: true, status: 200, payload: { ok: true, id: delPromptBankParams.id } };
   }
 
   const arenaApproveParams =
@@ -1368,6 +1461,179 @@ export async function handleExtendedMutationRoute(
       return { handled: true, status: 404, payload: { ok: false, error: `Core workflow not found: ${rhythmId}` } };
     }
     return { handled: true, status: 200, payload: { ok: true, coreWorkflow: updated } };
+  }
+
+  if (method === "PATCH" && pathname === "/api/assistant/heartbeat") {
+    const patch: Partial<AssistantHeartbeatConfig> = {};
+    if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+    if (typeof body.intervalMinutes === "number" && Number.isFinite(body.intervalMinutes)) {
+      patch.intervalMinutes = body.intervalMinutes;
+    }
+    if ("quietHoursStart" in body) {
+      patch.quietHoursStart =
+        body.quietHoursStart === null
+          ? null
+          : typeof body.quietHoursStart === "string"
+            ? body.quietHoursStart
+            : undefined;
+    }
+    if ("quietHoursEnd" in body) {
+      patch.quietHoursEnd =
+        body.quietHoursEnd === null
+          ? null
+          : typeof body.quietHoursEnd === "string"
+            ? body.quietHoursEnd
+            : undefined;
+    }
+    if (Array.isArray(body.includeRules)) {
+      patch.includeRules = body.includeRules.filter((x): x is string => typeof x === "string");
+    }
+    if (Array.isArray(body.excludeRules)) {
+      patch.excludeRules = body.excludeRules.filter((x): x is string => typeof x === "string");
+    }
+    const config = saveAssistantHeartbeatConfig(store.dataDir, patch);
+    store.mutate("assistant_heartbeat_updated", (snap) => {
+      snap.assistantHeartbeat = config;
+    });
+    return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (method === "POST" && pathname === "/api/assistant/heartbeat/run") {
+    const result = await runAssistantHeartbeatOnce(store, store.dataDir, { force: true });
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        config: result.config,
+        createdCount: result.createdCount,
+        summary: result.summary,
+      },
+    };
+  }
+
+  const inboxFeedbackParams = method === "POST" ? matchPath(pathname, "/api/inbox/:id/feedback") : null;
+  if (inboxFeedbackParams?.id) {
+    const rawFeedback = typeof body.feedback === "string" ? body.feedback.trim().toLowerCase() : "";
+    if (rawFeedback !== "always" && rawFeedback !== "less") {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: 'feedback 必须为 "always" 或 "less"' },
+      };
+    }
+    const feedback: "always" | "less" = rawFeedback;
+    const itemId = inboxFeedbackParams.id;
+    const existing = (store.getSnapshot().inbox ?? []).find((item) => item.id === itemId);
+    if (!existing) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Inbox item not found: ${itemId}` } };
+    }
+
+    const explicitRule = typeof body.ruleText === "string" && body.ruleText.trim() ? body.ruleText.trim() : "";
+    const derivedRule =
+      explicitRule ||
+      (() => {
+        const sender = (existing.fromName ?? "").trim();
+        const title = (existing.title ?? "").trim();
+        if (sender && title && !title.toLowerCase().includes(sender.toLowerCase())) {
+          return `${sender} · ${title}`.slice(0, 60);
+        }
+        return (title || sender || existing.body || itemId).slice(0, 60);
+      })();
+
+    const config = addHeartbeatFeedbackRule(store.dataDir, feedback, derivedRule);
+    const updatedItem = store.mutate<InboxItem | null>("inbox_item_feedback", (snap) => {
+      const inbox = (snap.inbox ??= []);
+      const target = inbox.find((item) => item.id === itemId);
+      if (!target) return null;
+      const normalized = normalizeInboxItemBucket(target);
+      Object.assign(target, normalized, { feedback });
+      snap.assistantHeartbeat = config;
+      return { ...target };
+    });
+
+    if (!updatedItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Inbox item not found: ${itemId}` } };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, item: updatedItem, config, ruleText: derivedRule },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/inbox/mark-read") {
+    const ids = Array.isArray(body.ids)
+      ? body.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+      : [];
+    const rawBucket = typeof body.bucket === "string" ? body.bucket.trim().toLowerCase() : "all";
+    const bucketFilter: "reminders" | "mailbox" | "all" =
+      rawBucket === "reminders" || rawBucket === "mailbox" ? rawBucket : "all";
+
+    const res = store.mutate("inbox_mark_read", (snap) => {
+      const inbox = (snap.inbox ??= []);
+      let updatedCount = 0;
+      const idSet = new Set(ids);
+
+      for (let i = 0; i < inbox.length; i += 1) {
+        const normalized = normalizeInboxItemBucket(inbox[i]!);
+        inbox[i] = normalized;
+        if (idSet.size > 0) {
+          if (idSet.has(normalized.id) && !normalized.read) {
+            normalized.read = true;
+            updatedCount += 1;
+          }
+        } else {
+          const matchesBucket = bucketFilter === "all" || normalized.bucket === bucketFilter;
+          if (matchesBucket && normalized.status !== "pending" && !normalized.read) {
+            normalized.read = true;
+            updatedCount += 1;
+          }
+        }
+      }
+
+      return { ok: true, updatedCount, items: inbox.map((i) => ({ ...i })) };
+    });
+
+    return { handled: true, status: 200, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/processes/exec") {
+    try {
+      const procRes = await execRealProcessCommand(store, {
+        command: String(body.command ?? ""),
+        processId: typeof body.processId === "string" ? body.processId : undefined,
+        cwd: typeof body.cwd === "string" ? body.cwd : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        threadId: typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null,
+        actor: body.actor === "agent" ? "agent" : "user",
+        actorName: typeof body.actorName === "string" ? body.actorName : undefined,
+      });
+      return { handled: true, status: 200, payload: procRes };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status: 400, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const postTermActParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/terminal-activity") : null;
+  if (postTermActParams?.threadId) {
+    const command = typeof body.command === "string" ? body.command : "";
+    if (!command.trim()) {
+      return { handled: true, status: 400, payload: { ok: false, error: "command 不能为空" } };
+    }
+    const activity = recordTerminalActivity(store, {
+      id: typeof body.id === "string" ? body.id : undefined,
+      threadId: postTermActParams.threadId,
+      actor: body.actor === "agent" ? "agent" : "user",
+      actorName: typeof body.actorName === "string" ? body.actorName : body.actor === "agent" ? "Agent" : "用户",
+      command,
+      output: typeof body.output === "string" ? body.output : "",
+      exitCode: typeof body.exitCode === "number" && Number.isFinite(body.exitCode) ? body.exitCode : null,
+      status: body.status === "done" || body.status === "error" ? body.status : "running",
+      at: typeof body.at === "number" && Number.isFinite(body.at) ? body.at : undefined,
+    });
+    return { handled: true, status: 200, payload: { ok: true, activity } };
   }
 
   return { handled: false };

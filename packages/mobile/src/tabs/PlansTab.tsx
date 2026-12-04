@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { AppBootstrapSnapshot, EngineAccountStatus } from "@3pace/shared";
 import { CalendarClock, CreditCard, ListChecks, Plus } from "lucide-react";
 import type { MobileApiClient, MobilePlanItem, MobilePlanStatus } from "../api.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { MobileSubscriptionSheet } from "./plans/MobileBillingTab.tsx";
 import { MobileMonthRoutinesTab } from "./plans/MobileMonthRoutinesTab.tsx";
@@ -42,6 +43,7 @@ export function PlansTab({
   onOpenThread,
   onOpenMe,
 }: PlansTabProps) {
+  const { t } = useMobileI18n();
   const [subTab, setSubTab] = useState<PlansSubTab>("plans");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [subscriptionSheetOpen, setSubscriptionSheetOpen] = useState(false);
@@ -380,7 +382,7 @@ export function PlansTab({
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, background: "var(--m-canvas)" }}>
       <MobileRootHeader
-        title="计划"
+        title={t("nav.routines", "计划")}
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         connectionState={connectionState}

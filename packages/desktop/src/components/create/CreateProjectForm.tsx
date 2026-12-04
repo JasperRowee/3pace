@@ -120,10 +120,10 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
         />
       </div>
 
-      {/* Initial friends */}
+      {/* Section 1: 好友 (Humans ALWAYS First) */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between">
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>初始成员（拉好友）</span>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>好友</span>
           <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberFriendIds.length}</span>
         </div>
         {snapshot.friends.length === 0 ? (
@@ -154,11 +154,11 @@ export function CreateProjectForm({ formId, onClose, onValidityChange, onSubmitt
         )}
       </div>
 
-      {/* Project bots */}
+      {/* Section 2: 机器人 (AI Bots SECOND) */}
       <div className="flex flex-col gap-2 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>项目机器人（拉 Bot）</span>
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>机器人</span>
             <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {memberBotIds.length}</span>
           </div>
           <button

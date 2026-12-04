@@ -1,5 +1,6 @@
 export * from "./avatar.ts";
 export * from "./models.ts";
+export * from "./i18n.ts";
 
 import type { MiniAppItem } from "./models.ts";
 
@@ -63,6 +64,10 @@ export interface InboxItem {
   status: InboxItemStatus;
   read: boolean;
   createdAt: number;
+  bucket?: "reminders" | "mailbox";
+  sourceChannel?: "internal" | "gmail" | "feishu" | "lark" | "wechat" | "whatsapp" | "telegram" | "imessage" | "slack" | "discord";
+  feedback?: "always" | "less" | null;
+  summary?: string | null;
 }
 
 declare module "./models.ts" {

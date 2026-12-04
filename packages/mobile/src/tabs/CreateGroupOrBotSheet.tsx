@@ -11,6 +11,8 @@ export interface CreateGroupOrBotSheetProps {
   initialMode: CreateSheetMode;
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
+  initialFriendIds?: string[];
+  initialBotIds?: string[];
   onOpenThread: (threadId: string) => void;
   onClose: () => void;
   onRefresh?: () => Promise<void>;
@@ -46,6 +48,8 @@ export function CreateGroupOrBotSheet({
   initialMode,
   snapshot,
   api,
+  initialFriendIds,
+  initialBotIds,
   onOpenThread,
   onClose,
   onRefresh,
@@ -64,10 +68,12 @@ export function CreateGroupOrBotSheet({
 
   // --- Mode: Group ---
   const [groupName, setGroupName] = useState("");
-  const [selectedBotIds, setSelectedBotIds] = useState<string[]>(() =>
-    snapshot.bots[0] ? [snapshot.bots[0].id] : [],
-  );
-  const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);
+  const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>(() => initialFriendIds ?? []);
+  const [selectedBotIds, setSelectedBotIds] = useState<string[]>(() => {
+    if (initialBotIds && initialBotIds.length > 0) return initialBotIds;
+    if (initialFriendIds && initialFriendIds.length > 0) return [];
+    return snapshot.bots[0] ? [snapshot.bots[0].id] : [];
+  });
   const [submittingGroup, setSubmittingGroup] = useState(false);
 
   // Inline quick-create bot inside Group mode
@@ -280,12 +286,21 @@ export function CreateGroupOrBotSheet({
 
   const handleCreateGroup = async () => {
     const trimmed = groupName.trim();
-    if (!trimmed || submittingGroup) return;
+    const hasMembers = selectedFriendIds.length > 0 || selectedBotIds.length > 0;
+    if ((!trimmed && !hasMembers) || submittingGroup) return;
+    const friendNameMap = new Map(activeFriends.map((f) => [f.id, f.name]));
+    const botNameMap = new Map(availableBots.map((b) => [b.id, b.name]));
+    const autoLabelNames = [
+      ...selectedFriendIds.map((id) => friendNameMap.get(id)).filter((x): x is string => Boolean(x)),
+      ...selectedBotIds.map((id) => botNameMap.get(id)).filter((x): x is string => Boolean(x)),
+    ];
+    const resolvedName =
+      trimmed || (autoLabelNames.length > 0 ? `${autoLabelNames.slice(0, 3).join("、")} 群聊` : "新建群聊");
     setSubmittingGroup(true);
     setErrorMsg(null);
     try {
       const res = await api.createGroup({
-        name: trimmed,
+        name: resolvedName,
         memberBotIds: selectedBotIds,
         memberFriendIds: selectedFriendIds,
       });
@@ -524,23 +539,71 @@ export function CreateGroupOrBotSheet({
             </div>
           )}
 
-          {/* GROUP MODE */}
+          {/* GROUP MODE (Humans First, then AI Bots) */}
           {mode === "group" && (
             <>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>群聊名称</label>
+                <label style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>群聊名称</label>
                 <input
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
-                  placeholder="例如：移动端体验重构组"
+                  placeholder="例如：移动端体验重构组（留空按成员自动命名）"
                   style={inputStyle}
                 />
               </div>
 
+              {/* 1. Real Human Friends FIRST */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                <div style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                  真实好友（已选 {selectedFriendIds.length}）
+                </div>
+                {activeFriends.length === 0 ? (
+                  <div style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
+                    暂无已添加好友，可切换上方「添加好友」先建立连接
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                    {activeFriends.map((friend) => {
+                      const active = selectedFriendIds.includes(friend.id);
+                      return (
+                        <button
+                          key={friend.id}
+                          type="button"
+                          onClick={() => toggleFriend(friend.id)}
+                          className="tp-tap"
+                          style={{
+                            height: 36,
+                            minHeight: 36,
+                            padding: "0 11px 0 6px",
+                            borderRadius: 999,
+                            border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                            fontSize: 12.5,
+                            fontWeight: active ? 500 : 400,
+                            gap: 6,
+                          }}
+                        >
+                          <PersonAvatar
+                            name={friend.name}
+                            avatarUrl={friend.avatarUrl}
+                            size={22}
+                            online={friend.status === "online"}
+                          />
+                          <span>{friend.name}</span>
+                          {active && <Check size={12} strokeWidth={2.4} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. AI Bots SECOND */}
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
-                    选择 AI 成员（已选 {selectedBotIds.length}）
+                    AI 成员（已选 {selectedBotIds.length}）
                   </span>
                   <button
                     type="button"
@@ -762,51 +825,12 @@ export function CreateGroupOrBotSheet({
                 )}
               </div>
 
-              {activeFriends.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
-                    邀请 P2P 好友（可选 · 已选 {selectedFriendIds.length}）
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
-                    {activeFriends.map((friend) => {
-                      const active = selectedFriendIds.includes(friend.id);
-                      return (
-                        <button
-                          key={friend.id}
-                          type="button"
-                          onClick={() => toggleFriend(friend.id)}
-                          className="tp-tap"
-                          style={{
-                            height: 36,
-                            minHeight: 36,
-                            padding: "0 11px 0 6px",
-                            borderRadius: 999,
-                            border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                            fontSize: 12.5,
-                            fontWeight: active ? 650 : 500,
-                            gap: 6,
-                          }}
-                        >
-                          <PersonAvatar
-                            name={friend.name}
-                            avatarUrl={friend.avatarUrl}
-                            size={22}
-                            online={friend.status === "online"}
-                          />
-                          <span>{friend.name}</span>
-                          {active && <Check size={12} strokeWidth={2.4} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
               <button
                 type="button"
-                disabled={!groupName.trim() || submittingGroup}
+                disabled={
+                  (!groupName.trim() && selectedFriendIds.length === 0 && selectedBotIds.length === 0) ||
+                  submittingGroup
+                }
                 onClick={() => void handleCreateGroup()}
                 className="tp-tap"
                 style={{
@@ -816,9 +840,13 @@ export function CreateGroupOrBotSheet({
                   border: "none",
                   background: "var(--m-capsule-bg)",
                   color: "var(--m-capsule-ink)",
-                  fontSize: 14.5,
-                  fontWeight: 650,
-                  opacity: groupName.trim() && !submittingGroup ? 1 : 0.4,
+                  fontSize: 14,
+                  fontWeight: 500,
+                  opacity:
+                    (groupName.trim() || selectedFriendIds.length > 0 || selectedBotIds.length > 0) &&
+                    !submittingGroup
+                      ? 1
+                      : 0.4,
                 }}
               >
                 {submittingGroup ? "正在创建…" : "创建并进入群聊"}

@@ -32,11 +32,13 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { extractHostname, MiniAppIcon } from "../miniapps/MiniAppIcon.tsx";
 
 export type ScreenDisplayMode = "dock" | "floating" | "sidebar" | "fullscreen";
 
@@ -71,18 +73,130 @@ function normalizeBrowserUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+interface SandboxTier1Payload {
+  mode: "worktree_ephemeral";
+  available: boolean;
+  detail: string;
+}
+
+interface SandboxTier2Payload {
+  mode: "isolated_container";
+  available: boolean;
+  runtime: string | null;
+  detail: string;
+  installGuide?: string;
+  appleContainerNote?: string | null;
+}
+
 interface SandboxStatusPayload {
   ok: boolean;
-  tier1: { mode: "worktree_ephemeral"; available: boolean; detail: string };
-  tier2: {
-    mode: "isolated_container";
-    available: boolean;
-    runtime: string | null;
-    detail: string;
-    installGuide?: string;
-    appleContainerNote?: string | null;
-  };
+  tier1: SandboxTier1Payload;
+  tier2: SandboxTier2Payload;
   sessions: SandboxSessionItem[];
+}
+
+function normalizeSandboxStatus(raw: unknown): SandboxStatusPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const tiers =
+    obj.tiers && typeof obj.tiers === "object"
+      ? (obj.tiers as Record<string, unknown>)
+      : null;
+
+  const rawTier1 = (tiers?.worktree_ephemeral ?? obj.tier1) as
+    | Partial<SandboxTier1Payload>
+    | undefined;
+  const rawTier2 = (tiers?.isolated_container ?? obj.tier2) as
+    | Partial<SandboxTier2Payload>
+    | undefined;
+  const sessions = Array.isArray(obj.sessions)
+    ? (obj.sessions as SandboxSessionItem[])
+    : [];
+
+  return {
+    ok: obj.ok !== false,
+    tier1: {
+      mode: "worktree_ephemeral",
+      available: Boolean(rawTier1?.available),
+      detail:
+        typeof rawTier1?.detail === "string" && rawTier1.detail.trim()
+          ? rawTier1.detail
+          : "基于 Git Worktree 的毫秒级临时代码隔离目录。",
+    },
+    tier2: {
+      mode: "isolated_container",
+      available: Boolean(rawTier2?.available),
+      runtime:
+        typeof rawTier2?.runtime === "string" && rawTier2.runtime.trim()
+          ? rawTier2.runtime
+          : null,
+      detail:
+        typeof rawTier2?.detail === "string" && rawTier2.detail.trim()
+          ? rawTier2.detail
+          : "Podman / Docker / OrbStack Linux 容器隔离环境。",
+      installGuide:
+        typeof rawTier2?.installGuide === "string" ? rawTier2.installGuide : undefined,
+      appleContainerNote:
+        typeof rawTier2?.appleContainerNote === "string"
+          ? rawTier2.appleContainerNote
+          : null,
+    },
+    sessions,
+  };
+}
+
+/**
+ * Scales a logical 16:9 desktop viewport (default 1280×720) proportionally
+ * to fit a compact container width without cropping or blowing up page chrome.
+ */
+function ScaledViewport({
+  logicalWidth = 1280,
+  logicalHeight = 720,
+  children,
+}: {
+  logicalWidth?: number;
+  logicalHeight?: number;
+  children: ReactNode;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setContainerWidth(w);
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect.width;
+      if (typeof nextWidth === "number" && nextWidth > 0) {
+        setContainerWidth(nextWidth);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const scale = containerWidth > 0 ? containerWidth / logicalWidth : 0.22;
+
+  return (
+    <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-white">
+      <div
+        className="pointer-events-none absolute top-0 left-0 overflow-hidden"
+        style={{
+          width: logicalWidth,
+          height: logicalHeight,
+          transform: `scale(${scale})`,
+          transformOrigin: "top left",
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export interface SharedScreenSurfaceProps {
@@ -309,7 +423,10 @@ function SandboxScreen({
     setLoading(true);
     try {
       const res = await desktopApi.fetchSandboxStatus();
-      if (res) setStatus(res);
+      const normalized = normalizeSandboxStatus(res);
+      if (normalized) setStatus(normalized);
+    } catch {
+      // Keep previous status gracefully if check fails transiently
     } finally {
       setLoading(false);
     }
@@ -522,7 +639,9 @@ function SandboxScreen({
                     </div>
                     <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
                       {sess.workDir}
-                      {sess.port ? ` · :${sess.port}` : ""}
+                      {(sess.port ?? (sess as SandboxSessionItem & { loopbackPort?: number }).loopbackPort)
+                        ? ` · :${sess.port ?? (sess as SandboxSessionItem & { loopbackPort?: number }).loopbackPort}`
+                        : ""}
                     </div>
                   </div>
                 ))}
@@ -727,7 +846,7 @@ function HostLiveScreen({
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. 小程序 (miniapp) — Pure content mode WITHOUT navigation bar              */
+/* 4. 小程序 (miniapp) — Menu-First Grid -> Pure Content Mode                  */
 /* -------------------------------------------------------------------------- */
 
 function MiniAppPureScreen({
@@ -737,27 +856,102 @@ function MiniAppPureScreen({
 }: {
   miniAppId?: string | null;
   compact?: boolean;
-  onSelectMiniApp: (id: string) => void;
+  onSelectMiniApp: (id: string | null) => void;
 }) {
-  const { snapshot, activeMiniAppId } = useAppState();
+  const { snapshot } = useAppState();
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
 
   const chosen = useMemo(() => {
-    return (
-      snapshot.miniApps.find((m) => m.id === miniAppId) ??
-      snapshot.miniApps.find((m) => m.id === activeMiniAppId) ??
-      snapshot.miniApps[0]
-    );
-  }, [snapshot.miniApps, miniAppId, activeMiniAppId]);
+    if (!miniAppId) return null;
+    return snapshot.miniApps.find((m) => m.id === miniAppId) ?? null;
+  }, [snapshot.miniApps, miniAppId]);
 
+  // Menu-first flow: when no miniAppId is selected, display a clean MiniApp Menu Grid
   if (!chosen) {
+    if (snapshot.miniApps.length === 0) {
+      return (
+        <div
+          className="flex h-full w-full flex-col items-center justify-center gap-1.5 p-4 text-center"
+          style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
+        >
+          <AppWindow size={18} strokeWidth={1.6} className="text-[var(--ink-muted)]" />
+          <span className="text-[11.5px]">暂无已挂载的小程序</span>
+        </div>
+      );
+    }
+
     return (
       <div
-        className="flex h-full w-full flex-col items-center justify-center gap-1.5 p-4 text-center"
-        style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
+        className="flex h-full w-full flex-col overflow-y-auto"
+        style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
       >
-        <AppWindow size={18} strokeWidth={1.6} className="text-[var(--ink-muted)]" />
-        <span className="text-[11.5px]">暂无已挂载的小程序</span>
+        <div
+          className={cn(
+            "flex shrink-0 items-center justify-between gap-2",
+            compact ? "px-2.5 pt-2 pb-1" : "px-4 pt-4 pb-2",
+          )}
+        >
+          <span
+            className={cn(
+              "font-medium text-[var(--ink-primary)]",
+              compact ? "text-[11px]" : "text-[13px]",
+            )}
+          >
+            选择小程序
+          </span>
+          <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+            {snapshot.miniApps.length} 个应用
+          </span>
+        </div>
+
+        <div
+          className={cn(
+            "grid flex-1 content-start",
+            compact ? "grid-cols-2 gap-1.5 px-2.5 pb-2.5" : "grid-cols-2 gap-2.5 px-4 pb-4 sm:grid-cols-3",
+          )}
+        >
+          {snapshot.miniApps.map((app) => {
+            const desc =
+              app.description?.trim() ||
+              extractHostname(app.url) ||
+              (app.kind === "html" ? "本地 HTML 应用" : "内置 Web 应用");
+            return (
+              <button
+                key={app.id}
+                type="button"
+                onClick={() => onSelectMiniApp(app.id)}
+                className={cn(
+                  "tp-press group/tile flex cursor-pointer items-center gap-2 rounded-[10px] text-left outline-none transition-colors hover:bg-[var(--bg-hover)]",
+                  compact ? "p-1.5" : "flex-col items-start gap-2.5 p-3",
+                )}
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <MiniAppIcon app={app} size={compact ? 24 : 34} />
+                <div className="min-w-0 flex-1 w-full">
+                  <div
+                    className={cn(
+                      "truncate font-medium text-[var(--ink-primary)]",
+                      compact ? "text-[11px] leading-[1.3]" : "text-[12.5px] leading-[1.35]",
+                    )}
+                  >
+                    {app.name}
+                  </div>
+                  <div
+                    className={cn(
+                      "truncate text-[var(--ink-tertiary)]",
+                      compact ? "text-[9.5px] leading-[1.3]" : "mt-0.5 text-[11px] leading-[1.4]",
+                    )}
+                  >
+                    {desc}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
       </div>
     );
   }
@@ -768,78 +962,84 @@ function MiniAppPureScreen({
       ? `persist:3pace-app-${chosen.id}`
       : "persist:3pace-shared");
 
+  const renderSurfaceContent = (scaled: boolean) => {
+    const dimStyle = scaled ? { width: 1280, height: 720 } : undefined;
+    if (chosen.kind === "url" && chosen.url) {
+      return isElectron ? (
+        <webview
+          key={`${chosen.id}:${partition}`}
+          src={chosen.url}
+          partition={partition}
+          allowpopups={true}
+          style={dimStyle}
+          className={scaled ? "block bg-white" : "h-full w-full flex-1 bg-white"}
+        />
+      ) : (
+        <iframe
+          key={chosen.id}
+          title={chosen.name}
+          src={chosen.url}
+          style={dimStyle}
+          className={scaled ? "block border-0 bg-white" : "h-full w-full flex-1 border-0 bg-white"}
+        />
+      );
+    }
+    if (chosen.kind === "html") {
+      return (
+        <iframe
+          key={chosen.id}
+          title={chosen.name}
+          sandbox="allow-scripts allow-forms"
+          srcDoc={chosen.htmlContent ?? ""}
+          style={dimStyle}
+          className={scaled ? "block border-0 bg-white" : "h-full w-full flex-1 border-0 bg-white"}
+        />
+      );
+    }
+    return (
+      <div
+        className="flex h-full w-full items-center justify-center text-[11.5px]"
+        style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
+      >
+        {chosen.name}
+      </div>
+    );
+  };
+
   return (
     <div className="group/mini relative flex h-full w-full flex-col overflow-hidden bg-white">
-      {/* Pure content mode: NO navigation bar. Only subtle hover switcher if >1 miniapp in full mode */}
-      {!compact && snapshot.miniApps.length > 1 ? (
-        <div
-          className="pointer-events-auto absolute top-2 left-2 z-20 flex max-w-[75%] items-center gap-1 overflow-x-auto rounded-full p-1 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/mini:opacity-100"
-          style={{
-            background: "rgba(18, 18, 20, 0.72)",
-            border: "0.5px solid rgba(255, 255, 255, 0.14)",
-          }}
-        >
-          {snapshot.miniApps.map((app) => {
-            const active = app.id === chosen.id;
-            return (
-              <button
-                key={app.id}
-                type="button"
-                onClick={() => onSelectMiniApp(app.id)}
-                className={cn(
-                  "h-[22px] shrink-0 cursor-pointer rounded-full border-0 px-2.5 text-[11px] outline-none transition-colors",
-                  active
-                    ? "bg-white font-medium text-[#111]"
-                    : "bg-transparent font-normal text-white/80 hover:text-white",
-                )}
-              >
-                {app.name}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-
-      <div
-        className={cn(
-          "relative flex min-h-0 flex-1 flex-col",
-          compact && "pointer-events-none",
-        )}
-      >
-        {chosen.kind === "url" && chosen.url ? (
-          isElectron ? (
-            <webview
-              key={`${chosen.id}:${partition}`}
-              src={chosen.url}
-              partition={partition}
-              allowpopups={true}
-              className="h-full w-full flex-1 bg-white"
-            />
-          ) : (
-            <iframe
-              key={chosen.id}
-              title={chosen.name}
-              src={chosen.url}
-              className="h-full w-full flex-1 border-0 bg-white"
-            />
-          )
-        ) : chosen.kind === "html" ? (
-          <iframe
-            key={chosen.id}
-            title={chosen.name}
-            sandbox="allow-scripts allow-forms"
-            srcDoc={chosen.htmlContent ?? ""}
-            className="h-full w-full flex-1 border-0 bg-white"
-          />
+      {/* Pure content mode: NO top switcher pill, NO navigation bar */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {compact ? (
+          <ScaledViewport logicalWidth={1280} logicalHeight={720}>
+            {renderSurfaceContent(true)}
+          </ScaledViewport>
         ) : (
-          <div
-            className="flex h-full w-full items-center justify-center text-[11.5px]"
-            style={{ background: "var(--bg-panel)", color: "var(--ink-tertiary)" }}
-          >
-            {chosen.name}
-          </div>
+          renderSurfaceContent(false)
         )}
       </div>
+
+      {/* Subtle hover-only 返回菜单 pill in bottom-left corner (never overlaps macOS traffic lights) */}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectMiniApp(null);
+        }}
+        title="返回小程序菜单"
+        className={cn(
+          "app-no-drag tp-press pointer-events-none absolute z-30 inline-flex cursor-pointer items-center gap-1 rounded-full border-0 font-medium opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/mini:pointer-events-auto group-hover/mini:opacity-100",
+          compact ? "bottom-1.5 left-1.5 h-[22px] px-2 text-[10px]" : "bottom-3 left-3 h-[28px] px-2.5 text-[11.5px]",
+        )}
+        style={{
+          background: "rgba(18, 18, 20, 0.76)",
+          border: "0.5px solid rgba(255, 255, 255, 0.16)",
+          color: "#ffffff",
+        }}
+      >
+        <ArrowLeft size={compact ? 10 : 12} strokeWidth={1.9} />
+        <span>返回菜单</span>
+      </button>
     </div>
   );
 }
@@ -900,90 +1100,109 @@ function BrowserSharedScreen({
     }
   };
 
+  if (compact) {
+    return (
+      <div className="relative flex h-full w-full flex-col overflow-hidden bg-white">
+        <ScaledViewport logicalWidth={1280} logicalHeight={720}>
+          {isElectron ? (
+            <webview
+              ref={webviewRef}
+              src={currentUrl}
+              partition="persist:3pace-browser"
+              allowpopups={true}
+              style={{ width: 1280, height: 720 }}
+              className="block bg-white"
+            />
+          ) : (
+            <iframe
+              title="共享浏览器"
+              src={currentUrl}
+              style={{ width: 1280, height: 720 }}
+              className="block border-0 bg-white"
+            />
+          )}
+        </ScaledViewport>
+        <div
+          className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 inline-flex max-w-[68%] items-center gap-1 rounded-full px-2 py-[2px] text-[9.5px] opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/screen:opacity-100"
+          style={{
+            background: "rgba(18, 18, 20, 0.72)",
+            border: "0.5px solid rgba(255, 255, 255, 0.14)",
+            color: "#f4f4f6",
+          }}
+        >
+          <Globe size={9.5} className="shrink-0 opacity-80" />
+          <span className="font-mono-code truncate">
+            {currentUrl.replace(/^https?:\/\//, "")}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ background: "var(--bg-canvas)" }}
     >
       {/* Minimal URL bar */}
-      {!compact ? (
-        <div
-          className="flex h-[34px] shrink-0 items-center gap-1 px-2"
-          style={{
-            background: "var(--bg-panel)",
-            borderBottom: "0.5px solid var(--edge-hairline)",
+      <div
+        className="flex h-[34px] shrink-0 items-center gap-1 px-2"
+        style={{
+          background: "var(--bg-panel)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <button
+          type="button"
+          disabled={!isElectron}
+          title="后退"
+          onClick={() => {
+            try {
+              webviewRef.current?.goBack();
+            } catch {
+              // ignore
+            }
           }}
+          className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
         >
-          <button
-            type="button"
-            disabled={!isElectron}
-            title="后退"
-            onClick={() => {
+          <ArrowLeft size={12} />
+        </button>
+        <button
+          type="button"
+          title="刷新"
+          onClick={() => {
+            if (isElectron) {
               try {
-                webviewRef.current?.goBack();
+                webviewRef.current?.reload();
               } catch {
                 // ignore
               }
-            }}
-            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
-          >
-            <ArrowLeft size={12} />
-          </button>
-          <button
-            type="button"
-            title="刷新"
-            onClick={() => {
-              if (isElectron) {
-                try {
-                  webviewRef.current?.reload();
-                } catch {
-                  // ignore
-                }
-              } else {
-                setCurrentUrl((prev) => prev);
-              }
-            }}
-            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-          >
-            <RotateCw size={11.5} />
-          </button>
-          <input
-            type="text"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") handleNavigate();
-            }}
-            placeholder="输入网址并回车…"
-            className="font-mono-code min-w-0 flex-1 rounded-[6px] px-2 py-[3px] text-[11px] outline-none"
-            style={{
-              background: "var(--bg-canvas)",
-              border: "0.5px solid var(--edge-hairline)",
-              color: "var(--ink-primary)",
-            }}
-          />
-        </div>
-      ) : (
-        <div
-          className="flex h-[22px] shrink-0 items-center gap-1.5 px-2 select-none"
-          style={{
-            background: "var(--bg-panel)",
-            borderBottom: "0.5px solid var(--edge-hairline)",
+            } else {
+              setCurrentUrl((prev) => prev);
+            }
           }}
+          className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
         >
-          <Globe size={10.5} className="shrink-0 text-[var(--ink-muted)]" />
-          <span className="font-mono-code truncate text-[10px] text-[var(--ink-tertiary)]">
-            {currentUrl.replace(/^https?:\/\//, "")}
-          </span>
-        </div>
-      )}
+          <RotateCw size={11.5} />
+        </button>
+        <input
+          type="text"
+          value={urlInput}
+          onChange={(e) => setUrlInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") handleNavigate();
+          }}
+          placeholder="输入网址并回车…"
+          className="font-mono-code min-w-0 flex-1 rounded-[6px] px-2 py-[3px] text-[11px] outline-none"
+          style={{
+            background: "var(--bg-canvas)",
+            border: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-primary)",
+          }}
+        />
+      </div>
 
-      <div
-        className={cn(
-          "relative flex min-h-0 flex-1 flex-col bg-white",
-          compact && "pointer-events-none",
-        )}
-      >
+      <div className="relative flex min-h-0 flex-1 flex-col bg-white">
         {isElectron ? (
           <webview
             ref={webviewRef}

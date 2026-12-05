@@ -540,6 +540,15 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   justify-content: flex-end;
 }
 
+/* Prevent iOS WebKit native text-selection handles from hijacking bubble long-press */
+.tp-msg-bubble-user,
+.tp-msg-bubble-human,
+.tp-msg-bubble-bot {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .tp-msg-bubble-user {
   margin-left: auto;
   margin-right: 0;

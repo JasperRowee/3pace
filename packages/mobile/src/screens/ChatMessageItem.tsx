@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   ActionCardPayload,
   Bot,
@@ -369,178 +370,239 @@ function MessageActionPopover({
     });
   }
 
-  return (
+  const previewText = (msg.text || "").trim() || (msg.attachments?.length ? `[附件 · ${msg.attachments[0]?.name || "文件"}]` : "消息");
+  const isUserMsg = msg.role === "user";
+  const quickEmojis = ["👌", "❤️", "🤝", "👍", "👎", "🔥", "🥰"];
+
+  const overlay = (
     <div
       onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
       style={{
         position: "fixed",
         inset: 0,
-        zIndex: 95,
-        background: "rgba(0, 0, 0, 0.28)",
-        backdropFilter: "blur(2px)",
-        WebkitBackdropFilter: "blur(2px)",
+        zIndex: 9999,
+        background: "rgba(0, 0, 0, 0.24)",
+        backdropFilter: "blur(18px)",
+        WebkitBackdropFilter: "blur(18px)",
         display: "flex",
         flexDirection: "column",
-        justifyContent: "flex-end",
-        padding: "0 12px calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 10px) + 8px)",
+        alignItems: isUserMsg ? "flex-end" : "flex-start",
+        justifyContent: "center",
+        padding:
+          "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 16px) + 12px) 16px calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px) + 16px)",
+        gap: 10,
+        WebkitUserSelect: "none",
+        userSelect: "none",
+        WebkitTouchCallout: "none",
+        overflowY: "auto",
       }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "100%",
-          maxWidth: 420,
-          margin: "0 auto",
-          borderRadius: 20,
-          background: "var(--m-surface)",
-          border: "0.5px solid var(--m-border)",
-          boxShadow: "0 16px 42px rgba(0, 0, 0, 0.18)",
-          padding: "12px 12px 10px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
-        }}
-      >
-        {/* Quick Emoji Reactions + SmilePlus ("更多表情") */}
-        {onToggleReaction && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 6,
-                padding: "2px 2px",
-              }}
-            >
-              {QUICK_REACTIONS.map((emoji) => {
-                const active = myEmojis.has(emoji);
-                return (
-                  <button
-                    key={emoji}
-                    type="button"
-                    onClick={() => {
-                      onToggleReaction(emoji);
-                      onClose();
-                    }}
-                    className="tp-tap"
-                    style={{
-                      flex: 1,
-                      height: 40,
-                      minHeight: 40,
-                      borderRadius: 12,
-                      border: active ? "1px solid var(--m-border-strong)" : "0.5px solid var(--m-hairline)",
-                      background: active ? "var(--m-subtle-hover)" : "var(--m-card-soft)",
-                      fontSize: 20,
-                      lineHeight: 1,
-                    }}
-                  >
-                    {emoji}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                aria-label="更多表情"
-                title="更多表情"
-                onClick={() => setEmojiPickerOpen((v) => !v)}
-                className="tp-tap"
-                style={{
-                  width: 40,
-                  minWidth: 40,
-                  height: 40,
-                  minHeight: 40,
-                  borderRadius: 12,
-                  border: emojiPickerOpen ? "1px solid var(--m-border-strong)" : "0.5px solid var(--m-hairline)",
-                  background: emojiPickerOpen ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
-                  color: emojiPickerOpen ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                  flexShrink: 0,
-                }}
-              >
-                <SmilePlus size={18} strokeWidth={1.85} />
-              </button>
-            </div>
-
-            {emojiPickerOpen && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div className="tp-emoji-picker-tabs">
-                  {EMOJI_PICKER_CATEGORIES.map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setEmojiCategory(cat.id)}
-                      className={`tp-emoji-picker-tab ${activeCategory.id === cat.id ? "is-active" : ""}`}
-                    >
-                      {cat.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="tp-emoji-picker-grid">
-                  {activeCategory.emojis.map((emoji) => {
-                    const active = myEmojis.has(emoji);
-                    return (
-                      <button
-                        key={emoji}
-                        type="button"
-                        onClick={() => {
-                          onToggleReaction(emoji);
-                          onClose();
-                        }}
-                        className={`tp-tap tp-emoji-picker-cell ${active ? "is-active" : ""}`}
-                      >
-                        {emoji}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Compact Action Row */}
-        {actions.length > 0 && (
+      {/* 1. Telegram-style Floating Reaction Pill */}
+      {onToggleReaction && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            width: "100%",
+            maxWidth: 340,
+            borderRadius: 24,
+            background: "var(--m-surface)",
+            border: "0.5px solid var(--m-border)",
+            boxShadow: "0 10px 30px rgba(0, 0, 0, 0.14)",
+            padding: "6px 8px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+        >
           <div
             style={{
-              display: "grid",
-              gridTemplateColumns: `repeat(${Math.min(actions.length, 4)}, minmax(0, 1fr))`,
-              gap: 6,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 2,
             }}
           >
-            {actions.map((act) => (
-              <button
-                key={act.key}
-                type="button"
-                onClick={() => {
-                  act.onClick();
-                  onClose();
-                }}
-                className="tp-tap"
-                style={{
-                  height: 52,
-                  minHeight: 52,
-                  borderRadius: 12,
-                  border: "none",
-                  background: act.active ? "var(--m-subtle-hover)" : "var(--m-subtle)",
-                  color: "var(--m-ink)",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 4,
-                  padding: "4px 2px",
-                }}
-              >
-                {act.icon}
-                <span style={{ fontSize: 11, fontWeight: 500, whiteSpace: "nowrap" }}>{act.label}</span>
-              </button>
-            ))}
+            {quickEmojis.map((emoji) => {
+              const active = myEmojis.has(emoji);
+              return (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => {
+                    onToggleReaction(emoji);
+                    onClose();
+                  }}
+                  className="tp-tap"
+                  style={{
+                    width: 38,
+                    height: 38,
+                    minWidth: 36,
+                    minHeight: 38,
+                    borderRadius: 999,
+                    border: "none",
+                    background: active ? "var(--m-subtle-hover)" : "transparent",
+                    fontSize: 22,
+                    lineHeight: 1,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  {emoji}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              aria-label="更多表情"
+              title="更多表情"
+              onClick={() => setEmojiPickerOpen((v) => !v)}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 34,
+                minHeight: 34,
+                borderRadius: 999,
+                border: "none",
+                background: emojiPickerOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                color: emojiPickerOpen ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              {emojiPickerOpen ? <ChevronDown size={17} strokeWidth={2} /> : <SmilePlus size={17} strokeWidth={1.9} />}
+            </button>
+          </div>
+
+          {emojiPickerOpen && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "2px 2px 4px" }}>
+              <div className="tp-emoji-picker-tabs">
+                {EMOJI_PICKER_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setEmojiCategory(cat.id)}
+                    className={`tp-emoji-picker-tab ${activeCategory.id === cat.id ? "is-active" : ""}`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+              <div className="tp-emoji-picker-grid">
+                {activeCategory.emojis.map((emoji) => {
+                  const active = myEmojis.has(emoji);
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => {
+                        onToggleReaction(emoji);
+                        onClose();
+                      }}
+                      className={`tp-tap tp-emoji-picker-cell ${active ? "is-active" : ""}`}
+                    >
+                      {emoji}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 2. Unblurred Pressed Message Preview Bubble */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={isUserMsg ? "tp-msg-bubble-user" : "tp-msg-bubble-human"}
+        style={{
+          maxWidth: "86%",
+          boxShadow: "0 12px 32px rgba(0, 0, 0, 0.14)",
+          padding: "9px 13px",
+          fontSize: 15,
+          lineHeight: 1.48,
+        }}
+      >
+        {!isUserMsg && msg.senderName && (
+          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)", marginBottom: 3 }}>
+            {msg.senderName}
           </div>
         )}
+        <div
+          style={{
+            display: "-webkit-box",
+            WebkitLineClamp: 4,
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
+            wordBreak: "break-word",
+          }}
+        >
+          {previewText}
+        </div>
       </div>
+
+      {/* 3. Telegram-style Clean Vertical Action Menu */}
+      {actions.length > 0 && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            width: 224,
+            borderRadius: 16,
+            background: "var(--m-surface)",
+            border: "0.5px solid var(--m-border)",
+            boxShadow: "0 14px 36px rgba(0, 0, 0, 0.16)",
+            overflow: "hidden",
+            display: "flex",
+            flexDirection: "column",
+            animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+        >
+          {actions.map((act, idx) => (
+            <button
+              key={act.key}
+              type="button"
+              onClick={() => {
+                act.onClick();
+                onClose();
+              }}
+              className="tp-tap"
+              style={{
+                width: "100%",
+                height: 44,
+                minHeight: 44,
+                padding: "0 15px",
+                border: "none",
+                borderTop: idx > 0 ? "0.5px solid var(--m-hairline)" : "none",
+                background: act.active ? "var(--m-subtle)" : "transparent",
+                color: "var(--m-ink)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-start",
+                gap: 12,
+                fontSize: 15,
+                fontWeight: 450,
+              }}
+            >
+              <span style={{ color: "var(--m-ink-2)", display: "inline-flex", alignItems: "center" }}>
+                {act.icon}
+              </span>
+              <span>{act.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(overlay, document.body);
+  }
+  return overlay;
 }
 
 function MobileAttachmentsStrip({
@@ -1258,8 +1320,13 @@ export function ChatMessageItem({
     longPressTimerRef.current = window.setTimeout(() => {
       longPressTimerRef.current = null;
       longPressFiredRef.current = true;
+      try {
+        window.getSelection?.()?.removeAllRanges();
+      } catch {
+        // ignore selection clear errors
+      }
       setActionSheetOpen(true);
-    }, 420);
+    }, 360);
   };
 
   const handleBubbleTouchEnd = () => {

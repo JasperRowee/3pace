@@ -137,10 +137,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const [activeBrandId, setActiveBrandId] = useState<string>("");
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
-  const [affiliationMode, setAffiliationMode] = useState<"resident" | "exclusive">("resident");
-  const [exclusiveProjectId, setExclusiveProjectId] = useState<string>(
-    () => snapshot.projects[0]?.id ?? "",
-  );
   const [busy, setBusy] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -280,13 +276,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     }
   }, [connectedBrandTabs, visibleFlatModels, activeBrandId, selectedModelKey]);
 
-  // Keep exclusiveProjectId synced if projects exist and none selected
-  useEffect(() => {
-    if (affiliationMode === "exclusive" && !exclusiveProjectId && snapshot.projects[0]) {
-      setExclusiveProjectId(snapshot.projects[0].id);
-    }
-  }, [affiliationMode, exclusiveProjectId, snapshot.projects]);
-
   const effectiveBrandTab =
     connectedBrandTabs.find((t) => t.id === activeBrandId) ?? connectedBrandTabs[0] ?? null;
 
@@ -302,10 +291,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const nameConflict = useMemo(() => checkNameConflict(name, snapshot), [name, snapshot]);
 
   // NEVER disable submit when 0 engines are connected
-  const canSubmit =
-    name.trim().length > 0 &&
-    !nameConflict &&
-    (affiliationMode === "resident" || Boolean(exclusiveProjectId));
+  const canSubmit = name.trim().length > 0 && !nameConflict;
 
   useEffect(() => {
     onValidityChange(canSubmit);
@@ -340,7 +326,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         model: currentChoice?.model ?? "",
         avatarShape: shape,
         avatarColor: color,
-        exclusiveProjectId: affiliationMode === "exclusive" ? exclusiveProjectId || null : null,
+        exclusiveProjectId: null,
       });
       if (!ok) {
         setSubmitError("创建机器人失败，请确认名称未重复且本机服务正常后重试。");
@@ -514,82 +500,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
           <span>{submitError}</span>
         </div>
       ) : null}
-
-      {/* Affiliation Mode Row: 全局常驻 vs 项目专属 */}
-      <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] pt-3.5 [.dark_&]:border-[var(--edge-hairline)]">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex flex-col">
-            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>归属模式</span>
-            <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-              {affiliationMode === "resident"
-                ? "可跨项目自由拉入任意群聊"
-                : "仅限指定项目与该项目群聊使用"}
-            </span>
-          </div>
-
-          <div className="inline-flex shrink-0 items-center gap-0.5 rounded-[10px] border border-[#EBECEF] bg-white p-0.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-canvas)]">
-            {(
-              [
-                { id: "resident" as const, label: "全局常驻" },
-                { id: "exclusive" as const, label: "项目专属" },
-              ]
-            ).map((opt) => {
-              const active = affiliationMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setAffiliationMode(opt.id)}
-                  className={cn(
-                    "h-7 rounded-[7px] border-0 px-3 text-[12px] cursor-pointer outline-none transition-colors",
-                    active
-                      ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                      : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {affiliationMode === "exclusive" ? (
-          snapshot.projects.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[#EBECEF] bg-white p-2.5 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
-              {snapshot.projects.map((proj) => {
-                const picked = exclusiveProjectId === proj.id;
-                return (
-                  <button
-                    key={proj.id}
-                    type="button"
-                    onClick={() => setExclusiveProjectId(proj.id)}
-                    className={cn(
-                      "tp-press inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
-                      picked
-                        ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                        : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <span className="truncate">{proj.name}</span>
-                    {picked ? <Check size={11.5} strokeWidth={2.5} /> : null}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div
-              className="rounded-[10px] border border-[#EBECEF] bg-white px-3 py-2 [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]"
-              style={{
-                fontSize: 12,
-                color: "var(--ink-tertiary)",
-              }}
-            >
-              暂无可用项目，请先新建项目，或切换回「全局常驻」。
-            </div>
-          )
-        ) : null}
-      </div>
 
       {/* Collapsible Appearance Customizer (collapsed by default) */}
       <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">

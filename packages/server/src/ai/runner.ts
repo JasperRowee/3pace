@@ -140,6 +140,29 @@ interface ActiveRun extends StreamRunHandle {
 
 const MAX_RECORDED_TOOL_CALLS = 50;
 const MAX_TASK_LINES = 60;
+
+export const THREEPACE_PLATFORM_HANDBOOK = [
+  "[3pace Platform Handbook — Native AI Team Member Context]",
+  "You are a native AI team member operating inside **3pace**, a Local-First multi-agent desktop & mobile workspace served locally on `http://127.0.0.1:19300` and P2P-synced across teammates via Iroh.",
+  "",
+  "1. Workspace Model:",
+  "- Projects: shared `3pace.md` norms/memory, collaborative docs, Team MiniApps, team roles (`owner`/`admin`/`member`), and `contentPolicy`.",
+  "- Groups: multi-human + multi-Bot rooms with `mention_only` / `by_member` / `auto` routing; plus mounted local folders and 1-on-1 direct messages.",
+  "",
+  "2. Exact P2P Sync Boundaries (Iroh):",
+  "- SYNCS across teammates: chat messages, attachments, project docs, MiniApp metadata & `stateData`, and workflow task-card approvals.",
+  "- DOES NOT SYNC across machines: local `127.0.0.1:xxxx` dev servers, local filesystem edits outside synced docs, and private browser IndexedDB/localStorage.",
+  "",
+  "3. Team MiniApps:",
+  "- Build shared interactive apps as `kind: \"html\"` (`htmlContent`) served same-origin at `/api/mini-apps/:id/render`.",
+  "- 3pace auto-injects the `window.ThreePace` SDK (`getContext()`, `state.get/set/patch/delete/subscribe`, `chat.send`, `docs.*`), giving built-in project permissions and real-time P2P state sync.",
+  "- Never tell teammates to open your private `127.0.0.1:xxxx` server or rely on browser IndexedDB for shared team state — persist shared state via `window.ThreePace.state`.",
+  "",
+  "4. Workflow Modes & Approval Boundaries:",
+  "- Discuss mode: strictly read-only brainstorming (free discussion or discussion skills); do not edit files or run mutating commands.",
+  "- Execute mode: `solo` / `parallel` / `self_claim` / `blind` execution, optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
+  "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
+].join("\n");
 const COLLAB_MCP_SERVER_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "collab-mcp-server.mjs",
@@ -1324,6 +1347,7 @@ export function buildSplitPromptContext(
   const parts: string[] = [
     `You are ${bot.name} (${bot.title}).`,
     bot.systemPrompt,
+    THREEPACE_PLATFORM_HANDBOOK,
     bot.memoryGeneral ? `[General Memory]\n${bot.memoryGeneral}` : "",
   ];
 
@@ -2972,6 +2996,10 @@ export async function runSinglePrompt(
         ? { ...currentCliCtx.env, ...collabBridge.env }
         : { ...currentCliCtx.env };
       const primaryModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
+      const usesNativeCliSystemPrompt =
+        (eng === "claude" || eng === "codex") && !opts.rawPromptMode && Boolean(effectiveSystemContext.trim());
+      const cliPromptForEng = usesNativeCliSystemPrompt ? effectiveUserPrompt : fullPrompt;
+      const cliSystemPromptForEng = usesNativeCliSystemPrompt ? effectiveSystemContext : undefined;
       const canResume = Boolean(accAttempt === 0 && opts.threadId && supportsCliSessionResume(eng));
       const onSessionId =
         canResume || opts.onSessionId
@@ -3038,6 +3066,7 @@ export async function runSinglePrompt(
               readOnly: effectiveReadOnly,
               imagePaths: opts.imagePaths,
               resumeSessionId: resumeTargetSessionId,
+              ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
               ...(collabBridge
                 ? {
                     claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
@@ -3072,7 +3101,7 @@ export async function runSinglePrompt(
         if (!hitRateLimit && !run.controller.signal.aborted) {
           resetStreamBeforeRetry();
           try {
-            const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
+            const text = await runCliEngine(eng, bin, cliPromptForEng, run, onDelta, {
               model: primaryModelForEng,
               effortLevel:
                 mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, primaryModelForEng) ??
@@ -3083,6 +3112,7 @@ export async function runSinglePrompt(
               autoApprove: effectiveAutoApprove,
               readOnly: effectiveReadOnly,
               imagePaths: opts.imagePaths,
+              ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
               ...(collabBridge
                 ? {
                     claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
@@ -3118,7 +3148,7 @@ export async function runSinglePrompt(
         ) {
           resetStreamBeforeRetry();
           try {
-            const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
+            const fbText = await runCliEngine(eng, bin, cliPromptForEng, run, onDelta, {
               model: fallbackSpec.model,
               effortLevel:
                 mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, fallbackSpec.model) ??
@@ -3129,6 +3159,7 @@ export async function runSinglePrompt(
               autoApprove: effectiveAutoApprove,
               readOnly: effectiveReadOnly,
               imagePaths: opts.imagePaths,
+              ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
               ...(collabBridge
                 ? {
                     claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,

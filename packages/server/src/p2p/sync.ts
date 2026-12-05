@@ -3325,19 +3325,17 @@ export class P2pSyncCoordinator {
     const status = this.p2p?.getStatus();
     const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
 
-    // Project/team invite only shares project-level bots (plus project-exclusive bots) as a read-only roster;
-    // it NEVER bundles or force-joins project groups, and NEVER leaks bots exclusive to other projects.
+    // Project/team invite only shares project-level bots as a read-only roster;
+    // it NEVER bundles or force-joins project groups.
     const botById = new Map(snap.bots.map((b) => [b.id, b]));
     const rawCandidateIds = new Set<string>([
       ...(project.botIds ?? []),
       ...(project.memberBotIds ?? []),
-      ...snap.bots.filter((b) => b.exclusiveProjectId === project.id).map((b) => b.id),
     ]);
     const sharedBotIdSet = new Set<string>();
     for (const botId of rawCandidateIds) {
       const bot = botById.get(botId);
       if (!bot) continue;
-      if (bot.exclusiveProjectId && bot.exclusiveProjectId !== project.id) continue;
       sharedBotIdSet.add(botId);
     }
 
@@ -3645,10 +3643,7 @@ export class P2pSyncCoordinator {
                 }
               }
               if (Array.isArray(rawProject.botIds)) {
-                const replacedBots = Array.from(incomingBotIds).filter((bid) => {
-                  const bot = botById.get(bid);
-                  return !bot?.exclusiveProjectId || bot.exclusiveProjectId === projId;
-                });
+                const replacedBots = Array.from(incomingBotIds);
                 project.botIds = replacedBots;
                 project.memberBotIds = replacedBots;
               }
@@ -3660,10 +3655,7 @@ export class P2pSyncCoordinator {
               }
               const mergedBots = [
                 ...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? []), ...incomingBotIds]),
-              ].filter((bid) => {
-                const bot = botById.get(bid);
-                return !bot?.exclusiveProjectId || bot.exclusiveProjectId === projId;
-              });
+              ];
               project.botIds = mergedBots;
               project.memberBotIds = mergedBots;
             }
@@ -3673,10 +3665,7 @@ export class P2pSyncCoordinator {
           // Non-owner/non-admin peer: NEVER overwrite permissions, contentPolicy, sharedMarkdown, normDocs, or remove members/bots.
           const senderOwnedBots = Array.from(incomingBotIds).filter((bid) => {
             const bot = botById.get(bid);
-            return (
-              Boolean(bot?.isRemoteFriendBot && normalizeRawNodeId(bot.ownerNodeId ?? "") === rawId) &&
-              (!bot?.exclusiveProjectId || bot.exclusiveProjectId === projId)
-            );
+            return Boolean(bot?.isRemoteFriendBot && normalizeRawNodeId(bot.ownerNodeId ?? "") === rawId);
           });
           if (senderOwnedBots.length > 0) {
             const mergedBots = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? []), ...senderOwnedBots])];

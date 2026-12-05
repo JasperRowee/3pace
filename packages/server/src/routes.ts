@@ -932,7 +932,18 @@ export function createRequestHandler(
           void p2pMiniApp.sync.sendProjectInvite(updated.project).catch(() => {});
         }
         if (removedFriendIds.length > 0) {
-          void p2pMiniApp.sync.sendProjectRemove(updated.project, removedFriendIds).catch(() => {});
+          const projectGroupIds = store
+            .getSnapshot()
+            .groups.filter((g) => g.projectId === updated.project.id)
+            .map((g) => g.id);
+          void p2pMiniApp.sync
+            .sendProjectRemove(updated.project, removedFriendIds, { groupIds: projectGroupIds })
+            .catch(() => {});
+          for (const item of updated.cascadedGroupRemovals ?? []) {
+            if (item.removedFriendIds.length > 0) {
+              void p2pMiniApp.sync.sendGroupRemove(item.groupId, item.removedFriendIds).catch(() => {});
+            }
+          }
         }
         return sendJson(res, 200, updated);
       }

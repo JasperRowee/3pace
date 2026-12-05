@@ -26,7 +26,6 @@ import {
   Copy,
   FileText,
   Hash,
-  Lock,
   MessageSquare,
   Monitor,
   Pencil,
@@ -38,13 +37,12 @@ import {
   Shield,
   ShieldAlert,
   Trash2,
-  Unlock,
   UserMinus,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { desktopApi, normalizeNodeId, type P2pSyncStatusClient } from "../../lib/api.ts";
@@ -53,7 +51,6 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
-import { applyBotExclusiveAffiliation } from "./botAffiliation.ts";
 
 const TEAM_ROLE_LABEL: Record<TeamRole, string> = {
   owner: "主人",
@@ -76,14 +73,6 @@ const TEAM_PERMISSION_DOMAINS: ReadonlyArray<{
 ];
 
 const ACTIONABLE_DOMAINS = TEAM_PERMISSION_DOMAINS.filter((d) => !d.locked);
-
-function isPersonalAssistantBot(bot: Bot, assistantBotId?: string | null): boolean {
-  return (
-    bot.id === "bot_assistant" ||
-    Boolean(assistantBotId && bot.id === assistantBotId) ||
-    Boolean((bot as Bot & { isPersonalAssistant?: boolean }).isPersonalAssistant)
-  );
-}
 
 function lookupMemberRole(
   rolesMap: Record<string, TeamRole>,
@@ -192,16 +181,18 @@ export function ProjectInspector({
   onInspectBot?: (botId: string) => void;
   onDeleted?: () => void;
 }) {
-  const { snapshot, updateProject, updateBot, updateGroup, openThread, refreshSnapshot } = useAppState();
+  const { snapshot, updateProject, updateBot, openThread, refreshSnapshot } = useAppState();
   const [projectTab, setProjectTab] = useState<"overview" | "permissions">("overview");
   const [projMd, setProjMd] = useState(project.sharedMarkdown ?? "");
   const [mdExpanded, setMdExpanded] = useState(false);
   const [mdMode, setMdMode] = useState<"preview" | "edit">("preview");
   const [mdSaved, setMdSaved] = useState(false);
   const [memberQuery, setMemberQuery] = useState("");
-  const [affiliationBusyId, setAffiliationBusyId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [linkGroupPopoverOpen, setLinkGroupPopoverOpen] = useState(false);
+  const [linkingGroupId, setLinkingGroupId] = useState<string | null>(null);
+  const linkGroupPopoverRef = useRef<HTMLDivElement | null>(null);
 
   // Team permissions state (with immediate local optimistic state)
   const [optimisticPerms, setOptimisticPerms] = useState<TeamPermissionsConfig | null>(null);
@@ -239,6 +230,8 @@ export function ProjectInspector({
     setMdMode("preview");
     setConfirmDelete(false);
     setDeleting(false);
+    setLinkGroupPopoverOpen(false);
+    setLinkingGroupId(null);
     setLogoModalOpen(false);
     setAddBotsOpen(false);
     setSelectedAddBotIds([]);
@@ -252,67 +245,94 @@ export function ProjectInspector({
     setCustomRuleApprovals(2);
   }, [project.id, project.sharedMarkdown]);
 
+  useEffect(() => {
+    if (!linkGroupPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (linkGroupPopoverRef.current?.contains(e.target as Node | null)) return;
+      setLinkGroupPopoverOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [linkGroupPopoverOpen]);
+
   const projectGroups = useMemo(
-    () => snapshot.groups.filter((g) => g.projectId === project.id),
+    () => snapshot.groups.filter((g) => !g.removedByPeer && g.projectId === project.id),
     [snapshot.groups, project.id],
   );
 
-  // Strictly isolate bots to ONLY those belonging to THIS team (project.botIds / memberBotIds / exclusiveProjectId === project.id)
+  const linkableGroups = useMemo(
+    () => snapshot.groups.filter((g) => !g.removedByPeer && g.projectId !== project.id),
+    [snapshot.groups, project.id],
+  );
+
+  const projectNameById = useMemo(
+    () => new Map<string, string>(snapshot.projects.map((p) => [p.id, p.name])),
+    [snapshot.projects],
+  );
+
+  const handleLinkGroupToProject = async (groupId: string) => {
+    if (linkingGroupId) return;
+    setLinkingGroupId(groupId);
+    try {
+      await desktopApi.updateGroupProject(groupId, project.id);
+      await refreshSnapshot();
+      setLinkGroupPopoverOpen(false);
+    } finally {
+      setLinkingGroupId(null);
+    }
+  };
+
+  const handleUnlinkGroupFromProject = async (groupId: string) => {
+    if (linkingGroupId) return;
+    setLinkingGroupId(groupId);
+    try {
+      await desktopApi.updateGroupProject(groupId, null);
+      await refreshSnapshot();
+    } finally {
+      setLinkingGroupId(null);
+    }
+  };
+
+  // Unified project bots: teamBotIdSet plus any legacy exclusiveProjectId === project.id
   const teamBotIdSet = useMemo(
     () => new Set<string>([...(project.botIds ?? []), ...(project.memberBotIds ?? [])]),
     [project.botIds, project.memberBotIds],
   );
 
-  const teamExclusiveBots = useMemo(
-    () => snapshot.bots.filter((b) => b.exclusiveProjectId === project.id),
-    [snapshot.bots, project.id],
-  );
-
-  const teamResidentBots = useMemo(
-    () => snapshot.bots.filter((b) => !b.exclusiveProjectId && teamBotIdSet.has(b.id)),
-    [snapshot.bots, teamBotIdSet],
-  );
-
-  // Only locally owned resident bots not yet in this team can be added via the "+ 添加机器人" modal
-  const availableLocalResidentBots = useMemo(
+  const teamBots = useMemo(
     () =>
       snapshot.bots.filter(
-        (b) => !b.isRemoteFriendBot && !b.exclusiveProjectId && !teamBotIdSet.has(b.id),
+        (b) => teamBotIdSet.has(b.id) || b.exclusiveProjectId === project.id,
       ),
-    [snapshot.bots, teamBotIdSet],
+    [snapshot.bots, teamBotIdSet, project.id],
   );
 
-  const selectedResidentBotIds = useMemo(
-    () => teamResidentBots.map((b) => b.id),
-    [teamResidentBots],
+  // Any locally owned bot not yet in this project can be added
+  const availableLocalBots = useMemo(
+    () =>
+      snapshot.bots.filter(
+        (b) => !b.isRemoteFriendBot && !teamBotIdSet.has(b.id) && b.exclusiveProjectId !== project.id,
+      ),
+    [snapshot.bots, teamBotIdSet, project.id],
   );
 
-  const effectiveProjectBotIds = useMemo(() => {
-    const exclusiveIds = teamExclusiveBots.map((b) => b.id);
-    return Array.from(new Set<string>([...exclusiveIds, ...selectedResidentBotIds]));
-  }, [teamExclusiveBots, selectedResidentBotIds]);
+  const effectiveProjectBotIds = useMemo(
+    () => teamBots.map((b) => b.id),
+    [teamBots],
+  );
 
   const memberFriendIds = project.memberFriendIds ?? [];
 
   const mq = memberQuery.trim().toLowerCase();
   const matchesQuery = (text?: string | null) => Boolean(text && text.toLowerCase().includes(mq));
 
-  const visibleExclusiveBots = useMemo(
+  const visibleTeamBots = useMemo(
     () =>
-      teamExclusiveBots.filter(
+      teamBots.filter(
         (b) => !mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [teamExclusiveBots, mq],
-  );
-
-  const visibleResidentBots = useMemo(
-    () =>
-      teamResidentBots.filter(
-        (b) => !mq || matchesQuery(b.name) || matchesQuery(b.title) || matchesQuery(b.model),
-      ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [teamResidentBots, mq],
+    [teamBots, mq],
   );
 
   const projectFriends = useMemo(
@@ -333,16 +353,19 @@ export function ProjectInspector({
     [snapshot.friends, memberFriendIds],
   );
 
-  const toggleProjectBot = (botId: string) => {
+  const removeFriendAffectedGroups = useMemo(() => {
+    if (!removeFriendTarget) return [];
+    return projectGroups.filter((g) => (g.memberFriendIds ?? []).includes(removeFriendTarget.id));
+  }, [projectGroups, removeFriendTarget]);
+
+  const removeProjectBot = async (botId: string) => {
     const targetBot = snapshot.bots.find((b) => b.id === botId);
-    if (!targetBot || targetBot.exclusiveProjectId || targetBot.isRemoteFriendBot) return;
-    const exists = selectedResidentBotIds.includes(botId);
-    const nextResidentIds = exists
-      ? selectedResidentBotIds.filter((id) => id !== botId)
-      : [...selectedResidentBotIds, botId];
-    const exclusiveIds = teamExclusiveBots.map((b) => b.id);
-    const nextAllIds = Array.from(new Set<string>([...exclusiveIds, ...nextResidentIds]));
-    void updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
+    if (!targetBot || targetBot.isRemoteFriendBot) return;
+    const nextAllIds = effectiveProjectBotIds.filter((id) => id !== botId);
+    if (targetBot.exclusiveProjectId === project.id) {
+      await updateBot(botId, { exclusiveProjectId: null });
+    }
+    await updateProject(project.id, { botIds: nextAllIds, memberBotIds: nextAllIds });
   };
 
   const handleConfirmAddBots = async () => {
@@ -355,28 +378,6 @@ export function ProjectInspector({
       setAddBotsOpen(false);
     } finally {
       setAddBotsBusy(false);
-    }
-  };
-
-  const handleSetExclusive = async (botId: string, exclusiveProjectId: string | null) => {
-    const targetBot = snapshot.bots.find((b) => b.id === botId);
-    if (!targetBot || targetBot.isRemoteFriendBot) return;
-    if (exclusiveProjectId && isPersonalAssistantBot(targetBot, snapshot.me.assistantBotId)) {
-      return;
-    }
-    setAffiliationBusyId(botId);
-    try {
-      await applyBotExclusiveAffiliation({
-        botId,
-        exclusiveProjectId,
-        projects: snapshot.projects,
-        groups: snapshot.groups,
-        updateBot,
-        updateProject,
-        updateGroup,
-      });
-    } finally {
-      setAffiliationBusyId(null);
     }
   };
 
@@ -578,7 +579,7 @@ export function ProjectInspector({
         memberBotIds:
           effectiveProjectBotIds.length > 0
             ? effectiveProjectBotIds
-            : availableLocalResidentBots.slice(0, 1).map((b) => b.id),
+            : availableLocalBots.slice(0, 1).map((b) => b.id),
       });
       await refreshSnapshot();
       setNewGroupName("");
@@ -615,8 +616,8 @@ export function ProjectInspector({
         className="flex flex-col gap-4 rounded-[16px] p-5"
         style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex min-w-0 items-start gap-3.5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
             <button
               type="button"
               onClick={() => setLogoModalOpen(true)}
@@ -636,18 +637,20 @@ export function ProjectInspector({
                 <Pencil size={9.5} strokeWidth={2} />
               </span>
             </button>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2.5">
-                <h2 style={{ fontSize: 19, fontWeight: 650, letterSpacing: "-0.015em", margin: 0 }}>{project.name}</h2>
+                <h2 className="truncate" style={{ fontSize: 19, fontWeight: 650, letterSpacing: "-0.015em", margin: 0 }}>
+                  {project.name}
+                </h2>
                 <Badge>项目空间</Badge>
               </div>
-              <p className="mt-1" style={{ fontSize: 13, color: "var(--ink-tertiary)", margin: 0 }}>
-                {project.description || "项目内所有关联群聊与常驻 AI 成员自动共享同一份 3pace.md 上下文与权限护栏。"}
+              <p className="mt-1 line-clamp-2" style={{ fontSize: 13, color: "var(--ink-tertiary)", margin: 0 }}>
+                {project.description || "项目内所有关联群聊与 AI 成员自动共享同一份 3pace.md 上下文与权限护栏。"}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <SegmentedControl
               size="sm"
               value={projectTab}
@@ -657,23 +660,6 @@ export function ProjectInspector({
                 { value: "permissions", label: "权限" },
               ]}
             />
-            {isOwner ? (
-              confirmDelete ? (
-                <>
-                  <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
-                    取消
-                  </Button>
-                  <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteProject()}>
-                    <Trash2 size={13} />
-                    {deleting ? "解散中…" : "确认解散"}
-                  </Button>
-                </>
-              ) : (
-                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
-                  <Trash2 size={13} /> 解散团队
-                </Button>
-              )
-            ) : null}
             <Button
               size="sm"
               variant="primary"
@@ -687,22 +673,6 @@ export function ProjectInspector({
           </div>
         </div>
 
-        {confirmDelete ? (
-          <div
-            className="flex items-center justify-between gap-3 rounded-[10px] px-3.5 py-2"
-            style={{
-              background: "color-mix(in srgb, var(--status-danger, #ef4444) 8%, transparent)",
-              border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 24%, transparent)",
-              fontSize: 12,
-              color: "var(--ink-secondary)",
-            }}
-          >
-            <span>
-              删除项目「{project.name}」后，项目专属机器人会自动转为全局常驻，关联群聊的聊天记录会保留。
-            </span>
-          </div>
-        ) : null}
-
         {/* Associated Groups Pills */}
         <div
           className="flex flex-wrap items-center gap-2 pt-3"
@@ -711,11 +681,9 @@ export function ProjectInspector({
           <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}>关联群聊：</span>
           {projectGroups.length > 0 ? (
             projectGroups.map((g) => (
-              <button
+              <div
                 key={g.id}
-                type="button"
-                onClick={() => openThread(g.threadId)}
-                className="tp-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 transition-colors hover:bg-[var(--bg-hover)]"
+                className="group/pill inline-flex items-center gap-1 rounded-full py-1 pr-2 pl-3 transition-colors hover:bg-[var(--bg-hover)]"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
@@ -723,20 +691,123 @@ export function ProjectInspector({
                   fontWeight: 500,
                   color: "var(--ink-primary)",
                 }}
-                title={`进入群聊「${g.name}」`}
               >
-                <Hash size={11.5} style={{ color: "var(--ink-tertiary)" }} />
-                <span>{g.name}</span>
-                <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  {(g.memberBotIds ?? []).length} Bot
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => openThread(g.threadId)}
+                  className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-inherit cursor-pointer"
+                  title={`进入群聊「${g.name}」`}
+                >
+                  <Hash size={11.5} style={{ color: "var(--ink-tertiary)" }} />
+                  <span>{g.name}</span>
+                  <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    {(g.memberBotIds ?? []).length} Bot
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={linkingGroupId === g.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleUnlinkGroupFromProject(g.id);
+                  }}
+                  title={`取消关联群聊「${g.name}」（不删除群聊）`}
+                  aria-label={`取消关联 ${g.name}`}
+                  className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 opacity-0 transition-opacity group-hover/pill:opacity-100 focus:opacity-100 hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  <X size={10.5} />
+                </button>
+              </div>
             ))
           ) : (
             <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              暂未关联群聊，点击右上角「+ 新建项目群聊」即刻开启协同
+              暂未关联群聊
             </span>
           )}
+
+          {/* + 关联已有群聊 popover */}
+          <div ref={linkGroupPopoverRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setLinkGroupPopoverOpen((v) => !v)}
+              className="tp-press inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px dashed var(--edge-strong)",
+                fontSize: 11.5,
+                fontWeight: 500,
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <Plus size={11.5} />
+              <span>关联已有群聊</span>
+            </button>
+
+            {linkGroupPopoverOpen ? (
+              <div
+                className="absolute left-0 z-30 mt-1.5 flex w-[264px] flex-col gap-1 rounded-[12px] p-1.5"
+                style={{
+                  background: "var(--bg-card)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-md, 0 8px 24px rgba(0,0,0,0.14))",
+                }}
+              >
+                <div
+                  className="px-2 py-1"
+                  style={{ fontSize: 11, fontWeight: 550, color: "var(--ink-tertiary)" }}
+                >
+                  选择已有群聊归入「{project.name}」
+                </div>
+                {linkableGroups.length === 0 ? (
+                  <div
+                    className="px-2 py-3 text-center"
+                    style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                  >
+                    暂无可关联的其他群聊
+                  </div>
+                ) : (
+                  <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
+                    {linkableGroups.map((g) => {
+                      const currentProjName = g.projectId ? projectNameById.get(g.projectId) : null;
+                      const busy = linkingGroupId === g.id;
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          disabled={Boolean(linkingGroupId)}
+                          onClick={() => void handleLinkGroupToProject(g.id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                        >
+                          <span className="flex min-w-0 flex-1 flex-col">
+                            <span
+                              className="flex items-center gap-1.5 truncate"
+                              style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                            >
+                              <Hash size={11} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />
+                              <span className="truncate">{g.name}</span>
+                            </span>
+                            <span
+                              className="truncate pl-4"
+                              style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            >
+                              {currentProjName ? `当前归属：${currentProjName}` : "未归属项目"}
+                            </span>
+                          </span>
+                          <span
+                            className="shrink-0"
+                            style={{ fontSize: 11, color: "var(--ink-secondary)" }}
+                          >
+                            {busy ? "关联中…" : "关联"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -751,7 +822,7 @@ export function ProjectInspector({
           <div>
             <div style={{ fontSize: 14, fontWeight: 600 }}>项目成员与协作好友</div>
             <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-              管理参与本项目的协作好友、可调配的全局常驻 Bot，以及仅归属此项目的专属成员
+              管理参与本项目的协作好友与项目机器人成员
             </div>
           </div>
 
@@ -892,14 +963,14 @@ export function ProjectInspector({
           )}
         </div>
 
-        {/* Section 2 (MIDDLE): 团队常驻机器人 (Strictly ONLY bots belonging to THIS team) */}
+        {/* Section 2: 项目机器人成员 (Unified) */}
         <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-              团队常驻机器人 ({teamResidentBots.length})
+              项目机器人成员 ({teamBots.length})
             </span>
             <div className="flex items-center gap-1.5">
-              {availableLocalResidentBots.length > 0 ? (
+              {availableLocalBots.length > 0 ? (
                 <Button
                   size="xs"
                   variant="secondary"
@@ -919,7 +990,7 @@ export function ProjectInspector({
             </div>
           </div>
 
-          {teamResidentBots.length === 0 ? (
+          {teamBots.length === 0 ? (
             <div
               className="rounded-[12px] px-3.5 py-2.5"
               style={{
@@ -930,17 +1001,16 @@ export function ProjectInspector({
                 color: "var(--ink-muted)",
               }}
             >
-              本团队暂无常驻机器人，可点击右上角添加已有机器人或快捷新建。
+              本项目暂无机器人成员，可点击右上角添加已有机器人或快捷新建。
             </div>
-          ) : visibleResidentBots.length === 0 ? (
+          ) : visibleTeamBots.length === 0 ? (
             <div style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-              没有匹配的团队常驻机器人
+              没有匹配的项目机器人成员
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {visibleResidentBots.map((bot) => {
+              {visibleTeamBots.map((bot) => {
                 const isRemote = Boolean(bot.isRemoteFriendBot);
-                const isBusy = affiliationBusyId === bot.id;
 
                 if (isRemote) {
                   return (
@@ -1017,13 +1087,12 @@ export function ProjectInspector({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {!isPersonalAssistantBot(bot, snapshot.me.assistantBotId) ? (
+                      {onInspectBot ? (
                         <button
                           type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleSetExclusive(bot.id, project.id)}
-                          title="设为仅属于本团队的专属成员，并自动从其他团队中移出"
-                          className="tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          onClick={() => onInspectBot(bot.id)}
+                          title="前往机器人设置"
+                          className="tp-press inline-flex h-[23px] items-center gap-0.5 rounded-full px-2 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-hover)]"
                           style={{
                             background: "var(--bg-card)",
                             border: "0.5px solid var(--edge-hairline)",
@@ -1032,16 +1101,15 @@ export function ProjectInspector({
                             color: "var(--ink-secondary)",
                           }}
                         >
-                          <Lock size={10} />
-                          <span>设为专属</span>
+                          <span>设置</span>
+                          <ArrowUpRight size={10} />
                         </button>
                       ) : null}
 
                       <button
                         type="button"
-                        disabled={isBusy}
-                        onClick={() => toggleProjectBot(bot.id)}
-                        title="从本团队移出该常驻机器人"
+                        onClick={() => void removeProjectBot(bot.id)}
+                        title="从本项目移出该机器人"
                         className="tp-press inline-flex h-[23px] items-center rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
                         style={{
                           background: "var(--bg-card)",
@@ -1052,180 +1120,6 @@ export function ProjectInspector({
                         }}
                       >
                         移出
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Section 3 (BOTTOM): 本项目专属成员 */}
-        <div className="flex flex-col gap-2 pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-              <Lock size={11.5} />
-              <span>本项目专属成员 ({visibleExclusiveBots.length})</span>
-            </span>
-            <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-              仅归属「{project.name}」，不出现在其他项目
-            </span>
-          </div>
-
-          {visibleExclusiveBots.length === 0 ? (
-            <div
-              className="rounded-[12px] px-3.5 py-2.5"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px dashed var(--edge-hairline)",
-                fontSize: 12,
-                fontWeight: 400,
-                color: "var(--ink-muted)",
-              }}
-            >
-              暂无专属成员。可在上方任意本地常驻机器人右侧点击「设为专属」将其唯一绑定到此项目。
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {visibleExclusiveBots.map((bot) => {
-                const isRemote = Boolean(bot.isRemoteFriendBot);
-                const isBusy = affiliationBusyId === bot.id;
-                const boundGroup = projectGroups.find((g) => (g.memberBotIds ?? []).includes(bot.id));
-
-                if (isRemote) {
-                  return (
-                    <div
-                      key={bot.id}
-                      className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <BotAvatar bot={bot} size={28} />
-                        <div className="min-w-0">
-                          <div
-                            className="truncate"
-                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            {bot.name}
-                          </div>
-                          <div className="mt-0.5 truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                            {bot.title || bot.model}
-                          </div>
-                        </div>
-                      </div>
-
-                      <span
-                        className="shrink-0 rounded-full px-2 py-0.5"
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 400,
-                          background: "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          color: "var(--ink-tertiary)",
-                        }}
-                      >
-                        来自 {bot.ownerName || "好友"} · 只读
-                      </span>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div
-                    key={bot.id}
-                    className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
-                    style={{
-                      background: "var(--bg-elevated)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      boxShadow: "var(--shadow-xs)",
-                    }}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <BotAvatar bot={bot} size={28} />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className="truncate"
-                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                          >
-                            {bot.name}
-                          </span>
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5"
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 500,
-                              background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
-                              color: "var(--status-online)",
-                            }}
-                          >
-                            项目专属
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                          <span className="truncate">{bot.title || bot.model}</span>
-                          {boundGroup ? (
-                            <>
-                              <span>·</span>
-                              <button
-                                type="button"
-                                onClick={() => openThread(boundGroup.threadId)}
-                                className="truncate hover:underline"
-                                style={{ color: "var(--ink-secondary)" }}
-                                title={`进入群聊 #${boundGroup.name}`}
-                              >
-                                #{boundGroup.name}
-                              </button>
-                            </>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleSetExclusive(bot.id, null)}
-                        title="解除项目唯一绑定，释放为可跨项目调配的全局常驻成员"
-                        className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 transition-colors hover:bg-[var(--bg-hover)]"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 400,
-                          color: "var(--ink-muted)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <Unlock size={10.5} />
-                        <span>释放为全局常驻</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (onInspectBot) {
-                            onInspectBot(bot.id);
-                          } else if (boundGroup) {
-                            openThread(boundGroup.threadId);
-                          } else {
-                            openThread(bot.dmThreadId);
-                          }
-                        }}
-                        className="tp-press inline-flex h-[24px] items-center gap-0.5 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)]"
-                        style={{
-                          background: "var(--bg-card)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          fontSize: 11,
-                          fontWeight: 500,
-                          color: "var(--ink-primary)",
-                        }}
-                      >
-                        <span>前往设置</span>
-                        <ArrowUpRight size={11} />
                       </button>
                     </div>
                   </div>
@@ -1817,6 +1711,58 @@ export function ProjectInspector({
               )}
             </div>
           </div>
+
+          {/* 4. Danger Zone: 解散团队 (Owner Only) */}
+          {isOwner ? (
+            <div
+              className="flex flex-col gap-3 rounded-[16px] p-5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 28%, var(--edge-hairline))",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 550, color: "var(--status-danger, #ef4444)" }}>
+                    危险操作 · 解散团队
+                  </div>
+                  <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                    解散后本项目空间将被永久移除，关联群聊的聊天记录会保留并转为独立群聊。
+                  </div>
+                </div>
+
+                {confirmDelete ? (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Button size="sm" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>
+                      取消
+                    </Button>
+                    <Button size="sm" variant="danger" disabled={deleting} onClick={() => void handleDeleteProject()}>
+                      <Trash2 size={13} />
+                      {deleting ? "解散中…" : "确认解散"}
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" variant="danger" onClick={() => setConfirmDelete(true)}>
+                    <Trash2 size={13} /> 解散团队
+                  </Button>
+                )}
+              </div>
+
+              {confirmDelete ? (
+                <div
+                  className="rounded-[10px] px-3.5 py-2"
+                  style={{
+                    background: "color-mix(in srgb, var(--status-danger, #ef4444) 8%, transparent)",
+                    border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 24%, transparent)",
+                    fontSize: 12,
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  确认要解散项目「{project.name}」吗？此操作不可撤销，关联群聊的聊天记录会保留。
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -1878,14 +1824,14 @@ export function ProjectInspector({
         }}
       />
 
-      {/* Add Existing Local Resident Bots Modal */}
+      {/* Add Existing Local Bots Modal */}
       <Modal
         open={addBotsOpen}
         onClose={() => {
           if (!addBotsBusy) setAddBotsOpen(false);
         }}
-        title={`添加常驻机器人到「${project.name}」`}
-        subtitle="仅可添加你名下的本地全局常驻机器人，不会影响其他团队专属成员。"
+        title={`添加机器人到「${project.name}」`}
+        subtitle="选择你名下的本地机器人加入本项目协作。"
         footer={
           <>
             <Button variant="ghost" disabled={addBotsBusy} onClick={() => setAddBotsOpen(false)}>
@@ -1905,7 +1851,7 @@ export function ProjectInspector({
           </>
         }
       >
-        {availableLocalResidentBots.length === 0 ? (
+        {availableLocalBots.length === 0 ? (
           <div
             className="rounded-[12px] px-4 py-6 text-center"
             style={{
@@ -1915,11 +1861,11 @@ export function ProjectInspector({
               color: "var(--ink-muted)",
             }}
           >
-            所有本地全局常驻机器人均已加入此团队。
+            所有本地机器人均已加入此项目。
           </div>
         ) : (
           <div className="flex max-h-[300px] flex-col gap-1.5 overflow-y-auto">
-            {availableLocalResidentBots.map((bot) => {
+            {availableLocalBots.map((bot) => {
               const checked = selectedAddBotIds.includes(bot.id);
               return (
                 <button
@@ -2106,7 +2052,9 @@ export function ProjectInspector({
         }
       >
         <p style={{ fontSize: 13.5, lineHeight: 1.6, color: "var(--ink-primary)", margin: 0 }}>
-          确认将「{removeFriendTarget?.name ?? ""}」移出项目「{project.name}」？
+          {removeFriendAffectedGroups.length > 0
+            ? `移出「${removeFriendTarget?.name ?? ""}」将同时把 TA 移出本项目的 ${removeFriendAffectedGroups.length} 个关联群聊，确认移出？`
+            : `确认将「${removeFriendTarget?.name ?? ""}」移出项目「${project.name}」？`}
         </p>
         <p className="mt-2" style={{ fontSize: 12, color: "var(--ink-tertiary)", marginBottom: 0 }}>
           移出后，该好友将不再作为本项目协作好友，可随时再次通过「+ 邀请好友」重新邀请。

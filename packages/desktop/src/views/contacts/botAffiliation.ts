@@ -1,22 +1,17 @@
 import type { Bot, Group, Project } from "@3pace/shared";
 
-export function isExclusiveBot(bot: Pick<Bot, "exclusiveProjectId">): boolean {
-  return Boolean(bot.exclusiveProjectId?.trim());
+export function isExclusiveBot(_bot: Pick<Bot, "exclusiveProjectId">): boolean {
+  return false;
 }
 
 /**
- * Returns true if the bot is allowed in a group/context with the given `projectId`.
- * - `全局常驻` bots (`!exclusiveProjectId`) are always allowed.
- * - `项目专属` bots are ONLY allowed when `projectId` matches their `exclusiveProjectId`.
+ * All bots are freely usable across all projects and groups.
  */
 export function isBotAllowedInProject(
-  bot: Pick<Bot, "exclusiveProjectId">,
-  projectId?: string | null,
+  _bot: Pick<Bot, "exclusiveProjectId">,
+  _projectId?: string | null,
 ): boolean {
-  const exclusiveId = bot.exclusiveProjectId?.trim() || null;
-  if (!exclusiveId) return true;
-  const targetId = projectId?.trim() || null;
-  return Boolean(targetId && exclusiveId === targetId);
+  return true;
 }
 
 export interface BotAffiliationSummary {
@@ -33,44 +28,29 @@ export function resolveBotAffiliation(
   projects: readonly Project[],
   groups: readonly Group[],
 ): BotAffiliationSummary {
-  const exclusiveId = bot.exclusiveProjectId?.trim() || null;
-  const exclusiveProject = exclusiveId ? (projects.find((p) => p.id === exclusiveId) ?? null) : null;
-  const isExclusive = Boolean(exclusiveId);
+  const legacyExclusiveId = bot.exclusiveProjectId?.trim() || null;
 
-  const joinedGroups = groups.filter((g) => {
-    if (!(g.memberBotIds ?? []).includes(bot.id)) return false;
-    if (isExclusive && g.projectId && g.projectId !== exclusiveId) return false;
-    return true;
-  });
+  const joinedGroups = groups.filter((g) => (g.memberBotIds ?? []).includes(bot.id));
 
-  const joinedProjects = isExclusive
-    ? exclusiveProject
-      ? [exclusiveProject]
-      : []
-    : projects.filter(
-        (p) =>
-          (p.botIds ?? []).includes(bot.id) ||
-          (p.memberBotIds ?? []).includes(bot.id) ||
-          joinedGroups.some((g) => g.projectId === p.id),
-      );
+  const joinedProjects = projects.filter(
+    (p) =>
+      p.id === legacyExclusiveId ||
+      (p.botIds ?? []).includes(bot.id) ||
+      (p.memberBotIds ?? []).includes(bot.id) ||
+      joinedGroups.some((g) => g.projectId === p.id),
+  );
 
   const projectNames = joinedProjects.map((p) => p.name);
 
-  const badgeLabel = isExclusive
-    ? `${exclusiveProject?.name ?? "指定项目"} 专属`
-    : projectNames.length > 0
-      ? `全局常驻 · ${projectNames.join("、")}`
-      : "全局常驻 · 个人/未入项";
+  const badgeLabel =
+    projectNames.length > 0 ? `已加入 · ${projectNames.join("、")}` : "个人 / 未入项";
 
-  const compactLabel = isExclusive
-    ? `${exclusiveProject?.name ?? "项目"} 专属`
-    : projectNames.length > 0
-      ? `全局常驻 · ${projectNames.join("、")}`
-      : "全局常驻 · 个人/未入项";
+  const compactLabel =
+    projectNames.length > 0 ? projectNames.join("、") : "个人 / 未入项";
 
   return {
-    isExclusive,
-    exclusiveProject,
+    isExclusive: false,
+    exclusiveProject: null,
     joinedProjects,
     joinedGroups,
     badgeLabel,

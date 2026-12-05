@@ -148,14 +148,8 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     return (snapshot.friends.find((f) => f.id === friendId) as FriendExt | undefined) ?? null;
   }, [mode, friendId, snapshot.friends]);
 
-  // Resident bots available for public card showcase
-  const residentBots = useMemo(() => {
-    const filtered = snapshot.bots.filter((b) => {
-      const ext = b as { exclusiveProjectId?: string | null; exclusiveGroupId?: string | null };
-      return !ext.exclusiveProjectId && !ext.exclusiveGroupId;
-    });
-    return filtered.length > 0 ? filtered : snapshot.bots;
-  }, [snapshot.bots]);
+  // Bots available for public card showcase
+  const residentBots = useMemo(() => snapshot.bots, [snapshot.bots]);
 
   // Editable state for "me" mode
   const [name, setName] = useState("");

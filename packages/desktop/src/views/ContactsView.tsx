@@ -21,7 +21,7 @@ import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreat
 import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BotInspector } from "./contacts/BotInspector.tsx";
-import { isBotAllowedInProject, isExclusiveBot, resolveBotAffiliation } from "./contacts/botAffiliation.ts";
+import { resolveBotAffiliation } from "./contacts/botAffiliation.ts";
 import { FriendInspector, ProjectInspector } from "./contacts/ProjectAndFriendInspector.tsx";
 
 type DirectorySection = "projects" | "groups" | "bots" | "friends";
@@ -137,9 +137,7 @@ export function ContactsView() {
       aff.joinedGroups.some((g) => (g.name ?? "").toLowerCase().includes(q))
     );
   });
-  const residentBots = filteredBots.filter((b) => !isExclusiveBot(b));
-  const exclusiveBots = filteredBots.filter((b) => isExclusiveBot(b));
-  const orderedBots = [...residentBots, ...exclusiveBots];
+  const orderedBots = filteredBots;
 
   const filteredFriends = snapshot.friends.filter(
     (f) =>
@@ -402,15 +400,11 @@ export function ContactsView() {
           {section === "projects" ? (
             filteredProjects.length > 0 ? (
               filteredProjects.map((p) => {
-                const exclusiveCount = snapshot.bots.filter((b) => b.exclusiveProjectId === p.id).length;
-                const residentSet = new Set<string>([...(p.botIds ?? []), ...(p.memberBotIds ?? [])]);
-                const residentCount = snapshot.bots.filter(
-                  (b) => !b.exclusiveProjectId && residentSet.has(b.id),
+                const botIdSet = new Set<string>([...(p.botIds ?? []), ...(p.memberBotIds ?? [])]);
+                const botCount = snapshot.bots.filter(
+                  (b) => botIdSet.has(b.id) || b.exclusiveProjectId === p.id,
                 ).length;
-                const summaryParts: string[] = [];
-                if (exclusiveCount > 0) summaryParts.push(`${exclusiveCount} 专属`);
-                if (residentCount > 0) summaryParts.push(`${residentCount} 常驻`);
-                const fallbackMeta = summaryParts.length > 0 ? summaryParts.join(" · ") : "暂无成员机器人";
+                const fallbackMeta = botCount > 0 ? `${botCount} 个机器人` : "暂无成员机器人";
 
                 return (
                   <button
@@ -450,31 +444,7 @@ export function ContactsView() {
 
           {section === "bots" ? (
             orderedBots.length > 0 ? (
-              residentBots.length > 0 && exclusiveBots.length > 0 ? (
-                <>
-                  <div
-                    className="tp-tabular px-2.5 pt-1.5 pb-1"
-                    style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}
-                  >
-                    全局常驻 ({residentBots.length})
-                  </div>
-                  {residentBots.map(renderBotRow)}
-                  <div
-                    className="tp-tabular mt-2 px-2.5 pt-2 pb-1"
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: "var(--ink-tertiary)",
-                      borderTop: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    团队专属 ({exclusiveBots.length})
-                  </div>
-                  {exclusiveBots.map(renderBotRow)}
-                </>
-              ) : (
-                orderedBots.map(renderBotRow)
-              )
+              orderedBots.map(renderBotRow)
             ) : (
               <div className="px-3 py-8 text-center" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
                 {q ? "没有匹配的机器人" : "暂无本地机器人"}
@@ -675,9 +645,7 @@ export function ContactsView() {
               !(activeGroup.memberFriendIds ?? []).includes(f.id),
           );
           const addableBots = ownBots.filter(
-            (b) =>
-              !(activeGroup.memberBotIds ?? []).includes(b.id) &&
-              isBotAllowedInProject(b, activeGroup.projectId ?? null),
+            (b) => !(activeGroup.memberBotIds ?? []).includes(b.id),
           );
 
           const handleInviteGroupFriend = async (friendId: string) => {

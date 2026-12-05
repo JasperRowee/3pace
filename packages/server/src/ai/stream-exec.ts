@@ -26,6 +26,7 @@ export interface RunCliEngineOptions {
   resumeSessionId?: string;
   claudeMcpConfigPath?: string;
   codexConfigOverrides?: string[];
+  systemPrompt?: string;
   onStatus?: (statusText: string) => void;
   onSessionId?: (sessionId: string) => void;
   onActivity?: () => void;
@@ -582,7 +583,17 @@ export function buildCliEngineArgs(
   prompt: string,
   options?: Pick<
     RunCliEngineOptions,
-    "model" | "effortLevel" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "readOnly" | "claudeMcpConfigPath" | "codexConfigOverrides"
+    | "model"
+    | "effortLevel"
+    | "imagePaths"
+    | "resumeSessionId"
+    | "cwd"
+    | "addDirs"
+    | "autoApprove"
+    | "readOnly"
+    | "claudeMcpConfigPath"
+    | "codexConfigOverrides"
+    | "systemPrompt"
   >,
 ): string[] {
   const imageFlags = options?.imagePaths?.length ? options.imagePaths.flatMap((p) => ["-i", p]) : [];
@@ -625,15 +636,24 @@ export function buildCliEngineArgs(
           : resolvedEffort
       : null;
   const agyGeminiEffort = resolvedEffort ?? null;
+  const trimmedSystemPrompt = options?.systemPrompt?.trim() || "";
   const hasCodexEffortOverride = rawOverrides.some((ov) => /^\s*model_reasoning_effort\s*=/i.test(ov));
   const codexEffortFlags =
     codexEffort && !hasCodexEffortOverride
       ? ["-c", `model_reasoning_effort=${codexEffort}`]
       : [];
+  const hasCodexDeveloperInstructions = rawOverrides.some((ov) => /^\s*developer_instructions\s*=/i.test(ov));
+  const codexSystemPromptFlags =
+    trimmedSystemPrompt && !hasCodexDeveloperInstructions
+      ? ["-c", `developer_instructions=${JSON.stringify(trimmedSystemPrompt)}`]
+      : [];
   const claudeMcpFlags =
     options?.claudeMcpConfigPath && fs.existsSync(options.claudeMcpConfigPath)
       ? ["--mcp-config", options.claudeMcpConfigPath]
       : [];
+  const claudeSystemPromptFlags = trimmedSystemPrompt
+    ? ["--append-system-prompt", trimmedSystemPrompt]
+    : [];
 
   if (engine === "codex") {
     const autoFlags =
@@ -645,9 +665,9 @@ export function buildCliEngineArgs(
     const cwdFlags = validCwd ? ["-C", validCwd] : [];
     const addDirFlags = validAddDirs.flatMap((dir) => ["--add-dir", dir]);
     if (resumeId) {
-      return ["exec", ...codexOverrides, ...codexEffortFlags, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
+      return ["exec", ...codexOverrides, ...codexEffortFlags, ...codexSystemPromptFlags, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
     }
-    return ["exec", ...codexOverrides, ...codexEffortFlags, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
+    return ["exec", ...codexOverrides, ...codexEffortFlags, ...codexSystemPromptFlags, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
   }
   if (engine === "claude") {
     const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
@@ -665,6 +685,7 @@ export function buildCliEngineArgs(
       permissionMode,
       ...readOnlyFlags,
       ...(claudeEffort ? ["--effort", claudeEffort] : []),
+      ...claudeSystemPromptFlags,
       ...claudeMcpFlags,
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),

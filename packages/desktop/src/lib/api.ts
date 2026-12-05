@@ -609,6 +609,12 @@ export const desktopApi = {
   patchGroup: (groupId: string, patch: Partial<Group>) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
+  updateGroupProject: (groupId: string, projectId: string | null) =>
+    reqJson(`/api/groups/${encodeURIComponent(groupId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ projectId }),
+    }).then((r) => r.ok),
+
   patchGroupSharedScreen: (
     groupId: string,
     payload: {

@@ -23,13 +23,12 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { BotAppearanceModal } from "./BotAppearanceModal.tsx";
-import { applyBotExclusiveAffiliation, resolveBotAffiliation } from "./botAffiliation.ts";
+import { resolveBotAffiliation } from "./botAffiliation.ts";
 
 const DEFAULT_ACCOUNT_KEY = "__default__";
-const RESIDENT_AFFILIATION_KEY = "__resident__";
 
 export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => void }) {
-  const { snapshot, updateBot, updateProject, updateGroup, openThread, refreshSnapshot } = useAppState();
+  const { snapshot, updateBot, openThread, refreshSnapshot } = useAppState();
   const [memGeneral, setMemGeneral] = useState(bot.memoryGeneral);
   const [memPrivate, setMemPrivate] = useState(bot.memoryOwnerPrivate);
   const [savedToast, setSavedToast] = useState(false);
@@ -68,27 +67,6 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
     () => resolveBotAffiliation(bot, snapshot.projects, snapshot.groups),
     [bot, snapshot.projects, snapshot.groups],
   );
-
-  const affiliationOptions = useMemo(
-    () => [
-      {
-        value: RESIDENT_AFFILIATION_KEY,
-        label: "全局常驻（可跨项目调配）",
-        description: "可在多个项目与群聊之间自由勾选复用",
-      },
-      ...snapshot.projects.map((p) => ({
-        value: p.id,
-        label: `设为「${p.name}」专属`,
-        description: "仅限此项目使用，自动从其他项目中移出并隐藏",
-      })),
-    ],
-    [snapshot.projects],
-  );
-
-  const selectedAffiliationValue =
-    bot.exclusiveProjectId && snapshot.projects.some((p) => p.id === bot.exclusiveProjectId)
-      ? bot.exclusiveProjectId
-      : RESIDENT_AFFILIATION_KEY;
 
   const engineStatus = useMemo(
     () => engines.find((e) => e.engine === bot.engine),
@@ -354,39 +332,12 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
           ) : null}
         </div>
 
-        {/* Clean Affiliation, Engine Account & Runtime Selector Strip (hidden/read-only for Remote Friend Bot) */}
+        {/* Engine Account & Runtime Selector Strip (hidden/read-only for Remote Friend Bot) */}
         {!isRemote ? (
           <div
-            className={`grid grid-cols-1 gap-3.5 pt-4 ${isPersonalAssistant ? "md:grid-cols-2" : "md:grid-cols-3"}`}
+            className="grid grid-cols-1 gap-3.5 pt-4 md:grid-cols-2"
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            {!isPersonalAssistant ? (
-              <div>
-                <div
-                  className="flex items-center gap-1.5"
-                  style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)", marginBottom: 6 }}
-                >
-                  <FolderKanban size={11.5} />
-                  <span>团队归属（项目专属 / 全局常驻）</span>
-                </div>
-                <SelectMenu
-                  value={selectedAffiliationValue}
-                  onChange={(val) =>
-                    void applyBotExclusiveAffiliation({
-                      botId: bot.id,
-                      exclusiveProjectId: val === RESIDENT_AFFILIATION_KEY ? null : val,
-                      projects: snapshot.projects,
-                      groups: snapshot.groups,
-                      updateBot,
-                      updateProject,
-                      updateGroup,
-                    })
-                  }
-                  options={affiliationOptions}
-                  className="w-full"
-                />
-              </div>
-            ) : null}
 
             <div>
               <div

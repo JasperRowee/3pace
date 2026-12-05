@@ -79,6 +79,8 @@ const VALID_TEAM_DOMAINS = new Set<TeamPermissionDomain>([
 ]);
 
 function enforceExclusiveBotProjectInvariant(snap: AppBootstrapSnapshot): void {
+  // v0.2.6: exclusiveProjectId restrictions are deprecated — normalize legacy field values
+  // without blocking or stripping bots from any project or group.
   for (const bot of snap.bots ?? []) {
     if (isPersonalAssistantBot(snap, bot)) {
       bot.exclusiveProjectId = null;
@@ -86,24 +88,6 @@ function enforceExclusiveBotProjectInvariant(snap: AppBootstrapSnapshot): void {
     }
     const rawExcl = typeof bot.exclusiveProjectId === "string" ? bot.exclusiveProjectId.trim() : "";
     bot.exclusiveProjectId = rawExcl || null;
-    if (!bot.exclusiveProjectId) continue;
-
-    const targetProj = (snap.projects ?? []).find((p) => p.id === bot.exclusiveProjectId);
-    if (!targetProj) continue;
-
-    for (const proj of snap.projects ?? []) {
-      if (proj.id === targetProj.id) {
-        const nextSet = new Set([...(proj.botIds ?? []), ...(proj.memberBotIds ?? []), bot.id]);
-        const nextArr = [...nextSet];
-        proj.botIds = nextArr;
-        proj.memberBotIds = nextArr;
-      } else {
-        proj.botIds = (proj.botIds ?? []).filter((id) => id !== bot.id);
-        if (Array.isArray(proj.memberBotIds)) {
-          proj.memberBotIds = proj.memberBotIds.filter((id) => id !== bot.id);
-        }
-      }
-    }
   }
 }
 
@@ -432,6 +416,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const now = Date.now();
         const prevPolicy = { ...DEFAULT_PROJECT_POLICY, ...(project.contentPolicy ?? {}) };
         const prevNormDocs = project.normDocs;
+        const prevMemberFriendIds = [...(project.memberFriendIds ?? [])];
         const prevBotIds = [...new Set([...(project.botIds ?? []), ...(project.memberBotIds ?? [])])];
         if (Array.isArray(body.memberBotIds)) {
           assertOwnedBotChanges(snap, prevBotIds, [...new Set(body.memberBotIds)]);
@@ -448,8 +433,23 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if ("avatarColor" in body) {
           project.avatarColor = typeof body.avatarColor === "string" && body.avatarColor.trim() ? body.avatarColor.trim() : null;
         }
+        const cascadedGroupRemovals: Array<{ groupId: string; removedFriendIds: string[] }> = [];
         if (Array.isArray(body.memberFriendIds)) {
           project.memberFriendIds = [...new Set(body.memberFriendIds)];
+          const nextMemberSet = new Set(project.memberFriendIds);
+          const removedFriendIds = prevMemberFriendIds.filter((id) => !nextMemberSet.has(id));
+          if (removedFriendIds.length > 0) {
+            const removedSet = new Set(removedFriendIds);
+            for (const group of snap.groups ?? []) {
+              if (group.projectId !== project.id) continue;
+              const matched = (group.memberFriendIds ?? []).filter((id) => removedSet.has(id));
+              if (matched.length > 0) {
+                group.memberFriendIds = group.memberFriendIds.filter((id) => !removedSet.has(id));
+                group.updatedAt = now;
+                cascadedGroupRemovals.push({ groupId: group.id, removedFriendIds: matched });
+              }
+            }
+          }
         }
         if (Array.isArray(body.memberBotIds)) {
           const nextBots = [...new Set(body.memberBotIds)];
@@ -486,7 +486,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           project.contentPolicy = { ...prevPolicy, ...body.contentPolicy };
         }
         enforceExclusiveBotProjectInvariant(snap);
-        return { ok: true, project };
+        return { ok: true, project, cascadedGroupRemovals };
       });
     },
 
@@ -858,6 +858,10 @@ export function handleEntityMutations(store: ThreePaceStore) {
           });
         }
         Object.assign(group, body, { id: group.id });
+        if ("projectId" in body) {
+          group.projectId =
+            typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+        }
         if (Array.isArray(body.memberFriendIds)) {
           group.memberFriendIds = [...new Set(body.memberFriendIds)];
         }

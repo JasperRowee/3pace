@@ -4,7 +4,6 @@ import { AlertCircle, Check, ChevronDown, ChevronRight, FolderPlus, Plus, X } fr
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { isBotAllowedInProject, isExclusiveBot } from "../../views/contacts/botAffiliation.ts";
 import { QuickCreateBotModal } from "../QuickCreateBotModal.tsx";
 import type { CreateFormProps } from "./CreateBotForm.tsx";
 
@@ -71,22 +70,18 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
 
   const { inProjectFriends, externalFriends, inProjectBots, externalBots } = useMemo(() => {
     const localBots = snapshot.bots.filter((b) => !b.isRemoteFriendBot);
-    const residentBots = localBots.filter((b) => !isExclusiveBot(b));
     if (!selectedProject) {
       return {
         inProjectFriends: snapshot.friends,
         externalFriends: [] as Friend[],
-        inProjectBots: residentBots,
+        inProjectBots: localBots,
         externalBots: [] as Bot[],
       };
     }
-    const projectExclusiveBots = localBots.filter(
-      (b) => b.exclusiveProjectId?.trim() === selectedProject.id,
-    );
     return {
       inProjectFriends: snapshot.friends.filter((f) => projectFriendSet.has(f.id)),
       externalFriends: snapshot.friends.filter((f) => !projectFriendSet.has(f.id)),
-      inProjectBots: [...residentBots, ...projectExclusiveBots],
+      inProjectBots: localBots,
       externalBots: [] as Bot[],
     };
   }, [selectedProject, snapshot.friends, snapshot.bots, projectFriendSet]);
@@ -108,12 +103,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
     setPendingExternal(null);
     setExternalExpanded(false);
     const targetProjectId = nextProjectId === "none" ? null : nextProjectId;
-    setPickedBots((prev) =>
-      prev.filter((id) => {
-        const bot = snapshot.bots.find((b) => b.id === id);
-        return bot ? isBotAllowedInProject(bot, targetProjectId) : false;
-      }),
-    );
     if (targetProjectId) {
       const proj = snapshot.projects.find((p) => p.id === targetProjectId);
       if (proj) {
@@ -247,39 +236,24 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
               </span>
             );
           })}
-          {selectedBotObjs.map((b) => {
-            const isOwnExclusive = Boolean(selectedProject && isExclusiveBot(b));
-            return (
-              <span
-                key={b.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
+          {selectedBotObjs.map((b) => (
+            <span
+              key={b.id}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white py-0.5 pr-1.5 pl-1 text-[12px] text-[var(--ink-primary)] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-canvas)]"
+            >
+              <BotAvatar bot={b} size={18} staticOnly />
+              <span>{b.name}</span>
+              <button
+                type="button"
+                aria-label={`移除 ${b.name}`}
+                onClick={() => setPickedBots((prev) => prev.filter((id) => id !== b.id))}
+                className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--ink-tertiary)" }}
               >
-                <BotAvatar bot={b} size={18} staticOnly />
-                <span>{b.name}</span>
-                {isOwnExclusive ? (
-                  <span
-                    className="rounded px-1"
-                    style={{
-                      background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
-                      fontSize: 10,
-                      color: "var(--status-online)",
-                    }}
-                  >
-                    专属
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  aria-label={`移除 ${b.name}`}
-                  onClick={() => setPickedBots((prev) => prev.filter((id) => id !== b.id))}
-                  className="ml-0.5 rounded-full p-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--ink-tertiary)" }}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            );
-          })}
+                <X size={11} />
+              </button>
+            </span>
+          ))}
         </div>
       ) : null}
 
@@ -414,13 +388,12 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
         </div>
         {inProjectBots.length === 0 ? (
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-            {selectedProject ? "暂无可用的常驻或本项目专属机器人" : "暂无全局常驻机器人"}
+            暂无可用的本地机器人
           </div>
         ) : (
           <div className="flex flex-wrap gap-1.5">
             {inProjectBots.map((b) => {
               const selected = pickedBots.includes(b.id);
-              const isOwnExclusive = Boolean(selectedProject && isExclusiveBot(b));
               return (
                 <button
                   key={b.id}
@@ -435,28 +408,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
                 >
                   <BotAvatar bot={b} size={20} staticOnly />
                   <span>{b.name}</span>
-                  {selectedProject ? (
-                    <span
-                      className={cn(
-                        "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                        selected
-                          ? "bg-white/20 text-white [.dark_&]:bg-black/15 [.dark_&]:text-[var(--accent-ink)]"
-                          : isOwnExclusive
-                            ? ""
-                            : "border border-[#EBECEF] bg-white text-[var(--ink-tertiary)] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent",
-                      )}
-                      style={
-                        !selected && isOwnExclusive
-                          ? {
-                              background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
-                              color: "var(--status-online)",
-                            }
-                          : undefined
-                      }
-                    >
-                      {isOwnExclusive ? "本项目专属" : "常驻"}
-                    </span>
-                  ) : null}
                   {selected ? <Check size={12} strokeWidth={2.4} /> : null}
                 </button>
               );
@@ -575,7 +526,6 @@ export function CreateGroupForm({ formId, onClose, onValidityChange, onSubmittin
       <QuickCreateBotModal
         open={quickCreateBotOpen}
         onClose={() => setQuickCreateBotOpen(false)}
-        exclusiveProjectId={selectedProject ? selectedProject.id : null}
         subtitle="创建完成后将自动勾选加入当前新建群聊。"
         onCreated={(newBot) => {
           setPickedBots((prev) => (prev.includes(newBot.id) ? prev : [...prev, newBot.id]));

@@ -71,7 +71,6 @@ import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
 import { stripMarkdownFileLinks } from "./LiveTaskCard.tsx";
 import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
@@ -2730,16 +2729,10 @@ function DockMembersTab({
 
   const availableBotsToPull = useMemo(() => {
     if (!group) return [];
-    const allowed = snapshot.bots.filter(
-      (b) =>
-        !b.isRemoteFriendBot &&
-        !group.memberBotIds.includes(b.id) &&
-        isBotAllowedInProject(b, resolvedProjectId),
+    return snapshot.bots.filter(
+      (b) => !b.isRemoteFriendBot && !group.memberBotIds.includes(b.id),
     );
-    const resident = allowed.filter((b) => !isExclusiveBot(b));
-    const exclusive = allowed.filter((b) => isExclusiveBot(b));
-    return [...resident, ...exclusive];
-  }, [group, snapshot.bots, resolvedProjectId]);
+  }, [group, snapshot.bots]);
 
   // DM candidate pools (Humans FIRST, excluding current DM target)
   const dmCandidateFriends = useMemo(
@@ -3136,38 +3129,19 @@ function DockMembersTab({
                 所有可用机器人均已在本群，可点击「+ 快捷新建机器人」创建。
               </span>
             ) : (
-              availableBotsToPull.map((b) => {
-                const isOwnExclusive = Boolean(resolvedProjectId && isExclusiveBot(b));
-                return (
-                  <div key={b.id} className="flex items-center justify-between gap-2 py-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <BotAvatar bot={b} size={24} staticOnly />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                            {b.name}
-                          </span>
-                          {resolvedProjectId ? (
-                            <span
-                              className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
-                              style={{
-                                background: isOwnExclusive
-                                  ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                                  : "var(--bg-subtle)",
-                                color: isOwnExclusive
-                                  ? "var(--status-online)"
-                                  : "var(--ink-tertiary)",
-                              }}
-                            >
-                              {isOwnExclusive ? "本项目专属" : "常驻"}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                          {formatModelLabel(b.model)}
-                        </div>
+              availableBotsToPull.map((b) => (
+                <div key={b.id} className="flex items-center justify-between gap-2 py-1">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <BotAvatar bot={b} size={24} staticOnly />
+                    <div className="min-w-0">
+                      <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                        {b.name}
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                        {formatModelLabel(b.model)}
                       </div>
                     </div>
+                  </div>
                     <Button
                       size="xs"
                       variant="primary"
@@ -3180,8 +3154,7 @@ function DockMembersTab({
                       <Plus size={11} /> 拉入
                     </Button>
                   </div>
-                );
-              })
+              ))
             )}
           </div>
         </div>
@@ -3426,7 +3399,6 @@ function DockMembersTab({
       <QuickCreateBotModal
         open={quickCreateBotOpen}
         onClose={() => setQuickCreateBotOpen(false)}
-        exclusiveProjectId={resolvedProjectId}
         subtitle={`创建完成后将自动加入「${group.name}」。`}
         onCreated={async (newBot) => {
           if (!group.memberBotIds.includes(newBot.id)) {
@@ -3619,10 +3591,7 @@ function DockSettingsTab({
   const responderOptions = [
     { value: "auto", label: "按模型匹配（智能分配响应）" },
     { value: "mention_only", label: "仅 @ 响应（点名时发言）" },
-    ...(memberBots.length > 0
-      ? memberBots
-      : snapshot.bots.filter((b) => isBotAllowedInProject(b, resolvedProjectId))
-    ).map((b) => ({
+    ...(memberBots.length > 0 ? memberBots : snapshot.bots).map((b) => ({
       value: `bot:${b.id}`,
       label: `指定主理 Bot · ${b.name}`,
       description: formatModelLabel(b.model),

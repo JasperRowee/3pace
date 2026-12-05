@@ -21,7 +21,6 @@ export interface QuickCreateBotModalProps {
   open: boolean;
   onClose: () => void;
   onCreated: (bot: Bot) => void | Promise<void>;
-  exclusiveProjectId?: string | null;
   title?: string;
   subtitle?: string;
 }
@@ -50,7 +49,6 @@ export function QuickCreateBotModal({
   open,
   onClose,
   onCreated,
-  exclusiveProjectId = null,
   title = "快捷新建机器人",
   subtitle = "选择已连接的引擎与模型，创建后将自动加入当前协作。",
 }: QuickCreateBotModalProps) {
@@ -192,7 +190,7 @@ export function QuickCreateBotModal({
         effortLevel: nativeEffortOptions.length > 0 ? effectiveEffortLevel : undefined,
         avatarShape: shape,
         avatarColor: color,
-        exclusiveProjectId: exclusiveProjectId ?? null,
+        exclusiveProjectId: null,
       });
       if (!ok) {
         setErrorMsg("创建机器人失败，请确认本机服务运行正常后重试。");

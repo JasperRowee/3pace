@@ -43,7 +43,6 @@ import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
 import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import type { ThreadInfoTab } from "./ThreadInfoModal.tsx";
@@ -214,13 +213,8 @@ export function RoomDetailSidebar({
 
   const availableBotsToPull = useMemo(() => {
     if (!group) return [];
-    const allowed = snapshot.bots.filter(
-      (b) => !group.memberBotIds.includes(b.id) && isBotAllowedInProject(b, resolvedProjectId),
-    );
-    const resident = allowed.filter((b) => !isExclusiveBot(b));
-    const exclusive = allowed.filter((b) => isExclusiveBot(b));
-    return [...resident, ...exclusive];
-  }, [group, snapshot.bots, resolvedProjectId]);
+    return snapshot.bots.filter((b) => !group.memberBotIds.includes(b.id));
+  }, [group, snapshot.bots]);
 
   const overviewNormRows = useMemo<OverviewNormRow[]>(() => {
     if (project) {
@@ -571,10 +565,7 @@ export function RoomDetailSidebar({
   const responderOptions = [
     { value: "auto", label: "按模型匹配（智能分配响应）" },
     { value: "mention_only", label: "仅 @ 响应（点名时发言）" },
-    ...(memberBots.length > 0
-      ? memberBots
-      : snapshot.bots.filter((b) => isBotAllowedInProject(b, resolvedProjectId))
-    ).map((b) => ({
+    ...(memberBots.length > 0 ? memberBots : snapshot.bots).map((b) => ({
       value: `bot:${b.id}`,
       label: `指定主理 Bot · ${b.name}`,
       description: formatModelLabel(b.model),
@@ -1308,54 +1299,32 @@ export function RoomDetailSidebar({
                         className="flex flex-col gap-1.5 rounded-[12px] p-2.5"
                         style={{ background: "var(--bg-elevated)", border: "0.5px dashed var(--edge-strong)" }}
                       >
-                        {availableBotsToPull.map((b) => {
-                          const isOwnExclusive = Boolean(resolvedProjectId && isExclusiveBot(b));
-                          return (
-                            <div key={b.id} className="flex items-center justify-between gap-2 py-1">
-                              <div className="flex min-w-0 items-center gap-2">
-                                <BotAvatar bot={b} size={24} />
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="truncate" style={{ fontSize: 12.5, fontWeight: 550 }}>
-                                      {b.name}
-                                    </span>
-                                    {resolvedProjectId ? (
-                                      <span
-                                        className="shrink-0 rounded-full px-1.5 py-0.5"
-                                        style={{
-                                          fontSize: 9.5,
-                                          fontWeight: 550,
-                                          background: isOwnExclusive
-                                            ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                                            : "var(--bg-subtle)",
-                                          color: isOwnExclusive
-                                            ? "var(--status-online)"
-                                            : "var(--ink-tertiary)",
-                                        }}
-                                      >
-                                        {isOwnExclusive ? "本项目专属" : "常驻"}
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                  <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                                    {formatModelLabel(b.model)}
-                                  </div>
+                        {availableBotsToPull.map((b) => (
+                          <div key={b.id} className="flex items-center justify-between gap-2 py-1">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <BotAvatar bot={b} size={24} />
+                              <div className="min-w-0">
+                                <div className="truncate" style={{ fontSize: 12.5, fontWeight: 550 }}>
+                                  {b.name}
+                                </div>
+                                <div className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                                  {formatModelLabel(b.model)}
                                 </div>
                               </div>
-                              <Button
-                                size="xs"
-                                variant="primary"
-                                onClick={() =>
-                                  void updateGroup(group.id, {
-                                    memberBotIds: [...group.memberBotIds, b.id],
-                                  })
-                                }
-                              >
-                                <Plus size={11} /> 拉入
-                              </Button>
                             </div>
-                          );
-                        })}
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              onClick={() =>
+                                void updateGroup(group.id, {
+                                  memberBotIds: [...group.memberBotIds, b.id],
+                                })
+                              }
+                            >
+                              <Plus size={11} /> 拉入
+                            </Button>
+                          </div>
+                        ))}
                       </div>
                     ) : null}
 
@@ -1770,6 +1739,43 @@ export function RoomDetailSidebar({
           {/* ================================================================ */}
           {section === "settings" ? (
             <div className="flex flex-col gap-3.5">
+              {/* Group Project Association */}
+              {group ? (
+                <div
+                  className="flex flex-col gap-1.5 rounded-[13px] px-3 py-2.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 550 }}>所属项目</div>
+                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                      关联项目后将共享项目 3pace.md、文档与权限配置
+                    </div>
+                  </div>
+                  <select
+                    aria-label="所属项目"
+                    value={group.projectId ?? ""}
+                    onChange={(e) => {
+                      const nextProjId = e.target.value || null;
+                      void updateGroup(group.id, { projectId: nextProjId });
+                    }}
+                    className="tp-input mt-1 h-8 w-full px-2.5"
+                    style={{ fontSize: 12.5 }}
+                  >
+                    <option value="">不归属任何项目</option>
+                    {snapshot.projects
+                      .filter((p) => !(p as { removedByPeer?: boolean }).removedByPeer)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ) : null}
+
               {/* Pin & Visibility */}
               <div
                 className="flex flex-col divide-y overflow-hidden rounded-[13px]"

@@ -559,7 +559,7 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
     expect(reqPermRes.status).toBe(200);
     expect(((await reqPermRes.json()) as { openedUrl: string }).openedUrl).toContain("Privacy_Accessibility");
 
-    // 5) bot.exclusiveProjectId invariant across patchBot & patchProject
+    // 5) legacy bot.exclusiveProjectId no longer blocks adding bots to other projects (v0.2.6)
     const projA = (
       await (
         await fetch(`${srv.baseUrl}/api/projects`, {
@@ -586,16 +586,16 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
     });
     let snapAfterExcl: AppBootstrapSnapshot = srv.store.getSnapshot();
     expect(snapAfterExcl.projects.find((p) => p.id === projA.project.id)?.botIds).toContain(bClaude.bot.id);
-    expect(snapAfterExcl.projects.find((p) => p.id === projB.project.id)?.botIds).not.toContain(bClaude.bot.id);
+    expect(snapAfterExcl.projects.find((p) => p.id === projB.project.id)?.botIds).toContain(bClaude.bot.id);
 
-    // Attempting to add exclusive bot to Proj B via patchProject keeps invariant intact
+    // Adding a bot with legacy exclusiveProjectId to Proj B via patchProject succeeds freely
     await fetch(`${srv.baseUrl}/api/projects/${projB.project.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ botIds: [bClaude.bot.id, bGemini.bot.id] }),
     });
     snapAfterExcl = srv.store.getSnapshot();
-    expect(snapAfterExcl.projects.find((p) => p.id === projB.project.id)?.botIds).toEqual([bGemini.bot.id]);
+    expect(snapAfterExcl.projects.find((p) => p.id === projB.project.id)?.botIds).toEqual([bClaude.bot.id, bGemini.bot.id]);
     expect(snapAfterExcl.projects.find((p) => p.id === projA.project.id)?.botIds).toContain(bClaude.bot.id);
   });
 

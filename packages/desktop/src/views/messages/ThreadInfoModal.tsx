@@ -517,8 +517,30 @@ export function ThreadInfoModal({
           <div className="tp-form flex flex-col gap-5">
             {group ? (
               <>
-                {/* Default Responder Selector */}
+                {/* Group Project & Responder Settings */}
                 <div className="flex flex-col gap-3">
+                  <div>
+                    <label className="tp-label">所属项目</label>
+                    <select
+                      aria-label="所属项目"
+                      value={group.projectId ?? ""}
+                      onChange={(e) => {
+                        const nextProjId = e.target.value || null;
+                        void updateGroup(group.id, { projectId: nextProjId });
+                      }}
+                      className="tp-input h-9 w-full px-3"
+                      style={{ fontSize: 13 }}
+                    >
+                      <option value="">不归属任何项目</option>
+                      {snapshot.projects
+                        .filter((p) => !(p as { removedByPeer?: boolean }).removedByPeer)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
                   <div>
                     <label className="tp-label">群默认响应机制</label>
                     <SelectMenu

@@ -286,6 +286,52 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
     expect(tplHtml).toContain("3pace Team Core License");
     expect(tplHtml).toContain("USD 861.10");
 
+    // Verify Desktop PdfTemplateData schema compatibility (preset, docTitle, currency, taxRate, summaryText, signatures)
+    const desktopTplPayload = {
+      version: 1,
+      preset: "quotation",
+      landscape: false,
+      currency: "CNY",
+      taxRate: 6,
+      docTitle: "企业版年度报价单",
+      docSubtitle: "3pace Enterprise Annual Quotation",
+      docNo: "QT-2026-8801",
+      issueDate: "2026-12-05",
+      dueDate: "2026-12-19",
+      issuerName: "3pace 星际研发有限公司",
+      issuerMeta: "新加坡滨海湾金融中心",
+      recipientName: "未来金融科技集团",
+      recipientMeta: "采购部 · 张经理",
+      items: [
+        { id: "li-1", name: "私有化部署授权", spec: "含 50 席位与本地模型桥接", qty: 2, unitPrice: 10000 },
+        { id: "li-2", name: "专属技术顾问支持", spec: "7x24 响应", qty: 1, unitPrice: 5000 },
+      ],
+      summaryText: "本报价单有效期为 14 个自然日，支持对公银行转账。",
+      notes: "签约后 3 个工作日内交付部署包。",
+      signatureLeftLabel: "供应商签章（3pace）",
+      signatureRightLabel: "客户确认签章",
+    };
+    const desktopTplDoc: DocItem = {
+      ...tplDoc,
+      id: "doc_desktop_tpl_1",
+      title: "Fallback Doc Title",
+      kind: "pdf_template",
+      content: JSON.stringify(desktopTplPayload),
+    };
+    const desktopTplHtml = renderDocToPrintHtml(desktopTplDoc);
+    expect(desktopTplHtml).toContain("企业版年度报价单");
+    expect(desktopTplHtml).toContain("QUOTATION");
+    expect(desktopTplHtml).toContain("QT-2026-8801");
+    expect(desktopTplHtml).toContain("3pace 星际研发有限公司");
+    expect(desktopTplHtml).toContain("未来金融科技集团");
+    expect(desktopTplHtml).toContain("私有化部署授权");
+    expect(desktopTplHtml).toContain("CNY 25,000.00");
+    expect(desktopTplHtml).toContain("CNY 1,500.00");
+    expect(desktopTplHtml).toContain("CNY 26,500.00");
+    expect(desktopTplHtml).toContain("本报价单有效期为 14 个自然日");
+    expect(desktopTplHtml).toContain("供应商签章（3pace）");
+    expect(desktopTplHtml).toContain("客户确认签章");
+
     // Verify slide 16:9 HTML rendering
     const slideDoc: DocItem = {
       ...tplDoc,
@@ -487,10 +533,14 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
   it("4. External 3pace MCP Server (stdio JSON-RPC 2.0) + GET /api/mcp/public-config", async () => {
     const cfgRes = await api<{
       ok: boolean;
+      apiUrl: string;
       scriptPath: string;
       command: string;
       args: string[];
       env: Record<string, string>;
+      cursorJson: string;
+      claudeDesktopJson: string;
+      antigravityJson: string;
       snippets: {
         cursor: { path: string; json: string };
         claudeDesktop: { path: string; json: string };
@@ -500,10 +550,14 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
 
     expect(cfgRes.status).toBe(200);
     expect(cfgRes.body.ok).toBe(true);
+    expect(cfgRes.body.apiUrl).toBe(srv.baseUrl);
     expect(cfgRes.body.command).toBe("node");
     expect(cfgRes.body.args).toEqual([cfgRes.body.scriptPath]);
     expect(fs.existsSync(cfgRes.body.scriptPath)).toBe(true);
     expect(cfgRes.body.env.THREE_PACE_API_URL).toBe(srv.baseUrl);
+    expect(cfgRes.body.cursorJson).toBe(cfgRes.body.snippets.cursor.json);
+    expect(cfgRes.body.claudeDesktopJson).toBe(cfgRes.body.snippets.claudeDesktop.json);
+    expect(cfgRes.body.antigravityJson).toBe(cfgRes.body.snippets.antigravity.json);
     expect(cfgRes.body.snippets.cursor.json).toContain("public-mcp-server.mjs");
     expect(cfgRes.body.snippets.claudeDesktop.json).toContain("3pace");
     expect(cfgRes.body.snippets.antigravity.json).toContain("THREE_PACE_API_URL");

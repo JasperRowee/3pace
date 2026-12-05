@@ -444,4 +444,116 @@ describe("3pace v0.3.0 Wave 3A — Optional Self-Hosted Cloud Sync & E2EE", () =
       fs.rmSync(rlDir, { recursive: true, force: true });
     }
   });
+
+  it("5. Blob security hardening: SHA-256 hash verification (400), no overwrite, fail-closed GET (403), invalid_encoding (400)", async () => {
+    const secDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-wave3-sec-"));
+    const secCloud = createCloudSyncServer({
+      dataDir: secDir,
+      adminSecret: "sec-admin-secret",
+      maxBlobBytes: 4096,
+      maxTotalStorageBytes: 64 * 1024,
+      rateLimitPerMinute: 120,
+      blobTtlDays: 30,
+    });
+    try {
+      const { baseUrl: secUrl } = await secCloud.start(0, "127.0.0.1");
+
+      // 5a. Invalid percent-encoding on blob hash returns 400 invalid_encoding
+      const badEnc = await fetch(`${secUrl}/v1/blobs/%E0%A4%A`, {
+        headers: { Authorization: "Bearer sec-admin-secret" },
+      });
+      expect(badEnc.status).toBe(400);
+      const badEncJson = (await badEnc.json()) as { error: string };
+      expect(badEncJson.error).toBe("invalid_encoding");
+
+      // 5b. PUT with mismatched SHA-256 hash returns 400 hash_mismatch
+      const realBytes = Buffer.from("authentic-encrypted-blob-payload", "utf8");
+      const realHash = crypto.createHash("sha256").update(realBytes).digest("hex");
+      const tamperedBytes = Buffer.from("tampered-malicious-blob-payload!", "utf8");
+
+      const mismatchPut = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=owner:self`, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer sec-admin-secret",
+          "Content-Type": "application/octet-stream",
+        },
+        body: tamperedBytes,
+      });
+      expect(mismatchPut.status).toBe(400);
+      const mismatchJson = (await mismatchPut.json()) as { error: string };
+      expect(mismatchJson.error).toBe("hash_mismatch");
+      expect(fs.existsSync(path.join(secDir, "blobs", realHash))).toBe(false);
+
+      // 5c. Valid PUT stores blob cleanly, and a mismatched PUT afterwards cannot overwrite it
+      const validPut = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=owner:self`, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer sec-admin-secret",
+          "Content-Type": "application/octet-stream",
+        },
+        body: realBytes,
+      });
+      expect(validPut.status).toBe(200);
+
+      const overwriteAttempt = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=owner:self`, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer sec-admin-secret",
+          "Content-Type": "application/octet-stream",
+        },
+        body: tamperedBytes,
+      });
+      expect(overwriteAttempt.status).toBe(400);
+      expect(fs.readFileSync(path.join(secDir, "blobs", realHash)).equals(realBytes)).toBe(true);
+
+      // 5d. Fail-closed GET: scoped token cannot read an owner blob OR an orphan blob without metadata
+      const issueRes = await fetch(`${secUrl}/v1/tokens/issue`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer sec-admin-secret",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ scope: "group", scopeId: "grp_isolated_1" }),
+      });
+      expect(issueRes.status).toBe(200);
+      const { token: scopedToken } = (await issueRes.json()) as { token: string };
+
+      // Scoped token trying to read owner:self blob under its own namespace -> 403
+      const crossNsGet = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=group:grp_isolated_1`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      });
+      expect(crossNsGet.status).toBe(403);
+
+      // Orphan blob on disk with NO entry in blobsMeta -> must fail CLOSED (403), NOT fail open!
+      const orphanBytes = Buffer.from("orphan-blob-without-meta", "utf8");
+      const orphanHash = crypto.createHash("sha256").update(orphanBytes).digest("hex");
+      fs.writeFileSync(path.join(secDir, "blobs", orphanHash), orphanBytes);
+
+      const orphanGet = await fetch(`${secUrl}/v1/blobs/${orphanHash}?namespace=group:grp_isolated_1`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      });
+      expect(orphanGet.status).toBe(403);
+      const orphanJson = (await orphanGet.json()) as { error: string };
+      expect(orphanJson.error).toBe("namespace_forbidden");
+
+      // Scoped token proving possession of exact bytes authorizes its namespace without overwriting disk file
+      const provePut = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=group:grp_isolated_1`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${scopedToken}`,
+          "Content-Type": "application/octet-stream",
+        },
+        body: realBytes,
+      });
+      expect(provePut.status).toBe(200);
+      const afterProveGet = await fetch(`${secUrl}/v1/blobs/${realHash}?namespace=group:grp_isolated_1`, {
+        headers: { Authorization: `Bearer ${scopedToken}` },
+      });
+      expect(afterProveGet.status).toBe(200);
+      expect(Buffer.from(await afterProveGet.arrayBuffer()).equals(realBytes)).toBe(true);
+    } finally {
+      await secCloud.close();
+      fs.rmSync(secDir, { recursive: true, force: true });
+    }
+  });
 });

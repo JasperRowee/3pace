@@ -42,7 +42,7 @@ function safeReadJson(filePath, fallback) {
   }
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = undefined, onFinish = undefined) {
   if (res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -51,8 +51,29 @@ function sendJson(res, statusCode, payload) {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Namespace",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    ...(extraHeaders ?? {}),
   });
-  res.end(body);
+  if (typeof onFinish === "function") {
+    res.end(body, onFinish);
+  } else {
+    res.end(body);
+  }
+}
+
+function sendPayloadTooLarge(req, res, maxBytes) {
+  sendJson(
+    res,
+    413,
+    { ok: false, error: "blob_too_large", maxBytes },
+    { Connection: "close" },
+    () => {
+      try {
+        req.destroy();
+      } catch {
+        // ignore socket destroy error
+      }
+    },
+  );
 }
 
 class PayloadTooLargeError extends Error {
@@ -68,8 +89,8 @@ async function readRequestBuffer(req, maxBytes) {
   if (contentLengthHeader !== undefined) {
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      // Drain silently so client receives clean HTTP 413 instead of ECONNRESET
-      req.resume();
+      // Stop reading immediately without draining an unbounded payload
+      req.pause();
       throw new PayloadTooLargeError(maxBytes);
     }
   }
@@ -77,31 +98,46 @@ async function readRequestBuffer(req, maxBytes) {
   return await new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    let exceeded = false;
+    let settled = false;
 
-    req.on("data", (chunk) => {
-      if (exceeded) return;
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
-        exceeded = true;
+        settled = true;
         chunks.length = 0;
-        return;
-      }
-      chunks.push(buf);
-    });
-
-    req.on("end", () => {
-      if (exceeded) {
+        cleanup();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes));
         return;
       }
-      resolve(Buffer.concat(chunks, total));
-    });
+      chunks.push(buf);
+    };
 
-    req.on("error", (err) => {
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
-    });
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 
@@ -554,7 +590,7 @@ export function createCloudSyncServer(options = {}) {
           body = await readJsonBody(req, Math.max(maxBlobBytes, 1024 * 1024));
         } catch (err) {
           if (err && err.code === "PAYLOAD_TOO_LARGE") {
-            sendJson(res, 413, { ok: false, error: "blob_too_large", maxBytes: maxBlobBytes });
+            sendPayloadTooLarge(req, res, maxBlobBytes);
             return;
           }
           throw err;
@@ -669,7 +705,13 @@ export function createCloudSyncServer(options = {}) {
       // Sync endpoints: Content-addressed encrypted blobs
       const blobMatch = pathname.match(/^\/v1\/blobs\/([^/]+)$/);
       if (blobMatch?.[1]) {
-        const hash = decodeURIComponent(blobMatch[1]).toLowerCase();
+        let hash;
+        try {
+          hash = decodeURIComponent(blobMatch[1]).toLowerCase();
+        } catch {
+          sendJson(res, 400, { ok: false, error: "invalid_encoding" });
+          return;
+        }
         if (!SHA256_HEX_RE.test(hash)) {
           sendJson(res, 400, { ok: false, error: "invalid_blob_hash" });
           return;
@@ -724,27 +766,36 @@ export function createCloudSyncServer(options = {}) {
             }
           } catch (err) {
             if (err && err.code === "PAYLOAD_TOO_LARGE") {
-              sendJson(res, 413, { ok: false, error: "blob_too_large", maxBytes: maxBlobBytes });
+              sendPayloadTooLarge(req, res, maxBlobBytes);
               return;
             }
             throw err;
           }
 
-          const existingSize = fs.existsSync(blobPath) ? fs.statSync(blobPath).size : 0;
-          const deltaBytes = Math.max(0, blobBuf.length - existingSize);
-          const { usedBytes } = computeStorageUsage();
-
-          if (usedBytes + deltaBytes > maxTotalStorageBytes) {
-            sendJson(res, 507, {
-              ok: false,
-              error: "storage_quota_exceeded",
-              usedBytes,
-              maxBytes: maxTotalStorageBytes,
-            });
+          const actualHash = sha256Hex(blobBuf);
+          if (actualHash !== hash) {
+            sendJson(res, 400, { ok: false, error: "hash_mismatch" });
             return;
           }
 
-          atomicWriteFileSync(blobPath, blobBuf);
+          const blobExists = fs.existsSync(blobPath);
+          const { usedBytes } = computeStorageUsage();
+          let deltaBytes = 0;
+
+          if (!blobExists) {
+            deltaBytes = blobBuf.length;
+            if (usedBytes + deltaBytes > maxTotalStorageBytes) {
+              sendJson(res, 507, {
+                ok: false,
+                error: "storage_quota_exceeded",
+                usedBytes,
+                maxBytes: maxTotalStorageBytes,
+              });
+              return;
+            }
+            atomicWriteFileSync(blobPath, blobBuf);
+          }
+
           const now = Date.now();
           const prevMeta = blobsMeta[hash];
           const namespaces = new Set(Array.isArray(prevMeta?.namespaces) ? prevMeta.namespaces : []);
@@ -781,7 +832,7 @@ export function createCloudSyncServer(options = {}) {
             sendJson(res, 404, { ok: false, error: "blob_expired" });
             return;
           }
-          if (!auth.isAdmin && auth.scope !== "owner" && meta && !meta.namespaces.includes(namespace)) {
+          if (!auth.isAdmin && auth.scope !== "owner" && (!meta || !Array.isArray(meta.namespaces) || !meta.namespaces.includes(namespace))) {
             sendJson(res, 403, { ok: false, error: "namespace_forbidden" });
             return;
           }
@@ -799,6 +850,10 @@ export function createCloudSyncServer(options = {}) {
 
       sendJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {
+      if (err && err.code === "PAYLOAD_TOO_LARGE") {
+        sendPayloadTooLarge(req, res, err.maxBytes ?? maxBlobBytes);
+        return;
+      }
       sendJson(res, 500, {
         ok: false,
         error: "internal_error",

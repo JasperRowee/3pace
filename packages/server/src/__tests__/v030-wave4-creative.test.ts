@@ -158,6 +158,8 @@ describe("3pace v0.3.0 Wave 4A — FFmpeg Media & Video Director Backend", () =>
     expect(res.body.style).toBe("cyberpunk");
     expect(res.body.aspect).toBe("16:9");
     expect(res.body.dataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    expect(res.body.imageDataUrl).toBe(res.body.dataUrl);
+    expect(res.body.imageUrl).toBe(res.body.dataUrl);
 
     const decodedSvg = Buffer.from(
       res.body.dataUrl.slice("data:image/svg+xml;base64,".length),

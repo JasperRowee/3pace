@@ -6,12 +6,24 @@ import { SettingsGroup } from "./SettingsRow.tsx";
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
+interface PublicMcpSnippet {
+  path?: string;
+  config?: Record<string, unknown>;
+  json?: string | Record<string, unknown>;
+}
+
 export interface PublicMcpConfigClient {
-  scriptPath: string;
-  apiUrl: string;
-  claudeDesktopJson: string | Record<string, unknown>;
-  cursorJson: string | Record<string, unknown>;
-  antigravityJson: string | Record<string, unknown>;
+  scriptPath?: string;
+  apiUrl?: string;
+  env?: Record<string, string>;
+  claudeDesktopJson?: string | Record<string, unknown>;
+  cursorJson?: string | Record<string, unknown>;
+  antigravityJson?: string | Record<string, unknown>;
+  snippets?: {
+    cursor?: PublicMcpSnippet;
+    claudeDesktop?: PublicMcpSnippet;
+    antigravity?: PublicMcpSnippet;
+  };
 }
 
 type McpClientTab = "cursor" | "claude" | "antigravity";
@@ -67,12 +79,18 @@ export function PublicMcpServerCard({ compact = false }: { compact?: boolean }) 
     void loadConfig();
   }, [loadConfig]);
 
+  const resolvedApiUrl = config?.apiUrl || config?.env?.THREE_PACE_API_URL || "";
+
   const activeJson = config
     ? activeTab === "cursor"
-      ? formatJsonBlock(config.cursorJson)
+      ? formatJsonBlock(config.cursorJson ?? config.snippets?.cursor?.json ?? config.snippets?.cursor?.config)
       : activeTab === "claude"
-        ? formatJsonBlock(config.claudeDesktopJson)
-        : formatJsonBlock(config.antigravityJson)
+        ? formatJsonBlock(
+            config.claudeDesktopJson ?? config.snippets?.claudeDesktop?.json ?? config.snippets?.claudeDesktop?.config,
+          )
+        : formatJsonBlock(
+            config.antigravityJson ?? config.snippets?.antigravity?.json ?? config.snippets?.antigravity?.config,
+          )
     : "";
 
   const activeMeta = CLIENT_TABS.find((t) => t.id === activeTab) ?? CLIENT_TABS[0]!;
@@ -141,12 +159,14 @@ export function PublicMcpServerCard({ compact = false }: { compact?: boolean }) 
 
       {config ? (
         <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-          <span
-            className="font-mono-code rounded-[6px] px-2 py-0.5"
-            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-          >
-            API: {config.apiUrl}
-          </span>
+          {resolvedApiUrl ? (
+            <span
+              className="font-mono-code rounded-[6px] px-2 py-0.5"
+              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              API: {resolvedApiUrl}
+            </span>
+          ) : null}
           {config.scriptPath ? (
             <span
               className="font-mono-code max-w-full truncate rounded-[6px] px-2 py-0.5"

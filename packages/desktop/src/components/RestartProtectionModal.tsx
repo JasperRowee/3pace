@@ -181,7 +181,7 @@ export function RestartProtectionModal({
               <div className="flex min-w-0 items-center gap-2">
                 <Repeat size={13} className="shrink-0 text-[var(--ink-secondary)]" />
                 <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                  {loop.title || "持续循环任务"}
+                  {loop.title || loop.goalPrompt || "持续循环任务"}
                 </span>
               </div>
               <span className="tp-tabular shrink-0 text-[11px] text-[var(--ink-tertiary)]">

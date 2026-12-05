@@ -431,20 +431,36 @@ export function AiSettingsTab({
     try {
       const res = await fetch(`${API_ORIGIN}/api/ai/local-models`);
       if (res.ok) {
+        type RawLocalModelEntry =
+          | string
+          | { id?: string; name?: string; engine?: string; sizeBytes?: number; modifiedAt?: string };
+        const normalizeModels = (raw: unknown): string[] => {
+          if (!Array.isArray(raw)) return [];
+          const seen = new Set<string>();
+          const out: string[] = [];
+          for (const entry of raw as RawLocalModelEntry[]) {
+            const name = (typeof entry === "string" ? entry : String(entry?.name || entry?.id || "")).trim();
+            if (name && !seen.has(name)) {
+              seen.add(name);
+              out.push(name);
+            }
+          }
+          return out;
+        };
         const data = (await res.json()) as {
-          ollama?: { reachable?: boolean; baseUrl?: string; models?: string[] };
-          localOpenAi?: { reachable?: boolean; baseUrl?: string; models?: string[] };
+          ollama?: { reachable?: boolean; baseUrl?: string; models?: RawLocalModelEntry[] };
+          localOpenAi?: { reachable?: boolean; baseUrl?: string; models?: RawLocalModelEntry[] };
         };
         setLocalModels({
           ollama: {
             reachable: Boolean(data?.ollama?.reachable),
             baseUrl: data?.ollama?.baseUrl || "http://127.0.0.1:11434",
-            models: Array.isArray(data?.ollama?.models) ? data.ollama.models : [],
+            models: normalizeModels(data?.ollama?.models),
           },
           localOpenAi: {
             reachable: Boolean(data?.localOpenAi?.reachable),
             baseUrl: data?.localOpenAi?.baseUrl || "http://127.0.0.1:1234/v1",
-            models: Array.isArray(data?.localOpenAi?.models) ? data.localOpenAi.models : [],
+            models: normalizeModels(data?.localOpenAi?.models),
           },
         });
       }

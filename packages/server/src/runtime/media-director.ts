@@ -35,6 +35,7 @@ export interface GenerateStoryboardFrameInput {
 export interface GenerateStoryboardFrameResult {
   ok: true;
   dataUrl: string;
+  imageDataUrl: string;
   imageUrl: string;
   mimeType: "image/svg+xml" | "image/png";
   width: number;
@@ -619,6 +620,7 @@ export async function generateStoryboardFrame(
       return {
         ok: true,
         dataUrl: live.dataUrl,
+        imageDataUrl: live.dataUrl,
         imageUrl: live.dataUrl,
         mimeType: "image/png",
         width,
@@ -647,6 +649,7 @@ export async function generateStoryboardFrame(
   return {
     ok: true,
     dataUrl,
+    imageDataUrl: dataUrl,
     imageUrl: dataUrl,
     mimeType: "image/svg+xml",
     width,

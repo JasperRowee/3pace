@@ -2467,7 +2467,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     </>
   );
 
-  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen || feedback !== null;
+  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen;
 
   if (msg.role === "user") {
     const showUserTextBubble = !editing && !isSyntheticAttachmentText && !isRedundantSkillShareText;

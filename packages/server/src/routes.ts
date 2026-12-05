@@ -531,7 +531,13 @@ export function createRequestHandler(
       }
 
       if (method === "GET" && pathname === "/api/mcp/public-config") {
-        const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "mcp", "public-mcp-server.mjs");
+        const hereDir = path.dirname(fileURLToPath(import.meta.url));
+        const mcpCandidates = [
+          path.resolve(hereDir, "mcp", "public-mcp-server.mjs"),
+          path.resolve(hereDir, "..", "dist", "mcp", "public-mcp-server.mjs"),
+          path.resolve(hereDir, "..", "src", "mcp", "public-mcp-server.mjs"),
+        ];
+        const scriptPath = mcpCandidates.find((p) => fs.existsSync(p)) ?? mcpCandidates[0]!;
         const apiUrl = `http://127.0.0.1:${getPort()}`;
         const env: Record<string, string> = {
           THREE_PACE_API_URL: apiUrl,
@@ -547,29 +553,34 @@ export function createRequestHandler(
           },
         };
         const mcpJson = JSON.stringify(mcpServersObj, null, 2);
+        const snippets = {
+          cursor: {
+            path: "~/.cursor/mcp.json",
+            config: mcpServersObj,
+            json: mcpJson,
+          },
+          claudeDesktop: {
+            path: "~/Library/Application Support/Claude/claude_desktop_config.json",
+            config: mcpServersObj,
+            json: mcpJson,
+          },
+          antigravity: {
+            path: "~/.gemini/antigravity/mcp_config.json",
+            config: mcpServersObj,
+            json: mcpJson,
+          },
+        };
         sendJson(res, 200, {
           ok: true,
+          apiUrl,
           scriptPath,
           command: "node",
           args: [scriptPath],
           env,
-          snippets: {
-            cursor: {
-              path: "~/.cursor/mcp.json",
-              config: mcpServersObj,
-              json: mcpJson,
-            },
-            claudeDesktop: {
-              path: "~/Library/Application Support/Claude/claude_desktop_config.json",
-              config: mcpServersObj,
-              json: mcpJson,
-            },
-            antigravity: {
-              path: "~/.gemini/antigravity/mcp_config.json",
-              config: mcpServersObj,
-              json: mcpJson,
-            },
-          },
+          cursorJson: snippets.cursor.json,
+          claudeDesktopJson: snippets.claudeDesktop.json,
+          antigravityJson: snippets.antigravity.json,
+          snippets,
         });
         return;
       }
@@ -2178,6 +2189,7 @@ function handleRenameFile(
   }
 
   const newPath = path.resolve(dir, diskNewName);
+  assertNotProtectedAppBundle(newPath);
   const allowedRoots = getAllowedFileRoots(store);
   if (!isPathInsideAnyRoot(newPath, allowedRoots)) {
     sendJson(res, 403, { ok: false, error: "Forbidden: target path is outside allowed roots" });

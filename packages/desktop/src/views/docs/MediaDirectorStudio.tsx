@@ -44,6 +44,8 @@ interface MediaCapabilitiesResponse {
 interface GenerateFrameResponse {
   ok?: boolean;
   imageDataUrl?: string;
+  dataUrl?: string;
+  imageUrl?: string;
   provider?: string;
   error?: string;
 }
@@ -419,11 +421,12 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         }),
       });
       const data = (await res.json().catch(() => null)) as GenerateFrameResponse | null;
-      if (res.ok && data?.ok && data.imageDataUrl) {
+      const frameUrl = data?.imageDataUrl || data?.dataUrl || data?.imageUrl;
+      if (res.ok && data?.ok && frameUrl) {
         commitBoard(
           (prev) => ({
             ...prev,
-            scenes: prev.scenes.map((s) => (s.id === scene.id ? { ...s, assetUrl: data.imageDataUrl } : s)),
+            scenes: prev.scenes.map((s) => (s.id === scene.id ? { ...s, assetUrl: frameUrl } : s)),
           }),
           true,
         );

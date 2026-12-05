@@ -280,11 +280,20 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       setKanbanGroupCol(null);
       setIoNotice(null);
       setScrollTop(0);
+      if (gridRef.current) gridRef.current.scrollTop = 0;
       setActiveTabId(sheets[0]!.id);
     } else if (!sheets.some((s) => s.id === activeTabId)) {
       setActiveTabId(sheets[0]!.id);
     }
   }, [doc.id, sheets, activeTabId]);
+
+  // Reset vertical scroll when switching sheet tabs
+  useEffect(() => {
+    setScrollTop(0);
+    if (gridRef.current) {
+      gridRef.current.scrollTop = 0;
+    }
+  }, [activeTabId]);
 
   // Measure scroll viewport height for virtualized row rendering
   useEffect(() => {
@@ -691,9 +700,17 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     if (exportingXlsx) return;
     setExportingXlsx(true);
     try {
+      const sheetIndex = Math.max(
+        0,
+        sheets.findIndex((s) => s.id === activeTab.id),
+      );
       const res = await fetch(
         `${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}/export-xlsx?download=1`,
-        { method: "POST" },
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sheetIndex }),
+        },
       );
       if (res.ok) {
         const contentType = res.headers.get("content-type") ?? "";
@@ -1008,6 +1025,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   }, [activeTab.rows, colCount]);
 
   const kanbanData = useMemo(() => {
+    if (viewMode !== "kanban") return { lanes: [], allLaneNames: [] };
     const headerRowsCount = Math.max(1, activeTab.frozenRows);
     const laneOrder: string[] = [];
     const laneMap = new Map<string, Array<{ rowIdx: number; title: string; fields: Array<{ label: string; value: string }> }>>();
@@ -1047,7 +1065,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       lanes: laneOrder.map((name) => ({ name, cards: laneMap.get(name) ?? [] })),
       allLaneNames: laneOrder,
     };
-  }, [activeTab.rows, activeTab.frozenRows, resolvedKanbanCol, colCount, columnHeaders]);
+  }, [viewMode, activeTab.rows, activeTab.frozenRows, resolvedKanbanCol, colCount, columnHeaders]);
 
   const handleMoveKanbanCard = useCallback(
     (rowIdx: number, targetLane: string) => {
@@ -1086,16 +1104,33 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   // Virtualized window math for scrollable data rows
   const frozenRowCount = Math.max(0, Math.min(activeTab.frozenRows, activeTab.rows.length));
   const dataRowCount = Math.max(0, activeTab.rows.length - frozenRowCount);
+  const stickyHeaderHeight = 26 + frozenRowCount * ROW_HEIGHT;
+  const maxScrollTop = Math.max(
+    0,
+    dataRowCount * ROW_HEIGHT - Math.max(ROW_HEIGHT, viewportHeight - stickyHeaderHeight),
+  );
+
+  // Clamp scroll position smoothly if dataRowCount shrinks
+  useEffect(() => {
+    if (scrollTop > maxScrollTop) {
+      setScrollTop(maxScrollTop);
+      if (gridRef.current && gridRef.current.scrollTop > maxScrollTop) {
+        gridRef.current.scrollTop = maxScrollTop;
+      }
+    }
+  }, [scrollTop, maxScrollTop]);
+
   const virtualWindow = useMemo(() => {
-    const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+    const start = Math.max(0, Math.floor(effectiveScrollTop / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
     const end = Math.min(
       dataRowCount - 1,
-      Math.ceil((scrollTop + Math.max(viewportHeight, 300)) / ROW_HEIGHT) + VIRTUAL_OVERSCAN,
+      Math.ceil((effectiveScrollTop + Math.max(viewportHeight, 300)) / ROW_HEIGHT) + VIRTUAL_OVERSCAN,
     );
     const topSpacer = start * ROW_HEIGHT;
     const bottomSpacer = dataRowCount > 0 && end >= start ? Math.max(0, (dataRowCount - 1 - end) * ROW_HEIGHT) : 0;
     return { start, end, topSpacer, bottomSpacer };
-  }, [scrollTop, viewportHeight, dataRowCount]);
+  }, [scrollTop, maxScrollTop, viewportHeight, dataRowCount]);
 
   const formulaBarValue = formulaEdit
     ? formulaEdit.draft

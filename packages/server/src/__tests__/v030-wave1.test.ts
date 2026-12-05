@@ -382,6 +382,35 @@ describe("3pace v0.3.0 Wave 1A backend upgrade", () => {
     expect(jobsBefore.body.safeToRestart).toBe(false);
     expect(jobsBefore.body.activeLoops.some((l) => l.id === started.loopState.id)).toBe(true);
 
+    // POST /api/runtime/prepare-restart with mode="wait_round" marks loop interruptedByRestart=true
+    // and allows GET /api/runtime/active-jobs to become safeToRestart: true when no active AI run is executing
+    const waitPrepRes = await api<{
+      ok: boolean;
+      mode: string;
+      checkpointedLoops: LoopRunState[];
+      activeLoopsCount: number;
+    }>(srv.baseUrl, "/api/runtime/prepare-restart", {
+      method: "POST",
+      body: JSON.stringify({ mode: "wait_round" }),
+    });
+    expect(waitPrepRes.status).toBe(200);
+    expect(waitPrepRes.body.mode).toBe("wait_round");
+    expect(waitPrepRes.body.checkpointedLoops.some((l) => l.interruptedByRestart === true)).toBe(true);
+
+    const jobsAfterWaitRound = await api<{
+      ok: boolean;
+      activeLoops: LoopRunState[];
+      activeTaskLines: TaskLineItem[];
+      activeRuns: unknown[];
+      safeToRestart: boolean;
+    }>(srv.baseUrl, "/api/runtime/active-jobs");
+    expect(jobsAfterWaitRound.status).toBe(200);
+    expect(jobsAfterWaitRound.body.activeRuns.length).toBe(0);
+    expect(jobsAfterWaitRound.body.activeLoops.some((l) => l.id === started.loopState.id && l.interruptedByRestart)).toBe(
+      true,
+    );
+    expect(jobsAfterWaitRound.body.safeToRestart).toBe(true);
+
     // POST /api/runtime/prepare-restart marks loop interruptedByRestart=true and persists checkpoint
     const prepRes = await api<{
       ok: boolean;
@@ -622,6 +651,47 @@ describe("3pace v0.3.0 Wave 1A backend upgrade", () => {
     expect(runFail.body.wokeBot).toBe(true);
     expect(runFail.body.alertMessage?.text).toContain("disk-usage-99pct");
     expect(runFail.body.alertMessage?.text).toContain(`@${bot.name}`);
+
+    // Background scheduler executes matching enabled script routines once per minute (with lastRunAt dedupe)
+    const schedRoutineRes = await api<{ ok: boolean; routine: ScriptRoutineConfig }>(
+      srv.baseUrl,
+      "/api/script-routines",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Scheduled Zero-AI Probe",
+          schedule: "* * * * *",
+          command: "echo 'scheduled-zero-ai-ok' && exit 0",
+        }),
+      },
+    );
+    expect(schedRoutineRes.status).toBe(200);
+    const schedRoutineId = schedRoutineRes.body.routine.id;
+    const tickTime = new Date();
+    await srv.scheduler.tick(tickTime);
+    // Wait briefly for the background shell command to finish and update lastRunAt
+    let ranRoutine: ScriptRoutineConfig | undefined;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const listNow = await api<{ ok: boolean; scriptRoutines: ScriptRoutineConfig[] }>(
+        srv.baseUrl,
+        "/api/script-routines",
+      );
+      ranRoutine = listNow.body.scriptRoutines.find((r) => r.id === schedRoutineId);
+      if (ranRoutine?.lastRunAt) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(ranRoutine?.lastExitCode).toBe(0);
+    expect(ranRoutine?.lastOutputSnippet).toContain("scheduled-zero-ai-ok");
+    const firstRunAt = ranRoutine?.lastRunAt;
+    expect(typeof firstRunAt).toBe("number");
+    // Second tick in the same minute must NOT re-run due to per-minute dedupe
+    await srv.scheduler.tick(tickTime);
+    await new Promise((r) => setTimeout(r, 80));
+    const listAfterDupTick = await api<{ ok: boolean; scriptRoutines: ScriptRoutineConfig[] }>(
+      srv.baseUrl,
+      "/api/script-routines",
+    );
+    expect(listAfterDupTick.body.scriptRoutines.find((r) => r.id === schedRoutineId)?.lastRunAt).toBe(firstRunAt);
 
     // EventTrigger CRUD + Webhook receiver with token matching & draftWithApproval ActionCard
     const createdTrig = await api<{ ok: boolean; trigger: EventTriggerRule }>(

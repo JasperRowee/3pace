@@ -20,6 +20,23 @@ export type PdfTemplateType = "invoice" | "quotation" | "contract" | "weekly_rep
 
 export interface PdfTemplatePayload {
   templateType?: PdfTemplateType | string;
+  preset?: PdfTemplateType | string;
+  version?: number;
+  landscape?: boolean;
+  currency?: string;
+  taxRate?: number | string;
+  docTitle?: string;
+  docSubtitle?: string;
+  docNo?: string;
+  issueDate?: string;
+  dueDate?: string;
+  issuerName?: string;
+  issuerMeta?: string;
+  recipientName?: string;
+  recipientMeta?: string;
+  summaryText?: string;
+  signatureLeftLabel?: string;
+  signatureRightLabel?: string;
   header?:
     | string
     | {
@@ -577,6 +594,12 @@ function tryParsePdfTemplate(content: string): PdfTemplatePayload | null {
     const obj = parsed as PdfTemplatePayload;
     if (
       obj.templateType !== undefined ||
+      obj.preset !== undefined ||
+      obj.docTitle !== undefined ||
+      obj.docNo !== undefined ||
+      obj.issuerName !== undefined ||
+      obj.recipientName !== undefined ||
+      obj.summaryText !== undefined ||
       obj.header !== undefined ||
       obj.meta !== undefined ||
       obj.items !== undefined ||
@@ -640,27 +663,56 @@ function templateTypeBadgeLabel(type: string): string {
 }
 
 function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, landscape = false): string {
-  const templateType = String(payload.templateType || "invoice").toLowerCase();
+  const effectiveLandscape = landscape || Boolean(payload.landscape);
+  const templateType = String(payload.templateType || payload.preset || "invoice").toLowerCase();
   const headerObj = typeof payload.header === "string" ? { title: payload.header } : (payload.header ?? {});
-  const title = headerObj.title || doc.title || "Untitled Document";
-  const subtitle = headerObj.subtitle || headerObj.company || "";
+  const company = headerObj.company || payload.issuerName || "";
+  const title = headerObj.title || payload.docTitle || doc.title || "Untitled Document";
+  const subtitle = headerObj.subtitle || payload.docSubtitle || headerObj.company || "";
   const badge = headerObj.badge || templateTypeBadgeLabel(templateType);
   const metaEntries = normalizeMetaEntries(payload.meta);
 
-  if (headerObj.documentNo && !metaEntries.some((m) => /no|编号/i.test(m.label))) {
-    metaEntries.unshift({ label: "编号 / No.", value: headerObj.documentNo });
+  const documentNo = headerObj.documentNo || payload.docNo;
+  if (documentNo && !metaEntries.some((m) => /no|编号/i.test(m.label))) {
+    metaEntries.unshift({ label: "编号 / No.", value: documentNo });
   }
-  if (headerObj.date && !metaEntries.some((m) => /date|日期/i.test(m.label))) {
-    metaEntries.push({ label: "日期 / Date", value: headerObj.date });
+  const issueDate = headerObj.date || payload.issueDate;
+  if (issueDate && !metaEntries.some((m) => /date|日期/i.test(m.label))) {
+    metaEntries.push({ label: "日期 / Date", value: issueDate });
+  }
+  if (payload.dueDate && !metaEntries.some((m) => /due|到期|有效/i.test(m.label))) {
+    metaEntries.push({ label: "到期日 / Due Date", value: payload.dueDate });
+  }
+  if (payload.issuerName && !metaEntries.some((m) => /issuer|出具|发件|甲方/i.test(m.label))) {
+    metaEntries.push({
+      label: "出具方 / From",
+      value: [payload.issuerName, payload.issuerMeta].filter(Boolean).join(" · "),
+    });
+  }
+  if (payload.recipientName && !metaEntries.some((m) => /recipient|bill to|客户|接收|乙方/i.test(m.label))) {
+    metaEntries.push({
+      label: "接收方 / Bill To",
+      value: [payload.recipientName, payload.recipientMeta].filter(Boolean).join(" · "),
+    });
   }
 
   const currency =
     payload.totals?.currency ||
+    payload.currency ||
     metaEntries.find((m) => /currency|币种/i.test(m.label))?.value ||
     "";
 
-  const isFinancial = templateType === "invoice" || templateType === "quotation";
   const items = Array.isArray(payload.items) ? payload.items : [];
+  const itemsHaveFinancialFields = items.some(
+    (it) => it && typeof it === "object" && ("unitPrice" in it || "price" in it || "amount" in it),
+  );
+  const itemsHaveClauseFields = items.some(
+    (it) => it && typeof it === "object" && ("clause" in it || "content" in it || "body" in it),
+  );
+  const isFinancial =
+    templateType === "invoice" ||
+    templateType === "quotation" ||
+    (templateType === "contract" && itemsHaveFinancialFields && !itemsHaveClauseFields);
   const sections = Array.isArray(payload.sections) ? payload.sections : [];
 
   let itemsHtml = "";
@@ -748,9 +800,17 @@ function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, la
   }
 
   let totalsHtml = "";
-  if (isFinancial && (hasNumericLineAmount || payload.totals)) {
+  if (isFinancial && (hasNumericLineAmount || payload.totals || payload.taxRate !== undefined)) {
     const subtotalVal = parseNumericValue(payload.totals?.subtotal) ?? computedSubtotal;
-    const taxVal = parseNumericValue(payload.totals?.tax);
+    const rawTaxRate = payload.totals?.taxRate ?? payload.taxRate;
+    const taxRateNum = parseNumericValue(rawTaxRate);
+    const explicitTaxVal = parseNumericValue(payload.totals?.tax);
+    const taxVal =
+      explicitTaxVal !== null
+        ? explicitTaxVal
+        : taxRateNum !== null && taxRateNum > 0
+          ? Number(((subtotalVal * taxRateNum) / 100).toFixed(2))
+          : null;
     const discountVal = parseNumericValue(payload.totals?.discount);
     const totalVal =
       parseNumericValue(payload.totals?.total) ??
@@ -765,7 +825,10 @@ function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, la
       );
     }
     if (taxVal !== null) {
-      const rateSuffix = payload.totals?.taxRate ? ` (${escapeHtml(payload.totals.taxRate)})` : "";
+      const rateSuffix =
+        rawTaxRate !== undefined && rawTaxRate !== null && String(rawTaxRate).trim() !== ""
+          ? ` (${escapeHtml(typeof rawTaxRate === "number" ? `${rawTaxRate}%` : rawTaxRate)})`
+          : "";
       rows.push(
         `<div class="tpl-total-row"><span>税费 / Tax${rateSuffix}</span><span>${escapeHtml(formatMoney(taxVal, currency))}</span></div>`,
       );
@@ -775,6 +838,14 @@ function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, la
     );
     totalsHtml = `<div class="tpl-totals">${rows.join("")}</div>`;
   }
+
+  const summaryHtml =
+    typeof payload.summaryText === "string" && payload.summaryText.trim()
+      ? `<div class="tpl-section">
+          <div class="tpl-section-title">摘要 / Summary</div>
+          <div>${renderMarkdownToHtml(payload.summaryText.trim())}</div>
+        </div>`
+      : "";
 
   const sectionsHtml = sections
     .map((sec) => {
@@ -801,32 +872,37 @@ function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, la
     : "";
 
   const footerObj = typeof payload.footer === "string" ? { text: payload.footer } : (payload.footer ?? {});
+  const sigLeft = footerObj.signatureLeft || payload.signatureLeftLabel;
+  const sigRight = footerObj.signatureRight || payload.signatureRightLabel;
   const signaturesHtml =
-    footerObj.signatureLeft || footerObj.signatureRight || templateType === "contract"
+    sigLeft || sigRight || templateType === "contract"
       ? `<div class="tpl-signatures">
-          <div class="tpl-sig-box">${escapeHtml(footerObj.signatureLeft || "甲方签章 / Party A Signature")}</div>
-          <div class="tpl-sig-box">${escapeHtml(footerObj.signatureRight || "乙方签章 / Party B Signature")}</div>
+          <div class="tpl-sig-box">${escapeHtml(sigLeft || "甲方签章 / Party A Signature")}</div>
+          <div class="tpl-sig-box">${escapeHtml(sigRight || "乙方签章 / Party B Signature")}</div>
         </div>`
       : "";
 
   const footerLeft = footerObj.left || footerObj.text || `Generated by 3pace`;
   const footerRight = footerObj.right || new Date(doc.updatedAt || Date.now()).toISOString().slice(0, 10);
+  const contactLine = [headerObj.address, headerObj.contact, !headerObj.company ? payload.issuerMeta : ""]
+    .filter(Boolean)
+    .join(" · ");
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtml(title)}</title>
-  <style>${buildA4BaseStyles(landscape)}</style>
+  <style>${buildA4BaseStyles(effectiveLandscape)}</style>
 </head>
 <body>
   <div class="doc-shell">
     <div class="tpl-banner">
       <div>
-        ${headerObj.company && headerObj.company !== title ? `<div style="font-size:9pt;color:#64748b;font-weight:600;margin-bottom:2px;">${escapeHtml(headerObj.company)}</div>` : ""}
+        ${company && company !== title ? `<div style="font-size:9pt;color:#64748b;font-weight:600;margin-bottom:2px;">${escapeHtml(company)}</div>` : ""}
         <div class="tpl-brand">${escapeHtml(title)}</div>
-        ${subtitle && subtitle !== headerObj.company ? `<div class="tpl-sub">${escapeHtml(subtitle)}</div>` : ""}
-        ${headerObj.address || headerObj.contact ? `<div class="tpl-sub">${escapeHtml([headerObj.address, headerObj.contact].filter(Boolean).join(" · "))}</div>` : ""}
+        ${subtitle && subtitle !== company ? `<div class="tpl-sub">${escapeHtml(subtitle)}</div>` : ""}
+        ${contactLine ? `<div class="tpl-sub">${escapeHtml(contactLine)}</div>` : ""}
       </div>
       <div style="text-align:right;">
         <span class="tpl-type-pill">${escapeHtml(badge)}</span>
@@ -847,6 +923,7 @@ function renderPdfTemplateDocument(doc: DocItem, payload: PdfTemplatePayload, la
 
     ${itemsHtml}
     ${totalsHtml}
+    ${summaryHtml}
     ${sectionsHtml}
     ${notesHtml}
     ${signaturesHtml}

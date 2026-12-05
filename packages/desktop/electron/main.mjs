@@ -1556,7 +1556,11 @@ function registerIpcHandlers() {
       return { ok: false, error: "HTML content is required" };
     }
     let hiddenWin = null;
+    let tmpDir = null;
     try {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-pdf-"));
+      const tmpHtmlPath = path.join(tmpDir, "print.html");
+      await fs.promises.writeFile(tmpHtmlPath, html, "utf8");
       hiddenWin = new BrowserWindow({
         show: false,
         width: landscape ? 1123 : 794,
@@ -1565,7 +1569,7 @@ function registerIpcHandlers() {
           sandbox: true,
         },
       });
-      await hiddenWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      await hiddenWin.loadFile(tmpHtmlPath);
       await new Promise((r) => setTimeout(r, 120));
       const pdfBuffer = await hiddenWin.webContents.printToPDF({
         printBackground: true,
@@ -1599,6 +1603,13 @@ function registerIpcHandlers() {
     } finally {
       if (hiddenWin && !hiddenWin.isDestroyed()) {
         hiddenWin.destroy();
+      }
+      if (tmpDir) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // Ignore temp dir cleanup errors
+        }
       }
     }
   });

@@ -2386,6 +2386,7 @@ export interface RuntimeActiveJobsResponse {
     threadId?: string;
     botId?: string;
     title?: string;
+    goalPrompt?: string;
     currentRound?: number;
     maxRounds?: number | null;
     status?: string;

@@ -6,6 +6,7 @@ import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { checkPlanRemindersAndResets } from "./plans.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./push-notify.ts";
+import { listScriptRoutines, runScriptRoutine } from "./script-routines.ts";
 
 function matchCronField(expr: string, value: number, isDow = false): boolean {
   const trimmed = expr.trim();
@@ -94,6 +95,44 @@ export function matchesCronInTimezone(cronExpr: string, timezone: string, now = 
     matchCronField(monthF, parts.month) &&
     matchCronField(dowF, parts.dow, true);
   return { matched, minuteKey: parts.minuteKey };
+}
+
+export function matchesScriptSchedule(
+  schedule: string,
+  now = new Date(),
+  timezone?: string,
+): { matched: boolean; minuteKey: string } {
+  const tz = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Singapore";
+  const parts = getZonedTimeParts(now, tz);
+  const raw = (schedule || "").trim();
+  if (!raw) return { matched: false, minuteKey: parts.minuteKey };
+
+  const lower = raw.toLowerCase();
+  const aliasMap: Record<string, string> = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+  };
+  if (aliasMap[lower]) {
+    return matchesCronInTimezone(aliasMap[lower]!, tz, now);
+  }
+
+  const intervalMatch = lower.match(/^(?:@?every\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/);
+  if (intervalMatch) {
+    const amount = Number(intervalMatch[1]);
+    const unit = intervalMatch[2]!;
+    if (!Number.isInteger(amount) || amount <= 0) {
+      return { matched: false, minuteKey: parts.minuteKey };
+    }
+    if (unit.startsWith("h")) {
+      return { matched: parts.minute === 0 && parts.hour % amount === 0, minuteKey: parts.minuteKey };
+    }
+    const totalMinutesOfDay = parts.hour * 60 + parts.minute;
+    return { matched: totalMinutesOfDay % amount === 0, minuteKey: parts.minuteKey };
+  }
+
+  return matchesCronInTimezone(raw, tz, now);
 }
 
 async function deliverTelegramIfConfigured(dataDir: string, text: string): Promise<boolean> {
@@ -226,6 +265,33 @@ export class RoutineScheduler {
       void executeRoutineNow(this.store, routine.id)
         .catch(() => { /* logged in routine state */ })
         .finally(() => { this.runningIds.delete(routine.id); });
+    }
+
+    // Background scheduling of Zero-AI Script Routines (per-minute dedupe via lastRunAt & in-memory map)
+    try {
+      const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Singapore";
+      const scriptRoutines = listScriptRoutines(this.store);
+      for (const sr of scriptRoutines) {
+        const scriptKey = `script:${sr.id}`;
+        if (!sr.enabled || this.runningIds.has(scriptKey)) continue;
+        const { matched, minuteKey } = matchesScriptSchedule(sr.schedule, now, localTz);
+        if (!matched) continue;
+        if (this.lastFiredKey.get(scriptKey) === minuteKey) continue;
+        if (
+          typeof sr.lastRunAt === "number" &&
+          getZonedTimeParts(new Date(sr.lastRunAt), localTz).minuteKey === minuteKey
+        ) {
+          this.lastFiredKey.set(scriptKey, minuteKey);
+          continue;
+        }
+        this.lastFiredKey.set(scriptKey, minuteKey);
+        this.runningIds.add(scriptKey);
+        void runScriptRoutine(this.store, sr.id)
+          .catch(() => { /* script routine errors recorded in routine state */ })
+          .finally(() => { this.runningIds.delete(scriptKey); });
+      }
+    } catch {
+      // Isolate script routine scheduling errors from regular routines
     }
   }
 

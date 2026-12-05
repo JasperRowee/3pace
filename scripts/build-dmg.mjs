@@ -135,6 +135,15 @@ await esbuild.build({
   },
 });
 
+// Copy standalone stdio MCP server script into bundled server dist/mcp/
+const publicMcpSrc = path.join(REPO_ROOT, "packages/server/src/mcp/public-mcp-server.mjs");
+const publicMcpDest = path.join(appDir, "packages/server/dist/mcp/public-mcp-server.mjs");
+if (!fs.existsSync(publicMcpSrc)) {
+  throw new Error(`Required MCP server script missing: ${publicMcpSrc}`);
+}
+fs.mkdirSync(path.dirname(publicMcpDest), { recursive: true });
+fs.copyFileSync(publicMcpSrc, publicMcpDest);
+
 const TARGET_ARCH = ARCH;
 
 // Copy native @number0/iroh (+ platform binary) into Contents/Resources/app/node_modules/@number0

@@ -226,12 +226,23 @@ export function serveDirectAttachmentFile(
 
   const fullPath = path.resolve(dir, cleaned);
   if (!fullPath.startsWith(dir + path.sep) || !fs.existsSync(fullPath)) return false;
-  const stat = fs.statSync(fullPath);
+
+  let realDir: string;
+  let realFullPath: string;
+  try {
+    realDir = fs.realpathSync(dir);
+    realFullPath = fs.realpathSync(fullPath);
+  } catch {
+    return false;
+  }
+  if (!realFullPath.startsWith(realDir + path.sep)) return false;
+
+  const stat = fs.statSync(realFullPath);
   if (!stat.isFile()) return false;
 
   const ext = path.extname(cleaned).toLowerCase();
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
 
-  streamAttachmentFile(fullPath, contentType, stat, req, res);
+  streamAttachmentFile(realFullPath, contentType, stat, req, res);
   return true;
 }

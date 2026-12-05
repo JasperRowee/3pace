@@ -376,7 +376,6 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
   right: -10px;
   top: 100%;
   height: 16px;
-  pointer-events: auto;
 }
 
 @keyframes tp-msg-jump-highlight {

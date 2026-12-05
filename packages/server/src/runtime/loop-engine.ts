@@ -59,6 +59,7 @@ export type LoopRoundDispatchHandler = (
 
 const activeLoopMetaByThread = new Map<string, ActiveLoopMeta>();
 const pendingLoopTimersByThread = new Map<string, ReturnType<typeof setTimeout>>();
+const restartPendingModeByStore = new WeakMap<ThreePaceStore, "wait_round" | "checkpoint_now">();
 let loopRoundDispatcher: LoopRoundDispatchHandler | null = null;
 
 export function registerLoopRoundDispatcher(handler: LoopRoundDispatchHandler | null): void {
@@ -389,7 +390,7 @@ function scheduleNextLoopRoundDispatch(
     delayMs?: number;
   },
 ): void {
-  if (!loopRoundDispatcher) return;
+  if (!loopRoundDispatcher || restartPendingModeByStore.has(store)) return;
   clearThreadLoopTimer(input.threadId);
   const delayMs = typeof input.delayMs === "number" && input.delayMs > 0 ? input.delayMs : 0;
   if (delayMs === 0) {
@@ -466,6 +467,7 @@ export function startThreadLoop(
       : null;
 
   clearThreadLoopTimer(input.threadId);
+  restartPendingModeByStore.delete(store);
 
   const created = store.mutate("loop_started", (snap, helpers) => {
     const bot = snap.bots.find((b) => b.id === input.botId) ?? snap.bots[0];
@@ -691,6 +693,11 @@ export function advanceLoopRound(
         taskLine.completedAt = now;
         taskLine.progressPct = 100;
         taskLine.liveTaskCard.phase = "completed";
+      } else if (loopState.interruptedByRestart === true) {
+        // Restart protection ("wait_round" / "checkpoint_now") is active:
+        // record the completed round and stop scheduling any further rounds.
+        loopState.nextRunAt = null;
+        shouldContinue = false;
       } else {
         loopState.currentRound += 1;
         loopState.status = "running";
@@ -860,6 +867,9 @@ export function controlThreadLoop(
   if (action === "pause" || action === "stop") {
     clearThreadLoopTimer(threadId);
   }
+  if (action === "resume") {
+    restartPendingModeByStore.delete(store);
+  }
 
   const tx = store.mutate<
     AdvanceLoopResult & { botId?: string; taskLineId?: string; cardMessageId?: string | null }
@@ -992,8 +1002,15 @@ export function getActiveRuntimeJobs(store: ThreePaceStore): {
   }
 
   const activeRuns = listActiveAiRuns();
+  const restartPendingMode = restartPendingModeByStore.get(store) ?? null;
+  const allLoopsCheckpointed = activeLoops.every((l) => l.interruptedByRestart === true);
+  const hasBlockingTaskLine = activeTaskLines.some((t) => {
+    if (t.status !== "running") return false;
+    if (t.liveTaskCard?.loopState?.interruptedByRestart === true) return false;
+    return !restartPendingMode;
+  });
   const safeToRestart =
-    activeLoops.length === 0 && activeTaskLines.length === 0 && activeRuns.length === 0;
+    activeRuns.length === 0 && allLoopsCheckpointed && !hasBlockingTaskLine;
 
   return {
     ok: true,
@@ -1014,6 +1031,7 @@ export function prepareLoopsForRestart(
   activeLoopsCount: number;
 } {
   const now = Date.now();
+  restartPendingModeByStore.set(store, mode);
   stopAllLoopTimers();
 
   const checkpointedLoops = store.mutate("runtime_prepare_restart", (snap, helpers) => {
@@ -1023,6 +1041,7 @@ export function prepareLoopsForRestart(
       if (!ls) continue;
       if (ls.status === "running" || ls.status === "waiting_process") {
         ls.interruptedByRestart = true;
+        ls.nextRunAt = null;
         ls.waitingReason =
           mode === "wait_round"
             ? "等待本轮结束后安全重启，将在下次启动自动恢复"
@@ -1052,6 +1071,7 @@ export function resumeInterruptedLoopsOnStartup(store: ThreePaceStore): {
   resumedLoopIds: string[];
   autoResumeDisabled: boolean;
 } {
+  restartPendingModeByStore.delete(store);
   const autoResumeDisabled = process.env.THREE_PACE_DISABLE_AUTO_RESUME === "1";
   const persisted = loadPersistedLoopsFromDisk(store);
   const persistedById = new Map<string, PersistedLoopRecord>(

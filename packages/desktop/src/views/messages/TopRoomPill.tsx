@@ -316,6 +316,7 @@ export function TopRoomPill({
       }
     }
 
+    const nowMs = Date.now();
     for (const m of threadMsgs) {
       const card = m.liveTaskCard;
       if (!card) continue;
@@ -323,13 +324,15 @@ export function TopRoomPill({
         if (card.leadBotId) awaitingApprovalBotIds.add(card.leadBotId);
         if (approvalCount === 0) approvalCount = 1;
       } else if (card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing") {
-        if (card.leadBotId) runningTaskBotIds.add(card.leadBotId);
+        const isStaleZombie = nowMs - (card.updatedAt || card.startedAt || 0) > 30 * 60_000;
+        if (!isStaleZombie && card.leadBotId) runningTaskBotIds.add(card.leadBotId);
       }
     }
 
     for (const tl of threadTasks) {
       if (tl.status === "running") {
-        if (tl.leadBotId) runningTaskBotIds.add(tl.leadBotId);
+        const isStaleZombie = nowMs - (tl.updatedAt ?? tl.createdAt ?? 0) > 30 * 60_000;
+        if (!isStaleZombie && tl.leadBotId) runningTaskBotIds.add(tl.leadBotId);
       } else if (tl.status === "waiting_user") {
         if (tl.leadBotId) awaitingApprovalBotIds.add(tl.leadBotId);
       }

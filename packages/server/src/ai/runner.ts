@@ -4516,8 +4516,16 @@ export function startThreadAiRun(
           if (!isFailure && !run.controller.signal.aborted) {
             const snapNow = store.getSnapshot();
             const pushKind = classifyMessagePushKind(resolvedText, snapNow.me.name);
+            const pushThread = snapNow.threads.find((t) => t.id === params.threadId);
+            const cleanPreview = resolvedText.replace(/\s+/g, " ").trim().slice(0, 90) || "回复已完成";
+            const pushTitle =
+              pushThread?.kind === "group" && pushThread.title
+                ? pushThread.title
+                : params.bot.name || "3pace";
+            const pushBody =
+              pushThread?.kind === "group" ? `${params.bot.name}：${cleanPreview}` : cleanPreview;
             void notifyPairedMobiles(
-              { kind: pushKind, threadId: params.threadId },
+              { kind: pushKind, threadId: params.threadId, title: pushTitle, body: pushBody },
               { baseDir: store.dataDir },
             ).catch(() => {});
           }

@@ -838,11 +838,15 @@ export async function notifyPairedMobiles(
         kind: MobilePushEvent["kind"];
         threadId?: string;
         sandbox?: boolean;
+        title?: string;
+        body?: string;
       } = {
         pushToken: device.pushToken,
         kind: event.kind,
         ...(event.threadId !== undefined ? { threadId: event.threadId } : {}),
         ...(isDirectApns ? { sandbox: device.sandbox !== false } : {}),
+        ...(isDirectApns && event.title ? { title: event.title } : {}),
+        ...(isDirectApns && event.body ? { body: event.body } : {}),
       };
 
       try {

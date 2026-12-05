@@ -5918,9 +5918,29 @@ export class P2pSyncCoordinator {
           })
           .catch(() => {});
       }
-      const myName = this.store.getSnapshot().me.name;
+      const snapForPush = this.store.getSnapshot();
+      const myName = snapForPush.me.name;
+      const pushThread = snapForPush.threads.find((t) => t.id === result.threadId);
+      const rawSender = result.message?.senderName?.trim() || pushThread?.title || "3pace";
+      const rawText = (result.message?.text ?? "").replace(/\s+/g, " ").trim();
+      const attFallback =
+        result.message?.attachments && result.message.attachments.length > 0
+          ? `[文件] ${result.message.attachments[0]!.name}`
+          : "收到一条新消息";
+      const previewBody = (rawText || attFallback).slice(0, 90);
+      const pushTitle =
+        pushThread?.kind === "group" && pushThread.title
+          ? pushThread.title
+          : rawSender;
+      const pushBody =
+        pushThread?.kind === "group" ? `${rawSender}：${previewBody}` : previewBody;
       void notifyPairedMobiles(
-        { kind: classifyMessagePushKind(result.message?.text, myName), threadId: result.threadId },
+        {
+          kind: classifyMessagePushKind(result.message?.text, myName),
+          threadId: result.threadId,
+          title: pushTitle,
+          body: pushBody,
+        },
         { baseDir: this.store.dataDir },
       ).catch(() => {});
     }

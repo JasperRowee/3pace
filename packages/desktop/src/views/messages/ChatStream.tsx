@@ -2059,7 +2059,13 @@ export function ChatStream({
     const cap = attachedCapsule;
     const rep = replyTo;
     const targetIds = recipientBots.map((b) => b.id);
-    const routingToSend = group ? effectiveGroupRouting : undefined;
+    const isMultiHumanGroup = Boolean(group && (group.memberFriendIds?.length ?? 0) > 0);
+    const hasExplicitBotTargetInMultiHuman =
+      explicitMentionBots.length > 0 || Boolean(rep?.senderBotId);
+    const routingToSend =
+      group && (!isMultiHumanGroup || hasExplicitBotTargetInMultiHuman)
+        ? effectiveGroupRouting
+        : undefined;
     const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
     const rhythmToSend = armedRhythmId;
     const modeToSend = workflowMode;
@@ -2102,7 +2108,8 @@ export function ChatStream({
       group && explicitMentionBots.length === 0
         ? rep?.senderBotId
           ? rep.senderBotId
-          : (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
+          : !isMultiHumanGroup &&
+              (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
               recipientBots[0]
             ? recipientBots[0].id
             : undefined
@@ -2110,7 +2117,10 @@ export function ChatStream({
 
     const expectsBotReply =
       thread.kind === "bot_dm" ||
-      (thread.kind === "group" && Boolean(singleRoutedBotId || targetIds.length > 0));
+      (thread.kind === "group" &&
+        (!isMultiHumanGroup
+          ? Boolean(singleRoutedBotId || targetIds.length > 0)
+          : hasExplicitBotTargetInMultiHuman));
     if (expectsBotReply) {
       setAwaitingBotReply({
         threadId: sendThreadId,

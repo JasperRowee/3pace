@@ -2964,10 +2964,16 @@ export function postThreadMessage(
     }
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     const snapNow = store.getSnapshot();
-    const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
+    const lastBotMsg = tx.response.botMessages[tx.response.botMessages.length - 1];
+    const lastText = lastBotMsg?.text;
     const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+    const pushThread = snapNow.threads.find((t) => t.id === threadId);
+    const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+    const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+    const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+    const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
     void notifyPairedMobiles(
-      { kind: pushKind, threadId },
+      { kind: pushKind, threadId, title: pushTitle, body: pushBody },
       { baseDir: store.dataDir },
     ).catch(() => {});
   }
@@ -3847,10 +3853,16 @@ export function pickMessageForBot(
     }
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     const snapNow = store.getSnapshot();
-    const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
+    const lastBotMsg = tx.response.botMessages[tx.response.botMessages.length - 1];
+    const lastText = lastBotMsg?.text;
     const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+    const pushThread = snapNow.threads.find((t) => t.id === threadId);
+    const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+    const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+    const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+    const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
     void notifyPairedMobiles(
-      { kind: pushKind, threadId },
+      { kind: pushKind, threadId, title: pushTitle, body: pushBody },
       { baseDir: store.dataDir },
     ).catch(() => {});
   }

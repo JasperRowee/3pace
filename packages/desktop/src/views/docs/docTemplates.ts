@@ -1,4 +1,4 @@
-import type { DocItem, DocKind } from "@3pace/shared";
+import type { DocItem, DocKind, SlidePage } from "@3pace/shared";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -36,6 +36,23 @@ export interface PdfTemplateData {
   signatureRightLabel: string;
 }
 
+export interface MediaCharacter {
+  id: string;
+  name: string;
+  traits: string;
+  color: string;
+}
+
+export interface MediaRenderedVideo {
+  url: string;
+  filename?: string;
+  bytes?: number;
+  durationSec?: number;
+  encoder?: string;
+  sceneCount?: number;
+  renderedAt?: number;
+}
+
 export interface MediaStoryboardScene {
   id: string;
   title: string;
@@ -44,6 +61,7 @@ export interface MediaStoryboardScene {
   visualPrompt: string;
   narration: string;
   assetUrl?: string | null;
+  themeColor?: string;
 }
 
 export interface MediaStoryboardData {
@@ -52,6 +70,8 @@ export interface MediaStoryboardData {
   aspectRatio: "16:9" | "9:16" | "1:1" | "2.39:1";
   stylePreset: string;
   fps: number;
+  characters?: MediaCharacter[];
+  renderedVideo?: MediaRenderedVideo | null;
   scenes: MediaStoryboardScene[];
 }
 
@@ -269,6 +289,8 @@ export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string)
   }
 }
 
+const DEFAULT_SCENE_COLORS = ["#0F172A", "#1E3A8A", "#312E81", "#134E4A", "#3F1D2B", "#27272A"];
+
 export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): MediaStoryboardData {
   return {
     version: 1,
@@ -276,6 +298,21 @@ export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): M
     aspectRatio: "16:9",
     stylePreset: "Apple Keynote Clean",
     fps: 24,
+    characters: [
+      {
+        id: "char-1",
+        name: "林汐",
+        traits: "短发、银框眼镜、极简深灰针织衫、冷静自信的产品设计师",
+        color: "#2563EB",
+      },
+      {
+        id: "char-2",
+        name: "Nova AI",
+        traits: "柔和液态玻璃光环、温暖微光粒子形态的智能协作助手",
+        color: "#7C3AED",
+      },
+    ],
+    renderedVideo: null,
     scenes: [
       {
         id: "scene-1",
@@ -285,6 +322,7 @@ export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): M
         visualPrompt: "Minimalist studio lighting on anodized aluminum desk, soft daylight shadows, ultra crisp 4K",
         narration: "欢迎来到新一代多智能体协作空间。",
         assetUrl: null,
+        themeColor: "#0F172A",
       },
       {
         id: "scene-2",
@@ -294,6 +332,7 @@ export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): M
         visualPrompt: "Smooth macOS glass window transitions, real-time document editing and AI assistant response",
         narration: "文档、表格、画布与媒体导演，在一处无缝流转。",
         assetUrl: null,
+        themeColor: "#1E3A8A",
       },
       {
         id: "scene-3",
@@ -303,6 +342,7 @@ export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): M
         visualPrompt: "Clean monochrome wordmark fade-in on warm off-white backdrop, subtle studio rim light",
         narration: "3pace — 让团队与 AI 同步前行。",
         assetUrl: null,
+        themeColor: "#18181B",
       },
     ],
   };
@@ -322,6 +362,16 @@ export function parseMediaStoryboard(rawContent: string, fallbackTitle?: string)
       parsed.aspectRatio === "9:16" || parsed.aspectRatio === "1:1" || parsed.aspectRatio === "2.39:1"
         ? parsed.aspectRatio
         : "16:9";
+    const characters: MediaCharacter[] = Array.isArray(parsed.characters)
+      ? parsed.characters
+          .filter((c): c is MediaCharacter => Boolean(c && typeof c === "object"))
+          .map((c, idx) => ({
+            id: typeof c.id === "string" && c.id ? c.id : `char-${idx + 1}`,
+            name: typeof c.name === "string" ? c.name : `角色 ${idx + 1}`,
+            traits: typeof c.traits === "string" ? c.traits : "",
+            color: typeof c.color === "string" && c.color ? c.color : DEFAULT_SCENE_COLORS[idx % DEFAULT_SCENE_COLORS.length]!,
+          }))
+      : base.characters ?? [];
     const scenes: MediaStoryboardScene[] = Array.isArray(parsed.scenes)
       ? parsed.scenes.map((sc, idx) => ({
           id: typeof sc?.id === "string" && sc.id ? sc.id : `scene-${idx + 1}`,
@@ -331,14 +381,32 @@ export function parseMediaStoryboard(rawContent: string, fallbackTitle?: string)
           visualPrompt: typeof sc?.visualPrompt === "string" ? sc.visualPrompt : "",
           narration: typeof sc?.narration === "string" ? sc.narration : "",
           assetUrl: typeof sc?.assetUrl === "string" ? sc.assetUrl : null,
+          themeColor:
+            typeof sc?.themeColor === "string" && sc.themeColor
+              ? sc.themeColor
+              : DEFAULT_SCENE_COLORS[idx % DEFAULT_SCENE_COLORS.length]!,
         }))
       : base.scenes;
+    const renderedVideo: MediaRenderedVideo | null =
+      parsed.renderedVideo && typeof parsed.renderedVideo === "object" && typeof parsed.renderedVideo.url === "string"
+        ? {
+            url: parsed.renderedVideo.url,
+            filename: typeof parsed.renderedVideo.filename === "string" ? parsed.renderedVideo.filename : undefined,
+            bytes: typeof parsed.renderedVideo.bytes === "number" ? parsed.renderedVideo.bytes : undefined,
+            durationSec: typeof parsed.renderedVideo.durationSec === "number" ? parsed.renderedVideo.durationSec : undefined,
+            encoder: typeof parsed.renderedVideo.encoder === "string" ? parsed.renderedVideo.encoder : undefined,
+            sceneCount: typeof parsed.renderedVideo.sceneCount === "number" ? parsed.renderedVideo.sceneCount : undefined,
+            renderedAt: typeof parsed.renderedVideo.renderedAt === "number" ? parsed.renderedVideo.renderedAt : undefined,
+          }
+        : null;
     return {
       version: 1,
       title: typeof parsed.title === "string" && parsed.title ? parsed.title : fallbackTitle || base.title,
       aspectRatio,
       stylePreset: typeof parsed.stylePreset === "string" ? parsed.stylePreset : base.stylePreset,
       fps: typeof parsed.fps === "number" && Number.isFinite(parsed.fps) ? parsed.fps : 24,
+      characters,
+      renderedVideo,
       scenes,
     };
   } catch {
@@ -379,11 +447,68 @@ export function getDefaultDocCreatePayload(
   }
   if (kind === "code") {
     return {
-      title: customTitle ?? "未命名代码片段",
+      title: customTitle ?? "未命名交互演示",
       kind: "code",
       projectId: projectId ?? null,
       visibility: "private",
-      content: "// 在此编写代码或算法笔记\nexport function hello(name: string): string {\n  return `Hello, ${name}`;\n}\n",
+      content: `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>3pace Interactive Demo</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif; background: #F8FAFC; color: #0F172A; }
+  .card { background: #fff; border: 1px solid #E2E8F0; border-radius: 18px; padding: 28px 32px; max-width: 440px; text-align: center; box-shadow: 0 12px 32px rgba(15,23,42,0.06); }
+  button { margin-top: 16px; border: 0; background: #0F172A; color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin:0;font-size:20px;">3pace 实时交互沙箱</h2>
+    <p style="margin:8px 0 0;font-size:13.5px;color:#64748B;">支持 HTML / CSS / JS / Canvas / SVG 热更新与 Console 捕获</p>
+    <button id="btn">点击计数：<span id="cnt">0</span></button>
+  </div>
+<script>
+  let n = 0;
+  document.getElementById("btn").addEventListener("click", () => {
+    n += 1;
+    document.getElementById("cnt").textContent = String(n);
+    console.log("Interactive click:", n);
+  });
+</script>
+</body>
+</html>`,
+    };
+  }
+  if (kind === "design") {
+    return {
+      title: customTitle ?? "未命名 UI 画布",
+      kind: "design",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UI Canvas</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif; background: #FFFFFF; color: #0F172A; padding: 64px 32px; text-align: center; }
+  .eyebrow { display: inline-block; padding: 5px 14px; border-radius: 999px; background: #F1F5F9; color: #334155; font-size: 12px; font-weight: 600; margin-bottom: 18px; }
+  h1 { font-size: 46px; font-weight: 750; letter-spacing: -0.03em; line-height: 1.12; }
+  p { max-width: 560px; margin: 16px auto 0; font-size: 17px; color: #64748B; line-height: 1.6; }
+  .cta { margin-top: 28px; display: inline-block; background: #0071E3; color: #FFFFFF; border: 0; border-radius: 12px; padding: 12px 26px; font-size: 15px; font-weight: 600; }
+</style>
+</head>
+<body>
+  <span class="eyebrow">3pace AI-First UI Canvas</span>
+  <h1>点击任意元素实时精调视觉样式</h1>
+  <p>支持 Desktop / Tablet / Mobile 视口切换、右侧可视化样式检查器，以及一键复制干净的 HTML/CSS。</p>
+  <button class="cta">立即开始设计</button>
+</body>
+</html>`,
     };
   }
   return {
@@ -947,6 +1072,140 @@ export function buildMarkdownPrintHtml(title: string, markdown: string): string 
     <h1 class="doc-title">${escapeHtml(title || "未命名文档")}</h1>
   </div>
   ${htmlBlocks.join("\n")}
+</body>
+</html>`;
+}
+
+export function buildSlidesPrintHtml(title: string, slides: SlidePage[]): string {
+  const pagesHtml = slides
+    .map((sl, idx) => {
+      const bulletsHtml = (sl.bullets ?? [])
+        .filter((b) => b.trim().length > 0)
+        .map((b) => `<li><span class="dot"></span><span>${escapeHtml(b)}</span></li>`)
+        .join("");
+      return `<section class="slide-page">
+  <div class="slide-top">
+    <div class="slide-kicker">${escapeHtml(title || "3pace Deck")}</div>
+    <div class="slide-num">${String(idx + 1).padStart(2, "0")} / ${String(slides.length).padStart(2, "0")}</div>
+  </div>
+  <div class="slide-body">
+    <h1>${escapeHtml(sl.title || `幻灯片 ${idx + 1}`)}</h1>
+    ${sl.subtitle ? `<p class="subtitle">${escapeHtml(sl.subtitle)}</p>` : ""}
+    ${bulletsHtml ? `<ul class="bullets">${bulletsHtml}</ul>` : ""}
+  </div>
+  <div class="slide-footer">
+    <span>3pace Programmable Deck</span>
+    <span>16:9 Vector PDF</span>
+  </div>
+</section>`;
+    })
+    .join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(title || "演示文稿")}</title>
+<style>
+  @page { size: 297mm 167mm; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #0F172A;
+    font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .slide-page {
+    width: 297mm;
+    height: 167mm;
+    padding: 18mm 22mm 14mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%);
+    page-break-after: always;
+    break-after: page;
+    position: relative;
+    overflow: hidden;
+  }
+  .slide-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  .slide-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748B;
+  }
+  .slide-num {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+  .slide-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 8mm 0;
+  }
+  h1 {
+    margin: 0;
+    font-size: 38px;
+    line-height: 1.18;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: #0F172A;
+  }
+  .subtitle {
+    margin: 12px 0 0;
+    font-size: 18px;
+    line-height: 1.5;
+    color: #475569;
+  }
+  .bullets {
+    list-style: none;
+    margin: 26px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+  .bullets li {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    font-size: 17px;
+    line-height: 1.6;
+    color: #1E293B;
+  }
+  .bullets .dot {
+    width: 7px;
+    height: 7px;
+    margin-top: 10px;
+    border-radius: 999px;
+    background: #0F172A;
+    flex-shrink: 0;
+  }
+  .slide-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-top: 10px;
+    border-top: 1px solid #E2E8F0;
+    font-size: 10.5px;
+    color: #94A3B8;
+  }
+</style>
+</head>
+<body>
+${pagesHtml}
 </body>
 </html>`;
 }

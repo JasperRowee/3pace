@@ -36,6 +36,14 @@ const MIME_BY_EXT: Record<string, string> = {
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
@@ -105,6 +113,77 @@ export function saveUploadedAttachment(
   return { ok: true, attachment };
 }
 
+function streamAttachmentFile(
+  fullPath: string,
+  contentType: string,
+  stat: fs.Stats,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  const isHead = (req.method || "GET").toUpperCase() === "HEAD";
+  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+
+  if (rangeHeader && stat.size > 0) {
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+    if (match) {
+      const startStr = match[1] ?? "";
+      const endStr = match[2] ?? "";
+      let start = startStr ? Number.parseInt(startStr, 10) : 0;
+      let end = endStr ? Number.parseInt(endStr, 10) : stat.size - 1;
+
+      if (!startStr && endStr) {
+        // Suffix byte range: bytes=-N
+        const suffixLen = Number.parseInt(endStr, 10);
+        start = Math.max(0, stat.size - suffixLen);
+        end = stat.size - 1;
+      }
+
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        end < start ||
+        start >= stat.size
+      ) {
+        res.writeHead(416, {
+          "Content-Range": `bytes */${stat.size}`,
+          "Accept-Ranges": "bytes",
+        });
+        res.end();
+        return;
+      }
+
+      end = Math.min(end, stat.size - 1);
+      const chunkLength = end - start + 1;
+      res.writeHead(206, {
+        "Content-Type": contentType,
+        "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+        "Content-Length": String(chunkLength),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400",
+      });
+      if (isHead) {
+        res.end();
+      } else {
+        fs.createReadStream(fullPath, { start, end }).pipe(res);
+      }
+      return;
+    }
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": String(stat.size),
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "public, max-age=86400",
+  });
+  if (isHead) {
+    res.end();
+  } else {
+    fs.createReadStream(fullPath).pipe(res);
+  }
+}
+
 export function serveAttachmentFile(
   store: ThreePaceStore,
   id: string,
@@ -128,16 +207,7 @@ export function serveAttachmentFile(
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
   const stat = fs.statSync(fullPath);
 
-  res.writeHead(200, {
-    "Content-Type": contentType,
-    "Content-Length": String(stat.size),
-    "Cache-Control": "public, max-age=86400",
-  });
-  if ((req.method || "GET").toUpperCase() === "HEAD") {
-    res.end();
-  } else {
-    fs.createReadStream(fullPath).pipe(res);
-  }
+  streamAttachmentFile(fullPath, contentType, stat, req, res);
   return true;
 }
 
@@ -162,15 +232,6 @@ export function serveDirectAttachmentFile(
   const ext = path.extname(cleaned).toLowerCase();
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
 
-  res.writeHead(200, {
-    "Content-Type": contentType,
-    "Content-Length": String(stat.size),
-    "Cache-Control": "public, max-age=86400",
-  });
-  if ((req.method || "GET").toUpperCase() === "HEAD") {
-    res.end();
-  } else {
-    fs.createReadStream(fullPath).pipe(res);
-  }
+  streamAttachmentFile(fullPath, contentType, stat, req, res);
   return true;
 }

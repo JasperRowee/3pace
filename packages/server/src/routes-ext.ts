@@ -116,6 +116,13 @@ import {
   removeWorktree,
 } from "./runtime/worktree-guard.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
+import {
+  MediaDirectorError,
+  type StoryboardSceneInput,
+  detectMediaCapabilities,
+  generateStoryboardFrame,
+  renderStoryboardToMp4,
+} from "./runtime/media-director.ts";
 import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import {
   type SpawnClaimTaskInput,
@@ -790,36 +797,36 @@ export async function handleExtendedGetRoute(
   }
 
   if (cleanPath === "/api/media/capabilities") {
+    const force = query?.get("force") === "1" || query?.get("force") === "true";
+    const directorCaps = detectMediaCapabilities({ force });
     const mediaMod = await loadMediaGenModuleSafe();
-    if (!mediaMod?.listAvailableMediaCapabilities) {
-      return {
-        handled: true,
-        status: 200,
-        payload: { ok: true, available: false, capabilities: { image: [], video: [] }, image: [], video: [] },
-      };
-    }
-    try {
-      const rawCaps = await Promise.resolve(mediaMod.listAvailableMediaCapabilities(store.dataDir));
-      if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
-        const rec = rawCaps as Record<string, unknown>;
-        if ("ok" in rec) {
-          return { handled: true, status: 200, payload: rec };
+    let legacyCaps: Record<string, unknown> = {};
+    if (mediaMod?.listAvailableMediaCapabilities) {
+      try {
+        const rawCaps = await Promise.resolve(mediaMod.listAvailableMediaCapabilities(store.dataDir));
+        if (rawCaps && typeof rawCaps === "object" && !Array.isArray(rawCaps)) {
+          legacyCaps = rawCaps as Record<string, unknown>;
         }
-        return {
-          handled: true,
-          status: 200,
-          payload: {
-            ok: true,
-            ...rec,
-            ...("capabilities" in rec ? {} : { capabilities: rec }),
-          },
-        };
+      } catch {
+        // Keep media director capabilities available even if optional provider probe fails
       }
-      return { handled: true, status: 200, payload: { ok: true, capabilities: rawCaps } };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { handled: true, status: 500, payload: { ok: false, error: msg } };
     }
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ...legacyCaps,
+        ...directorCaps,
+        ok: true,
+        director: directorCaps,
+        capabilities: {
+          ...((legacyCaps.capabilities && typeof legacyCaps.capabilities === "object"
+            ? (legacyCaps.capabilities as Record<string, unknown>)
+            : legacyCaps) ?? {}),
+          ...directorCaps,
+        },
+      },
+    };
   }
 
   const artifactContentMatch = cleanPath?.match(/^\/api\/artifacts\/([^/]+)\/content$/);
@@ -1519,6 +1526,41 @@ export async function handleExtendedMutationRoute(
       };
     }
     return { handled: true, status: 200, payload: { ok: true, id: delArenaSessionParams.id } };
+  }
+
+  if (method === "POST" && pathname === "/api/media/generate-frame") {
+    try {
+      const frame = await generateStoryboardFrame({
+        prompt: typeof body.prompt === "string" ? body.prompt : "",
+        style: typeof body.style === "string" ? body.style : undefined,
+        aspect: typeof body.aspect === "string" ? body.aspect : undefined,
+        characterName: typeof body.characterName === "string" ? body.characterName : undefined,
+        useLiveProvider: body.useLiveProvider === true,
+      });
+      return { handled: true, status: 200, payload: frame };
+    } catch (err) {
+      const status = err instanceof MediaDirectorError ? err.statusCode : 500;
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  if (method === "POST" && pathname === "/api/media/render-video") {
+    try {
+      const scenes = Array.isArray(body.scenes) ? (body.scenes as StoryboardSceneInput[]) : [];
+      const rendered = await renderStoryboardToMp4(store.dataDir, {
+        title: typeof body.title === "string" ? body.title : undefined,
+        width: typeof body.width === "number" ? body.width : undefined,
+        height: typeof body.height === "number" ? body.height : undefined,
+        fps: typeof body.fps === "number" ? body.fps : undefined,
+        scenes,
+      });
+      return { handled: true, status: 200, payload: rendered };
+    } catch (err) {
+      const status = err instanceof MediaDirectorError ? err.statusCode : 500;
+      const msg = err instanceof Error ? err.message : String(err);
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
   }
 
   if (method === "POST" && pathname === "/api/media/generate") {

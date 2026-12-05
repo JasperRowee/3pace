@@ -17,13 +17,15 @@ import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BoardEditor, SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
 import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
+import { CodeInteractiveEditor } from "./docs/CodeInteractiveEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
-import { MediaStoryboardPreview } from "./docs/MediaStoryboardPreview.tsx";
+import { MediaDirectorStudio } from "./docs/MediaDirectorStudio.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
+import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
 import { DOC_KIND_LABEL } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
@@ -532,12 +534,16 @@ export function DocsWorkspaceView() {
             <SheetEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "pdf_template" ? (
             <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
-          ) : activeDoc.kind === "board" || activeDoc.kind === "design" ? (
+          ) : activeDoc.kind === "board" ? (
             <BoardEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "design" ? (
+            <UiDesignCanvas doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "code" ? (
+            <CodeInteractiveEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "slide" ? (
             <SlideEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "media" ? (
-            <MediaStoryboardPreview doc={activeDoc} readOnly={activeDocReadOnly} />
+            <MediaDirectorStudio doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : (
             <DocEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           )

@@ -1,7 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { DocItem, DocKind, Friend, Project, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
-import { ArrowLeft, Check, Clapperboard, FileCheck2, FileDown, Loader2, Lock, RotateCcw, Share2 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import {
+  ArrowLeft,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clapperboard,
+  Code2,
+  Download,
+  Eye,
+  FileCheck2,
+  FileDown,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Share2,
+  Users,
+  Video,
+} from "lucide-react";
+import { appendAuthTokenToUrl, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
@@ -41,6 +58,20 @@ interface MobileMediaStoryboardParsed {
   aspectRatio?: string;
   stylePreset?: string;
   fps?: number;
+  characters?: Array<{
+    id?: string;
+    name?: string;
+    traits?: string;
+    color?: string;
+  }>;
+  renderedVideo?: {
+    url?: string;
+    filename?: string;
+    bytes?: number;
+    durationSec?: number;
+    encoder?: string;
+    sceneCount?: number;
+  } | null;
   scenes?: Array<{
     id?: string;
     title?: string;
@@ -48,7 +79,39 @@ interface MobileMediaStoryboardParsed {
     shotType?: string;
     visualPrompt?: string;
     narration?: string;
+    assetUrl?: string | null;
+    themeColor?: string;
   }>;
+}
+
+function resolveMobileMediaUrl(rawUrl: string | null | undefined, apiBaseUrl: string): string {
+  if (!rawUrl) return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("data:") || trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return appendAuthTokenToUrl(`${base}${path}`);
+}
+
+function fmtMobileBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function buildMobileHtmlSrcDoc(rawHtml: string): string {
+  const trimmed = rawHtml.trim();
+  if (!trimmed) {
+    return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/></head><body style="margin:0;padding:32px;font-family:-apple-system,sans-serif;color:#64748B;text-align:center;">空画布</body></html>`;
+  }
+  if (/<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed)) {
+    return trimmed;
+  }
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><style>*{box-sizing:border-box;}body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#fff;color:#0F172A;}</style></head><body>${trimmed}</body></html>`;
 }
 
 function tryParseJson<T>(raw: string): T | null {
@@ -106,6 +169,10 @@ export function DocAndCodeViewer({
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
+  const [slideIdx, setSlideIdx] = useState(0);
+  const [designSubView, setDesignSubView] = useState<"preview" | "source">("preview");
+  const [codeSubView, setCodeSubView] = useState<"code" | "preview">("code");
+  const slideTouchStartXRef = useRef<number | null>(null);
 
   const lastDocIdRef = useRef<string | undefined>(doc?.id);
   const lastSyncedRef = useRef<string>(initialText);
@@ -136,6 +203,9 @@ export function DocAndCodeViewer({
       lastSyncedRef.current = incoming;
       draftRef.current = incoming;
       setDraft(incoming);
+      setSlideIdx(0);
+      setDesignSubView("preview");
+      setCodeSubView("code");
       return;
     }
     // Preserve active local typing across background SSE snapshot refreshes
@@ -201,7 +271,7 @@ export function DocAndCodeViewer({
     }
   };
 
-  const canExportPdf = Boolean(doc && (doc.kind === "pdf_template" || doc.kind === "doc"));
+  const canExportPdf = Boolean(doc && (doc.kind === "pdf_template" || doc.kind === "doc" || doc.kind === "slide"));
 
   const title = doc?.title ?? localFile?.title ?? "文件预览";
   const effectiveCodeText =
@@ -510,29 +580,313 @@ export function DocAndCodeViewer({
             }}
           />
         ) : localFile || doc?.kind === "code" ? (
-          <pre
-            style={{
-              margin: 0,
-              padding: 13,
-              borderRadius: 14,
-              border: "1px solid var(--m-border)",
-              background: "var(--m-card-soft)",
-              fontFamily: "var(--font-mono)",
-              fontSize: 12,
-              lineHeight: 1.6,
-              overflowX: "auto",
-              userSelect: "text",
-            }}
-          >
-            {(localFile ? effectiveCodeText : draft).split("\n").map((ln, idx) => (
-              <div key={idx} style={{ display: "flex", gap: 12 }}>
-                <span style={{ minWidth: 28, textAlign: "right", color: "var(--m-ink-3)", userSelect: "none" }}>
-                  {idx + 1}
-                </span>
-                <span>{ln}</span>
+          (() => {
+            const rawCode = localFile ? effectiveCodeText : draft;
+            const isRunnableHtml = !localFile && /<(?:!doctype|html|div|section|canvas|svg|style|script)\b/i.test(rawCode);
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {isRunnableHtml && (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>交互演示沙箱</span>
+                    <div className="tp-capsule-strip">
+                      <button
+                        type="button"
+                        onClick={() => setCodeSubView("preview")}
+                        className={`tp-capsule-pill ${codeSubView === "preview" ? "is-active" : ""}`}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        <Eye size={12} /> 预览
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCodeSubView("code")}
+                        className={`tp-capsule-pill ${codeSubView === "code" ? "is-active" : ""}`}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        <Code2 size={12} /> 源码
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {isRunnableHtml && codeSubView === "preview" ? (
+                  <div
+                    className="tp-light-card"
+                    style={{
+                      overflow: "hidden",
+                      borderRadius: 14,
+                      border: "1px solid var(--m-border)",
+                      background: "#FFFFFF",
+                    }}
+                  >
+                    <iframe
+                      title={`mobile-code-preview-${doc?.id ?? "code"}`}
+                      sandbox="allow-scripts"
+                      srcDoc={buildMobileHtmlSrcDoc(rawCode)}
+                      style={{ width: "100%", height: "64vh", border: 0, display: "block", background: "#FFFFFF" }}
+                    />
+                  </div>
+                ) : (
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: 13,
+                      borderRadius: 14,
+                      border: "1px solid var(--m-border)",
+                      background: "var(--m-card-soft)",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12,
+                      lineHeight: 1.6,
+                      overflowX: "auto",
+                      userSelect: "text",
+                    }}
+                  >
+                    {rawCode.split("\n").map((ln, idx) => (
+                      <div key={idx} style={{ display: "flex", gap: 12 }}>
+                        <span style={{ minWidth: 28, textAlign: "right", color: "var(--m-ink-3)", userSelect: "none" }}>
+                          {idx + 1}
+                        </span>
+                        <span>{ln}</span>
+                      </div>
+                    ))}
+                  </pre>
+                )}
               </div>
-            ))}
-          </pre>
+            );
+          })()
+        ) : doc?.kind === "design" ? (
+          (() => {
+            const hasHtml = /<[a-z][\s\S]*>/i.test(draft);
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>AI UI 画布 · 响应式预览</span>
+                  <div className="tp-capsule-strip">
+                    <button
+                      type="button"
+                      onClick={() => setDesignSubView("preview")}
+                      className={`tp-capsule-pill ${designSubView === "preview" ? "is-active" : ""}`}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <Eye size={12} /> 画布
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDesignSubView("source")}
+                      className={`tp-capsule-pill ${designSubView === "source" ? "is-active" : ""}`}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <Code2 size={12} /> HTML
+                    </button>
+                  </div>
+                </div>
+                {designSubView === "preview" && hasHtml ? (
+                  <div
+                    style={{
+                      borderRadius: 16,
+                      overflow: "hidden",
+                      border: "1px solid var(--m-border)",
+                      background: "#FFFFFF",
+                      boxShadow: "0 8px 24px rgba(15,23,42,0.08)",
+                    }}
+                  >
+                    <iframe
+                      title={`mobile-design-preview-${doc.id}`}
+                      sandbox="allow-scripts"
+                      srcDoc={buildMobileHtmlSrcDoc(draft)}
+                      style={{
+                        width: "100%",
+                        height: "68vh",
+                        border: 0,
+                        display: "block",
+                        background: "#FFFFFF",
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: 13,
+                      borderRadius: 14,
+                      border: "1px solid var(--m-border)",
+                      background: "var(--m-card-soft)",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                      overflowX: "auto",
+                      userSelect: "text",
+                    }}
+                  >
+                    {draft || "暂无 UI 画布 HTML 内容"}
+                  </pre>
+                )}
+              </div>
+            );
+          })()
+        ) : doc?.kind === "slide" ? (
+          (() => {
+            const slides = doc.slides && doc.slides.length > 0 ? doc.slides : [];
+            if (slides.length === 0) {
+              return (
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 14.5, lineHeight: 1.7, color: "var(--m-ink)" }}>
+                  {draft || "暂无幻灯片内容"}
+                </div>
+              );
+            }
+            const safeIdx = Math.min(slideIdx, slides.length - 1);
+            const activeSlide = slides[safeIdx]!;
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12, userSelect: "text" }}>
+                {/* Swipeable 16:9 Slide Card */}
+                <div
+                  className="tp-light-card"
+                  onTouchStart={(e) => {
+                    slideTouchStartXRef.current = e.touches[0]?.clientX ?? null;
+                  }}
+                  onTouchEnd={(e) => {
+                    const startX = slideTouchStartXRef.current;
+                    slideTouchStartXRef.current = null;
+                    if (startX === null) return;
+                    const endX = e.changedTouches[0]?.clientX ?? startX;
+                    const deltaX = endX - startX;
+                    if (deltaX <= -40 && safeIdx < slides.length - 1) {
+                      setSlideIdx(safeIdx + 1);
+                    } else if (deltaX >= 40 && safeIdx > 0) {
+                      setSlideIdx(safeIdx - 1);
+                    }
+                  }}
+                  style={{
+                    padding: 18,
+                    minHeight: 220,
+                    aspectRatio: "16 / 10",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "var(--m-ink-3)" }}>
+                    <span>{doc.title}</span>
+                    <span style={{ fontVariantNumeric: "tabular-nums", fontWeight: 600 }}>
+                      {String(safeIdx + 1).padStart(2, "0")} / {String(slides.length).padStart(2, "0")}
+                    </span>
+                  </div>
+
+                  <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center" }}>
+                    <div style={{ fontSize: 19, fontWeight: 700, letterSpacing: "-0.02em", lineHeight: 1.25 }}>
+                      {activeSlide.title}
+                    </div>
+                    {activeSlide.subtitle ? (
+                      <div style={{ fontSize: 13, color: "var(--m-ink-3)", marginTop: 4 }}>{activeSlide.subtitle}</div>
+                    ) : null}
+                    {activeSlide.bullets.filter((b) => b.trim()).length > 0 ? (
+                      <ul
+                        style={{
+                          margin: "12px 0 0",
+                          paddingLeft: 18,
+                          fontSize: 13.5,
+                          color: "var(--m-ink-2)",
+                          lineHeight: 1.65,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                        }}
+                      >
+                        {activeSlide.bullets
+                          .filter((b) => b.trim())
+                          .map((b, bi) => (
+                            <li key={bi}>{b}</li>
+                          ))}
+                      </ul>
+                    ) : null}
+                  </div>
+
+                  <div style={{ fontSize: 10.5, color: "var(--m-ink-3)", textAlign: "center" }}>
+                    左右滑动或点击下方按钮切换页面
+                  </div>
+                </div>
+
+                {/* Prev / Dots / Next Bar */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <button
+                    type="button"
+                    disabled={safeIdx === 0}
+                    onClick={() => setSlideIdx((p) => Math.max(0, p - 1))}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      opacity: safeIdx === 0 ? 0.35 : 1,
+                      gap: 3,
+                    }}
+                  >
+                    <ChevronLeft size={14} /> 上一页
+                  </button>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "center" }}>
+                    {slides.map((sl, i) => (
+                      <button
+                        key={sl.id ?? i}
+                        type="button"
+                        aria-label={`Slide ${i + 1}`}
+                        onClick={() => setSlideIdx(i)}
+                        style={{
+                          width: i === safeIdx ? 18 : 6,
+                          height: 6,
+                          borderRadius: 999,
+                          border: "none",
+                          padding: 0,
+                          background: i === safeIdx ? "var(--m-ink)" : "var(--m-border)",
+                          transition: "all 0.18s ease",
+                        }}
+                      />
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={safeIdx >= slides.length - 1}
+                    onClick={() => setSlideIdx((p) => Math.min(slides.length - 1, p + 1))}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      opacity: safeIdx >= slides.length - 1 ? 0.35 : 1,
+                      gap: 3,
+                    }}
+                  >
+                    下一页 <ChevronRight size={14} />
+                  </button>
+                </div>
+
+                {/* Speaker Notes */}
+                {activeSlide.notes?.trim() ? (
+                  <div className="tp-light-card" style={{ padding: 13 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 4 }}>
+                      演讲者备注
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--m-ink-2)", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>
+                      {activeSlide.notes}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()
         ) : doc?.kind === "pdf_template" ? (
           (() => {
             const parsed = tryParseJson<MobilePdfTemplateParsed>(draft);
@@ -645,7 +999,10 @@ export function DocAndCodeViewer({
           (() => {
             const sb = tryParseJson<MobileMediaStoryboardParsed>(draft);
             const scenes = Array.isArray(sb?.scenes) ? sb!.scenes : [];
+            const characters = Array.isArray(sb?.characters) ? sb!.characters : [];
             const totalSec = scenes.reduce((acc, s) => acc + (Number(s.durationSec) || 0), 0);
+            const videoUrl = resolveMobileMediaUrl(sb?.renderedVideo?.url, api.baseUrl);
+            const videoBytesLabel = fmtMobileBytes(sb?.renderedVideo?.bytes);
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 10, userSelect: "text" }}>
                 <div className="tp-light-card" style={{ padding: 14, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -657,26 +1014,152 @@ export function DocAndCodeViewer({
                     {sb?.aspectRatio || "16:9"} · {scenes.length} 镜头 · {totalSec}s
                   </span>
                 </div>
-                {scenes.map((sc, idx) => (
-                  <div key={sc.id ?? idx} className="tp-light-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontSize: 14, fontWeight: 650 }}>
-                        {String(idx + 1).padStart(2, "0")}. {sc.title || `分镜 ${idx + 1}`}
-                      </span>
-                      <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontVariantNumeric: "tabular-nums" }}>
-                        {sc.durationSec ?? 4}s · {sc.shotType || "Shot"}
-                      </span>
+
+                {/* Exported MP4 Video Player Card */}
+                {videoUrl ? (
+                  <div className="tp-light-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Video size={14} style={{ color: "#10B981", flexShrink: 0 }} />
+                        <span style={{ fontSize: 13, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {sb?.renderedVideo?.filename || "已导出成片 MP4"}
+                        </span>
+                      </div>
+                      <a
+                        href={videoUrl}
+                        download={sb?.renderedVideo?.filename || `${doc.title || "video"}.mp4`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: "var(--m-ink)",
+                          textDecoration: "none",
+                          padding: "4px 10px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Download size={12} /> 下载
+                      </a>
                     </div>
-                    {sc.visualPrompt && (
-                      <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.55 }}>{sc.visualPrompt}</div>
-                    )}
-                    {sc.narration && (
-                      <div style={{ fontSize: 12.5, color: "var(--m-ink)", paddingTop: 4, borderTop: "0.5px solid var(--m-border)" }}>
-                        “{sc.narration}”
+                    <video
+                      src={videoUrl}
+                      controls
+                      playsInline
+                      style={{
+                        width: "100%",
+                        maxHeight: 260,
+                        borderRadius: 10,
+                        background: "#000000",
+                        display: "block",
+                      }}
+                    />
+                    {(videoBytesLabel || sb?.renderedVideo?.encoder) && (
+                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", fontVariantNumeric: "tabular-nums" }}>
+                        {[videoBytesLabel, sb?.renderedVideo?.encoder, sb?.renderedVideo?.durationSec ? `${sb.renderedVideo.durationSec.toFixed(1)}s` : ""]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </div>
                     )}
                   </div>
-                ))}
+                ) : null}
+
+                {/* Character Consistency Chips */}
+                {characters.length > 0 ? (
+                  <div className="tp-light-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
+                      <Users size={13} /> 角色设定 ({characters.length})
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {characters.map((ch, ci) => (
+                        <div
+                          key={ch.id ?? ci}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "5px 9px",
+                            borderRadius: 10,
+                            background: "var(--m-card-soft)",
+                            border: "0.5px solid var(--m-border)",
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRadius: 999,
+                              background: ch.color || "#2563EB",
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span style={{ fontWeight: 600 }}>{ch.name || `角色 ${ci + 1}`}</span>
+                          {ch.traits ? (
+                            <span style={{ color: "var(--m-ink-3)", maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {ch.traits}
+                            </span>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Storyboard Scenes */}
+                {scenes.map((sc, idx) => {
+                  const frameUrl = resolveMobileMediaUrl(sc.assetUrl, api.baseUrl);
+                  return (
+                    <div key={sc.id ?? idx} className="tp-light-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRadius: 999,
+                              background: sc.themeColor || "#1E293B",
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span style={{ fontSize: 14, fontWeight: 650 }}>
+                            {String(idx + 1).padStart(2, "0")}. {sc.title || `分镜 ${idx + 1}`}
+                          </span>
+                        </div>
+                        <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
+                          {sc.durationSec ?? 4}s · {sc.shotType || "Shot"}
+                        </span>
+                      </div>
+                      {frameUrl ? (
+                        <img
+                          src={frameUrl}
+                          alt={sc.title || `分镜 ${idx + 1}`}
+                          style={{
+                            width: "100%",
+                            maxHeight: 200,
+                            objectFit: "cover",
+                            borderRadius: 10,
+                            border: "0.5px solid var(--m-border)",
+                          }}
+                        />
+                      ) : null}
+                      {sc.visualPrompt && (
+                        <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.55 }}>{sc.visualPrompt}</div>
+                      )}
+                      {sc.narration && (
+                        <div style={{ fontSize: 12.5, color: "var(--m-ink)", paddingTop: 6, borderTop: "0.5px solid var(--m-border)" }}>
+                          “{sc.narration}”
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             );
           })()

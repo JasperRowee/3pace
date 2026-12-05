@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { Check, ShieldAlert, ShieldCheck, Trophy } from "lucide-react";
 import type { Lang } from "../i18n/useLang.ts";
 import { ClaudeLogo, GeminiLogo, OpenAiLogo } from "./BrandIcons.tsx";
@@ -45,15 +45,19 @@ function DarkBrandIcon({ brand }: { brand: "claude" | "chatgpt" | "gemini" }) {
 }
 
 /**
- * Chapter 4 — Full-Bleed Obsidian Dark Cinema (#090A0D).
- * Dramatic tonal shift away from white backgrounds:
- *   Part A: Smart Routing + Blind Arena 3D Monolith Flip + Luminous Team Leaderboard
- *   Part B: OS-Level Execution + Glowing Local Permission Shield + One-Tap Approval
+ * Seamless Obsidian Dark Cinema — background is transparent so it melts smoothly
+ * into the global scroll-interpolated atmosphere (`--atmo-bg`), with zero hard cuts.
  */
-export function ObsidianCinema({ lang }: { lang: Lang }) {
+export function ObsidianCinema({
+  lang,
+  atmosphereRef,
+}: {
+  lang: Lang;
+  atmosphereRef: RefObject<HTMLElement | null>;
+}) {
   const zh = lang === "zh";
-  const revealA = useReveal();
-  const revealB = useReveal();
+  const revealA = useReveal(0.16);
+  const revealB = useReveal(0.18);
 
   const [arenaPhase, setArenaPhase] = useState<0 | 1 | 2>(0);
   const [winner, setWinner] = useState(0);
@@ -86,17 +90,17 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
   const approved = manualApprove !== null ? manualApprove : osPhase === 2;
 
   return (
-    <section id="arena" className="obsidian-section">
+    <section id="arena" ref={atmosphereRef} className="obsidian-section is-seamless">
       <div className="obsidian-glow" aria-hidden="true" />
 
       {/* Part A: Blind Arena & Smart Routing */}
-      <div ref={revealA.ref} className={`container reveal-block ${revealA.visible ? "is-visible" : ""}`}>
+      <div ref={revealA.ref} className={`container choreo-group ${revealA.visible ? "is-in" : ""}`}>
         <div className="editorial-top-row is-dark">
           <div>
-            <div className="obsidian-kicker">
+            <div className="obsidian-kicker st-1">
               {zh ? "02 · 派单路由 × 盲测实验室 × 私有榜单" : "02 · SMART ROUTING × BLIND ARENA"}
             </div>
-            <h2 className="obsidian-title">
+            <h2 className="obsidian-title st-2">
               {zh ? (
                 <>
                   藏起模型名字，
@@ -112,15 +116,14 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
               )}
             </h2>
           </div>
-          <p className="obsidian-lead">
+          <p className="obsidian-lead st-3">
             {zh
               ? "把同一道难题匿名发给多个模型并行作答；先凭质量投票，投票后瞬间翻转揭晓身份，并自动校准属于你们团队的智能派单与胜率榜单。"
               : "Send one prompt anonymously to multiple models in parallel. Vote purely on answer quality, flip to reveal identities, and continuously train your private routing leaderboard."}
           </p>
         </div>
 
-        {/* Luminous SVG Fan-out Beams */}
-        <svg className="dark-fanout-svg" viewBox="0 0 960 66" fill="none" aria-hidden="true">
+        <svg className="dark-fanout-svg st-3" viewBox="0 0 960 66" fill="none" aria-hidden="true">
           <path d="M480 0 C480 34, 160 22, 160 66" stroke="rgba(255,255,255,0.09)" strokeWidth="1.2" />
           <path d="M480 0 V66" stroke="rgba(255,255,255,0.09)" strokeWidth="1.2" />
           <path d="M480 0 C480 34, 800 22, 800 66" stroke="rgba(255,255,255,0.09)" strokeWidth="1.2" />
@@ -148,14 +151,15 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
           />
         </svg>
 
-        {/* 3 Dark-Glass Floating Monoliths */}
+        {/* 3 Dark-Glass Floating Monoliths with Staggered Entrance */}
         <div className="dark-monolith-grid">
           {ARENA_MODELS.map((m, idx) => {
             const isWin = picked && winner === idx;
+            const staggerCls = idx === 0 ? "st-4" : idx === 1 ? "st-5" : "st-6";
             return (
               <div
                 key={m.slot}
-                className="dark-flip-outer"
+                className={`dark-flip-outer ${staggerCls}`}
                 onClick={() => {
                   setWinner(idx);
                   setArenaPhase(2);
@@ -171,7 +175,6 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
                 }}
               >
                 <div className={`dark-flip-inner ${revealed ? "is-flipped" : ""}`}>
-                  {/* Front: Anonymous Blind Monolith */}
                   <div className={`dark-monolith ${isWin ? "is-winner" : ""}`}>
                     <div className="dark-mono-top">
                       <span className="dark-slot-pill">{zh ? `匿名候选 ${m.slot}` : `Blind ${m.slot}`}</span>
@@ -192,7 +195,6 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
                     </div>
                   </div>
 
-                  {/* Back: Revealed Identity */}
                   <div className={`dark-monolith dark-monolith-back ${isWin ? "is-winner" : ""}`}>
                     <div className="dark-mono-top">
                       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -221,8 +223,8 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
           })}
         </div>
 
-        {/* Ultra-Minimal Luminous Leaderboard Lines (No heavy boxes) */}
-        <div className="dark-lb-lines">
+        {/* Luminous Leaderboard Lines */}
+        <div className="dark-lb-lines st-6">
           {ARENA_MODELS.map((m, idx) => {
             const boosted = revealed && winner === idx;
             const pct = m.baseScore + (boosted ? 3 : 0);
@@ -252,17 +254,16 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
         </div>
       </div>
 
-      {/* Subtle Hairline Divider Inside Obsidian Section */}
       <div className="obsidian-divider" />
 
       {/* Part B: OS-Level Execution & Glowing Permission Shield */}
-      <div id="os-control" ref={revealB.ref} className={`container reveal-block ${revealB.visible ? "is-visible" : ""}`}>
+      <div id="os-control" ref={revealB.ref} className={`container choreo-group ${revealB.visible ? "is-in" : ""}`}>
         <div className="dark-os-split">
           <div>
-            <div className="obsidian-kicker">
+            <div className="obsidian-kicker st-1">
               {zh ? "03 · 操作系统执行 × 权限审批" : "03 · OS EXECUTION × PERMISSION SHIELD"}
             </div>
-            <h2 className="obsidian-title">
+            <h2 className="obsidian-title st-2">
               {zh ? (
                 <>
                   真正操作本机，
@@ -277,14 +278,13 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
                 </>
               )}
             </h2>
-            <p className="obsidian-lead" style={{ marginTop: 18 }}>
+            <p className="obsidian-lead st-3" style={{ marginTop: 18 }}>
               {zh
                 ? "Agent 可以直接读写本地仓库、跑完测试与编译构建；一旦涉及高危命令、发版签名或远端推送，本地安全护盾立刻挂起执行，并将审批卡片加密推送到你的桌面与 iPhone。"
                 : "Agents read repos, run tests, and build locally. The moment a privileged command triggers, 3pace pauses execution and dispatches a signed approval prompt to your Mac and iPhone."}
             </p>
 
-            {/* Interactive 3-step live status rail */}
-            <div className="dark-os-steps">
+            <div className="dark-os-steps st-4">
               <div className={`dark-os-step ${osPhase === 0 && manualApprove === null ? "is-lit" : ""}`}>
                 <span>01</span>
                 <strong>{zh ? "本地只读检查自动通过" : "Read-only checks auto-pass"}</strong>
@@ -300,8 +300,7 @@ export function ObsidianCinema({ lang }: { lang: Lang }) {
             </div>
           </div>
 
-          {/* Frameless Dark Console + Glowing Shield */}
-          <div className={`dark-console-surface ${approved ? "is-approved" : "is-paused"}`}>
+          <div className={`dark-console-surface st-stage ${approved ? "is-approved" : "is-paused"}`}>
             <div className="dark-console-bar">
               <span className="tabular">~/NovaApp · local-executor</span>
               <span className={`dark-console-status ${approved ? "is-ok" : "is-warn"}`}>

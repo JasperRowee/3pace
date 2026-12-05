@@ -1,29 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 
-export function useReveal(threshold = 0.14) {
+/**
+ * Triggers once when an element enters the comfortable visual zone of the viewport,
+ * so visitors unmistakably see every staggered entrance choreography unfold.
+ */
+export function useReveal(threshold = 0.16) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
+    if (!el) return;
+
+    if (typeof IntersectionObserver === "undefined") {
       setVisible(true);
       return;
     }
-    const io = new IntersectionObserver(
+
+    const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) {
             setVisible(true);
-            io.disconnect();
+            observer.disconnect();
             break;
           }
         }
       },
-      { threshold, rootMargin: "0px 0px -40px 0px" },
+      {
+        threshold,
+        rootMargin: "0px 0px -10% 0px",
+      },
     );
-    io.observe(el);
-    return () => io.disconnect();
+
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [threshold]);
 
   return { ref, visible };

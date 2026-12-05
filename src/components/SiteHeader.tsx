@@ -9,11 +9,12 @@ export interface SiteHeaderProps {
   lang: Lang;
   onToggleLang: () => void;
   siteData: LiveSiteData;
+  isDark?: boolean;
 }
 
 const SECTION_IDS = ["collab", "arena", "os-control", "mobile", "workflows", "download"] as const;
 
-export function SiteHeader({ activePage, lang, onToggleLang, siteData }: SiteHeaderProps) {
+export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = false }: SiteHeaderProps) {
   const zh = lang === "zh";
   const [readPct, setReadPct] = useState(0);
   const [activeSection, setActiveSection] = useState<string>("");
@@ -52,7 +53,7 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData }: SiteHea
 
   return (
     <div className="site-header-wrap">
-      <header className="site-header" style={{ position: "relative", overflow: "hidden" }}>
+      <header className={`site-header ${isDark ? "is-dark" : ""}`} style={{ position: "relative", overflow: "hidden" }}>
         <a href="./index.html" className="header-brand" aria-label="3pace Home">
           <ThreePaceWordmark height={19} />
           <span className="status-dot" title={zh ? "本地优先 · 在线" : "Local-first · Online"} />

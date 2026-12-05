@@ -3,13 +3,13 @@ import type { Lang } from "../i18n/useLang.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 
 /**
- * Chapter 6 — Monumental Editorial Metrics + Kinetic Marquee + 4-Row Swiss Hairline Index.
- * ZERO card chrome, ZERO fake UI boxes. Pure typography, proportion, and motion rhythm.
+ * Monumental Editorial Metrics + Kinetic Marquee + 4-Row Swiss Hairline Index.
+ * Transparent background — zero seams, crisp staggered choreography on every row.
  */
 export function EditorialNumbersBand({ lang }: { lang: Lang }) {
   const zh = lang === "zh";
-  const revealMetrics = useReveal();
-  const revealIndex = useReveal();
+  const revealMetrics = useReveal(0.2);
+  const revealIndex = useReveal(0.16);
   const [hoveredRow, setHoveredRow] = useState<number | null>(null);
 
   const metrics = [
@@ -85,12 +85,11 @@ export function EditorialNumbersBand({ lang }: { lang: Lang }) {
 
   return (
     <>
-      {/* Giant Magazine Metrics Band */}
-      <section id="subscriptions" className="metrics-section">
-        <div ref={revealMetrics.ref} className={`container reveal-block ${revealMetrics.visible ? "is-visible" : ""}`}>
+      <section id="subscriptions" className="metrics-section is-seamless">
+        <div ref={revealMetrics.ref} className={`container choreo-group ${revealMetrics.visible ? "is-in" : ""}`}>
           <div className="metrics-row">
-            {metrics.map((m) => (
-              <div key={m.figure} className="metric-col">
+            {metrics.map((m, idx) => (
+              <div key={m.figure} className={`metric-col ${idx === 0 ? "st-1" : idx === 1 ? "st-2" : "st-3"}`}>
                 <div className="metric-figure tabular">{m.figure}</div>
                 <div className="metric-label">{m.label}</div>
                 <p className="metric-note">{m.note}</p>
@@ -100,8 +99,7 @@ export function EditorialNumbersBand({ lang }: { lang: Lang }) {
         </div>
       </section>
 
-      {/* Continuous Kinetic Typographic Marquee */}
-      <div className="marquee-band" aria-hidden="true">
+      <div className="marquee-band is-seamless" aria-hidden="true">
         <div className="marquee-track">
           {[...marqueeItems, ...marqueeItems].map((item, i) => (
             <span key={`${item}-${i}`} className="marquee-item">
@@ -112,15 +110,14 @@ export function EditorialNumbersBand({ lang }: { lang: Lang }) {
         </div>
       </div>
 
-      {/* 4-Row Swiss Hairline Capability Index (ZERO cards) */}
-      <section id="workflows" className="index-section">
-        <div ref={revealIndex.ref} className={`container reveal-block ${revealIndex.visible ? "is-visible" : ""}`}>
-          <div className="editorial-top-row" style={{ marginBottom: 42 }}>
+      <section id="workflows" className="index-section is-seamless">
+        <div ref={revealIndex.ref} className={`container choreo-group ${revealIndex.visible ? "is-in" : ""}`}>
+          <div className="editorial-top-row" style={{ marginBottom: 44 }}>
             <div>
-              <div className="editorial-kicker">
+              <div className="editorial-kicker st-1">
                 {zh ? "05 · 自动化与全栈能力" : "05 · AUTOMATION & ARCHITECTURE"}
               </div>
-              <h2 className="chapter-title">
+              <h2 className="chapter-title st-2">
                 {zh ? (
                   <>
                     把聊天之外的一切，
@@ -136,7 +133,7 @@ export function EditorialNumbersBand({ lang }: { lang: Lang }) {
                 )}
               </h2>
             </div>
-            <p className="chapter-lead">
+            <p className="chapter-lead st-3">
               {zh
                 ? "从编排工作流、生成小程序、定时巡检，到管理每一笔模型订阅——无需拼凑十几个零散插件，开箱即用。"
                 : "Workflows, MiniApps, scheduled routines, and unified billing—engineered together instead of stitched from a dozen fragile plugins."}
@@ -147,7 +144,7 @@ export function EditorialNumbersBand({ lang }: { lang: Lang }) {
             {indexRows.map((row, idx) => (
               <div
                 key={row.num}
-                className={`swiss-index-row ${hoveredRow === idx ? "is-hovered" : ""}`}
+                className={`swiss-index-row ${idx === 0 ? "st-3" : idx === 1 ? "st-4" : idx === 2 ? "st-5" : "st-6"} ${hoveredRow === idx ? "is-hovered" : ""}`}
                 onMouseEnter={() => setHoveredRow(idx)}
                 onMouseLeave={() => setHoveredRow(null)}
               >

@@ -7,6 +7,7 @@ import {
   getInitialSiteData,
   type LiveSiteData,
 } from "../config/site.ts";
+import { useAtmosphere } from "../hooks/useAtmosphere.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import { useLang } from "../i18n/useLang.ts";
 import { AppleLogo, GitHubLogo } from "../components/BrandIcons.tsx";
@@ -28,7 +29,8 @@ export function HomePage() {
   const [tfOpen, setTfOpen] = useState(false);
   const [mockDmgOpen, setMockDmgOpen] = useState(false);
   const [inlineTfQr, setInlineTfQr] = useState("");
-  const dlReveal = useReveal();
+  const dlReveal = useReveal(0.16);
+  const { darkZoneRef, isDarkNav } = useAtmosphere();
 
   useEffect(() => {
     document.title = zh ? "3pace — 多模型与真人团队的本地协作空间" : "3pace — Local-first workspace for humans & AI teams";
@@ -75,6 +77,7 @@ export function HomePage() {
         lang={lang}
         onToggleLang={() => setLang(zh ? "en" : "zh")}
         siteData={siteData}
+        isDark={isDarkNav}
       />
 
       <main>
@@ -152,8 +155,8 @@ export function HomePage() {
         {/* 3. Full-Bleed Soft Mist Open P2P Constellation (Frameless Orbital Art) */}
         <OpenP2PConstellation lang={lang} />
 
-        {/* 4. Full-Bleed Obsidian Dark Cinema (Blind Arena + OS Permission Shield) */}
-        <ObsidianCinema lang={lang} />
+        {/* 4. Seamless Obsidian Dark Cinema (Global Atmosphere Morphs Smoothly) */}
+        <ObsidianCinema lang={lang} atmosphereRef={darkZoneRef} />
 
         {/* 5. Pure White Freestanding Hardware Spotlight (iPhone Duo & Mac Remote) */}
         <HardwareDuoStage lang={lang} />
@@ -163,15 +166,15 @@ export function HomePage() {
 
         {/* Download Section */}
         <section id="download" className="chapter" style={{ paddingTop: 64 }}>
-          <div ref={dlReveal.ref} className={`container reveal-block ${dlReveal.visible ? "is-visible" : ""}`}>
+          <div ref={dlReveal.ref} className={`container choreo-group ${dlReveal.visible ? "is-in" : ""}`}>
             <div className="section-head">
-              <div className="section-kicker">{zh ? "立即开始" : "GET 3PACE"}</div>
-              <h2 className="section-title">
+              <div className="section-kicker st-1">{zh ? "立即开始" : "GET 3PACE"}</div>
+              <h2 className="section-title st-2">
                 {zh ? "桌面端承载算力与数据，手机端随时随地接管。" : "Your Mac powers the work. Your iPhone keeps you in flow."}
               </h2>
             </div>
 
-            <div className="download-grid">
+            <div className="download-grid st-stage">
               <div className="dl-card interactive-card">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>

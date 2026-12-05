@@ -695,15 +695,23 @@ async function fetchAntigravityGeminiLiveQuota(
 ): Promise<LiveProviderQuotaSnapshot | null> {
   const isNonDefault = !isDefault || path.resolve(profileDir) !== path.resolve(os.homedir());
   // Primary: Antigravity `agy --print /usage --output-format json` reports exact 5h + weekly Gemini limits.
-  // Never invoke global `agy` for non-default profiles because `agy` ignores GEMINI_CLI_HOME and would leak the default account's quota.
-  if (!isNonDefault && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
+  // For non-default profiles, isolate via HOME=profileDir so `agy` reads only that profile's credentials.
+  if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
     const agyBin = resolveAntigravityAcpBinary();
     if (agyBin) {
       try {
+        const agyEnv = isNonDefault
+          ? {
+              ...process.env,
+              HOME: profileDir,
+              XDG_CONFIG_HOME: path.join(profileDir, ".config"),
+              GEMINI_CLI_HOME: profileDir,
+            }
+          : process.env;
         const { stdout } = await execFileAsync(
           agyBin,
           ["--print", "/usage", "--output-format", "json", "--print-timeout", "5s"],
-          { timeout: 5_500, encoding: "utf8", env: process.env },
+          { timeout: 5_500, encoding: "utf8", env: agyEnv },
         );
         const parsedAgy = parseAgyUsageCommandJson(stdout);
         if (parsedAgy) return parsedAgy;

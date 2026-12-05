@@ -1098,7 +1098,7 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
           ? `env -u GEMINI_API_KEY -u GOOGLE_API_KEY GEMINI_FORCE_FILE_STORAGE=true GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
           : engine === "grok"
             ? `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
-            : `XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} `;
+            : `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} `;
 
   if (engine === "codex") {
     return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v codex >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then echo "正在自动安装 Codex CLI..." && npm install -g @openai/codex; else echo "未检测到 Node.js / npm，请先安装 Node.js (https://nodejs.org) 或在 3pace 中改用 API Key 连接" && exit 1; fi; fi; ${envPrefix}codex login`;
@@ -1667,7 +1667,9 @@ export function resolveAccountExecutionContext(
     GEMINI_CLI_HOME: customRecord.profileDir,
     ...(engine === "gemini" ? { GEMINI_FORCE_FILE_STORAGE: "true" } : {}),
     XDG_CONFIG_HOME: xdgConfig,
-    ...(engine === "grok" ? { HOME: customRecord.profileDir } : {}),
+    ...(engine === "grok" || engine === "antigravity" || engine === "antigravity-acp"
+      ? { HOME: customRecord.profileDir }
+      : {}),
   };
   injectProxyEnv(env, customRecord.proxyUrl);
 

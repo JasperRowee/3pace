@@ -917,6 +917,8 @@ export async function handleMiniAppProxyRequest(
     forwardHeaders[key] = value;
   }
   forwardHeaders.host = targetBaseUrl.host;
+  // Request uncompressed upstream payloads so HTML root-relative asset/API rewriting works cleanly
+  forwardHeaders["accept-encoding"] = "identity";
 
   const method = (req.method || "GET").toUpperCase();
   const transport = resolvedTarget.protocol === "https:" ? https : http;
@@ -973,6 +975,57 @@ export async function handleMiniAppProxyRequest(
           } else {
             outHeaders["set-cookie"] = [setCookieHeader];
           }
+        }
+
+        const rawContentType = String(outHeaders["content-type"] ?? "");
+        const isHtmlResponse =
+          (proxyRes.statusCode ?? 200) >= 200 &&
+          (proxyRes.statusCode ?? 200) < 300 &&
+          /\btext\/html\b/i.test(rawContentType) &&
+          method !== "HEAD";
+
+        if (isHtmlResponse) {
+          const chunks: Buffer[] = [];
+          proxyRes.on("data", (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+          });
+          proxyRes.on("end", () => {
+            try {
+              const rawHtml = Buffer.concat(chunks).toString("utf8");
+              const normalizedBase = proxyBasePath.replace(/\/+$/, "");
+              const escapedPrefix = normalizedBase.replace(/[$]/g, "$$$$");
+              // Rewrite root-relative src/href/action/poster="/..." (skip protocol-relative "//..." and already-prefixed paths)
+              let rewritten = rawHtml.replace(
+                /\b(src|href|action|poster)=("|')\/(?!\/|api\/mini-apps\/)/gi,
+                `$1=$2${escapedPrefix}/`,
+              );
+              const runtimeShim =
+                `<base href="${normalizedBase}/">` +
+                `<script>(function(){var P=${JSON.stringify(normalizedBase)};function rw(u){if(typeof u!=="string")return u;if(u.indexOf("/")===0&&u.indexOf("//")!==0&&u.indexOf(P+"/")!==0&&u!==P){return P+u;}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0&&parsed.pathname.indexOf(P+"/")!==0){var nextUrl=P+parsed.pathname+parsed.search+parsed.hash;return origFetch.call(this,new Request(nextUrl,input),init);}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
+              if (/<head(\s[^>]*)?>/i.test(rewritten)) {
+                rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);
+              } else {
+                rewritten = `${runtimeShim}${rewritten}`;
+              }
+              const buf = Buffer.from(rewritten, "utf8");
+              delete outHeaders["content-encoding"];
+              delete outHeaders["etag"];
+              outHeaders["content-length"] = String(buf.byteLength);
+              res.writeHead(proxyRes.statusCode ?? 200, outHeaders);
+              res.end(buf);
+            } catch {
+              if (!res.headersSent) {
+                res.writeHead(proxyRes.statusCode ?? 200, outHeaders);
+              }
+              if (!res.writableEnded) res.end(Buffer.concat(chunks));
+            }
+            finish();
+          });
+          proxyRes.on("error", () => {
+            if (!res.writableEnded) res.end();
+            finish();
+          });
+          return;
         }
 
         res.writeHead(proxyRes.statusCode ?? 200, outHeaders);

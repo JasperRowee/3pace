@@ -9,9 +9,14 @@ import {
 } from "../config/site.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import { useLang } from "../i18n/useLang.ts";
+import { ActArenaRouting } from "../components/ActArenaRouting.tsx";
+import { ActCollaboration } from "../components/ActCollaboration.tsx";
+import { ActMobileDuoRemote } from "../components/ActMobileDuoRemote.tsx";
+import { ActOsApproval } from "../components/ActOsApproval.tsx";
+import { ActSubscriptionsLocal } from "../components/ActSubscriptionsLocal.tsx";
+import { ActWorkflowsMiniApps } from "../components/ActWorkflowsMiniApps.tsx";
 import { AppleLogo, GitHubLogo } from "../components/BrandIcons.tsx";
 import { MockDmgModal, TestFlightModal } from "../components/DownloadModals.tsx";
-import { KineticGallery } from "../components/KineticGallery.tsx";
 import { ProductStage } from "../components/ProductStage.tsx";
 import { SiteFooter } from "../components/SiteFooter.tsx";
 import { SiteHeader } from "../components/SiteHeader.tsx";
@@ -74,14 +79,14 @@ export function HomePage() {
       />
 
       <main>
-        {/* Kinetic Hero */}
+        {/* Hero Header */}
         <section className="hero">
           <div className="hero-aura" aria-hidden="true" />
           <div className="container">
             <div className="hero-eyebrow">
               <span className="hero-badge-tag">{siteData.release.version}</span>
               <span>
-                {zh ? "macOS 桌面端 + iOS 伴侣端 · 人机混合本地协作" : "macOS Desktop + iOS Companion · Local-First Team AI"}
+                {zh ? "macOS 桌面端 + iOS / iPhone Duo 伴侣端 · 本地优先" : "macOS Desktop + iOS / iPhone Duo Companion · Local-First"}
               </span>
             </div>
 
@@ -103,8 +108,8 @@ export function HomePage() {
 
             <p className="hero-subtitle">
               {zh
-                ? "把你、队友以及各自的 Claude、ChatGPT、Gemini 拉进同一个加密项目空间。内置自定义工作流、派单路由、盲测实验室、OS 级执行审批与 iPhone 远程触控。"
-                : "Bring teammates and their own Claude, ChatGPT, and Gemini agents into one encrypted local workspace—with custom workflows, smart routing, Blind Arena, OS approvals, and remote iPhone control."}
+                ? "把你、队友以及各自的 Claude、ChatGPT、Gemini 拉进同一个加密项目空间。从多人协作、盲测榜单、自定义工作流与小程序，到 OS 级权限审批与 iPhone 远程操控，一站式全部在本地运转。"
+                : "Bring teammates and their own Claude, ChatGPT, and Gemini agents into one encrypted local workspace—spanning P2P collaboration, Blind Arena leaderboards, workflows, MiniApps, OS approvals, and live iPhone remote control."}
             </p>
 
             <div className="hero-ctas">
@@ -140,11 +145,38 @@ export function HomePage() {
           </div>
         </section>
 
-        {/* Scroll-Unfolding Spacious Desktop Hero Stage */}
+        {/* Act 1: Scroll-Unfolding Self-Playing macOS Desktop Theater + Capability Ribbon */}
         <ProductStage lang={lang} />
 
-        {/* Airy Visual Kinetic Bento Cards + True-Ratio iPhone Remote Control */}
-        <KineticGallery lang={lang} />
+        <div className="chapter-divider" />
+
+        {/* Act 2: Humans + Multi-Model P2P Collaboration Topology */}
+        <ActCollaboration lang={lang} />
+
+        <div className="chapter-divider" />
+
+        {/* Act 3: Smart Routing + Blind Arena 3D Reveal + Private Leaderboard */}
+        <ActArenaRouting lang={lang} />
+
+        <div className="chapter-divider" />
+
+        {/* Act 4: Custom Workflows + Generated MiniApps + Scheduled Plans & Reminders */}
+        <ActWorkflowsMiniApps lang={lang} />
+
+        <div className="chapter-divider" />
+
+        {/* Act 5: OS-Level Execution + Local Permission Shield + Phone Approval */}
+        <ActOsApproval lang={lang} />
+
+        <div className="chapter-divider" />
+
+        {/* Act 6: Cross-Device Companion + iPhone Duo Right-Rail + Mac Remote Control */}
+        <ActMobileDuoRemote lang={lang} />
+
+        <div className="chapter-divider" />
+
+        {/* Act 7: Unified Subscriptions + 95%+ Prefix Cache + Local-First Architecture */}
+        <ActSubscriptionsLocal lang={lang} />
 
         <div className="chapter-divider" />
 

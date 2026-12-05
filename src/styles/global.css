@@ -3922,3 +3922,169 @@ body {
     transition: none;
   }
 }
+
+
+/* ── Omnichannel Heartbeat Assistant & Static Skill Audit ─ */
+.omni-section {
+  padding: 96px 0 104px;
+  scroll-margin-top: 72px;
+}
+
+.omni-split {
+  margin-top: 48px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 56px;
+  padding-top: 32px;
+  border-top: 1px solid rgba(11, 12, 15, 0.1);
+}
+
+.omni-col {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.omni-col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.omni-metric-pill,
+.omni-skill-cmd {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  border: 0.5px solid var(--hairline);
+  font-size: 11.5px;
+  font-weight: 660;
+  color: var(--ink-2);
+}
+
+.omni-skill-cmd {
+  font-family: var(--font-mono);
+}
+
+.channel-pills-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.channel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 0.5px solid var(--hairline);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink-3);
+  transition: border-color 280ms ease, color 280ms ease, background 280ms ease;
+}
+
+.channel-pill.is-lit {
+  border-color: rgba(11, 12, 15, 0.24);
+  background: var(--bg-soft);
+  color: var(--ink);
+}
+
+.omni-funnel-line {
+  padding: 4px 0;
+}
+
+.omni-brief-output {
+  padding: 16px 18px;
+  border-radius: 16px;
+  border: 0.5px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.omni-brief-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 660;
+  color: var(--ink);
+}
+
+.omni-brief-output p {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+
+.skill-scan-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.skill-scan-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 4px;
+  border-bottom: 0.5px solid var(--hairline);
+  transition: padding-left 220ms cubic-bezier(0.22, 1, 0.36, 1), background 220ms ease;
+}
+
+.skill-scan-row.is-active {
+  padding-left: 10px;
+  background: rgba(11, 12, 15, 0.025);
+}
+
+.skill-check-circle {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #f0fdf4;
+  color: #16a34a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.skill-scan-title {
+  font-size: 13.5px;
+  font-weight: 680;
+  color: var(--ink);
+}
+
+.skill-scan-detail {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-top: 2px;
+}
+
+.skill-pass-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #16a34a;
+}
+
+.omni-foot-note {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink-3);
+}
+
+@media (max-width: 980px) {
+  .omni-split {
+    grid-template-columns: 1fr;
+    gap: 36px;
+  }
+}

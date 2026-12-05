@@ -1,27 +1,10 @@
 import { useEffect, useState } from "react";
 import type { Lang } from "../i18n/useLang.ts";
+import { useFlagshipModels } from "../config/models.ts";
 import { ClaudeLogo, GeminiLogo, OpenAiLogo } from "./BrandIcons.tsx";
 import { DEMO_BOTS, RealBotAvatar, RealGroupAvatar, RealPersonAvatar } from "./RealAvatars.tsx";
 import { useReveal } from "../hooks/useReveal.ts";
 import { useScrollProgress } from "../hooks/useScrollProgress.ts";
-
-const SIGNALS = [
-  {
-    side: "left" as const,
-    zh: "Alex 的 Claude Opus 4 正在把接口协议同步至加密群聊",
-    en: "Alex's Claude Opus 4 is syncing the API schema over E2EE P2P",
-  },
-  {
-    side: "right" as const,
-    zh: "Mia 的 ChatGPT o3 正在接力审计边界条件 · 密钥永不离机",
-    en: "Mia's ChatGPT o3 is auditing edge cases — keys never leave her Mac",
-  },
-  {
-    side: "both" as const,
-    zh: "双方上下文与代码变更已通过局域网 / Tailnet 实时对齐",
-    en: "Shared context & code diffs synced directly across LAN / Tailnet",
-  },
-];
 
 /**
  * Seamless Open P2P Constellation floating directly on the unified canvas (NO hard band seam).
@@ -29,16 +12,35 @@ const SIGNALS = [
  */
 export function OpenP2PConstellation({ lang }: { lang: Lang }) {
   const zh = lang === "zh";
+  const models = useFlagshipModels();
   const reveal = useReveal(0.16);
   const { ref: parallaxRef, progress } = useScrollProgress();
   const [idx, setIdx] = useState(0);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setIdx((i) => (i + 1) % SIGNALS.length), 2800);
-    return () => window.clearInterval(id);
-  }, []);
+  const liveSignals = [
+    {
+      side: "left" as const,
+      zh: `Alex 的 ${models.claude} 正在把接口协议通过 Iroh P2P 同步至加密群聊`,
+      en: `Alex's ${models.claude} is syncing the API schema over Iroh E2EE P2P`,
+    },
+    {
+      side: "right" as const,
+      zh: `Mia 的 ${models.openai} 正在接力审计边界条件 · 0600 本机密钥永不离机`,
+      en: `Mia's ${models.openai} is auditing edge cases — 0600 keys never leave her Mac`,
+    },
+    {
+      side: "both" as const,
+      zh: "双方上下文与代码变更已通过局域网 / Tailnet 实时对齐",
+      en: "Shared context & code diffs synced directly across LAN / Tailnet",
+    },
+  ];
 
-  const current = SIGNALS[idx]!;
+  useEffect(() => {
+    const id = window.setInterval(() => setIdx((i) => (i + 1) % liveSignals.length), 2800);
+    return () => window.clearInterval(id);
+  }, [liveSignals.length]);
+
+  const current = liveSignals[idx]!;
   const driftY = (0.5 - progress) * 18;
 
   return (
@@ -128,7 +130,7 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
               <div>
                 <div className="orbital-name">Alex · Architect</div>
                 <div className="orbital-sub">
-                  <ClaudeLogo size={11} /> Claude Opus 4
+                  <ClaudeLogo size={11} /> {models.claude}
                 </div>
               </div>
             </div>
@@ -138,7 +140,7 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
               <div>
                 <div className="orbital-name">Researcher</div>
                 <div className="orbital-sub">
-                  <GeminiLogo size={11} /> Gemini 2.5 Pro
+                  <GeminiLogo size={11} /> {models.gemini}
                 </div>
               </div>
             </div>
@@ -156,7 +158,7 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
             </div>
             <div className="core-caption">
               <strong>Nova App</strong>
-              <span>E2EE P2P · LAN / Tailnet</span>
+              <span>Iroh E2EE P2P · LAN / Tailnet</span>
             </div>
           </div>
 
@@ -168,7 +170,7 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
               <div>
                 <div className="orbital-name">Mia · Reviewer</div>
                 <div className="orbital-sub">
-                  <OpenAiLogo size={11} /> ChatGPT o3
+                  <OpenAiLogo size={11} /> {models.openai}
                 </div>
               </div>
             </div>
@@ -178,7 +180,7 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
               <div>
                 <div className="orbital-name">Planner</div>
                 <div className="orbital-sub">
-                  <ClaudeLogo size={11} /> Claude Sonnet 4
+                  <ClaudeLogo size={11} /> {models.claudeFast}
                 </div>
               </div>
             </div>

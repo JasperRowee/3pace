@@ -1,6 +1,7 @@
 import { useEffect, useState, type RefObject } from "react";
 import { Check, ShieldAlert, ShieldCheck, Trophy } from "lucide-react";
 import type { Lang } from "../i18n/useLang.ts";
+import { useFlagshipModels } from "../config/models.ts";
 import { ClaudeLogo, GeminiLogo, OpenAiLogo } from "./BrandIcons.tsx";
 import { DEMO_BOTS, RealBotAvatar } from "./RealAvatars.tsx";
 import { useReveal } from "../hooks/useReveal.ts";
@@ -9,32 +10,32 @@ const ARENA_MODELS = [
   {
     slot: "A",
     bot: DEMO_BOTS.architect,
-    name: "Claude Opus 4",
+    name: "Claude Opus 4.6",
     brand: "claude" as const,
-    ttft: "1.1s",
-    baseScore: 94,
+    ttft: "0.9s",
+    baseScore: 95,
     zhLine: "给出幂等重连锁 + 指数退避 + 完整竞态单测",
     enLine: "Idempotent reconnect lock + backoff + race tests",
   },
   {
     slot: "B",
     bot: DEMO_BOTS.reviewer,
-    name: "ChatGPT o3",
+    name: "GPT-5.4",
     brand: "chatgpt" as const,
-    ttft: "1.4s",
-    baseScore: 91,
+    ttft: "1.1s",
+    baseScore: 93,
     zhLine: "捕获心跳超时死锁与离线队列乱序边界",
     enLine: "Catches heartbeat deadlocks & offline ordering edge",
   },
   {
     slot: "C",
     bot: DEMO_BOTS.researcher,
-    name: "Gemini 2.5 Pro",
+    name: "Gemini 3 Pro",
     brand: "gemini" as const,
-    ttft: "0.8s",
-    baseScore: 88,
-    zhLine: "0.8s 首字响应，综合 12 份历史提交给出精简补丁",
-    enLine: "0.8s TTFT synthesizing 12 historical commits",
+    ttft: "0.7s",
+    baseScore: 91,
+    zhLine: "0.7s 首字响应，综合 12 份历史提交给出精简补丁",
+    enLine: "0.7s TTFT synthesizing 12 historical commits",
   },
 ];
 
@@ -56,8 +57,15 @@ export function ObsidianCinema({
   atmosphereRef: RefObject<HTMLElement | null>;
 }) {
   const zh = lang === "zh";
+  const models = useFlagshipModels();
   const revealA = useReveal(0.16);
   const revealB = useReveal(0.18);
+
+  const arenaModels = [
+    { ...ARENA_MODELS[0]!, name: models.claude },
+    { ...ARENA_MODELS[1]!, name: models.openai },
+    { ...ARENA_MODELS[2]!, name: models.gemini },
+  ];
 
   const [arenaPhase, setArenaPhase] = useState<0 | 1 | 2>(0);
   const [winner, setWinner] = useState(0);
@@ -153,7 +161,7 @@ export function ObsidianCinema({
 
         {/* 3 Dark-Glass Floating Monoliths with Staggered Entrance */}
         <div className="dark-monolith-grid">
-          {ARENA_MODELS.map((m, idx) => {
+          {arenaModels.map((m, idx) => {
             const isWin = picked && winner === idx;
             const staggerCls = idx === 0 ? "st-4" : idx === 1 ? "st-5" : "st-6";
             return (
@@ -225,7 +233,7 @@ export function ObsidianCinema({
 
         {/* Luminous Leaderboard Lines */}
         <div className="dark-lb-lines st-6">
-          {ARENA_MODELS.map((m, idx) => {
+          {arenaModels.map((m, idx) => {
             const boosted = revealed && winner === idx;
             const pct = m.baseScore + (boosted ? 3 : 0);
             return (
@@ -261,18 +269,18 @@ export function ObsidianCinema({
         <div className="dark-os-split">
           <div>
             <div className="obsidian-kicker st-1">
-              {zh ? "03 · 操作系统执行 × 权限审批" : "03 · OS EXECUTION × PERMISSION SHIELD"}
+              {zh ? "03 · COMPUTER USE 同屏执行 × 6 大权限域 × >= N 多签" : "03 · COMPUTER USE × 6 PERMISSION DOMAINS × MULTI-SIG"}
             </div>
             <h2 className="obsidian-title st-2">
               {zh ? (
                 <>
-                  真正操作本机，
+                  能同屏接管电脑，
                   <br />
                   但绝不越权一步。
                 </>
               ) : (
                 <>
-                  Real OS power.
+                  Full Computer Use.
                   <br />
                   Zero unchecked moves.
                 </>
@@ -280,22 +288,22 @@ export function ObsidianCinema({
             </h2>
             <p className="obsidian-lead st-3" style={{ marginTop: 18 }}>
               {zh
-                ? "Agent 可以直接读写本地仓库、跑完测试与编译构建；一旦涉及高危命令、发版签名或远端推送，本地安全护盾立刻挂起执行，并将审批卡片加密推送到你的桌面与 iPhone。"
-                : "Agents read repos, run tests, and build locally. The moment a privileged command triggers, 3pace pauses execution and dispatches a signed approval prompt to your Mac and iPhone."}
+                ? "Agent 可共享沙箱、浏览器或通过 Computer Use 直接操作你的实时 Mac 屏幕；同时将组织角色与执行特权彻底解耦——即便是 Owner 也不例外，涉及代码、对外通信、财务交易等 6 大高危权限域支持 >= N 多人多签审批。"
+                : "Agents share sandboxes, browsers, and live Mac screens via Computer Use—while organization roles are decoupled from execution privileges. Even Owners pass through 6 permission domains with >= N multi-sig approvals."}
             </p>
 
             <div className="dark-os-steps st-4">
               <div className={`dark-os-step ${osPhase === 0 && manualApprove === null ? "is-lit" : ""}`}>
                 <span>01</span>
-                <strong>{zh ? "本地只读检查自动通过" : "Read-only checks auto-pass"}</strong>
+                <strong>{zh ? "同屏沙箱、浏览器与只读检查实时可视" : "Live sandbox, browser & read checks"}</strong>
               </div>
               <div className={`dark-os-step ${!approved && (osPhase >= 1 || manualApprove === false) ? "is-warn" : ""}`}>
                 <span>02</span>
-                <strong>{zh ? "高危命令触发护盾拦截并推手机" : "Privileged shell paused & pushed"}</strong>
+                <strong>{zh ? "命中 6 大高危权限域自动挂起并发起多签" : "6 privileged domains trigger >= N multi-sig"}</strong>
               </div>
               <div className={`dark-os-step ${approved ? "is-ok" : ""}`}>
                 <span>03</span>
-                <strong>{zh ? "本人点击批准 · 签名令牌放行" : "Owner taps Approve · Signed resume"}</strong>
+                <strong>{zh ? "2/2 成员零明文推送签批 · 审计留痕放行" : "2/2 members approve · Logged & resumed"}</strong>
               </div>
             </div>
           </div>
@@ -332,11 +340,11 @@ export function ObsidianCinema({
                 <div className="dark-cmd-note">
                   {approved
                     ? zh
-                      ? "✓ 已校验来自 iPhone 的签名授权 · 发版 v0.1.20 推送完成"
-                      : "✓ Verified signed token from iPhone · Release v0.1.20 pushed"
+                      ? "✓ 已校验 2/2 多签授权令牌（Alex + Mia）· 发版 v0.1.20 推送完成"
+                      : "✓ Verified 2/2 multi-sig tokens (Alex + Mia) · Release v0.1.20 pushed"
                     : zh
-                      ? "⚠ 命中策略 [shell:release, git:push] · 已推送至你的 iPhone 等待确认"
-                      : "⚠ Matched [shell:release, git:push] · Waiting for your tap on iPhone"}
+                      ? "⚠ 命中策略 [code:release, multi-sig >= 2] · 已零明文推送至审批人 iPhone"
+                      : "⚠ Matched [code:release, multi-sig >= 2] · Zero-plaintext push sent"}
                 </div>
               </div>
             </div>

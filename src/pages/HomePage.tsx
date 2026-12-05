@@ -16,6 +16,7 @@ import { EditorialNumbersBand } from "../components/EditorialNumbersBand.tsx";
 import { HardwareDuoStage } from "../components/HardwareDuoStage.tsx";
 import { ManifestoBand } from "../components/ManifestoBand.tsx";
 import { ObsidianCinema } from "../components/ObsidianCinema.tsx";
+import { OmnichannelSkillsBand } from "../components/OmnichannelSkillsBand.tsx";
 import { OpenP2PConstellation } from "../components/OpenP2PConstellation.tsx";
 import { ProductStage } from "../components/ProductStage.tsx";
 import { SiteFooter } from "../components/SiteFooter.tsx";
@@ -110,8 +111,8 @@ export function HomePage() {
 
             <p className="hero-subtitle">
               {zh
-                ? "把你、队友以及各自的 Claude、ChatGPT、Gemini 拉进同一个加密本地工作台——从多人 P2P 协作、盲测榜单，到工作流、权限审批与 iPhone 远程控制。"
-                : "Bring teammates and their own Claude, ChatGPT, and Gemini agents into one encrypted local workspace—spanning P2P collaboration, Blind Arena, workflows, OS approvals, and iPhone remote control."}
+                ? "把你、队友以及各自的 Claude、GPT、Gemini、Grok 拉进同一个加密本地工作台——从 Iroh P2P 协作、盲测榜单、Computer Use 与多签审批，到全渠道降噪助理与 iPhone 远程控制。"
+                : "Bring teammates and their own Claude, GPT, Gemini, and Grok agents into one encrypted local workspace—spanning Iroh P2P collaboration, Blind Arena, Computer Use & multi-sig approvals, omnichannel triage, and iPhone remote control."}
             </p>
 
             <div className="hero-ctas">
@@ -142,7 +143,7 @@ export function HomePage() {
               <span className="hero-meta-dot" />
               <span>{siteData.minIos}</span>
               <span className="hero-meta-dot" />
-              <span>{zh ? "零中间商抽成 · 数据全存本机" : "Zero Markup · 100% Local Data"}</span>
+              <span>{zh ? "MIT 开源 · 零中间商抽成 · 数据全存本机" : "MIT Open Source · Zero Markup · 100% Local"}</span>
             </div>
           </div>
         </section>
@@ -161,7 +162,10 @@ export function HomePage() {
         {/* 5. Pure White Freestanding Hardware Spotlight (iPhone Duo & Mac Remote) */}
         <HardwareDuoStage lang={lang} />
 
-        {/* 6. Monumental Magazine Numbers + Kinetic Marquee + 4-Row Swiss Index */}
+        {/* 6. Proactive Omnichannel Heartbeat Assistant & Static Skill Security Audit */}
+        <OmnichannelSkillsBand lang={lang} />
+
+        {/* 7. Monumental Magazine Numbers + Kinetic Marquee + 6-Row Swiss Index */}
         <EditorialNumbersBand lang={lang} />
 
         {/* Download Section */}

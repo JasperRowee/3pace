@@ -8,6 +8,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import type { Lang } from "../i18n/useLang.ts";
+import { useFlagshipModels } from "../config/models.ts";
 import { ClaudeLogo, GeminiLogo, OpenAiLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
 import { DEMO_BOTS, RealBotAvatar, RealGroupAvatar, RealPersonAvatar } from "./RealAvatars.tsx";
 
@@ -20,6 +21,7 @@ const HERO_PHASE_COUNT = 4;
  */
 export function ProductStage({ lang }: { lang: Lang }) {
   const zh = lang === "zh";
+  const models = useFlagshipModels();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [scrollT, setScrollT] = useState(0);
   const [selectedRoom, setSelectedRoom] = useState<"nova" | "design" | "api">("nova");
@@ -296,7 +298,7 @@ export function ProductStage({ lang }: { lang: Lang }) {
                     <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
                       <ClaudeLogo size={13} />
                       <span style={{ fontWeight: 700 }}>Architect</span>
-                      <span style={{ color: "var(--ink-3)" }}>Claude Opus 4 · Alex</span>
+                      <span style={{ color: "var(--ink-3)" }}>{models.claude} · Alex</span>
                     </div>
                     <div
                       style={{
@@ -346,7 +348,7 @@ export function ProductStage({ lang }: { lang: Lang }) {
                     <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
                       <OpenAiLogo size={13} />
                       <span style={{ fontWeight: 700 }}>Reviewer</span>
-                      <span style={{ color: "var(--ink-3)" }}>ChatGPT o3 · Mia</span>
+                      <span style={{ color: "var(--ink-3)" }}>{models.openai} · Mia</span>
                     </div>
                     <div
                       style={{

@@ -136,12 +136,12 @@ export function HardwareDuoStage({ lang }: { lang: Lang }) {
 
             <div className="hardware-specs">
               <div className="st-5">
-                <strong>{zh ? "iPhone Duo 专属右侧导航" : "Bespoke iPhone Duo Rail"}</strong>
-                <span>{zh ? "悬浮竖向导航自然落在右侧状态栏正下方，拇指单手直达不挤占主屏" : "Floating vertical rail tucked cleanly under the Duo status bar for effortless thumb reach"}</span>
+                <strong>{zh ? "iPhone Duo 专属右侧导航与 14 种神经语音" : "iPhone Duo Rail & 14 Neural TTS Voices"}</strong>
+                <span>{zh ? "悬浮竖向导航自然落在右侧状态栏正下方，支持 14 种拟真音色语音播报与静默自动更新" : "Floating right-edge rail for thumb reach, plus 14 neural TTS voices and silent background updates"}</span>
               </div>
               <div className="st-6">
-                <strong>{zh ? "低延迟 P2P 实时投屏与触控" : "Low-Latency P2P Remote Stream"}</strong>
-                <span>{zh ? "局域网与 Tailnet 端到端直连，手机触控板 1:1 驱动 Mac 屏幕光标" : "Direct LAN/Tailnet screen streaming with 1:1 precision trackpad control"}</span>
+                <strong>{zh ? "零明文 APNs 推送 + P2P 实时远程触控" : "Zero-Plaintext APNs + P2P Mac Remote"}</strong>
+                <span>{zh ? "推送通道只发唤醒信号，正文绝不经云端，全部经由局域网 / Tailnet 加密直连拉取与 1:1 远程操控" : "APNs only wakes the device—zero message plaintext ever touches cloud relays; all sync & remote control run over encrypted LAN/Tailnet"}</span>
               </div>
             </div>
           </div>

@@ -15,12 +15,13 @@ import { BUILT_IN_THINKING_CATEGORIES } from "./thinkingConstants.ts";
 const NONE_CATEGORY = "__none__";
 const CUSTOM_CATEGORY = "__custom__";
 
-type PreviewTarget = "raw" | "claude" | "gpt" | "gemini";
+type PreviewTarget = "raw" | ModelFamily;
 
 const MODEL_FAMILY_OPTIONS: Array<{ value: ModelFamily; label: string; description: string }> = [
   { value: "claude", label: "Claude 家族 (claude)", description: "匹配 Claude Opus / Sonnet / Haiku 系列" },
   { value: "gpt", label: "GPT 家族 (gpt)", description: "匹配 GPT / Codex / OpenAI 推理系列" },
   { value: "gemini", label: "Gemini 家族 (gemini)", description: "匹配 Gemini / Antigravity 系列" },
+  { value: "grok", label: "Grok 家族 (grok)", description: "匹配 xAI Grok 系列模型" },
 ];
 
 const RULE_ACTION_OPTIONS: Array<{ value: SkillOverrideAction; label: string; description: string }> = [

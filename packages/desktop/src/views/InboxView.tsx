@@ -578,12 +578,11 @@ export function InboxView() {
 
           {activeTab === "reminders" ? (
             <>
-              {/* Top Summary Strip: 待处理审批统计 */}
+              {/* Top Summary Strip: 待处理审批统计 (clean flat hairline bar) */}
               <div
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
+                className="flex flex-wrap items-center justify-between gap-3 pb-3"
                 style={{
-                  background: "var(--bg-panel)",
-                  border: "0.5px solid var(--edge-hairline)",
+                  borderBottom: "0.5px solid var(--edge-hairline)",
                 }}
               >
                 <div className="flex flex-wrap items-center gap-4">
@@ -877,7 +876,7 @@ export function InboxView() {
                                     style={{
                                       fontSize: 11,
                                       fontWeight: 500,
-                                      background: "var(--bg-subtle)",
+                                      border: "0.5px solid var(--edge-hairline)",
                                       color: "var(--ink-secondary)",
                                     }}
                                   >
@@ -893,12 +892,11 @@ export function InboxView() {
                                 </div>
                                 {item.greeting ? (
                                   <blockquote
-                                    className="mt-2 rounded-[9px] px-3 py-2"
+                                    className="mt-2 pl-3 py-0.5"
                                     style={{
                                       fontSize: 12.5,
                                       lineHeight: 1.5,
                                       color: "var(--ink-secondary)",
-                                      background: "var(--bg-panel)",
                                       borderLeft: "2px solid var(--edge-strong)",
                                     }}
                                   >
@@ -1329,7 +1327,6 @@ export function InboxView() {
                               style={{
                                 fontSize: 11,
                                 fontWeight: 500,
-                                background: "var(--bg-subtle)",
                                 border: "0.5px solid var(--edge-hairline)",
                                 color: "var(--ink-secondary)",
                               }}
@@ -1375,10 +1372,9 @@ export function InboxView() {
 
                           {isExpanded && hasExtraBody ? (
                             <div
-                              className="mt-2 whitespace-pre-wrap rounded-[10px] px-3 py-2.5"
+                              className="mt-2.5 whitespace-pre-wrap pt-2.5"
                               style={{
-                                background: "var(--bg-panel)",
-                                border: "0.5px solid var(--edge-hairline)",
+                                borderTop: "0.5px solid var(--edge-hairline)",
                                 fontSize: 12.5,
                                 fontWeight: 400,
                                 lineHeight: 1.55,
@@ -1419,7 +1415,7 @@ export function InboxView() {
                               fontSize: 11.5,
                               fontWeight: activeFeedback === "always" ? 500 : 400,
                               background:
-                                activeFeedback === "always" ? "var(--ink-primary)" : "var(--bg-panel)",
+                                activeFeedback === "always" ? "var(--ink-primary)" : "transparent",
                               color:
                                 activeFeedback === "always" ? "var(--bg-canvas)" : "var(--ink-secondary)",
                               border:
@@ -1441,7 +1437,7 @@ export function InboxView() {
                               fontSize: 11.5,
                               fontWeight: activeFeedback === "less" ? 500 : 400,
                               background:
-                                activeFeedback === "less" ? "var(--ink-primary)" : "var(--bg-panel)",
+                                activeFeedback === "less" ? "var(--ink-primary)" : "transparent",
                               color:
                                 activeFeedback === "less" ? "var(--bg-canvas)" : "var(--ink-secondary)",
                               border:

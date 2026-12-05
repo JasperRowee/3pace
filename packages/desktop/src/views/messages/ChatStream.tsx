@@ -16,13 +16,16 @@ import type {
 } from "@3pace/shared";
 import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, botInk, cn } from "@3pace/ui";
 import {
-  ArrowRight,
   ArrowUp,
   AtSign,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock3,
+  Copy,
   FolderOpen,
+  Forward,
+  Layers,
   Mic,
   MoreHorizontal,
   PanelRight,
@@ -31,6 +34,7 @@ import {
   Search,
   Square,
   Terminal,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
@@ -61,6 +65,7 @@ import {
   buildGroupPatchForRhythm,
   resolveEffectiveRhythms,
 } from "./ComposerControls.tsx";
+import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
 import { buildLiveModelOptions, formatModelLabel, resolveAutoMatchedBot } from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
@@ -196,6 +201,8 @@ interface QueuedChatItem {
   recipientRouting?: GroupRecipientRouting;
   discussion?: DiscussionChannelState | null;
   rhythmId?: string | null;
+  loopEnabled?: boolean;
+  loopMaxRounds?: number | null;
   createdAt: number;
 }
 
@@ -452,8 +459,11 @@ export function ChatStream({
   // Bot Screen Modal target Bot ID
   const [screenModalBotId, setScreenModalBotId] = useState<string | null>(null);
 
-  // Per-thread armed workflow rhythm ID & DM read-only discussion state
+  // Per-thread armed workflow rhythm ID, loop settings, & DM read-only discussion state
   const [armedRhythmByThread, setArmedRhythmByThread] = useState<Record<string, string | null>>({});
+  const [loopOverrideByThread, setLoopOverrideByThread] = useState<
+    Record<string, { loopEnabled: boolean; loopMaxRounds: number | null }>
+  >({});
   const [dmDiscussionByThread, setDmDiscussionByThread] = useState<
     Record<string, DiscussionChannelState>
   >({});
@@ -466,6 +476,23 @@ export function ChatStream({
   // Pinned message jump cursor & flash highlight
   const [pinnedJumpCursor, setPinnedJumpCursor] = useState(0);
   const [flashMessageId, setFlashMessageId] = useState<string | null>(null);
+
+  // Multi-select mode & batch actions
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(() => new Set());
+  const [batchForwardTarget, setBatchForwardTarget] = useState<ForwardMessageTarget | null>(null);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [batchCopied, setBatchCopied] = useState(false);
+
+  // 0ms instant Live Draft Bubble state immediately upon Send
+  const [awaitingBotReply, setAwaitingBotReply] = useState<{
+    threadId: string;
+    botId?: string | null;
+    at: number;
+  } | null>(null);
+
+  const lastMarkedReadRef = useRef<string>("");
+  const batchCopyTimerRef = useRef<number | null>(null);
 
   const [liveEngines, setLiveEngines] = useState<EngineAccountStatus[]>([]);
 
@@ -517,6 +544,9 @@ export function ChatStream({
     setMentionDismissedDraft(null);
     setPinnedJumpCursor(0);
     setScreenModalBotId(null);
+    setMultiSelectMode(false);
+    setSelectedMessageIds(new Set());
+    setBatchForwardTarget(null);
   }, [currentThreadId]);
 
   // Fetch live engine models & quota on mount
@@ -759,6 +789,47 @@ export function ChatStream({
     [group, currentThreadId, updateGroup],
   );
 
+  // Sync per-thread loop override when group/thread snapshot updates externally
+  const serverLoopEnabled = Boolean(group ? (group.loopEnabled ?? thread?.loopEnabled) : thread?.loopEnabled);
+  const serverLoopMaxRounds: number | null =
+    group && group.loopMaxRounds !== undefined
+      ? group.loopMaxRounds
+      : thread && thread.loopMaxRounds !== undefined
+        ? thread.loopMaxRounds
+        : 10;
+
+  const activeLoopEnabled =
+    currentThreadId && Object.prototype.hasOwnProperty.call(loopOverrideByThread, currentThreadId)
+      ? loopOverrideByThread[currentThreadId]!.loopEnabled
+      : serverLoopEnabled;
+
+  const activeLoopMaxRounds: number | null =
+    currentThreadId && Object.prototype.hasOwnProperty.call(loopOverrideByThread, currentThreadId)
+      ? loopOverrideByThread[currentThreadId]!.loopMaxRounds
+      : serverLoopMaxRounds;
+
+  const handleChangeLoop = useCallback(
+    (next: { loopEnabled: boolean; loopMaxRounds: number | null }) => {
+      if (!currentThreadId) return;
+      setLoopOverrideByThread((prev) => ({ ...prev, [currentThreadId]: next }));
+      if (group) {
+        void updateGroup(group.id, {
+          loopEnabled: next.loopEnabled,
+          loopMaxRounds: next.loopMaxRounds,
+        });
+      } else {
+        void desktopApi
+          .patchThread(currentThreadId, {
+            loopEnabled: next.loopEnabled,
+            loopMaxRounds: next.loopMaxRounds,
+          })
+          .then(() => refreshSnapshot())
+          .catch(() => {});
+      }
+    },
+    [currentThreadId, group, updateGroup, refreshSnapshot],
+  );
+
   const effectiveGroupRouting = useMemo<GroupRecipientRouting>(() => {
     if (!group) return "auto";
     if (group.recipientRouting) return group.recipientRouting;
@@ -977,6 +1048,8 @@ export function ChatStream({
       recipientRouting: readyItem.recipientRouting,
       discussion: readyItem.discussion,
       rhythmId: readyItem.rhythmId,
+      loopEnabled: readyItem.loopEnabled,
+      loopMaxRounds: readyItem.loopMaxRounds,
     })
       .catch(() => {
         if (!isUnmountedRef.current) {
@@ -1291,14 +1364,14 @@ export function ChatStream({
                   bot={atom.candidate.bot}
                   size={15}
                   staticOnly
-                  bleed={false}
+                  bleed
                   title={null}
                 />
               ) : (
                 <PersonAvatar
                   name={atom.candidate.name}
                   avatarUrl={atom.candidate.friend?.avatarUrl}
-                  size={15}
+                  size={14}
                 />
               )}
             </span>
@@ -1523,18 +1596,62 @@ export function ChatStream({
     searchMatchIds.length > 0 ? Math.min(activeSearchIndex, searchMatchIds.length - 1) : 0;
   const activeSearchMatchId = searchMatchIds[safeSearchIndex] ?? null;
 
+  const pendingJumpRef = useRef<{ threadId: string; messageId: string } | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+
   const scrollToMessageById = useCallback((messageId: string, flash = false) => {
-    const el = document.getElementById(`msg-${messageId}`);
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(messageId)
+      : messageId.replace(/"/g, '\\"');
+    const el =
+      document.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`) ??
+      document.getElementById(`msg-${messageId}`);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     if (flash) {
-      setFlashMessageId(messageId);
-      window.setTimeout(() => {
-        setFlashMessageId((curr) => (curr === messageId ? null : curr));
-      }, 1600);
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+      setFlashMessageId(null);
+      window.requestAnimationFrame(() => {
+        setFlashMessageId(messageId);
+        flashTimerRef.current = window.setTimeout(() => {
+          flashTimerRef.current = null;
+          setFlashMessageId((curr) => (curr === messageId ? null : curr));
+        }, 1550);
+      });
     }
   }, []);
+
+  useEffect(() => {
+    const onJumpToMessage = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ threadId?: string; messageId?: string }>).detail;
+      if (!detail?.messageId) return;
+      if (detail.threadId && detail.threadId !== currentThreadIdRef.current) {
+        pendingJumpRef.current = { threadId: detail.threadId, messageId: detail.messageId };
+        openThread(detail.threadId);
+        return;
+      }
+      scrollToMessageById(detail.messageId, true);
+    };
+    window.addEventListener("3pace:jump-to-message", onJumpToMessage);
+    return () => {
+      window.removeEventListener("3pace:jump-to-message", onJumpToMessage);
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, [openThread, scrollToMessageById]);
+
+  useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || pending.threadId !== currentThreadId) return;
+    pendingJumpRef.current = null;
+    window.requestAnimationFrame(() => {
+      scrollToMessageById(pending.messageId, true);
+    });
+  }, [currentThreadId, messages.length, scrollToMessageById]);
 
   // Jump to last match when search query changes
   useEffect(() => {
@@ -1658,6 +1775,94 @@ export function ChatStream({
     },
     [togglePinMessage],
   );
+
+  const handleEnterMultiSelect = useCallback((messageId: string) => {
+    setMultiSelectMode(true);
+    setSelectedMessageIds(new Set([messageId]));
+  }, []);
+
+  const handleToggleSelectMessage = useCallback((messageId: string) => {
+    setSelectedMessageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) {
+        next.delete(messageId);
+      } else {
+        next.add(messageId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleExitMultiSelect = useCallback(() => {
+    setMultiSelectMode(false);
+    setSelectedMessageIds(new Set());
+  }, []);
+
+  useEffect(() => {
+    if (!multiSelectMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !document.querySelector(".tp-modal-backdrop")) {
+        e.preventDefault();
+        handleExitMultiSelect();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [multiSelectMode, handleExitMultiSelect]);
+
+  useEffect(() => {
+    return () => {
+      if (batchCopyTimerRef.current !== null) {
+        window.clearTimeout(batchCopyTimerRef.current);
+        batchCopyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Mark friend_dm / group threads read when viewing & when new incoming messages arrive
+  const latestMessageId = messages.length > 0 ? messages[messages.length - 1]!.id : null;
+  useEffect(() => {
+    if (!thread) return;
+    if (thread.kind !== "friend_dm" && thread.kind !== "group") return;
+    const threadId = thread.id;
+    let timerId: number | null = null;
+
+    const triggerRead = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const key = `${threadId}:${latestMessageId ?? "empty"}`;
+      if (lastMarkedReadRef.current === key) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (typeof document !== "undefined" && document.hidden) return;
+        lastMarkedReadRef.current = key;
+        void desktopApi.markThreadRead(threadId, latestMessageId);
+      }, 150);
+    };
+
+    triggerRead();
+    const onVisibilityOrFocus = () => triggerRead();
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+    };
+  }, [thread?.id, thread?.kind, latestMessageId]);
+
+  // Clear 0ms awaitingBotReply once a bot message appears or thread changes
+  useEffect(() => {
+    if (!awaitingBotReply) return;
+    if (awaitingBotReply.threadId !== currentThreadId) {
+      setAwaitingBotReply(null);
+      return;
+    }
+    const lastVisible = visibleMessages[visibleMessages.length - 1];
+    if (lastVisible && lastVisible.role === "bot" && (lastVisible.createdAt ?? 0) >= awaitingBotReply.at - 1000) {
+      setAwaitingBotReply(null);
+    }
+  }, [awaitingBotReply, currentThreadId, visibleMessages]);
 
   const handleResolveCardCallback = useCallback(
     (
@@ -1858,6 +2063,8 @@ export function ChatStream({
     const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
     const rhythmToSend = armedRhythmId;
     const modeToSend = workflowMode;
+    const loopEnabledToSend = activeLoopEnabled;
+    const loopMaxRoundsToSend = activeLoopMaxRounds;
 
     setDraft("");
     setCaretIndex(0);
@@ -1883,6 +2090,8 @@ export function ChatStream({
           recipientRouting: routingToSend,
           discussion: discussionToSend,
           rhythmId: rhythmToSend,
+          loopEnabled: loopEnabledToSend,
+          loopMaxRounds: loopMaxRoundsToSend,
           createdAt: Date.now(),
         },
       ]);
@@ -1899,6 +2108,17 @@ export function ChatStream({
             : undefined
         : undefined;
 
+    const expectsBotReply =
+      thread.kind === "bot_dm" ||
+      (thread.kind === "group" && Boolean(singleRoutedBotId || targetIds.length > 0));
+    if (expectsBotReply) {
+      setAwaitingBotReply({
+        threadId: sendThreadId,
+        botId: dmBot?.id ?? singleRoutedBotId ?? targetIds[0] ?? null,
+        at: Date.now(),
+      });
+    }
+
     try {
       await sendMessage(sendThreadId, finalText, {
         replyToId: rep?.id ?? null,
@@ -1909,8 +2129,11 @@ export function ChatStream({
         recipientRouting: routingToSend,
         discussion: discussionToSend,
         rhythmId: rhythmToSend,
+        loopEnabled: loopEnabledToSend,
+        loopMaxRounds: loopMaxRoundsToSend,
       });
     } catch {
+      setAwaitingBotReply(null);
       // Roll back draft, attachments, replyTo, and contextCapsule cleanly on failure
       if (!isUnmountedRef.current && currentThreadIdRef.current === sendThreadId) {
         setDraft((curr) => (curr ? curr : rawDraft));
@@ -1939,6 +2162,8 @@ export function ChatStream({
         recipientRouting: item.recipientRouting,
         discussion: item.discussion,
         rhythmId: item.rhythmId,
+        loopEnabled: item.loopEnabled,
+        loopMaxRounds: item.loopMaxRounds,
       });
     } catch {
       if (!isUnmountedRef.current) {
@@ -1957,27 +2182,6 @@ export function ChatStream({
     setAttachedCapsule(item.contextCapsule);
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
-    });
-  };
-
-  const handleTransitionDiscussionToWorkflow = () => {
-    handleChangeDiscussion({ ...activeDiscussion, enabled: false });
-    const preferredRhythm =
-      effectiveRhythms.find((r) => r.id === "smart" || r.name === "智能") ??
-      effectiveRhythms.find((r) => r.id === "daily" || r.name === "日常任务") ??
-      effectiveRhythms[0];
-    if (preferredRhythm) {
-      handleChangeArmedRhythm(preferredRhythm.id);
-    }
-    const nextText = "按刚才讨论确认的方案执行落地";
-    setDraft(nextText);
-    setCaretIndex(nextText.length);
-    window.requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextText.length, nextText.length);
-      }
     });
   };
 
@@ -2167,10 +2371,6 @@ export function ChatStream({
     snapshot.needsYou.some((n) => n.threadId === thread.id) ||
     snapshot.taskLines.some((tl) => tl.threadId === thread.id && tl.status === "running");
 
-  const lastMessage = messages[messages.length - 1];
-  const showDiscussionExecutePill =
-    activeDiscussion.enabled && Boolean(lastMessage && lastMessage.role === "bot") && !isThreadBusy;
-
   const streamingMessageIds = (() => {
     const ids = new Set<string>();
     if (messages.length === 0) return ids;
@@ -2220,6 +2420,79 @@ export function ChatStream({
   })();
 
   const latestPinned = pinnedMessages[pinnedMessages.length - 1];
+
+  const orderedSelectedMessages = visibleMessages.filter((m) => selectedMessageIds.has(m.id));
+
+  const handleBatchForward = (mode: "separate" | "merged") => {
+    if (orderedSelectedMessages.length === 0) return;
+    setBatchForwardTarget({
+      sourceThreadId: thread.id,
+      messageIds: orderedSelectedMessages.map((m) => m.id),
+      mode,
+    });
+  };
+
+  const handleBatchCopy = () => {
+    if (orderedSelectedMessages.length === 0) return;
+    const text = orderedSelectedMessages
+      .map((m) => {
+        const sender = m.senderName || (m.role === "user" ? snapshot.me.name || "我" : "AI");
+        return `${sender}: ${m.text}`;
+      })
+      .join("\n\n");
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setBatchCopied(true);
+        if (batchCopyTimerRef.current !== null) {
+          window.clearTimeout(batchCopyTimerRef.current);
+        }
+        batchCopyTimerRef.current = window.setTimeout(() => {
+          batchCopyTimerRef.current = null;
+          setBatchCopied(false);
+        }, 1200);
+      })
+      .catch(() => {});
+  };
+
+  const handleBatchDelete = async () => {
+    if (orderedSelectedMessages.length === 0 || batchDeleting) return;
+    setBatchDeleting(true);
+    try {
+      await Promise.all(
+        orderedSelectedMessages.map((m) => desktopApi.deleteMessage(thread.id, m.id)),
+      );
+      await refreshSnapshot();
+      handleExitMultiSelect();
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
+  const isAwaitingInstantDraft = Boolean(
+    awaitingBotReply &&
+      awaitingBotReply.threadId === thread.id &&
+      Date.now() - awaitingBotReply.at < 30_000,
+  );
+  const showInstantLiveDraft =
+    hasActiveSuppressedPlanning ||
+    isAwaitingInstantDraft ||
+    (isThreadBusy &&
+      visibleMessages.length > 0 &&
+      visibleMessages[visibleMessages.length - 1]?.role === "user");
+
+  const instantLiveDraftBot = (() => {
+    const suppressedBotId = suppressedPendingMessages[suppressedPendingMessages.length - 1]?.senderBotId;
+    if (suppressedBotId && botMap.has(suppressedBotId)) return botMap.get(suppressedBotId);
+    if (awaitingBotReply?.botId && botMap.has(awaitingBotReply.botId)) {
+      return botMap.get(awaitingBotReply.botId);
+    }
+    if (dmBot) return dmBot;
+    return (
+      memberBots.find((b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting") ??
+      memberBots[0]
+    );
+  })();
 
   return (
     <section
@@ -2499,6 +2772,13 @@ export function ChatStream({
               isFlashHighlighted={flashMessageId === msg.id}
               isStreaming={streamingMessageIds.has(msg.id)}
               showWakeMember={wakeMemberMessageIds.has(msg.id)}
+              threadKind={thread.kind}
+              threadTargetId={thread.targetId}
+              readReceipts={thread.readReceipts}
+              multiSelectMode={multiSelectMode}
+              isSelected={selectedMessageIds.has(msg.id)}
+              onToggleSelect={handleToggleSelectMessage}
+              onEnterMultiSelect={handleEnterMultiSelect}
               onReply={handleReplyMessage}
               onTogglePin={handleTogglePinMessage}
               onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
@@ -2513,30 +2793,52 @@ export function ChatStream({
             />
           ))}
 
-          {/* Quiet Inline Confirm-Before-Render Planning Indicator (no premature left-side bot avatar/card jump) */}
-          {hasActiveSuppressedPlanning ||
-          (isThreadBusy &&
-            visibleMessages.length > 0 &&
-            visibleMessages[visibleMessages.length - 1]?.role === "user") ? (
-            <div className="flex items-center justify-between gap-3 py-1 pl-1">
-              <div className="flex min-w-0 items-center gap-2 text-[12px] text-[var(--ink-tertiary)]">
-                <span
-                  aria-hidden="true"
-                  className="inline-block h-[6px] w-[6px] shrink-0 rounded-full animate-pulse"
-                  style={{ background: "var(--ink-tertiary)" }}
-                />
-                <span className="truncate">正在规划与确认方案…</span>
-              </div>
-              {isThreadBusy ? (
-                <button
-                  type="button"
-                  disabled={stopping}
-                  onClick={() => void handleStop()}
-                  className="shrink-0 border-0 bg-transparent px-1.5 py-0.5 text-[11.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                >
-                  {stopping ? "停止中…" : "停止"}
-                </button>
+          {/* 0ms Instant Live Draft Bubble (no bare unbubbled text flash) */}
+          {showInstantLiveDraft ? (
+            <div className="flex w-full min-w-0 flex-col gap-1.5">
+              {instantLiveDraftBot ? (
+                <div className="flex items-center gap-2" style={{ paddingLeft: 36 }}>
+                  <span className="text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
+                    {instantLiveDraftBot.name}
+                  </span>
+                </div>
               ) : null}
+              <div className="flex items-end gap-2">
+                <div className="shrink-0" style={{ width: 28 }}>
+                  {instantLiveDraftBot ? (
+                    <BotAvatar bot={instantLiveDraftBot} size={28} />
+                  ) : (
+                    <div
+                      className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
+                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      AI
+                    </div>
+                  )}
+                </div>
+                <div
+                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] items-center gap-3 rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5"
+                  style={{ fontSize: 13, lineHeight: 1.45, color: "var(--ink-secondary)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-primary)]/70 animate-pulse"
+                    />
+                    <span className="truncate font-medium">正在规划与确认方案…</span>
+                  </div>
+                  {isThreadBusy ? (
+                    <button
+                      type="button"
+                      disabled={stopping}
+                      onClick={() => void handleStop()}
+                      className="shrink-0 rounded-full border-0 bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                    >
+                      {stopping ? "停止中…" : "停止"}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
@@ -2548,7 +2850,69 @@ export function ChatStream({
         style={{ paddingRight: rightFloatingInset }}
       >
         <div className={COLUMN}>
-          {isRemovedByPeer ? (
+          {multiSelectMode ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[18px] px-4 py-2.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-float)",
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                  已选 {orderedSelectedMessages.length} 条
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={orderedSelectedMessages.length === 0}
+                  onClick={() => handleBatchForward("separate")}
+                  className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full border-0 bg-[var(--bg-subtle)] px-3 text-[12px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+                >
+                  <Forward size={13} />
+                  <span>逐条转发</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={orderedSelectedMessages.length === 0}
+                  onClick={() => handleBatchForward("merged")}
+                  className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full border-0 bg-[var(--bg-subtle)] px-3 text-[12px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+                >
+                  <Layers size={13} />
+                  <span>合并转发</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={orderedSelectedMessages.length === 0}
+                  onClick={handleBatchCopy}
+                  className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full border-0 bg-[var(--bg-subtle)] px-3 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-45"
+                >
+                  {batchCopied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{batchCopied ? "已复制" : "复制"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={orderedSelectedMessages.length === 0 || batchDeleting}
+                  onClick={() => void handleBatchDelete()}
+                  className="tp-press inline-flex h-[30px] items-center gap-1.5 rounded-full border-0 bg-[var(--bg-subtle)] px-3 text-[12px] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+                  style={{ color: "var(--status-danger)" }}
+                >
+                  <Trash2 size={13} />
+                  <span>{batchDeleting ? "删除中…" : "删除"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExitMultiSelect}
+                  className="tp-press inline-flex h-[30px] items-center gap-1 rounded-full border-0 bg-transparent px-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  <X size={13} />
+                  <span>取消</span>
+                </button>
+              </div>
+            </div>
+          ) : isRemovedByPeer ? (
             <div
               className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] px-4 py-3"
               style={{
@@ -2622,26 +2986,6 @@ export function ChatStream({
                   </div>
                 </div>
               ))}
-            </div>
-          ) : null}
-
-          {/* 1-Click Discussion-to-Workflow Execution Pill */}
-          {showDiscussionExecutePill ? (
-            <div className="mb-1.5 flex items-center px-1">
-              <button
-                type="button"
-                onClick={handleTransitionDiscussionToWorkflow}
-                className="tp-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium cursor-pointer transition-colors hover:opacity-90"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-strong)",
-                  color: "var(--ink-primary)",
-                  boxShadow: "var(--shadow-xs)",
-                }}
-              >
-                <span>按刚才讨论结论转入工作流执行</span>
-                <ArrowRight size={11.5} />
-              </button>
             </div>
           ) : null}
 
@@ -3024,10 +3368,13 @@ export function ChatStream({
                 skills={snapshot.skills}
                 coreWorkflows={effectiveRhythms}
                 armedRhythmId={armedRhythmId}
+                loopEnabled={activeLoopEnabled}
+                loopMaxRounds={activeLoopMaxRounds}
                 discussion={activeDiscussion}
                 thinkingPresets={thinkingPresets}
                 activeThinkingPreset={activeThinkingPreset}
                 onChangeArmedRhythm={handleChangeArmedRhythm}
+                onChangeLoop={handleChangeLoop}
                 onChangeDiscussion={handleChangeDiscussion}
                 onUpdateBot={updateBot}
                 onUpdateGroup={updateGroup}
@@ -3283,6 +3630,14 @@ export function ChatStream({
             },
           },
         ]}
+      />
+      <ForwardMessageModal
+        target={batchForwardTarget}
+        currentThreadId={thread.id}
+        onClose={() => setBatchForwardTarget(null)}
+        onForwarded={() => {
+          handleExitMultiSelect();
+        }}
       />
     </section>
   );

@@ -20,7 +20,6 @@ const PACK_SCALE: Record<2 | 3 | 4, number> = {
 };
 /** How much of its box a generated mascot's body spans. */
 const MASCOT_FILL = 0.6;
-const MASK_SCALE = 4;
 
 function slotsFor(count: number, size: number): Slot[] {
   if (count <= 0) return [];
@@ -126,42 +125,58 @@ function outlineOf(bot: BotAvatarSource, size: number): string | null {
   return outline;
 }
 
-/** Builds a native inline SVG cutout path string for mask layers (zero CSS data-URI bitmap resampling). */
-function buildNativeMaskContent(
+/** Builds a native inline SVG cutout mask + smooth dilation filter (unique IDs per layer, zero collisions). */
+function buildNativeMaskArtifacts(
   faces: readonly Face[],
   index: number,
   ring: number,
   canvasSize: number,
-): string | null {
+  uid: string,
+): { filterDef: string | null; maskDef: string; maskId: string } | null {
   const front = faces.slice(index + 1);
   if (front.length === 0) return null;
-  const strokeWidth = round(Math.max(1.6, ring * 2));
+
+  const maskPad = Math.round(canvasSize * 0.35);
+  const maskSpan = Math.round(canvasSize * 1.7);
+  const maskId = `ga-mask-${uid}-${index}`;
+  const growFilterId = `ga-grow-${uid}-${index}`;
+
   const mascots = front
     .filter((f) => f.outline !== null)
-    .map((f) => {
-      const vectorCut = (f.outline ?? "")
-        .replace(/\sfill="[^"]*"/g, "")
-        .replace(/\sstroke="[^"]*"/g, "")
-        .replace(/\sstroke-width="[^"]*"/g, "")
-        .replace(
-          /<path\b/g,
-          `<path fill="#000" stroke="#000" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"`,
-        );
-      return `<svg x="${f.box.left}" y="${f.box.top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${vectorCut}</svg>`;
+    .map((f, j) => {
+      // Substitute canonical ID with a globally unique per-instance, per-mask, per-front-layer ID
+      const uniqueOutline = (f.outline ?? "")
+        .split(CANONICAL_MASCOT_SVG_ID)
+        .join(`ga-mo-${uid}-${index}-${j}`);
+      return `<svg x="${f.box.left}" y="${f.box.top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${uniqueOutline}</svg>`;
     });
+
   const photos = front
     .filter((f) => f.outline === null)
     .map(
       ({ slot }) =>
-        `<circle cx="${slot.left + slot.size / 2}" cy="${slot.top + slot.size / 2}" r="${slot.size / 2 + ring}" fill="#000"/>`,
+        `<circle cx="${slot.left + slot.size / 2}" cy="${slot.top + slot.size / 2}" r="${round(slot.size / 2 + ring)}" fill="#000"/>`,
     );
-  const maskPad = Math.round(canvasSize * 0.3);
-  const maskSpan = Math.round(canvasSize * 1.6);
-  return (
+
+  // Smooth isotropic silhouette dilation via Gaussian blur + alpha threshold + black flood composite
+  const blurStdDev = round(Math.max(0.65, ring * 0.65));
+  const filterDef = mascots.length
+    ? `<filter id="${growFilterId}" filterUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}" color-interpolation-filters="sRGB">` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="${blurStdDev}" result="blur"/>` +
+      `<feComponentTransfer in="blur" result="dilated"><feFuncA type="linear" slope="16" intercept="-0.5"/></feComponentTransfer>` +
+      `<feFlood flood-color="#000000" result="cutColor"/>` +
+      `<feComposite in="cutColor" in2="dilated" operator="in"/>` +
+      `</filter>`
+    : null;
+
+  const maskInner =
     `<rect x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}" fill="#fff"/>` +
-    (mascots.length ? `<g>${mascots.join("")}</g>` : "") +
-    photos.join("")
-  );
+    (mascots.length ? `<g filter="url(#${growFilterId})">${mascots.join("")}</g>` : "") +
+    photos.join("");
+
+  const maskDef = `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}">${maskInner}</mask>`;
+
+  return { filterDef, maskDef, maskId };
 }
 
 export interface GroupAvatarProps {
@@ -214,16 +229,14 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
 
   shown.forEach((bot, i) => {
     const { box, slot } = faces[i]!;
-    const maskId = `gmask-${uid}-${i}`;
-    const maskInner = buildNativeMaskContent(faces, i, ring, size);
-    if (maskInner) {
-      const maskPad = Math.round(size * 0.3);
-      const maskSpan = Math.round(size * 1.6);
-      defsHtml.push(
-        `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}">${maskInner}</mask>`,
-      );
+    const maskArtifacts = buildNativeMaskArtifacts(faces, i, ring, size, uid);
+    if (maskArtifacts) {
+      if (maskArtifacts.filterDef) {
+        defsHtml.push(maskArtifacts.filterDef);
+      }
+      defsHtml.push(maskArtifacts.maskDef);
     }
-    const maskAttr = maskInner ? ` mask="url(#${maskId})"` : "";
+    const maskAttr = maskArtifacts ? ` mask="url(#${maskArtifacts.maskId})"` : "";
 
     if (hasPhoto(bot) && bot.avatarUrl) {
       const clipId = `gclip-${uid}-${i}`;

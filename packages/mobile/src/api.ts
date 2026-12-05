@@ -68,9 +68,18 @@ export interface MobileApiClient {
     text: string,
     contextCapsule?: FileContextCapsule | null,
     attachments?: ChatAttachment[],
-    options?: { replyToId?: string; workMode?: "chat" | "dispatch"; dispatchStrategy?: string },
+    options?: {
+      replyToId?: string;
+      workMode?: "chat" | "dispatch";
+      dispatchStrategy?: string;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
+    },
   ) => Promise<boolean>;
   stopThread: (threadId: string, botId?: string) => Promise<boolean>;
+  fireWakeup: (wakeupId: string, triggerSummary?: string) => Promise<boolean>;
+  cancelWakeup: (wakeupId: string) => Promise<boolean>;
+  controlThreadLoop: (threadId: string, action: "pause" | "resume" | "stop") => Promise<boolean>;
   uploadAttachment: (file: File) => Promise<ChatAttachment | null>;
   lookupP2pProfile: (irohNodeId: string) => Promise<{ name?: string; avatarUrl?: string | null; online?: boolean } | null>;
   updateMe: (patch: {
@@ -89,8 +98,15 @@ export interface MobileApiClient {
   } | null>;
   updateThreadFlags: (
     threadId: string,
-    patch: { hidden?: boolean; pinned?: boolean; markRead?: boolean },
+    patch: {
+      hidden?: boolean;
+      pinned?: boolean;
+      markRead?: boolean;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
+    },
   ) => Promise<boolean>;
+  markThreadRead: (threadId: string, lastReadMessageId?: string | null) => Promise<boolean>;
   resolveActionCard: (
     cardId: string,
     resolution: Exclude<ActionCardPayload["status"], "pending">,
@@ -109,6 +125,12 @@ export interface MobileApiClient {
     text?: string;
     attachments?: ChatAttachment[];
   }) => Promise<{ ok: boolean; error?: string }>;
+  forwardMessagesBatch: (payload: {
+    messageIds: string[];
+    mode: "separate" | "merged";
+    targetThreadId: string;
+    sourceThreadId?: string;
+  }) => Promise<{ ok: boolean; count?: number; error?: string }>;
   fetchArtifactContent: (id: string) => Promise<ArtifactPreviewMeta | null>;
   approveTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
   cancelTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -172,6 +194,8 @@ export interface MobileApiClient {
       workflowMode?: Group["workflowMode"];
       specEnabled?: boolean;
       requirePlanApproval?: boolean;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
       discussionState?: DiscussionChannelState | null;
     },
   ) => Promise<boolean>;
@@ -209,6 +233,7 @@ export interface MobileApiClient {
   clearThread: (threadId: string) => Promise<boolean>;
   compactThread: (threadId: string) => Promise<boolean>;
   togglePinMessage: (threadId: string, messageId: string, pinned: boolean) => Promise<boolean>;
+  toggleMessageReaction: (threadId: string, msgId: string, emoji: string) => Promise<boolean>;
   deleteMessage: (threadId: string, messageId: string) => Promise<boolean>;
   markInboxRead: (itemId: string) => Promise<boolean>;
   markInboxReadBatch: (payload: {
@@ -507,6 +532,8 @@ export function createMobileApi(
           ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
           ...(options?.workMode ? { workMode: options.workMode } : {}),
           ...(options?.dispatchStrategy ? { dispatchStrategy: options.dispatchStrategy } : {}),
+          ...(typeof options?.loopEnabled === "boolean" ? { loopEnabled: options.loopEnabled } : {}),
+          ...(options && "loopMaxRounds" in options ? { loopMaxRounds: options.loopMaxRounds } : {}),
         }),
       });
       await refresh();
@@ -517,6 +544,32 @@ export function createMobileApi(
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/stop`, {
         method: "POST",
         body: JSON.stringify(botId ? { botId } : {}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async fireWakeup(wakeupId, triggerSummary) {
+      const res = await requestJson(`${base}/api/wakeups/${encodeURIComponent(wakeupId)}/fire`, {
+        method: "POST",
+        body: JSON.stringify(triggerSummary ? { triggerSummary } : {}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async cancelWakeup(wakeupId) {
+      const res = await requestJson(`${base}/api/wakeups/${encodeURIComponent(wakeupId)}`, {
+        method: "DELETE",
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async controlThreadLoop(threadId, action) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/loop/control`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
       });
       await refresh();
       return res.ok;
@@ -586,6 +639,14 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async markThreadRead(threadId, lastReadMessageId) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/read`, {
+        method: "POST",
+        body: JSON.stringify(lastReadMessageId ? { lastReadMessageId } : {}),
+      });
+      return res.ok;
+    },
+
     async resolveActionCard(cardId, resolution) {
       const res = await requestJson(
         `${base}/api/action-cards/${encodeURIComponent(cardId)}/resolve`,
@@ -640,6 +701,31 @@ export function createMobileApi(
         return { ok: false, error: data?.error ?? "转发失败" };
       } catch {
         return { ok: false, error: "网络异常，转发失败" };
+      }
+    },
+
+    async forwardMessagesBatch(payload) {
+      try {
+        const res = await fetch(`${base}/api/messages/forward`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          count?: number;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, count: data?.count };
+        }
+        return { ok: false, error: data?.error ?? "批量转发失败" };
+      } catch {
+        return { ok: false, error: "网络异常，批量转发失败" };
       }
     },
 
@@ -1023,6 +1109,18 @@ export function createMobileApi(
         {
           method: "PATCH",
           body: JSON.stringify({ pinned }),
+        },
+      );
+      await refresh();
+      return res.ok;
+    },
+
+    async toggleMessageReaction(threadId, msgId, emoji) {
+      const res = await requestJson(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(msgId)}/reactions`,
+        {
+          method: "POST",
+          body: JSON.stringify({ emoji }),
         },
       );
       await refresh();

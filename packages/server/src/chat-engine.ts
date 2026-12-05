@@ -52,8 +52,17 @@ import {
   recordMidFlightSteeringNote,
   registerAssignmentTurnScheduler,
 } from "./runtime/assignments.ts";
+import {
+  onLoopBotTurnFinished,
+  registerLoopRoundDispatcher,
+  startThreadLoop,
+} from "./runtime/loop-engine.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
+import {
+  notifyBotCompletedForWakeups,
+  registerWakeupDispatcher,
+} from "./runtime/wakeups.ts";
 import {
   applySheetCenterAndOps,
   isPathInsideAnyRoot,
@@ -418,6 +427,29 @@ export interface PickRespondingBotOptions {
   workflowFirstBotId?: string | null;
 }
 
+function inferEngineForModelSlug(rawSlug: string, fallbackEngine: Bot["engine"]): Bot["engine"] {
+  const s = rawSlug.trim().toLowerCase();
+  if (!s) return fallbackEngine;
+  if (/(claude|fable|opus|sonnet|haiku)/.test(s)) return "claude";
+  if (/(gemini)/.test(s)) {
+    return fallbackEngine === "gemini" || fallbackEngine === "antigravity" || fallbackEngine === "antigravity-acp"
+      ? fallbackEngine
+      : "gemini";
+  }
+  if (/(gpt|codex|o3|o4)/.test(s)) return fallbackEngine === "openai" ? "openai" : "codex";
+  if (/(grok)/.test(s)) return "grok";
+  if (/(deepseek)/.test(s)) return "deepseek";
+  if (/(kimi)/.test(s)) return "kimi";
+  if (/(qwen)/.test(s)) return "qwen";
+  if (/(glm)/.test(s)) return "glm";
+  if (/(minimax|hailuo)/.test(s)) return "minimax";
+  if (/(muse)/.test(s)) return "muse";
+  if (/(step)/.test(s)) return "step";
+  if (/(hunyuan|hy4)/.test(s)) return "hunyuan";
+  if (/(doubao|seed)/.test(s)) return "doubao";
+  return fallbackEngine;
+}
+
 export function pickRespondingBot(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -518,9 +550,28 @@ export function pickRespondingBot(
         return bot.engine === "gemini" || bot.engine === "antigravity" || bot.engine === "antigravity-acp";
       }
       if (/(gpt|codex|o3|o4)/.test(slugLower)) return bot.engine === "codex" || bot.engine === "openai";
+      if (/(grok)/.test(slugLower)) return bot.engine === "grok";
+      if (/(deepseek)/.test(slugLower)) return bot.engine === "deepseek";
+      if (/(kimi)/.test(slugLower)) return bot.engine === "kimi";
+      if (/(qwen)/.test(slugLower)) return bot.engine === "qwen";
+      if (/(glm)/.test(slugLower)) return bot.engine === "glm";
+      if (/(minimax|hailuo)/.test(slugLower)) return bot.engine === "minimax";
       return false;
     };
-    return idleGroupBots.find(compatMatch) ?? groupBots.find(compatMatch) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
+    const compatBot = idleGroupBots.find(compatMatch) ?? groupBots.find(compatMatch);
+    if (compatBot) {
+      return rawSlug ? { ...compatBot, model: rawSlug } : compatBot;
+    }
+    // No group bot matches that model/engine: do NOT silently run an unrelated model.
+    // Pick the first available local/group bot and override its model & inferred engine cleanly.
+    const fallbackBot = idleGroupBots[0] ?? groupBots[0] ?? null;
+    if (!fallbackBot) return null;
+    if (!rawSlug) return fallbackBot;
+    return {
+      ...fallbackBot,
+      engine: inferEngineForModelSlug(rawSlug, fallbackBot.engine),
+      model: rawSlug,
+    };
   }
 
   if (effectiveRouting === "by_member") {
@@ -919,10 +970,121 @@ registerAssignmentTurnScheduler((store, params) => {
   );
 });
 
+registerWakeupDispatcher((store, wakeup, triggerSummary) => {
+  const snap = store.getSnapshot();
+  const bot = snap.bots.find((b) => b.id === wakeup.subscriberBotId);
+  const thread = snap.threads.find((t) => t.id === wakeup.threadId);
+  if (!bot || !thread || bot.isRemoteFriendBot === true) return;
+  const prompt = [
+    `[事件驱动唤醒触发 · ${wakeup.triggerKind}]`,
+    `触发摘要：${triggerSummary}`,
+    "",
+    "[预设指令]",
+    wakeup.instruction,
+  ].join("\n");
+
+  if (process.env.THREE_PACE_TEST_MODE === "1") {
+    store.mutate("wakeup_bot_dispatched_test", (draft, helpers) => {
+      const targetThread = draft.threads.find((t) => t.id === wakeup.threadId);
+      const replyMsg: Message = {
+        id: makeId("msg"),
+        threadId: wakeup.threadId,
+        role: "bot",
+        senderBotId: bot.id,
+        senderName: bot.name,
+        kind: "text",
+        text: `${bot.name} 已被唤醒（${wakeup.triggerKind}）：${wakeup.instruction}`,
+        createdAt: Date.now(),
+      };
+      (draft.messagesByThread[wakeup.threadId] ??= []).push(replyMsg);
+      if (targetThread) {
+        targetThread.lastMessagePreview = replyMsg.text.slice(0, 120);
+        targetThread.lastMessageAt = replyMsg.createdAt;
+      }
+      helpers.emitMessage(replyMsg);
+    });
+    return;
+  }
+
+  const isGroup = thread.kind === "group";
+  const syntheticTriggerMsg: Message = {
+    id: makeId("msg"),
+    threadId: wakeup.threadId,
+    role: "system",
+    senderName: "事件唤醒引擎",
+    kind: "text",
+    text: prompt,
+    createdAt: Date.now(),
+  };
+  enqueueBotTurn(store, bot.id, wakeup.threadId, () =>
+    runQueuedBotAiTurn(store, {
+      threadId: wakeup.threadId,
+      bot,
+      userMsg: syntheticTriggerMsg,
+      promptText: prompt,
+      isGroup,
+      allowConcurrentInThread: isGroup,
+      omitReplyTo: true,
+      onTurnComplete: (info: TurnCompleteInfo) => {
+        handleBotTurnCompleteHandoff(store, info, {
+          handoffDepth: 0,
+          visitedBotIds: new Set([bot.id]),
+          senderUserId: snap.me.id,
+          isDispatchMode: false,
+          dispatchStrategy: "auto",
+          leadBotId: bot.id,
+        });
+      },
+    }),
+  );
+});
+
+registerLoopRoundDispatcher((store, input) => {
+  const snap = store.getSnapshot();
+  const bot = snap.bots.find((b) => b.id === input.botId);
+  const thread = snap.threads.find((t) => t.id === input.threadId);
+  if (!bot || !thread || bot.isRemoteFriendBot === true) return;
+  if (process.env.THREE_PACE_TEST_MODE === "1") return;
+  const isGroup = thread.kind === "group";
+  const syntheticUserMsg: Message = {
+    id: makeId("msg"),
+    threadId: input.threadId,
+    role: "system",
+    senderName: "持续循环引擎",
+    kind: "text",
+    text: input.promptText,
+    createdAt: Date.now(),
+  };
+  enqueueBotTurn(store, bot.id, input.threadId, () =>
+    runQueuedBotAiTurn(store, {
+      threadId: input.threadId,
+      bot,
+      userMsg: syntheticUserMsg,
+      promptText: input.promptText,
+      isGroup,
+      allowConcurrentInThread: isGroup,
+      taskLineId: input.taskLineId,
+      omitReplyTo: true,
+      onTurnComplete: (info: TurnCompleteInfo) => {
+        handleBotTurnCompleteHandoff(store, info, {
+          handoffDepth: 0,
+          visitedBotIds: new Set([bot.id]),
+          senderUserId: snap.me.id,
+          isDispatchMode: false,
+          dispatchStrategy: "auto",
+          leadBotId: bot.id,
+          parentTaskLineId: input.taskLineId,
+        });
+      },
+    }),
+  );
+});
+
 const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> = {
   auto: "自动选择最匹配的讨论推进方式，给出清晰结论与方案权衡。",
+  listen_collect: "倾听收集模式：只读倾听用户的想法与碎片信息，帮你整理要点、提炼结构、记录待办，不急于下结论、不擅自修改文件或派发任务，等待你进一步指示。",
   free: "自由讨论：围绕议题敞开分析可行方案、边界条件与风险取舍。",
-  listen: "倾听收敛：聚焦归纳核心共识、关键分歧与待决事项，保持克制精炼。",
+  listen: "倾听收集模式：只读倾听用户的想法与碎片信息，帮你整理要点、提炼结构、记录待办，不急于下结论、不擅自修改文件或派发任务，等待你进一步指示。",
   research_first: "先调研后发言：先基于现有代码、文档与事实上下文核实依据，再输出分析结论。",
   parallel: "多视角并行评审：独立给出你的专业判断、潜在盲点与建议，不迎合或重复他人观点。",
   interview: "访谈对齐：每次提出 1–3 个决定架构或业务走向的关键问题，协助用户收敛决策。",
@@ -1811,6 +1973,19 @@ function handleBotTurnCompleteHandoff(
     summary: info.finalText.trim().slice(0, 1000),
   });
 
+  if (!info.aborted) {
+    notifyBotCompletedForWakeups(store, info.threadId, info.bot.id, info.finalText);
+  }
+
+  const loopResult = onLoopBotTurnFinished(store, {
+    threadId: info.threadId,
+    botId: info.bot.id,
+    taskLineId: info.taskLineId ?? chain.parentTaskLineId ?? null,
+    finalText: info.finalText,
+    aborted: info.aborted,
+  });
+  if (loopResult?.ok) return;
+
   if (info.aborted) return;
   if (chain.handoffDepth >= MAX_BOT_HANDOFF_HOPS) return;
 
@@ -2199,6 +2374,8 @@ export function postThreadMessage(
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
+    loopEnabled?: boolean;
+    loopMaxRounds?: number | null;
   },
   execOpts?: PostThreadExecOptions,
 ) {
@@ -2222,11 +2399,36 @@ export function postThreadMessage(
       if (body.recipientRouting) group.recipientRouting = body.recipientRouting;
       if (body.discussion !== undefined) group.discussionState = body.discussion;
       if (body.rhythmId !== undefined) group.activeRhythmId = body.rhythmId;
+      if (typeof body.loopEnabled === "boolean") group.loopEnabled = body.loopEnabled;
+      if (body.loopMaxRounds !== undefined) {
+        group.loopMaxRounds =
+          body.loopMaxRounds === null
+            ? null
+            : typeof body.loopMaxRounds === "number" && Number.isFinite(body.loopMaxRounds)
+              ? Math.max(1, Math.min(100, Math.round(body.loopMaxRounds)))
+              : group.loopMaxRounds;
+      }
+    }
+    if (typeof body.loopEnabled === "boolean") thread.loopEnabled = body.loopEnabled;
+    if (body.loopMaxRounds !== undefined) {
+      thread.loopMaxRounds =
+        body.loopMaxRounds === null
+          ? null
+          : typeof body.loopMaxRounds === "number" && Number.isFinite(body.loopMaxRounds)
+            ? Math.max(1, Math.min(100, Math.round(body.loopMaxRounds)))
+            : thread.loopMaxRounds;
     }
 
     const effectiveDiscussion: DiscussionChannelState | null =
       body.discussion !== undefined ? body.discussion : (group?.discussionState ?? null);
     const isReadOnlyDiscussion = Boolean(effectiveDiscussion?.enabled);
+    const effectiveLoopEnabled =
+      !isReadOnlyDiscussion &&
+      Boolean(body.loopEnabled !== undefined ? body.loopEnabled : (group?.loopEnabled ?? thread.loopEnabled));
+    const effectiveLoopMaxRounds =
+      body.loopMaxRounds !== undefined
+        ? body.loopMaxRounds
+        : (group?.loopMaxRounds !== undefined ? group.loopMaxRounds : thread.loopMaxRounds);
 
     const effectiveRhythmId =
       body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
@@ -2241,6 +2443,10 @@ export function postThreadMessage(
       : undefined;
     const repliedToBot = Boolean(repliedMsg?.role === "bot" && repliedMsg.senderBotId);
 
+    const effectiveRouting: GroupRecipientRouting | undefined =
+      body.recipientRouting ?? group?.recipientRouting;
+    const isModelPinned = Boolean(effectiveRouting && effectiveRouting.startsWith("model:"));
+
     const effectiveWorkflowMode = body.workflowMode ?? group?.workflowMode ?? "chat";
     const activeWorkflow =
       !isReadOnlyDiscussion &&
@@ -2248,7 +2454,7 @@ export function postThreadMessage(
       group &&
       effectiveWorkflowMode === "orchestrated" &&
       group.activeWorkflowId &&
-      !(body.recipientRouting && body.recipientRouting.startsWith("model:"))
+      !isModelPinned
         ? (snap.workflows ?? []).find((w) => w.id === group.activeWorkflowId && w.steps.length > 0)
         : undefined;
     const workflowFirstBot = activeWorkflow
@@ -2270,6 +2476,7 @@ export function postThreadMessage(
     // Resolve responding bot via unified priority state machine BEFORE pushing userMsg
     // so replyToId lookup sees clean prior history
     const contextualCapsuleBotId =
+      !isModelPinned &&
       !body.targetBotId &&
       !explicitMentionedBot &&
       !repliedToBot &&
@@ -2280,11 +2487,11 @@ export function postThreadMessage(
     const bot = pickRespondingBot(snap, threadId, body.text, {
       explicitBotId:
         body.targetBotId ??
-        (!explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
+        (!isModelPinned && !explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
           ? activeLiveTaskLine.liveTaskCard.leadBotId
           : contextualCapsuleBotId),
       replyToId: body.replyToId,
-      recipientRouting: body.recipientRouting,
+      recipientRouting: effectiveRouting,
       workflowFirstBotId: workflowFirstBot?.id ?? null,
     });
 
@@ -2530,8 +2737,8 @@ export function postThreadMessage(
           : activeRhythm?.workMode === "parallel"
             ? "parallel"
             : (activeRhythm?.dispatchStrategy ?? "auto");
-    const isArenaDispatch = !isWorkflowOrchestrated && isDispatchMode && dispatchStrategy === "arena";
-    const isLeadDispatchMode = !isWorkflowOrchestrated && isDispatchMode && !isArenaDispatch;
+    const isArenaDispatch = !isWorkflowOrchestrated && !isModelPinned && isDispatchMode && dispatchStrategy === "arena";
+    const isLeadDispatchMode = !isWorkflowOrchestrated && !isModelPinned && isDispatchMode && !isArenaDispatch;
     const isNarrowSoloDocEdit = Boolean(
       body.contextCapsule &&
         body.text.trim().length <= 48 &&
@@ -2567,6 +2774,7 @@ export function postThreadMessage(
     // Parallel read-only discussion (non-workflow)
     let respondingBots: Bot[] = [bot];
     if (
+      !isModelPinned &&
       ((isReadOnlyDiscussion && effectiveDiscussion?.style === "parallel") || isArenaDispatch) &&
       isGroup &&
       group &&
@@ -2666,6 +2874,8 @@ export function postThreadMessage(
             leadBotId: bot.id,
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
+            loopEnabled: effectiveLoopEnabled && idx === 0,
+            loopMaxRounds: effectiveLoopMaxRounds,
           };
         }),
       };
@@ -2706,6 +2916,9 @@ export function postThreadMessage(
         createdAt: Date.now() + idx,
       };
       (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+      if (createdTaskLine && !createdTaskLine.cardMessageId) {
+        createdTaskLine.cardMessageId = replyMsg.id;
+      }
       thread.lastMessagePreview = replyText;
       thread.lastMessageAt = replyMsg.createdAt;
       helpers.emitMessage(replyMsg);
@@ -2751,6 +2964,19 @@ export function postThreadMessage(
   }
 
   for (const deferred of tx.deferredAiList) {
+    let runTaskLineId = deferred.taskLineId;
+    let runPrompt = deferred.effectivePrompt;
+    if ("loopEnabled" in deferred && deferred.loopEnabled) {
+      const startedLoop = startThreadLoop(store, {
+        threadId,
+        botId: deferred.bot.id,
+        goalPrompt: body.text,
+        maxRounds: deferred.loopMaxRounds,
+        taskLineId: deferred.taskLineId,
+      });
+      runTaskLineId = startedLoop.taskLineId;
+      runPrompt = `${startedLoop.roundPrompt}\n\n${deferred.effectivePrompt}`;
+    }
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,
       threadId,
@@ -2759,9 +2985,9 @@ export function postThreadMessage(
       {
         isGroup: deferred.isGroup,
         allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
-        taskLineId: deferred.taskLineId,
+        taskLineId: runTaskLineId,
         taskStepId: deferred.taskStepId,
-        promptText: deferred.effectivePrompt,
+        promptText: runPrompt,
         workflowSnapshot: deferred.workflowSnapshot,
       },
       {
@@ -2775,7 +3001,7 @@ export function postThreadMessage(
         legacyWorkflowStepIndex: deferred.legacyWorkflowStepIndex,
         dispatchStrategy: deferred.dispatchStrategy,
         leadBotId: deferred.leadBotId,
-        parentTaskLineId: deferred.taskLineId,
+        parentTaskLineId: runTaskLineId,
         customRunner: execOpts?.customRunner,
       },
     );

@@ -376,7 +376,7 @@ export function HubTab({
       }}
     >
       <MobileRootHeader
-        title={t("nav.studio", "工作台")}
+        title={t("nav.studio", "插件")}
         userName={snapshot.me.name}
         p2pOnline={snapshot.me.p2pOnline}
         connectionState={connectionState}
@@ -403,8 +403,9 @@ export function HubTab({
                 minHeight: 40,
                 padding: "8px 12px",
                 borderRadius: 999,
-                border: "1px solid var(--m-border)",
+                border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",
+                boxShadow: "var(--m-card-shadow)",
                 color: "var(--m-ink)",
                 display: "flex",
                 alignItems: "center",
@@ -459,8 +460,9 @@ export function HubTab({
             style={{
               padding: "12px 13px",
               borderRadius: 14,
-              border: "1px solid var(--m-border)",
+              border: "0.5px solid var(--m-border)",
               background: "var(--m-surface)",
+              boxShadow: "var(--m-card-shadow)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -508,8 +510,9 @@ export function HubTab({
             style={{
               padding: "12px 13px",
               borderRadius: 14,
-              border: "1px solid var(--m-border)",
+              border: "0.5px solid var(--m-border)",
               background: "var(--m-surface)",
+              boxShadow: "var(--m-card-shadow)",
               color: "var(--m-ink)",
               display: "flex",
               flexDirection: "column",
@@ -572,7 +575,7 @@ export function HubTab({
               style={{
                 padding: "18px 14px",
                 borderRadius: 14,
-                border: "1px solid var(--m-border)",
+                border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",
                 textAlign: "center",
                 fontSize: 12.5,
@@ -600,8 +603,9 @@ export function HubTab({
                     style={{
                       padding: "12px",
                       borderRadius: 14,
-                      border: "1px solid var(--m-border)",
+                      border: "0.5px solid var(--m-border)",
                       background: "var(--m-surface)",
+                      boxShadow: "var(--m-card-shadow)",
                       color: "var(--m-ink)",
                       display: "flex",
                       flexDirection: "column",

@@ -44,8 +44,11 @@ import {
   upsertTaskNeedsYouInDraft,
 } from "../runtime/assignments.ts";
 import { getActiveLocale, getI18nState } from "../runtime/i18n-packs.ts";
+import { isImPluginId, listImPlugins, queryImPluginMessages } from "../runtime/im-plugins.ts";
+import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "../runtime/memory-ops.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
+import { createWakeup } from "../runtime/wakeups.ts";
 import {
   detectPromptScoreboardDomain,
   normalizeRhythmModelTierToId,
@@ -54,8 +57,12 @@ import {
 } from "./aa-sync.ts";
 import { isCadencePreviewEnabled, runCadencePreview } from "./cadence-preview.ts";
 import {
+  acquireEngineIpSlot,
   evaluateAccountQuotaGuard,
+  findNextAvailableSameEngineAccount,
   getEngineStatuses,
+  isRateLimitOrQuotaError,
+  markAccountRateLimited,
   resolveAccountExecutionContext,
   resolveAntigravityAcpBinary,
   resolveApiCredentials,
@@ -1204,12 +1211,13 @@ export function buildDynamicTurnContext(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
   const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+  const isReadOnlyDiscussion = Boolean(group?.discussionState?.enabled);
 
-  // 1. Live member / teammate busy-idle statuses (volatile per turn — kept OUT of static prefix)
+  // 1. Live member / teammate busy-idle statuses (volatile per turn — kept OUT of static prefix; omitted in read-only discussion)
   const otherTeammates = (snap.bots ?? [])
     .filter((b) => b.id !== bot.id)
     .sort((a, b) => a.id.localeCompare(b.id));
-  if ((isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+  if (!isReadOnlyDiscussion && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
     const busyOrActive = otherTeammates
       .slice(0, 12)
       .map((b) => {
@@ -1301,6 +1309,7 @@ export function buildSplitPromptContext(
   contextCapsule?: FileContextCapsule | null,
   store?: ThreePaceStore,
   workflowSnapshot?: TurnWorkflowSnapshot,
+  userPrompt?: string,
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
   const activeLocale = store ? getActiveLocale(store.dataDir) : (snap.locale ?? "zh-CN");
@@ -1347,7 +1356,13 @@ export function buildSplitPromptContext(
     parts.push(`[Connected Apps & MCP]\n${enabledMcpNames.join(", ")}`);
   }
 
-  if (store) {
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const group = snap.groups.find(
+    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+  );
+  const isReadOnlyDiscussion = Boolean(group?.discussionState?.enabled);
+
+  if (!isReadOnlyDiscussion && store) {
     const vaultKeyNames = listVaultKeys(store.dataDir)
       .map((k) => k.name)
       .sort((a, b) => a.localeCompare(b));
@@ -1355,11 +1370,6 @@ export function buildSplitPromptContext(
       parts.push(`[Available Vault Keys]\n${vaultKeyNames.join(", ")}`);
     }
   }
-
-  const thread = snap.threads.find((t) => t.id === threadId);
-  const group = snap.groups.find(
-    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
-  );
 
   const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
   const collabServerUrl = (
@@ -1369,7 +1379,7 @@ export function buildSplitPromptContext(
   const otherTeammates = (snap.bots ?? [])
     .filter((b) => b.id !== bot.id)
     .sort((a, b) => a.id.localeCompare(b.id));
-  if ((isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+  if (!isReadOnlyDiscussion && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
     // Deterministically sorted by ID with NO volatile busy/idle flags so prefix cache stays 100% warm
     const teammateSummary = otherTeammates
       .slice(0, 12)
@@ -1392,6 +1402,31 @@ export function buildSplitPromptContext(
     );
   }
 
+  const connectedImPlugins = (store ? listImPlugins(store.dataDir) : (snap.imPlugins ?? []))
+    .filter((p) => p.connected && p.enabled)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (connectedImPlugins.length > 0) {
+    const pluginSummary = connectedImPlugins
+      .map((p) => `- ${p.id} (${p.name}${p.accountLabel ? ` · ${p.accountLabel}` : ""})`)
+      .join("\n");
+    parts.push(
+      [
+        "[Connected External IM Plugins]",
+        "The user has connected these external IM channels:",
+        pluginSummary,
+        `- When the user asks to check, search, or summarize messages from Telegram, Feishu, Lark, or iMessage, call the \`im_read_messages({ pluginId?, query?, limit? })\` tool (or \`GET ${collabServerUrl}/api/internal/im/messages?pluginId=<id>&query=<q>&limit=<n>\`) to read real messages.`,
+      ].join("\n"),
+    );
+  }
+
+  parts.push(
+    [
+      "[Persistent Memory & Passive Wakeups]",
+      `- Whenever the user asks you to remember a preference, rule, fact, or personal context (e.g. "记住 xxx"), you MUST call \`save_memory({ scope: "bot_general" | "bot_private" | "user_profile", content, action?: "append" | "replace" })\` (or \`POST ${collabServerUrl}/api/internal/memory/save\`) to persist it — never merely reply "记住了" without calling \`save_memory\`.`,
+      `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
+    ].join("\n"),
+  );
+
   const effectiveWf = workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, threadId);
   const requirePlanApproval = effectiveWf.approvalMode === "on";
   const roomWorkflowMode =
@@ -1408,12 +1443,13 @@ export function buildSplitPromptContext(
     ? [...new Set(rawActiveSkillIds.filter(Boolean))].sort((a, b) => a.localeCompare(b))
     : [];
   if (
-    roomWorkflowMode ||
-    roomSpecEnabled ||
-    requirePlanApproval ||
-    effectiveWf.approvalMode === "off" ||
-    (effectiveWf.verification && effectiveWf.verification !== "auto" && effectiveWf.verification !== "off" && effectiveWf.verification !== "none") ||
-    roomActiveSkillIds.length > 0
+    !isReadOnlyDiscussion &&
+    (roomWorkflowMode ||
+      roomSpecEnabled ||
+      requirePlanApproval ||
+      effectiveWf.approvalMode === "off" ||
+      (effectiveWf.verification && effectiveWf.verification !== "auto" && effectiveWf.verification !== "off" && effectiveWf.verification !== "none") ||
+      roomActiveSkillIds.length > 0)
   ) {
     const modeDesc: Record<string, string> = {
       solo: "solo（独立单兵执行，由你亲自闭环完成）",
@@ -1471,7 +1507,7 @@ export function buildSplitPromptContext(
     parts.push(wfLines.join("\n"));
   }
 
-  if (roomSpecEnabled) {
+  if (!isReadOnlyDiscussion && roomSpecEnabled) {
     parts.push(
       [
         "[Ticket Split — Structured Spec Breakdown]",
@@ -1481,7 +1517,7 @@ export function buildSplitPromptContext(
     );
   }
 
-  if (requirePlanApproval) {
+  if (!isReadOnlyDiscussion && requirePlanApproval) {
     parts.push(
       [
         "[Plan Approval Gate — Mandatory Before Execution]",
@@ -1490,7 +1526,7 @@ export function buildSplitPromptContext(
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
-  } else if (effectiveWf.approvalMode === "off") {
+  } else if (!isReadOnlyDiscussion && effectiveWf.approvalMode === "off") {
     parts.push(
       [
         "[Direct Execution — No Approval Pause]",
@@ -1500,10 +1536,11 @@ export function buildSplitPromptContext(
   }
 
   if (
-    effectiveWf.verification === "basic_check" ||
-    effectiveWf.verification === "full_test" ||
-    effectiveWf.verification === "auto_check" ||
-    effectiveWf.verification === "independent_review"
+    !isReadOnlyDiscussion &&
+    (effectiveWf.verification === "basic_check" ||
+      effectiveWf.verification === "full_test" ||
+      effectiveWf.verification === "auto_check" ||
+      effectiveWf.verification === "independent_review")
   ) {
     const verifyLines: string[] = ["[Verification Requirement Before Final Delivery]"];
     if (effectiveWf.verification === "full_test") {
@@ -1529,7 +1566,7 @@ export function buildSplitPromptContext(
     parts.push(verifyLines.join("\n"));
   }
 
-  if (isPrimaryAssistant) {
+  if (!isReadOnlyDiscussion && isPrimaryAssistant) {
     const localGroups = (snap.groups ?? [])
       .filter((g) => g.removedByPeer !== true)
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -1552,7 +1589,7 @@ export function buildSplitPromptContext(
         ].join("\n"),
       );
     }
-  } else {
+  } else if (!isReadOnlyDiscussion) {
     const otherGroups = (snap.groups ?? [])
       .filter((g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id) && g.id !== group?.id)
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -1582,7 +1619,10 @@ export function buildSplitPromptContext(
         ? group.thinkingPresetId
         : snap.activeThinkingPresetId;
   const effectivePresetId =
-    typeof rawPresetId === "string" && rawPresetId.trim() && rawPresetId.trim() !== "none"
+    typeof rawPresetId === "string" &&
+    rawPresetId.trim() &&
+    rawPresetId.trim() !== "none" &&
+    rawPresetId.trim() !== "preset_none"
       ? rawPresetId.trim()
       : null;
 
@@ -1593,21 +1633,120 @@ export function buildSplitPromptContext(
         ? (snap.thinkingPresets ?? []).find((p) => p.id === effectivePresetId)
         : undefined;
 
-  if (resolvedPreset?.slotSkillMap) {
+  if (!isReadOnlyDiscussion && resolvedPreset?.slotSkillMap) {
     const preset = resolvedPreset;
     if (preset?.slotSkillMap) {
-      const compiledModules: string[] = [];
       const seenSkillIds = new Set<string>();
       // Deterministically sort thinking modules alphabetically by skillId (then slotName)
       const sortedEntries = Object.entries(preset.slotSkillMap).sort((a, b) => {
         const idCmp = (a[1] ?? "").localeCompare(b[1] ?? "");
         return idCmp !== 0 ? idCmp : a[0].localeCompare(b[0]);
       });
+
+      const resolvedSlots: Array<{ slotName: string; skill: NonNullable<AppBootstrapSnapshot["skills"]>[number] }> = [];
       for (const [slotName, skillId] of sortedEntries) {
         if (!skillId || seenSkillIds.has(skillId)) continue;
         seenSkillIds.add(skillId);
         const skill = (snap.skills ?? []).find((s) => s.id === skillId && s.installed);
-        if (!skill) continue;
+        if (skill) resolvedSlots.push({ slotName, skill });
+      }
+
+      // Intent-aware compact selection when a preset has > 4 slots (e.g. preset_all_in with 10 slots)
+      let selectedSlots = resolvedSlots;
+      if (resolvedSlots.length > 4) {
+        const latestUserText =
+          userPrompt?.trim() ||
+          [...(snap.messagesByThread[threadId] ?? [])]
+            .reverse()
+            .find((m) => m.role === "user" && m.text.trim())?.text ||
+          "";
+        const promptLower = latestUserText.toLowerCase();
+        const isCodingOrModTask =
+          /(代码|实现|开发|修复|重构|改造|新增|优化|修改|接口|函数|组件|页面|bug|fix|implement|refactor|code|build|api|endpoint|test|pr|diff)/i.test(
+            latestUserText,
+          );
+
+        const SLOT_SIGNAL_PATTERNS: Array<{ matchSlot: RegExp; matchPrompt: RegExp; weight: number }> = [
+          {
+            matchSlot: /前端|frontend/i,
+            matchPrompt: /(前端|react|vue|svelte|css|html|dom|tsx|jsx|组件|页面|布局|样式|按钮|表单|动画|渲染|frontend|component|tailwind|vite)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /后端|backend/i,
+            matchPrompt: /(后端|api|http|rest|graphql|sql|sqlite|postgres|redis|路由|接口|鉴权|事务|并发|缓存|服务端|backend|server|database|endpoint|route|p2p|sync)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /移动|mobile/i,
+            matchPrompt: /(移动|手机|ios|android|swift|kotlin|capacitor|flutter|react native|手势|键盘|安全区|app|mobile|touch|viewport)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /ui|设计|design/i,
+            matchPrompt: /(ui|ux|设计|配色|字体|排版|间距|视觉|交互|原型|图标|暗色|亮色|主题|theme|design|typography|layout)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /排查|调试|debug/i,
+            matchPrompt: /(bug|报错|异常|崩溃|失败|排查|调试|卡顿|泄漏|修复|为什么|fix|debug|error|crash|stack|trace|broken|fail)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /测试|验收|test|tdd/i,
+            matchPrompt: /(测试|单测|集成|断言|验收|回归|覆盖率|test|vitest|jest|pytest|tdd|verify|typecheck|check)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /审查|review/i,
+            matchPrompt: /(审查|评审|安全|漏洞|隐患|审计|review|pr|diff|audit|security|lint)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /文档|写作|doc/i,
+            matchPrompt: /(文档|readme|adr|说明|规格|总结|报告|注释|写作|doc|spec|markdown|write|summary)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /调研|运营|research|ops/i,
+            matchPrompt: /(调研|对比|选型|分析|基准|数据|成本|运营|竞品|research|compare|benchmark|cost|ops|roi)/i,
+            weight: 6,
+          },
+          {
+            matchSlot: /架构|规划|plan/i,
+            matchPrompt: /(架构|方案|规划|拆分|重构|迁移|模块|需求|边界|plan|architect|refactor|migrate|system)/i,
+            weight: 5,
+          },
+        ];
+
+        const scored = resolvedSlots.map((entry, idx) => {
+          let score = 0;
+          const slotKey = `${entry.slotName} ${entry.skill.id} ${entry.skill.slug}`;
+          for (const rule of SLOT_SIGNAL_PATTERNS) {
+            if (rule.matchSlot.test(slotKey) && promptLower && rule.matchPrompt.test(promptLower)) {
+              score += rule.weight;
+            }
+          }
+          // Always give core planning & verification a baseline boost on coding/modifying tasks
+          if (isCodingOrModTask) {
+            if (/架构|规划|plan/i.test(slotKey)) score += 3;
+            if (/测试|验收|tdd|verif/i.test(slotKey)) score += 3;
+          }
+          // Mild tie-breaker for core universal engineering modules when prompt has no strong domain signal
+          if (/架构|规划|plan/i.test(slotKey)) score += 0.4;
+          if (/测试|验收|tdd|verif/i.test(slotKey)) score += 0.3;
+          if (/排查|调试|debug/i.test(slotKey)) score += 0.2;
+          if (/审查|review/i.test(slotKey)) score += 0.1;
+          return { entry, score, idx };
+        });
+
+        scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+        const maxSlots = isCodingOrModTask ? 4 : 3;
+        selectedSlots = scored.slice(0, maxSlots).map((s) => s.entry);
+      }
+
+      const compiledModules: string[] = [];
+      for (const { slotName, skill } of selectedSlots) {
         const compiled = compileSkillForModel(skill, bot.model, bot.engine);
         if (compiled.trim()) {
           const loc = localizeSkillMeta(skill);
@@ -1660,7 +1799,7 @@ export function buildSplitPromptContext(
     } else if (project.sharedMarkdown?.trim()) {
       parts.push(`[Project: ${project.name}]\n${project.sharedMarkdown.trim()}`);
     }
-    if (project.permissions) {
+    if (!isReadOnlyDiscussion && project.permissions) {
       parts.push(formatTeamPermissionsPromptSummary(project.name, project.permissions, snap));
     }
   } else if (group?.normDocs?.length) {
@@ -1697,6 +1836,7 @@ export function buildSystemContext(
   contextCapsule?: FileContextCapsule | null,
   store?: ThreePaceStore,
   workflowSnapshot?: TurnWorkflowSnapshot,
+  userPrompt?: string,
 ): string {
   return buildSplitPromptContext(
     snap,
@@ -1706,6 +1846,7 @@ export function buildSystemContext(
     contextCapsule,
     store,
     workflowSnapshot,
+    userPrompt,
   ).systemPrompt;
 }
 
@@ -1871,6 +2012,110 @@ export const BUILTIN_AGENTIC_TOOLS: OpenAiToolDefinition[] = [
           durationSec: { type: "integer", description: "Optional duration in seconds (default 5)." },
         },
         required: ["prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "im_read_messages",
+      description: "Read recent or searched messages from connected external IM plugins (telegram, feishu, lark, imessage).",
+      parameters: {
+        type: "object",
+        properties: {
+          pluginId: {
+            type: "string",
+            enum: ["telegram", "feishu", "lark", "imessage"],
+            description: "Optional IM plugin ID. Omit to automatically pick the first connected IM plugin.",
+          },
+          query: {
+            type: "string",
+            description: "Optional keyword filter to match message text, sender, or chat name.",
+          },
+          limit: {
+            type: "integer",
+            description: "Optional maximum number of messages to return (1-100, default 20).",
+          },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "schedule_wakeup",
+      description:
+        "Schedule a zero-token passive wakeup trigger (on_bot_complete, on_process_exit, on_file_change, or after_delay) that wakes a subscriber bot with an instruction when the event occurs.",
+      parameters: {
+        type: "object",
+        properties: {
+          triggerKind: {
+            type: "string",
+            enum: ["on_bot_complete", "on_process_exit", "on_file_change", "after_delay"],
+            description: "Event type that triggers the wakeup.",
+          },
+          instruction: {
+            type: "string",
+            description: "Instruction to deliver when triggered.",
+          },
+          subscriberBotId: {
+            type: "string",
+            description: "Optional bot ID or name to wake (defaults to current bot).",
+          },
+          targetBotId: {
+            type: "string",
+            description: "Target bot ID or name for on_bot_complete.",
+          },
+          targetProcessId: {
+            type: "string",
+            description: "Target background process ID for on_process_exit.",
+          },
+          targetFilePath: {
+            type: "string",
+            description: "Target file path for on_file_change.",
+          },
+          delaySeconds: {
+            type: "number",
+            description: "Seconds to wait for after_delay.",
+          },
+          triggerAt: {
+            type: "number",
+            description: "Target Unix epoch timestamp in ms for after_delay.",
+          },
+          threadId: {
+            type: "string",
+            description: "Optional thread ID (defaults to current thread).",
+          },
+        },
+        required: ["triggerKind", "instruction"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "save_memory",
+      description:
+        "Persist durable memory with automatic deduplication. Call this whenever the user asks you to remember something.",
+      parameters: {
+        type: "object",
+        properties: {
+          scope: {
+            type: "string",
+            enum: ["bot_general", "bot_private", "user_profile"],
+            description: "bot_general (general memory), bot_private (owner private memory), or user_profile (user About Me).",
+          },
+          content: {
+            type: "string",
+            description: "Concise memory content to persist.",
+          },
+          action: {
+            type: "string",
+            enum: ["append", "replace"],
+            description: "append (deduplicated, default) or replace.",
+          },
+        },
+        required: ["scope", "content"],
       },
     },
   },
@@ -2208,6 +2453,58 @@ export function createBuiltinAgenticToolExecutor(
       return JSON.stringify(res);
     }
 
+    if (name === "im_read_messages") {
+      const requested = typeof args.pluginId === "string" ? args.pluginId.trim() : "";
+      const connected = listImPlugins(store.dataDir).filter((p) => p.connected && p.enabled);
+      const targetPlugin =
+        requested && isImPluginId(requested) ? requested : connected[0]?.id;
+      if (!targetPlugin) {
+        return JSON.stringify({
+          ok: false,
+          messages: [],
+          count: 0,
+          hint: "当前尚未连接任何外部 IM 插件（Telegram / 飞书 / Lark / iMessage），请前往「设置 → IM 插件」完成连接。",
+        });
+      }
+      const res = await queryImPluginMessages(store.dataDir, targetPlugin, {
+        query: typeof args.query === "string" ? args.query : "",
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+      });
+      return JSON.stringify(res);
+    }
+
+    if (name === "schedule_wakeup") {
+      const res = createWakeup(store, {
+        threadId:
+          typeof args.threadId === "string" && args.threadId.trim()
+            ? args.threadId.trim()
+            : (opts?.threadId ?? ""),
+        subscriberBotId:
+          typeof args.subscriberBotId === "string" && args.subscriberBotId.trim()
+            ? args.subscriberBotId.trim()
+            : (opts?.bot?.id ?? ""),
+        triggerKind: args.triggerKind as Parameters<typeof createWakeup>[1]["triggerKind"],
+        targetBotId: typeof args.targetBotId === "string" ? args.targetBotId : null,
+        targetProcessId: typeof args.targetProcessId === "string" ? args.targetProcessId : null,
+        targetFilePath: typeof args.targetFilePath === "string" ? args.targetFilePath : null,
+        delaySeconds: typeof args.delaySeconds === "number" ? args.delaySeconds : null,
+        triggerAt: typeof args.triggerAt === "number" ? args.triggerAt : null,
+        instruction: typeof args.instruction === "string" ? args.instruction : "",
+        createdBy: "bot",
+      });
+      return JSON.stringify(res);
+    }
+
+    if (name === "save_memory") {
+      const res = savePersistentMemory(store, {
+        scope: args.scope as SaveMemoryScope,
+        content: typeof args.content === "string" ? args.content : "",
+        action: args.action === "replace" ? ("replace" as SaveMemoryAction) : "append",
+        botId: opts?.bot?.id,
+      });
+      return JSON.stringify(res);
+    }
+
     return JSON.stringify({ ok: false, error: `Unknown tool: ${name}` });
   };
 }
@@ -2226,6 +2523,7 @@ export async function runSinglePrompt(
     cwd?: string;
     addDirs?: string[];
     autoApprove?: boolean;
+    readOnly?: boolean;
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
     disableCollabMcp?: boolean;
@@ -2266,6 +2564,14 @@ export async function runSinglePrompt(
     typeof opts.autoApprove === "boolean"
       ? opts.autoApprove
       : resolveBotAutoApprove(opts.bot, snapNow, opts.threadId);
+  const threadForRo = opts.threadId ? snapNow.threads.find((t) => t.id === opts.threadId) : undefined;
+  const groupForRo = opts.threadId
+    ? snapNow.groups.find(
+        (g) => g.threadId === opts.threadId || (threadForRo?.kind === "group" && g.id === threadForRo.targetId),
+      )
+    : undefined;
+  const effectiveReadOnly =
+    typeof opts.readOnly === "boolean" ? opts.readOnly : Boolean(groupForRo?.discussionState?.enabled);
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {
@@ -2307,32 +2613,21 @@ export async function runSinglePrompt(
       return `⚠️ 已触发账号配额护栏（已阻止本次执行）：${primaryGuard.reason ?? "达到配额上限"}。请前往「设置 → AI 引擎账号」调整配额护栏或切换其他账号。`;
     }
     if (primaryGuard.action === "fallback") {
-      const promptDomain = detectPromptScoreboardDomain(opts.userPrompt);
-      const tierCandidates = [
-        ...resolveTopModelsForTier(store, promptDomain, "sub_flagship", 6),
-        ...resolveTopModelsForTier(store, promptDomain, "mainstream", 6),
-      ];
-      const fallbackSlot = tierCandidates.find((slot) => {
-        if (
-          slot.engine === effectiveBot.engine &&
-          (slot.accountProfileId ?? null) === (effectiveBot.accountProfileId ?? null)
-        ) {
-          return false;
-        }
-        const altGuard = evaluateAccountQuotaGuard(
-          store.dataDir,
-          slot.engine,
-          slot.accountProfileId ?? null,
-          store,
-        );
-        return altGuard.allowed;
-      });
-      if (fallbackSlot) {
+      // 1) Prefer same-engine backup account first before falling back across engines
+      const currentAccountId =
+        (effectiveBot.accountProfileId && effectiveBot.accountProfileId.trim()) ||
+        connectedEngines.find((e) => e.engine === effectiveBot.engine)?.activeAccountId ||
+        `default_${effectiveBot.engine}`;
+      const sameEngineAlt = findNextAvailableSameEngineAccount(
+        store.dataDir,
+        effectiveBot.engine,
+        currentAccountId,
+        store,
+      );
+      if (sameEngineAlt) {
         effectiveBot = {
           ...effectiveBot,
-          engine: fallbackSlot.engine,
-          model: fallbackSlot.model,
-          accountProfileId: fallbackSlot.accountProfileId ?? null,
+          accountProfileId: sameEngineAlt.id,
         };
         const fbGuard = evaluateAccountQuotaGuard(
           store.dataDir,
@@ -2341,9 +2636,46 @@ export async function runSinglePrompt(
           store,
         );
         guardMaxSingleTurnTokens = fbGuard.maxSingleTurnTokens ?? null;
-        opts.onStatus?.(`配额护栏触发，已自动切换至 ${fallbackSlot.label}`);
+        opts.onStatus?.(`当前账号额度已满，已自动切换至同引擎备用账号「${sameEngineAlt.label}」`);
       } else {
-        return `⚠️ 已触发账号配额护栏（尝试自动回退但暂无可用备选通道）：${primaryGuard.reason ?? "达到配额上限"}。请前往「设置 → AI 引擎账号」检查配额或切换账号。`;
+        const promptDomain = detectPromptScoreboardDomain(opts.userPrompt);
+        const tierCandidates = [
+          ...resolveTopModelsForTier(store, promptDomain, "sub_flagship", 6),
+          ...resolveTopModelsForTier(store, promptDomain, "mainstream", 6),
+        ];
+        const fallbackSlot = tierCandidates.find((slot) => {
+          if (
+            slot.engine === effectiveBot.engine &&
+            (slot.accountProfileId ?? null) === (effectiveBot.accountProfileId ?? null)
+          ) {
+            return false;
+          }
+          const altGuard = evaluateAccountQuotaGuard(
+            store.dataDir,
+            slot.engine,
+            slot.accountProfileId ?? null,
+            store,
+          );
+          return altGuard.allowed;
+        });
+        if (fallbackSlot) {
+          effectiveBot = {
+            ...effectiveBot,
+            engine: fallbackSlot.engine,
+            model: fallbackSlot.model,
+            accountProfileId: fallbackSlot.accountProfileId ?? null,
+          };
+          const fbGuard = evaluateAccountQuotaGuard(
+            store.dataDir,
+            effectiveBot.engine,
+            effectiveBot.accountProfileId,
+            store,
+          );
+          guardMaxSingleTurnTokens = fbGuard.maxSingleTurnTokens ?? null;
+          opts.onStatus?.(`配额护栏触发，已自动切换至 ${fallbackSlot.label}`);
+        } else {
+          return `⚠️ 已触发账号配额护栏（尝试自动回退但暂无可用备选通道）：${primaryGuard.reason ?? "达到配额上限"}。请前往「设置 → AI 引擎账号」检查配额或切换账号。`;
+        }
       }
     }
   } else if (primaryGuard.action === "warn" && primaryGuard.reason) {
@@ -2383,78 +2715,77 @@ export async function runSinglePrompt(
   const errors: string[] = [];
   if (isOpenAiCompatibleEngine(effectiveBot.engine)) {
     const compatEngine = effectiveBot.engine;
-    const creds = primaryAccountCtx.apiCreds ?? resolveApiCredentials(store.dataDir, compatEngine);
-    if (creds) {
+    const triedCompatAccounts = new Set<string>();
+    let currentCompatCtx = primaryAccountCtx;
+
+    for (let accAttempt = 0; accAttempt < 4; accAttempt++) {
+      if (run.controller.signal.aborted) return "";
+      triedCompatAccounts.add(currentCompatCtx.profile.id);
+      const creds = currentCompatCtx.apiCreds ?? resolveApiCredentials(store.dataDir, compatEngine);
+      if (!creds) break;
+
       const primaryModel = effectiveBot.model || creds.model;
       const agenticCwdActive = Boolean(!opts.rawPromptMode && effectiveCwd && fs.existsSync(effectiveCwd));
+      let hitRateLimit = false;
 
-      // 1) OpenCode Harness for API-only engines when opencode CLI is installed & working directory is active
-      if (agenticCwdActive && isApiOnlyHarnessEngine(compatEngine)) {
-        const openCodeBin = resolveOpenCodeBinary();
-        if (openCodeBin && !run.controller.signal.aborted) {
-          try {
-            const openCodeEnv = collabBridge
-              ? { ...primaryAccountCtx.env, ...collabBridge.env }
-              : { ...primaryAccountCtx.env };
-            const openCodeOut = await runOpenCodeHarness(
-              openCodeBin,
-              compatEngine,
-              { ...creds, model: primaryModel },
-              fullPrompt,
-              run,
-              onDelta,
-              {
-                cwd: effectiveCwd,
-                env: openCodeEnv,
-                onStatus: opts.onStatus,
-                onActivity: opts.onActivity,
-              },
-            );
-            if (openCodeOut) return openCodeOut;
-          } catch (ocErr) {
-            errors.push(ocErr instanceof Error ? ocErr.message : String(ocErr));
-            resetStreamBeforeRetry();
+      const releaseIpSlot = await acquireEngineIpSlot(
+        compatEngine,
+        currentCompatCtx.profile.id,
+        currentCompatCtx.profile.proxyUrl,
+      );
+      try {
+        // 1) OpenCode Harness for API-only engines when opencode CLI is installed & working directory is active
+        if (agenticCwdActive && isApiOnlyHarnessEngine(compatEngine)) {
+          const openCodeBin = resolveOpenCodeBinary();
+          if (openCodeBin && !run.controller.signal.aborted) {
+            try {
+              const openCodeEnv = collabBridge
+                ? { ...currentCompatCtx.env, ...collabBridge.env }
+                : { ...currentCompatCtx.env };
+              const openCodeOut = await runOpenCodeHarness(
+                openCodeBin,
+                compatEngine,
+                { ...creds, model: primaryModel },
+                fullPrompt,
+                run,
+                onDelta,
+                {
+                  cwd: effectiveCwd,
+                  env: openCodeEnv,
+                  onStatus: opts.onStatus,
+                  onActivity: opts.onActivity,
+                },
+              );
+              if (openCodeOut) return openCodeOut;
+            } catch (ocErr) {
+              errors.push(ocErr instanceof Error ? ocErr.message : String(ocErr));
+              resetStreamBeforeRetry();
+              if (isRateLimitOrQuotaError(ocErr)) {
+                hitRateLimit = true;
+              }
+            }
           }
         }
-      }
 
-      // 2) Built-in OpenAI-Compatible Agentic Tool-Use Loop (zero-dependency fallback)
-      const toolOptions = agenticCwdActive
-        ? {
-            tools: BUILTIN_AGENTIC_TOOLS,
-            toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove, {
-              signal: run.controller.signal,
-              threadId: opts.threadId,
-              bot: effectiveBot,
-              addDirs: effectiveAddDirs,
-            }),
-            maxToolIterations: 12,
-            onStatus: opts.onStatus,
-          }
-        : {};
+        // 2) Built-in OpenAI-Compatible Agentic Tool-Use Loop (zero-dependency fallback)
+        if (!hitRateLimit && !run.controller.signal.aborted) {
+          const toolOptions = agenticCwdActive
+            ? {
+                tools: BUILTIN_AGENTIC_TOOLS,
+                toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove, {
+                  signal: run.controller.signal,
+                  threadId: opts.threadId,
+                  bot: effectiveBot,
+                  addDirs: effectiveAddDirs,
+                }),
+                maxToolIterations: 12,
+                onStatus: opts.onStatus,
+              }
+            : {};
 
-      try {
-        return await runOpenAiStream(
-          { ...creds, model: primaryModel },
-          effectiveSystemContext,
-          effectiveUserPrompt,
-          run.controller.signal,
-          onDelta,
-          opts.onActivity,
-          {
-            effortLevel: effectiveBot.effortLevel,
-            engine: compatEngine,
-            maxTokens: guardMaxSingleTurnTokens,
-            ...toolOptions,
-          },
-        );
-      } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
-        resetStreamBeforeRetry();
-        if (fallbackSpec.model && fallbackSpec.model !== primaryModel && !run.controller.signal.aborted) {
           try {
             return await runOpenAiStream(
-              { ...creds, model: fallbackSpec.model },
+              { ...creds, model: primaryModel },
               effectiveSystemContext,
               effectiveUserPrompt,
               run.controller.signal,
@@ -2467,12 +2798,57 @@ export async function runSinglePrompt(
                 ...toolOptions,
               },
             );
-          } catch (fbErr) {
-            errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
+          } catch (err) {
+            errors.push(err instanceof Error ? err.message : String(err));
             resetStreamBeforeRetry();
+            if (isRateLimitOrQuotaError(err)) {
+              hitRateLimit = true;
+            } else if (fallbackSpec.model && fallbackSpec.model !== primaryModel && !run.controller.signal.aborted) {
+              try {
+                return await runOpenAiStream(
+                  { ...creds, model: fallbackSpec.model },
+                  effectiveSystemContext,
+                  effectiveUserPrompt,
+                  run.controller.signal,
+                  onDelta,
+                  opts.onActivity,
+                  {
+                    effortLevel: effectiveBot.effortLevel,
+                    engine: compatEngine,
+                    maxTokens: guardMaxSingleTurnTokens,
+                    ...toolOptions,
+                  },
+                );
+              } catch (fbErr) {
+                errors.push(fbErr instanceof Error ? fbErr.message : String(fbErr));
+                resetStreamBeforeRetry();
+                if (isRateLimitOrQuotaError(fbErr)) {
+                  hitRateLimit = true;
+                }
+              }
+            }
           }
         }
+      } finally {
+        releaseIpSlot();
       }
+
+      if (hitRateLimit && !run.controller.signal.aborted) {
+        markAccountRateLimited(compatEngine, currentCompatCtx.profile.id);
+        const nextSameEngine = findNextAvailableSameEngineAccount(
+          store.dataDir,
+          compatEngine,
+          triedCompatAccounts,
+          store,
+        );
+        if (nextSameEngine) {
+          opts.onStatus?.(`当前账号额度已满，已自动切换至同引擎备用账号「${nextSameEngine.label}」`);
+          currentCompatCtx = resolveAccountExecutionContext(store.dataDir, compatEngine, nextSameEngine.id);
+          resetStreamBeforeRetry();
+          continue;
+        }
+      }
+      break;
     }
   }
 
@@ -2495,158 +2871,214 @@ export async function runSinglePrompt(
       }
     }
 
-    resetStreamBeforeRetry();
-
-    const baseCliEnv =
+    const triedEngAccounts = new Set<string>();
+    let currentCliCtx =
       idx === 0
-        ? primaryAccountCtx.env
-        : resolveAccountExecutionContext(store.dataDir, eng, undefined).env;
-    const cliEnv = collabBridge ? { ...baseCliEnv, ...collabBridge.env } : { ...baseCliEnv };
-    const primaryModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
-    const canResume = Boolean(opts.threadId && supportsCliSessionResume(eng));
-    const onSessionId =
-      canResume || opts.onSessionId
-        ? (sessionId: string) => {
-            if (canResume) {
-              setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId);
+        ? primaryAccountCtx
+        : resolveAccountExecutionContext(store.dataDir, eng, undefined);
+
+    for (let accAttempt = 0; accAttempt < 4; accAttempt++) {
+      if (run.controller.signal.aborted) return "";
+      triedEngAccounts.add(currentCliCtx.profile.id);
+      resetStreamBeforeRetry();
+
+      const cliEnv = collabBridge
+        ? { ...currentCliCtx.env, ...collabBridge.env }
+        : { ...currentCliCtx.env };
+      const primaryModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
+      const canResume = Boolean(accAttempt === 0 && opts.threadId && supportsCliSessionResume(eng));
+      const onSessionId =
+        canResume || opts.onSessionId
+          ? (sessionId: string) => {
+              if (canResume) {
+                setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId);
+              }
+              opts.onSessionId?.(sessionId);
             }
-            opts.onSessionId?.(sessionId);
+          : undefined;
+      const markTurnLastSeen = () => {
+        if (canResume && opts.assistantMessageId) {
+          updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId);
+        }
+      };
+
+      let hitRateLimit = false;
+      const releaseIpSlot = await acquireEngineIpSlot(
+        eng,
+        currentCliCtx.profile.id,
+        currentCliCtx.profile.proxyUrl,
+      );
+      try {
+        const explicitResumeId =
+          idx === 0 &&
+          accAttempt === 0 &&
+          typeof opts.resumeSessionId === "string" &&
+          opts.resumeSessionId.trim() &&
+          supportsCliSessionResume(eng)
+            ? opts.resumeSessionId.trim()
+            : undefined;
+        const existingSlot =
+          !explicitResumeId && canResume ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng) : undefined;
+        const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
+        if (resumeTargetSessionId && !run.controller.signal.aborted) {
+          const excludeIds = new Set<string>(
+            [opts.userMessageId, opts.assistantMessageId].filter((id): id is string => Boolean(id)),
+          );
+          const syncBlock =
+            !explicitResumeId && opts.threadId
+              ? buildCrossEngineIncrementalSyncBlock(
+                  snapNow,
+                  opts.threadId,
+                  existingSlot?.lastSeenMessageId,
+                  excludeIds,
+                )
+              : "";
+          const concisePrompt = buildResumeTurnPrompt(
+            opts.userPrompt,
+            opts.turnAttachments,
+            syncBlock,
+            !opts.rawPromptMode ? opts.resumeDynamicContext : undefined,
+          );
+          try {
+            const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
+              model: primaryModelForEng,
+              effortLevel: opts.bot.effortLevel,
+              env: cliEnv,
+              cwd: effectiveCwd,
+              addDirs: effectiveAddDirs,
+              autoApprove: effectiveAutoApprove,
+              readOnly: effectiveReadOnly,
+              imagePaths: opts.imagePaths,
+              resumeSessionId: resumeTargetSessionId,
+              ...(collabBridge
+                ? {
+                    claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+                    codexConfigOverrides: collabBridge.codexConfigOverrides,
+                  }
+                : {}),
+              onStatus: opts.onStatus,
+              onSessionId,
+              onActivity: opts.onActivity,
+            });
+            if (resumedText) {
+              markTurnLastSeen();
+              return resumedText;
+            }
+            if (run.controller.signal.aborted) return "";
+            if (!explicitResumeId && opts.threadId) {
+              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+            }
+          } catch (resumeErr) {
+            if (run.controller.signal.aborted) return "";
+            resetStreamBeforeRetry();
+            if (!explicitResumeId && opts.threadId) {
+              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+            }
+            if (isRateLimitOrQuotaError(resumeErr)) {
+              errors.push(`${eng}: ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`);
+              hitRateLimit = true;
+            }
           }
-        : undefined;
-    const markTurnLastSeen = () => {
-      if (canResume && opts.assistantMessageId) {
-        updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId);
-      }
-    };
+        }
 
-    const explicitResumeId =
-      idx === 0 && typeof opts.resumeSessionId === "string" && opts.resumeSessionId.trim() && supportsCliSessionResume(eng)
-        ? opts.resumeSessionId.trim()
-        : undefined;
-    const existingSlot = !explicitResumeId && canResume ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng) : undefined;
-    const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
-    if (resumeTargetSessionId && !run.controller.signal.aborted) {
-      const excludeIds = new Set<string>(
-        [opts.userMessageId, opts.assistantMessageId].filter((id): id is string => Boolean(id)),
-      );
-      const syncBlock =
-        !explicitResumeId && opts.threadId
-          ? buildCrossEngineIncrementalSyncBlock(
-              snapNow,
-              opts.threadId,
-              existingSlot?.lastSeenMessageId,
-              excludeIds,
-            )
-          : "";
-      const concisePrompt = buildResumeTurnPrompt(
-        opts.userPrompt,
-        opts.turnAttachments,
-        syncBlock,
-        !opts.rawPromptMode ? opts.resumeDynamicContext : undefined,
-      );
-      try {
-        const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
-          model: primaryModelForEng,
-          effortLevel: opts.bot.effortLevel,
-          env: cliEnv,
-          cwd: effectiveCwd,
-          addDirs: effectiveAddDirs,
-          autoApprove: effectiveAutoApprove,
-          imagePaths: opts.imagePaths,
-          resumeSessionId: resumeTargetSessionId,
-          ...(collabBridge
-            ? {
-                claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
-                codexConfigOverrides: collabBridge.codexConfigOverrides,
-              }
-            : {}),
-          onStatus: opts.onStatus,
-          onSessionId,
-          onActivity: opts.onActivity,
-        });
-        if (resumedText) {
-          markTurnLastSeen();
-          return resumedText;
-        }
-        if (run.controller.signal.aborted) return "";
-        if (!explicitResumeId && opts.threadId) {
-          deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
-        }
-      } catch {
-        if (run.controller.signal.aborted) return "";
-        resetStreamBeforeRetry();
-        if (!explicitResumeId && opts.threadId) {
-          deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
-        }
-      }
-    }
-
-    if (run.controller.signal.aborted) return "";
-    resetStreamBeforeRetry();
-    try {
-      const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
-        model: primaryModelForEng,
-        effortLevel: opts.bot.effortLevel,
-        env: cliEnv,
-        cwd: effectiveCwd,
-        addDirs: effectiveAddDirs,
-        autoApprove: effectiveAutoApprove,
-        imagePaths: opts.imagePaths,
-        ...(collabBridge
-          ? {
-              claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
-              codexConfigOverrides: collabBridge.codexConfigOverrides,
+        if (!hitRateLimit && !run.controller.signal.aborted) {
+          resetStreamBeforeRetry();
+          try {
+            const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
+              model: primaryModelForEng,
+              effortLevel: opts.bot.effortLevel,
+              env: cliEnv,
+              cwd: effectiveCwd,
+              addDirs: effectiveAddDirs,
+              autoApprove: effectiveAutoApprove,
+              readOnly: effectiveReadOnly,
+              imagePaths: opts.imagePaths,
+              ...(collabBridge
+                ? {
+                    claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+                    codexConfigOverrides: collabBridge.codexConfigOverrides,
+                  }
+                : {}),
+              onStatus: opts.onStatus,
+              onSessionId,
+              onActivity: opts.onActivity,
+            });
+            if (text) {
+              markTurnLastSeen();
+              return text;
             }
-          : {}),
-        onStatus: opts.onStatus,
-        onSessionId,
-        onActivity: opts.onActivity,
-      });
-      if (text) {
-        markTurnLastSeen();
-        return text;
-      }
-    } catch (err) {
-      errors.push(`${eng}: ${err instanceof Error ? err.message : String(err)}`);
-      resetStreamBeforeRetry();
-    }
-
-    if (
-      idx === 0 &&
-      fallbackSpec.model &&
-      fallbackSpec.model !== primaryModelForEng &&
-      (!fallbackSpec.cliEngine || fallbackSpec.cliEngine === eng) &&
-      isModelCompatibleWithCliEngine(eng, fallbackSpec.model) &&
-      !run.controller.signal.aborted
-    ) {
-      resetStreamBeforeRetry();
-      try {
-        const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
-          model: fallbackSpec.model,
-          effortLevel: opts.bot.effortLevel,
-          env: cliEnv,
-          cwd: effectiveCwd,
-          addDirs: effectiveAddDirs,
-          autoApprove: effectiveAutoApprove,
-          imagePaths: opts.imagePaths,
-          ...(collabBridge
-            ? {
-                claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
-                codexConfigOverrides: collabBridge.codexConfigOverrides,
-              }
-            : {}),
-          onStatus: opts.onStatus,
-          onSessionId,
-          onActivity: opts.onActivity,
-        });
-        if (fbText) {
-          markTurnLastSeen();
-          return fbText;
+          } catch (err) {
+            errors.push(`${eng}: ${err instanceof Error ? err.message : String(err)}`);
+            resetStreamBeforeRetry();
+            if (isRateLimitOrQuotaError(err)) {
+              hitRateLimit = true;
+            }
+          }
         }
-      } catch (fbErr) {
-        errors.push(`${eng} (${fallbackSpec.model}): ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
-        resetStreamBeforeRetry();
+
+        if (
+          !hitRateLimit &&
+          idx === 0 &&
+          accAttempt === 0 &&
+          fallbackSpec.model &&
+          fallbackSpec.model !== primaryModelForEng &&
+          (!fallbackSpec.cliEngine || fallbackSpec.cliEngine === eng) &&
+          isModelCompatibleWithCliEngine(eng, fallbackSpec.model) &&
+          !run.controller.signal.aborted
+        ) {
+          resetStreamBeforeRetry();
+          try {
+            const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
+              model: fallbackSpec.model,
+              effortLevel: opts.bot.effortLevel,
+              env: cliEnv,
+              cwd: effectiveCwd,
+              addDirs: effectiveAddDirs,
+              autoApprove: effectiveAutoApprove,
+              readOnly: effectiveReadOnly,
+              imagePaths: opts.imagePaths,
+              ...(collabBridge
+                ? {
+                    claudeMcpConfigPath: collabBridge.claudeMcpConfigPath,
+                    codexConfigOverrides: collabBridge.codexConfigOverrides,
+                  }
+                : {}),
+              onStatus: opts.onStatus,
+              onSessionId,
+              onActivity: opts.onActivity,
+            });
+            if (fbText) {
+              markTurnLastSeen();
+              return fbText;
+            }
+          } catch (fbErr) {
+            errors.push(`${eng} (${fallbackSpec.model}): ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+            resetStreamBeforeRetry();
+            if (isRateLimitOrQuotaError(fbErr)) {
+              hitRateLimit = true;
+            }
+          }
+        }
+      } finally {
+        releaseIpSlot();
       }
+
+      if (hitRateLimit && !run.controller.signal.aborted) {
+        markAccountRateLimited(eng, currentCliCtx.profile.id);
+        const nextSameEngine = findNextAvailableSameEngineAccount(
+          store.dataDir,
+          eng,
+          triedEngAccounts,
+          store,
+        );
+        if (nextSameEngine) {
+          opts.onStatus?.(`当前账号额度已满，已自动切换至同引擎备用账号「${nextSameEngine.label}」`);
+          currentCliCtx = resolveAccountExecutionContext(store.dataDir, eng, nextSameEngine.id);
+          resetStreamBeforeRetry();
+          continue;
+        }
+      }
+      break;
     }
   }
 
@@ -3167,6 +3599,7 @@ export function startThreadAiRun(
         if (existingCardMsg) {
           existingCardMsg.text = targetTl.liveTaskCard.title;
           existingCardMsg.liveTaskCard = structuredClone(targetTl.liveTaskCard);
+          targetTl.cardMessageId = existingCardMsg.id;
           cardMessage = existingCardMsg;
         } else {
           const cardMsg: Message = {
@@ -3182,6 +3615,7 @@ export function startThreadAiRun(
           };
           threadMsgs.push(cardMsg);
           helpers.emitMessage(cardMsg);
+          targetTl.cardMessageId = cardMsg.id;
           cardMessage = cardMsg;
         }
       }
@@ -3189,6 +3623,9 @@ export function startThreadAiRun(
       // Suppress bottom placeholder bubble whenever a Live Task Card is active (planning, dispatching, running, or summarizing!)
       suppressPlaceholder =
         wfTurn || Boolean(isDeliveryTurn && targetTl?.liveTaskCard);
+      if (!suppressPlaceholder && targetTl && !targetTl.cardMessageId) {
+        targetTl.cardMessageId = placeholder.id;
+      }
     }
 
     if (!suppressPlaceholder) {
@@ -3369,6 +3806,7 @@ export function startThreadAiRun(
     params.contextCapsule,
     store,
     effectiveWorkflowSnapshot,
+    effectivePrompt,
   );
   const systemContext = splitCtx.systemPrompt;
 

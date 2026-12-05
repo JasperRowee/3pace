@@ -47,25 +47,27 @@ export interface EngineMeta {
   cliBinaries?: string[];
   defaultModel: string;
   defaultBaseUrl: string | null;
+  /** Whether the local CLI supports isolated multi-profile OAuth directories */
+  supportsMultiLocalOAuth?: boolean;
 }
 
 export const ENGINE_META: EngineMeta[] = [
-  { engine: "codex", label: "ChatGPT", vendor: "OpenAI", cliName: "codex", defaultModel: "gpt-6.2-sol", defaultBaseUrl: null },
-  { engine: "claude", label: "Claude", vendor: "Anthropic", cliName: "claude", defaultModel: "claude-sonnet-5", defaultBaseUrl: null },
-  { engine: "gemini", label: "Gemini", vendor: "Google", cliName: "gemini", cliAliases: ["agy", "antigravity"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
-  { engine: "openai", label: "OpenAI API", vendor: "OpenAI", cliName: null, defaultModel: "gpt-6.2-sol", defaultBaseUrl: "https://api.openai.com/v1" },
-  { engine: "antigravity", label: "Gemini", vendor: "Google", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null },
-  { engine: "antigravity-acp", label: "Gemini", vendor: "Google", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null },
-  { engine: "grok", label: "Grok (xAI)", vendor: "xAI", cliName: "grok", cliAliases: ["grok-build", "grok-cli"], cliBinaries: ["grok", "grok-build", "grok-cli"], defaultModel: "grok-4-7", defaultBaseUrl: "https://api.x.ai/v1" },
-  { engine: "deepseek", label: "DeepSeek", vendor: "DeepSeek", cliName: null, defaultModel: "deepseek-v4-pro", defaultBaseUrl: "https://api.deepseek.com/v1" },
-  { engine: "kimi", label: "Kimi (Moonshot)", vendor: "Moonshot", cliName: null, defaultModel: "kimi-k3-1-pro", defaultBaseUrl: "https://api.moonshot.cn/v1" },
-  { engine: "qwen", label: "Qwen (通义千问)", vendor: "Alibaba", cliName: null, defaultModel: "qwen4-max", defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-  { engine: "glm", label: "GLM (智谱)", vendor: "Zhipu", cliName: null, defaultModel: "glm-5-3", defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4" },
-  { engine: "minimax", label: "MiniMax", vendor: "MiniMax", cliName: null, defaultModel: "minimax-m3.1-pro", defaultBaseUrl: "https://api.minimax.chat/v1" },
-  { engine: "muse", label: "Muse", vendor: "Muse", cliName: null, defaultModel: "muse-wonder", defaultBaseUrl: "https://api.muse.ai/v1" },
-  { engine: "step", label: "阶跃星辰 Step", vendor: "StepFun", cliName: null, defaultModel: "step-5", defaultBaseUrl: "https://api.stepfun.com/v1" },
-  { engine: "hunyuan", label: "腾讯混元 HY", vendor: "Tencent", cliName: null, defaultModel: "hunyuan-t1", defaultBaseUrl: "https://api.hunyuan.cloud.tencent.com/v1" },
-  { engine: "doubao", label: "豆包 Doubao", vendor: "ByteDance", cliName: null, defaultModel: "doubao-seed-2.0-pro", defaultBaseUrl: "https://ark.cn-beijing.volces.com/api/v3" },
+  { engine: "codex", label: "ChatGPT", vendor: "OpenAI", cliName: "codex", defaultModel: "gpt-6.2-sol", defaultBaseUrl: null, supportsMultiLocalOAuth: true },
+  { engine: "claude", label: "Claude", vendor: "Anthropic", cliName: "claude", defaultModel: "claude-sonnet-5", defaultBaseUrl: null, supportsMultiLocalOAuth: true },
+  { engine: "gemini", label: "Gemini", vendor: "Google", cliName: "gemini", cliAliases: ["agy", "antigravity"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null, supportsMultiLocalOAuth: true },
+  { engine: "openai", label: "OpenAI API", vendor: "OpenAI", cliName: null, defaultModel: "gpt-6.2-sol", defaultBaseUrl: "https://api.openai.com/v1", supportsMultiLocalOAuth: false },
+  { engine: "antigravity", label: "Gemini", vendor: "Google", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-hydrogen", defaultBaseUrl: null, supportsMultiLocalOAuth: false },
+  { engine: "antigravity-acp", label: "Gemini", vendor: "Google", cliName: "agy", cliAliases: ["antigravity", "gemini"], defaultModel: "gemini-4-neon", defaultBaseUrl: null, supportsMultiLocalOAuth: false },
+  { engine: "grok", label: "Grok (xAI)", vendor: "xAI", cliName: "grok", cliAliases: ["grok-build", "grok-cli"], cliBinaries: ["grok", "grok-build", "grok-cli"], defaultModel: "grok-4-7", defaultBaseUrl: "https://api.x.ai/v1", supportsMultiLocalOAuth: true },
+  { engine: "deepseek", label: "DeepSeek", vendor: "DeepSeek", cliName: null, defaultModel: "deepseek-v4-pro", defaultBaseUrl: "https://api.deepseek.com/v1", supportsMultiLocalOAuth: false },
+  { engine: "kimi", label: "Kimi (Moonshot)", vendor: "Moonshot", cliName: null, defaultModel: "kimi-k3-1-pro", defaultBaseUrl: "https://api.moonshot.cn/v1", supportsMultiLocalOAuth: false },
+  { engine: "qwen", label: "Qwen (通义千问)", vendor: "Alibaba", cliName: null, defaultModel: "qwen4-max", defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", supportsMultiLocalOAuth: false },
+  { engine: "glm", label: "GLM (智谱)", vendor: "Zhipu", cliName: null, defaultModel: "glm-5-3", defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4", supportsMultiLocalOAuth: false },
+  { engine: "minimax", label: "MiniMax", vendor: "MiniMax", cliName: null, defaultModel: "minimax-m3.1-pro", defaultBaseUrl: "https://api.minimax.chat/v1", supportsMultiLocalOAuth: false },
+  { engine: "muse", label: "Muse", vendor: "Muse", cliName: null, defaultModel: "muse-wonder", defaultBaseUrl: "https://api.muse.ai/v1", supportsMultiLocalOAuth: false },
+  { engine: "step", label: "阶跃星辰 Step", vendor: "StepFun", cliName: null, defaultModel: "step-5", defaultBaseUrl: "https://api.stepfun.com/v1", supportsMultiLocalOAuth: false },
+  { engine: "hunyuan", label: "腾讯混元 HY", vendor: "Tencent", cliName: null, defaultModel: "hunyuan-t1", defaultBaseUrl: "https://api.hunyuan.cloud.tencent.com/v1", supportsMultiLocalOAuth: false },
+  { engine: "doubao", label: "豆包 Doubao", vendor: "ByteDance", cliName: null, defaultModel: "doubao-seed-2.0-pro", defaultBaseUrl: "https://ark.cn-beijing.volces.com/api/v3", supportsMultiLocalOAuth: false },
 ];
 
 export const OPENAI_COMPAT_ENGINES = new Set<AiEngineId>([
@@ -661,11 +663,35 @@ export function sanitizeAccountQuotaGuard(
   };
 }
 
+export function sanitizeProxyUrl(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (
+      proto === "http:" ||
+      proto === "https:" ||
+      proto === "socks5:" ||
+      proto === "socks5h:" ||
+      proto === "socks4:"
+    ) {
+      return trimmed;
+    }
+  } catch {
+    // invalid proxy URL ignored
+  }
+  return null;
+}
+
 export interface SaveEngineConfigInput extends AccountBillingMetadata {
   engine?: AiEngineId;
   apiKey?: string;
   baseUrl?: string;
   defaultModel?: string;
+  proxyUrl?: string | null;
   quotaGuard?: AccountQuotaGuard | null;
   telegramBotToken?: string;
   telegramChatId?: string;
@@ -691,7 +717,7 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
     }
     current.engines[input.engine] = next;
 
-    if (hasAnyBillingField(input) || input.quotaGuard !== undefined) {
+    if (hasAnyBillingField(input) || input.quotaGuard !== undefined || input.proxyUrl !== undefined) {
       const storedAccounts = loadStoredEngineAccounts(dataDir);
       if (hasAnyBillingField(input)) {
         const billingPatch = sanitizeAccountBillingPatch(input);
@@ -706,6 +732,13 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
         storedAccounts.defaultQuotaGuards = {
           ...(storedAccounts.defaultQuotaGuards ?? {}),
           [input.engine]: sanitizedGuard ?? null,
+        };
+      }
+      if (input.proxyUrl !== undefined) {
+        const sanitizedProxy = sanitizeProxyUrl(input.proxyUrl);
+        storedAccounts.defaultProxies = {
+          ...(storedAccounts.defaultProxies ?? {}),
+          [input.engine]: sanitizedProxy ?? null,
         };
       }
       writeStoredEngineAccounts(dataDir, storedAccounts);
@@ -756,6 +789,7 @@ export interface StoredEngineAccountsFile {
   defaultLabels?: Partial<Record<AiEngineId, string>>;
   defaultBilling?: Partial<Record<AiEngineId, AccountBillingMetadata>>;
   defaultQuotaGuards?: Partial<Record<AiEngineId, AccountQuotaGuard | null>>;
+  defaultProxies?: Partial<Record<AiEngineId, string | null>>;
 }
 
 export function getEngineAccountsPath(dataDir: string): string {
@@ -765,7 +799,7 @@ export function getEngineAccountsPath(dataDir: string): string {
 export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsFile {
   const filePath = getEngineAccountsPath(dataDir);
   if (!fs.existsSync(filePath)) {
-    return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {}, defaultQuotaGuards: {} };
+    return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {}, defaultQuotaGuards: {}, defaultProxies: {} };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<StoredEngineAccountsFile>;
@@ -780,9 +814,11 @@ export function loadStoredEngineAccounts(dataDir: string): StoredEngineAccountsF
       raw.defaultBilling && typeof raw.defaultBilling === "object" ? raw.defaultBilling : {};
     const defaultQuotaGuards =
       raw.defaultQuotaGuards && typeof raw.defaultQuotaGuards === "object" ? raw.defaultQuotaGuards : {};
-    return { accounts, activeByEngine, defaultLabels, defaultBilling, defaultQuotaGuards };
+    const defaultProxies =
+      raw.defaultProxies && typeof raw.defaultProxies === "object" ? raw.defaultProxies : {};
+    return { accounts, activeByEngine, defaultLabels, defaultBilling, defaultQuotaGuards, defaultProxies };
   } catch {
-    return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {}, defaultQuotaGuards: {} };
+    return { accounts: [], activeByEngine: {}, defaultLabels: {}, defaultBilling: {}, defaultQuotaGuards: {}, defaultProxies: {} };
   }
 }
 
@@ -865,7 +901,7 @@ function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): strin
       path.join(profileDir, ".credentials.json"),
       path.join(profileDir, ".claude", ".credentials.json"),
       path.join(profileDir, "credentials.json"),
-      path.join(profileDir, ".claude.json"),
+      path.join(profileDir, ".anthropic"),
     ];
   }
   if (engine === "gemini") {
@@ -879,17 +915,82 @@ function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): strin
     return [
       path.join(profileDir, "auth.json"),
       path.join(profileDir, ".grok", "auth.json"),
-      path.join(profileDir, "config.toml"),
-      path.join(profileDir, ".grok", "config.toml"),
     ];
   }
   return [
-    path.join(profileDir, ".config"),
-    path.join(profileDir, "antigravity"),
-    path.join(profileDir, ".gemini", "antigravity"),
+    path.join(profileDir, "antigravity", "auth.json"),
+    path.join(profileDir, ".gemini", "antigravity", "auth.json"),
     path.join(profileDir, ".gemini", "oauth_creds.json"),
     path.join(profileDir, "oauth_creds.json"),
   ];
+}
+
+function hasClaudeJsonOAuthPayload(filePath: string): boolean {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 2) return false;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return false;
+    if (typeof parsed.accessToken === "string" && parsed.accessToken.trim().length > 0) return true;
+    if (typeof parsed.oauthToken === "string" && parsed.oauthToken.trim().length > 0) return true;
+    const oauthAccount = parsed.oauthAccount;
+    if (oauthAccount && typeof oauthAccount === "object") {
+      const acct = oauthAccount as Record<string, unknown>;
+      if (
+        (typeof acct.accountUuid === "string" && acct.accountUuid.trim().length > 0) ||
+        (typeof acct.emailAddress === "string" && acct.emailAddress.trim().length > 0) ||
+        (typeof acct.organizationUuid === "string" && acct.organizationUuid.trim().length > 0)
+      ) {
+        return true;
+      }
+    }
+    const claudeOauth = parsed.claudeAiOauth;
+    if (claudeOauth && typeof claudeOauth === "object") {
+      const tok = (claudeOauth as Record<string, unknown>).accessToken;
+      if (typeof tok === "string" && tok.trim().length > 0) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function hasNonEmptyJsonAuthFile(filePath: string): boolean {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw || raw.length <= 2) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return false;
+    if (Array.isArray(parsed)) return parsed.length > 0;
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    return entries.some(([, val]) => {
+      if (typeof val === "string") return val.trim().length > 0;
+      if (val && typeof val === "object") return Object.keys(val as Record<string, unknown>).length > 0;
+      return typeof val === "number" || val === true;
+    });
+  } catch {
+    return false;
+  }
+}
+
+function hasNonEmptyFileInDir(dirPath: string): boolean {
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isFile()) {
+        const st = fs.statSync(full);
+        if (st.size > 2) return true;
+      } else if (entry.isDirectory()) {
+        if (hasNonEmptyFileInDir(full)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function getProfileAuthFingerprint(engine: AiEngineId, profileDir: string): string {
@@ -908,18 +1009,41 @@ function getProfileAuthFingerprint(engine: AiEngineId, profileDir: string): stri
       // ignore unreadable entry
     }
   }
+  if (engine === "claude") {
+    const claudeJson = path.join(profileDir, ".claude.json");
+    if (hasClaudeJsonOAuthPayload(claudeJson)) {
+      try {
+        const st = fs.statSync(claudeJson);
+        parts.push(`${claudeJson}:oauth:${st.size}:${Math.floor(st.mtimeMs)}`);
+      } catch {
+        // ignore
+      }
+    }
+  }
   return parts.join("|");
 }
 
-function detectProfileDirAuthenticated(engine: AiEngineId, profileDir: string): boolean {
+export function detectProfileDirAuthenticated(engine: AiEngineId, profileDir: string): boolean {
   try {
     if (!fs.existsSync(profileDir)) return false;
     const candidates = getProfileAuthCandidates(engine, profileDir);
-    return candidates.some((p) => {
+    const matchedCandidate = candidates.some((p) => {
       if (!fs.existsSync(p)) return false;
       const st = fs.statSync(p);
-      return st.isFile() ? st.size > 2 : fs.readdirSync(p).length > 0;
+      if (st.isFile()) {
+        if (p.endsWith(".json")) return hasNonEmptyJsonAuthFile(p);
+        return st.size > 2;
+      }
+      if (st.isDirectory()) {
+        return hasNonEmptyFileInDir(p);
+      }
+      return false;
     });
+    if (matchedCandidate) return true;
+    if (engine === "claude") {
+      return hasClaudeJsonOAuthPayload(path.join(profileDir, ".claude.json"));
+    }
+    return false;
   } catch {
     return false;
   }
@@ -940,6 +1064,8 @@ function toPublicAccountProfile(rec: StoredEngineAccountRecord): EngineAccountPr
     defaultModel: rec.defaultModel ?? null,
     isDefault: Boolean(rec.isDefault),
     authenticated,
+    pending: Boolean(rec.pending && !authenticated),
+    proxyUrl: rec.proxyUrl ?? null,
     renewalDay: rec.renewalDay ?? null,
     monthlyCostUsd: rec.monthlyCostUsd ?? null,
     currency: rec.currency ?? null,
@@ -954,7 +1080,7 @@ function shellSingleQuote(val: string): string {
 }
 
 const LOGIN_PATH_BOOTSTRAP =
-  'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"';
+  'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.antigravity/bin:$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"';
 
 export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, isDefault: boolean): string {
   const meta = ENGINE_META.find((m) => m.engine === engine);
@@ -984,7 +1110,7 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
     return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v grok >/dev/null 2>&1; then echo "正在自动安装 Grok CLI..." && curl -fsSL https://grok.x.ai/install.sh | sh; fi; ${envPrefix}grok`;
   }
   if (engine === "antigravity" || engine === "antigravity-acp") {
-    return `${LOGIN_PATH_BOOTSTRAP}; ${envPrefix}agy auth login`;
+    return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v agy >/dev/null 2>&1; then echo "未检测到 Antigravity CLI (agy)，请先安装 Antigravity CLI 并确保 $HOME/.antigravity/bin 在 PATH 中" && exit 1; fi; ${envPrefix}agy`;
   }
   return `echo '${meta?.label ?? engine} API 模式请在设置中填入 API Key'`;
 }
@@ -995,6 +1121,8 @@ export interface AddEngineAccountInput extends AccountBillingMetadata {
   apiKey?: string;
   baseUrl?: string;
   defaultModel?: string;
+  proxyUrl?: string | null;
+  pending?: boolean;
   quotaGuard?: AccountQuotaGuard | null;
   setDefault?: boolean;
 }
@@ -1028,6 +1156,8 @@ export function addEngineAccount(
     typeof input.defaultModel === "string" && input.defaultModel.trim()
       ? input.defaultModel.trim()
       : null;
+  const proxyUrl = sanitizeProxyUrl(input.proxyUrl) ?? null;
+  const isPending = Boolean(input.pending && !apiKey);
   const billing = sanitizeAccountBillingPatch(input);
   const quotaGuard = sanitizeAccountQuotaGuard(input.quotaGuard) ?? null;
 
@@ -1040,8 +1170,10 @@ export function addEngineAccount(
     apiKeyConfigured: Boolean(apiKey),
     baseUrl,
     defaultModel,
+    proxyUrl,
     isDefault: false,
     authenticated: Boolean(apiKey),
+    pending: isPending,
     renewalDay: billing.renewalDay ?? null,
     monthlyCostUsd: billing.monthlyCostUsd ?? null,
     currency: billing.currency ?? null,
@@ -1064,7 +1196,7 @@ export function addEngineAccount(
     defaultAccountAuthenticated || anyExistingCustomAuthenticated;
 
   stored.accounts.push(record);
-  if (input.setDefault && (Boolean(apiKey) || !engineAlreadyHasAuthenticatedAccount)) {
+  if (input.setDefault && !isPending && (Boolean(apiKey) || !engineAlreadyHasAuthenticatedAccount)) {
     stored.activeByEngine[meta.engine] = id;
   }
   writeStoredEngineAccounts(dataDir, stored);
@@ -1087,6 +1219,11 @@ export function deleteEngineAccount(
 ): { ok: true; deletedId: string; engines: EngineAccountStatus[] } {
   if (parseDefaultAccountEngine(accountId)) {
     throw new Error("默认本机账号不可删除");
+  }
+  const activeTimer = activeLoginWatchers.get(accountId);
+  if (activeTimer) {
+    clearInterval(activeTimer);
+    activeLoginWatchers.delete(accountId);
   }
   const stored = loadStoredEngineAccounts(dataDir);
   const target = stored.accounts.find((a) => a.id === accountId);
@@ -1122,6 +1259,8 @@ export interface UpdateEngineAccountInput extends AccountBillingMetadata {
   apiKey?: string;
   baseUrl?: string | null;
   defaultModel?: string | null;
+  proxyUrl?: string | null;
+  pending?: boolean;
   quotaGuard?: AccountQuotaGuard | null;
 }
 
@@ -1134,6 +1273,7 @@ export function updateEngineAccount(
   const stored = loadStoredEngineAccounts(dataDir);
   const billingPatch = sanitizeAccountBillingPatch(patch);
   const guardPatch = sanitizeAccountQuotaGuard(patch.quotaGuard);
+  const proxyPatch = sanitizeProxyUrl(patch.proxyUrl);
   const defaultEngine = parseDefaultAccountEngine(accountId);
   if (defaultEngine) {
     if (patch.label !== undefined) {
@@ -1154,6 +1294,12 @@ export function updateEngineAccount(
       stored.defaultQuotaGuards = {
         ...(stored.defaultQuotaGuards ?? {}),
         [defaultEngine]: guardPatch,
+      };
+    }
+    if (proxyPatch !== undefined) {
+      stored.defaultProxies = {
+        ...(stored.defaultProxies ?? {}),
+        [defaultEngine]: proxyPatch,
       };
     }
     writeStoredEngineAccounts(dataDir, stored);
@@ -1191,6 +1337,7 @@ export function updateEngineAccount(
       target.apiKey = patch.apiKey.trim();
       target.apiKeyConfigured = true;
       target.authenticated = true;
+      target.pending = false;
     }
   }
   if (patch.baseUrl !== undefined) {
@@ -1205,6 +1352,8 @@ export function updateEngineAccount(
         ? patch.defaultModel.trim()
         : null;
   }
+  if (proxyPatch !== undefined) target.proxyUrl = proxyPatch;
+  if (patch.pending !== undefined) target.pending = Boolean(patch.pending);
   if (billingPatch.renewalDay !== undefined) target.renewalDay = billingPatch.renewalDay;
   if (billingPatch.monthlyCostUsd !== undefined) target.monthlyCostUsd = billingPatch.monthlyCostUsd;
   if (billingPatch.currency !== undefined) target.currency = billingPatch.currency;
@@ -1324,6 +1473,19 @@ function startEngineLoginAuthWatcher(
     if (refreshing) return;
     if (Date.now() - startedAt >= LOGIN_POLL_TIMEOUT_MS) {
       stopWatcher();
+      // Clean up unauthenticated pending ghost account on timeout
+      if (!isDefault) {
+        try {
+          const latest = loadStoredEngineAccounts(dataDir);
+          const rec = latest.accounts.find((a) => a.id === accountId);
+          if (rec && rec.pending && !rec.authenticated && !detectProfileDirAuthenticated(rec.engine, rec.profileDir)) {
+            deleteEngineAccount(dataDir, accountId);
+            store?.mutate?.("engine_account_pending_expired", () => null);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+      }
       return;
     }
 
@@ -1342,8 +1504,9 @@ function startEngineLoginAuthWatcher(
       if (!isDefault) {
         const latestAccounts = loadStoredEngineAccounts(dataDir);
         const rec = latestAccounts.accounts.find((a) => a.id === accountId);
-        if (rec && !rec.authenticated) {
+        if (rec && (!rec.authenticated || rec.pending)) {
           rec.authenticated = true;
+          rec.pending = false;
           writeStoredEngineAccounts(dataDir, latestAccounts);
         }
       }
@@ -1430,6 +1593,17 @@ export function launchEngineAccountLogin(
   return { ok: true, command, message };
 }
 
+function injectProxyEnv(env: Record<string, string>, proxyUrl?: string | null): void {
+  const cleaned = sanitizeProxyUrl(proxyUrl);
+  if (!cleaned) return;
+  env.HTTP_PROXY = cleaned;
+  env.HTTPS_PROXY = cleaned;
+  env.ALL_PROXY = cleaned;
+  env.http_proxy = cleaned;
+  env.https_proxy = cleaned;
+  env.all_proxy = cleaned;
+}
+
 export function resolveAccountExecutionContext(
   dataDir: string,
   engine: AiEngineId,
@@ -1457,6 +1631,9 @@ export function resolveAccountExecutionContext(
   if (!customRecord) {
     const defBilling = storedAccounts.defaultBilling?.[engine];
     const defGuard = storedAccounts.defaultQuotaGuards?.[engine] ?? null;
+    const defProxy = storedAccounts.defaultProxies?.[engine] ?? null;
+    const env: Record<string, string> = { PATH: enrichedPath };
+    injectProxyEnv(env, defProxy);
     return {
       profile: {
         id: defaultId,
@@ -1465,6 +1642,7 @@ export function resolveAccountExecutionContext(
         profileDir: os.homedir(),
         isDefault: true,
         active: true,
+        proxyUrl: defProxy,
         renewalDay: defBilling?.renewalDay ?? null,
         monthlyCostUsd: defBilling?.monthlyCostUsd ?? null,
         currency: defBilling?.currency ?? null,
@@ -1472,7 +1650,7 @@ export function resolveAccountExecutionContext(
         quotaGuard: defGuard,
         createdAt: 0,
       },
-      env: { PATH: enrichedPath },
+      env,
       apiCreds: resolveApiCredentials(dataDir, engine),
     };
   }
@@ -1487,6 +1665,7 @@ export function resolveAccountExecutionContext(
     XDG_CONFIG_HOME: xdgConfig,
     ...(engine === "grok" ? { HOME: customRecord.profileDir } : {}),
   };
+  injectProxyEnv(env, customRecord.proxyUrl);
 
   if (customRecord.apiKey) {
     if (engine === "codex" || engine === "openai") {
@@ -1834,6 +2013,7 @@ export function getEngineStatuses(
     const homeDir = os.homedir();
     const defBilling = storedAccounts.defaultBilling?.[meta.engine];
     const defGuard = storedAccounts.defaultQuotaGuards?.[meta.engine] ?? null;
+    const defProxy = storedAccounts.defaultProxies?.[meta.engine] ?? null;
     const defaultAccount: EngineAccountProfile = {
       id: defaultId,
       engine: meta.engine,
@@ -1844,6 +2024,7 @@ export function getEngineStatuses(
       defaultModel,
       isDefault: true,
       authenticated: cliInstalled || sysApiKeyConfigured,
+      proxyUrl: defProxy,
       quota: computeQuotaForEngine(meta.engine, homeDir, defaultId, true, cliInstalled || sysApiKeyConfigured, store),
       renewalDay: defBilling?.renewalDay ?? null,
       monthlyCostUsd: defBilling?.monthlyCostUsd ?? null,
@@ -1900,9 +2081,172 @@ export function getEngineStatuses(
       accounts,
       activeAccountId,
       quota: activeProfile?.quota ?? computeQuotaForEngine(meta.engine, homeDir, null, true, available, store),
+      supportsMultiLocalOAuth: Boolean(meta.supportsMultiLocalOAuth),
       available,
     };
   });
+}
+
+// ─── Anti-Risk-Control: Same-Engine Same-IP Serial Concurrency Guard ─────────
+
+interface EngineIpSlotState {
+  activeAccountId: string | null;
+  activeCount: number;
+  waiters: Array<{ accountId: string; resolve: () => void }>;
+}
+
+const engineIpSlots = new Map<string, EngineIpSlotState>();
+
+function buildEngineIpKey(engine: AiEngineId, proxyUrl?: string | null): string {
+  const normalizedProxy = sanitizeProxyUrl(proxyUrl)?.toLowerCase() ?? "__direct__";
+  return `${engine}::${normalizedProxy}`;
+}
+
+/**
+ * Serializes concurrent executions from DIFFERENT accounts of the same engine
+ * that share the same effective exit IP (both direct or identical proxyUrl).
+ * Accounts with distinct proxyUrls (or the same account) execute concurrently.
+ */
+export async function acquireEngineIpSlot(
+  engine: AiEngineId,
+  accountId: string,
+  proxyUrl?: string | null,
+): Promise<() => void> {
+  const key = buildEngineIpKey(engine, proxyUrl);
+  const acct = accountId.trim() || `default_${engine}`;
+  let state = engineIpSlots.get(key);
+  if (!state) {
+    state = { activeAccountId: null, activeCount: 0, waiters: [] };
+    engineIpSlots.set(key, state);
+  }
+
+  if (state.activeAccountId === null || state.activeAccountId === acct) {
+    state.activeAccountId = acct;
+    state.activeCount += 1;
+  } else {
+    await new Promise<void>((resolve) => {
+      state!.waiters.push({ accountId: acct, resolve });
+    });
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = engineIpSlots.get(key);
+    if (!current) return;
+    current.activeCount = Math.max(0, current.activeCount - 1);
+    if (current.activeCount > 0) return;
+
+    if (current.waiters.length > 0) {
+      const nextAcct = current.waiters[0]!.accountId;
+      current.activeAccountId = nextAcct;
+      const toWake: Array<() => void> = [];
+      const remaining: Array<{ accountId: string; resolve: () => void }> = [];
+      for (const w of current.waiters) {
+        if (w.accountId === nextAcct) {
+          current.activeCount += 1;
+          toWake.push(w.resolve);
+        } else {
+          remaining.push(w);
+        }
+      }
+      current.waiters = remaining;
+      for (const wake of toWake) wake();
+    } else {
+      engineIpSlots.delete(key);
+    }
+  };
+}
+
+// ─── Same-Engine Multi-Account Cooldown & Auto-Failover ─────────────────────
+
+const accountRateLimitCooldowns = new Map<string, number>();
+
+function rateLimitKey(engine: AiEngineId, accountId: string): string {
+  return `${engine}::${accountId}`;
+}
+
+export function markAccountRateLimited(
+  engine: AiEngineId,
+  accountId: string,
+  cooldownMs = 15 * 60_000,
+): void {
+  const ttl = Math.max(1_000, Math.round(cooldownMs));
+  accountRateLimitCooldowns.set(rateLimitKey(engine, accountId), Date.now() + ttl);
+}
+
+export function isAccountRateLimited(
+  engine: AiEngineId,
+  accountId: string,
+  now = Date.now(),
+): boolean {
+  const key = rateLimitKey(engine, accountId);
+  const expiresAt = accountRateLimitCooldowns.get(key);
+  if (expiresAt === undefined) return false;
+  if (now >= expiresAt) {
+    accountRateLimitCooldowns.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function clearAccountRateLimitCooldowns(): void {
+  accountRateLimitCooldowns.clear();
+}
+
+const RATE_LIMIT_ERROR_RE =
+  /\b429\b|rate[\s_-]?limit|too many requests|insufficient_quota|usage[\s_-]?limit|exceeded.*quota|\bquota\b.*(exceed|exhaust|limit|full|reach)/i;
+
+export function isRateLimitOrQuotaError(err: unknown): boolean {
+  const text = err instanceof Error ? err.message : String(err ?? "");
+  return RATE_LIMIT_ERROR_RE.test(text);
+}
+
+function scoreAccountRemainingQuota(acc: EngineAccountProfile): number {
+  const q = acc.quota;
+  if (!q) return 100;
+  if (q.fiveHourAvailable && typeof q.fiveHourLeftPct === "number") {
+    return q.fiveHourLeftPct;
+  }
+  if (q.sevenDayAvailable && typeof q.sevenDayLeftPct === "number") {
+    return q.sevenDayLeftPct;
+  }
+  if (q.fiveHourAvailable) {
+    return Math.max(0, 100 - (q.fiveHourUsedPct ?? 0));
+  }
+  if (q.sevenDayAvailable) {
+    return Math.max(0, 100 - (q.weeklyUsedPct ?? 0));
+  }
+  return 100;
+}
+
+export function findNextAvailableSameEngineAccount(
+  dataDir: string,
+  engine: AiEngineId,
+  excludeAccountId: string | Iterable<string>,
+  store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
+): EngineAccountProfile | null {
+  const excluded =
+    typeof excludeAccountId === "string"
+      ? new Set([excludeAccountId])
+      : new Set(excludeAccountId);
+  const statuses = getEngineStatuses(dataDir, store);
+  const engineStatus = statuses.find((s) => s.engine === engine);
+  if (!engineStatus?.accounts || engineStatus.accounts.length <= 1) return null;
+
+  const now = Date.now();
+  const candidates = engineStatus.accounts.filter((acc) => {
+    if (excluded.has(acc.id)) return false;
+    if (!acc.authenticated || acc.pending) return false;
+    if (isAccountRateLimited(engine, acc.id, now)) return false;
+    const guard = evaluateAccountQuotaGuard(dataDir, engine, acc.id, store);
+    return guard.allowed;
+  });
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => scoreAccountRemainingQuota(b) - scoreAccountRemainingQuota(a));
+  return candidates[0] ?? null;
 }
 
 export function resolveApiCredentials(dataDir: string, engine: AiEngineId): { apiKey: string; baseUrl: string; model: string } | null {

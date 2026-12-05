@@ -58,7 +58,29 @@ interface PlatformSection {
   keyPlaceholder: string;
   ready: boolean;
   statusText: string;
+  supportsMultiLocalOAuth: boolean;
   accounts: PlatformAccountItem[];
+}
+
+function buildAuthFingerprint(
+  eng: EngineAccountStatus | undefined,
+  acc: EngineAccountProfile | undefined,
+): string {
+  const q = acc?.quota ?? eng?.quota;
+  return [
+    eng?.available ? "1" : "0",
+    eng?.accountName ?? "",
+    acc?.authenticated ? "1" : "0",
+    acc?.pending ? "1" : "0",
+    acc?.label ?? "",
+    q?.planLabel ?? "",
+    q?.fiveHourUsedPct ?? "",
+    q?.weeklyUsedPct ?? "",
+    q?.fiveHourResetsAt ?? "",
+    q?.sevenDayResetsAt ?? "",
+    q?.tokensToday ?? "",
+    eng?.accounts?.length ?? 0,
+  ].join("|");
 }
 
 type OfficialApiEngineId =
@@ -348,22 +370,41 @@ export function AiSettingsTab({
   const [openCodeFeedback, setOpenCodeFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [concurrencyDraft, setConcurrencyDraft] = useState(String(settings.ai.maxConcurrency));
 
-  // Unified 1st & 2nd+ account 2-path connect panel state
+  // Unified 2-step connect flow state (Step 1: direct OAuth / API Key -> Step 2: post-auth details)
   const [connectPanelPlatform, setConnectPanelPlatform] = useState<PlatformSection["id"] | null>(null);
-  const [connectRemark, setConnectRemark] = useState("");
   const [connectApiKey, setConnectApiKey] = useState("");
   const [launchingOAuthFor, setLaunchingOAuthFor] = useState<PlatformSection["id"] | null>(null);
   const [savingConnectKey, setSavingConnectKey] = useState(false);
   const [platformFeedback, setPlatformFeedback] = useState<{ platformId: PlatformSection["id"]; text: string } | null>(null);
 
-  // Live OAuth terminal login polling state
+  // Live OAuth terminal login polling state with strict baseline fingerprint & pending cleanup
   const [oauthPolling, setOauthPolling] = useState<{
     platformId: PlatformSection["id"];
     engineId: AiEngineId;
     accountId: string;
     label: string;
+    isPendingCreated: boolean;
+    baselineWasAuthed: boolean;
+    baselineFingerprint: string;
     startedAt: number;
   } | null>(null);
+
+  // Step 2: Post-auth completion details (name, monthly cost, renewal day, proxy URL)
+  const [postAuthSetup, setPostAuthSetup] = useState<{
+    platformId: PlatformSection["id"];
+    engineId: AiEngineId;
+    accountId: string;
+    label: string;
+    monthlyCost: string;
+    currency: "USD" | "CNY";
+    renewalDay: string;
+    renewalDaySource: "auto" | "custom" | null;
+    autoRenewalDay: number | null;
+    overrideAutoRenewal: boolean;
+    proxyUrl: string;
+  } | null>(null);
+  const [savingPostAuth, setSavingPostAuth] = useState(false);
+
   const onReloadRef = useRef(onReload);
   onReloadRef.current = onReload;
 
@@ -458,6 +499,7 @@ export function AiSettingsTab({
 
       const items: PlatformAccountItem[] = [];
       for (const acc of normalized) {
+        if (acc.pending) continue;
         const isActive =
           acc.id === activeId ||
           (Boolean(acc.isDefault) && (!eng.activeAccountId || !normalized.some((a) => a.id === eng.activeAccountId)));
@@ -503,6 +545,7 @@ export function AiSettingsTab({
       keyPlaceholder: "sk-...",
       ready: codexEng.available,
       statusText: codexEng.available ? (codexEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
+      supportsMultiLocalOAuth: codexEng.supportsMultiLocalOAuth !== false,
       accounts: buildSingleEngineAccounts(codexEng),
     });
 
@@ -516,6 +559,7 @@ export function AiSettingsTab({
       keyPlaceholder: "sk-ant-...",
       ready: claudeEng.available,
       statusText: claudeEng.available ? (claudeEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
+      supportsMultiLocalOAuth: claudeEng.supportsMultiLocalOAuth !== false,
       accounts: buildSingleEngineAccounts(claudeEng),
     });
 
@@ -548,6 +592,7 @@ export function AiSettingsTab({
       if (agEng && eng.engine === "antigravity-acp") continue;
       const list = normalizeEngineAccounts(eng);
       for (const acc of list) {
+        if (acc.pending) continue;
         if (acc.isDefault) {
           if (addedDefaultGemini) continue;
           const quota = hasLiveQuotaSignal(acc.quota) ? acc.quota : unifiedGeminiQuota;
@@ -595,6 +640,7 @@ export function AiSettingsTab({
       keyPlaceholder: "AIza...",
       ready: anyGeminiAvailable,
       statusText: anyGeminiAvailable ? (anyGeminiCliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
+      supportsMultiLocalOAuth: primaryGemini.supportsMultiLocalOAuth !== false,
       accounts: geminiAccountItems,
     });
 
@@ -612,6 +658,7 @@ export function AiSettingsTab({
       keyPlaceholder: "xai-...",
       ready: grokEng.available,
       statusText: grokEng.available ? (grokEng.cliInstalled ? "CLI 已就绪" : "API 已连") : "未连接",
+      supportsMultiLocalOAuth: grokEng.supportsMultiLocalOAuth !== false,
       accounts: buildSingleEngineAccounts(grokEng),
     });
 
@@ -693,25 +740,107 @@ export function AiSettingsTab({
     }
   };
 
+  const cancelPendingOAuth = useCallback(
+    async (
+      target: {
+        platformId: PlatformSection["id"];
+        accountId: string;
+        isPendingCreated: boolean;
+      } | null,
+      feedbackText?: string,
+    ) => {
+      if (!target) return;
+      setOauthPolling(null);
+      if (target.isPendingCreated) {
+        try {
+          await desktopApi.deleteEngineAccount(target.accountId);
+        } catch {
+          // ignore cleanup failure
+        }
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReloadRef.current(true);
+      }
+      if (feedbackText) {
+        setPlatformFeedback({ platformId: target.platformId, text: feedbackText });
+      }
+    },
+    [],
+  );
+
+  const openPostAuthStep = useCallback(
+    (
+      platformId: PlatformSection["id"],
+      engineId: AiEngineId,
+      accountId: string,
+      fallbackLabel: string,
+      matchedAcc?: EngineAccountProfile,
+    ) => {
+      const autoRenewal =
+        matchedAcc?.renewalDaySource === "auto" && typeof matchedAcc.renewalDay === "number"
+          ? matchedAcc.renewalDay
+          : null;
+      setConnectPanelPlatform(platformId);
+      setPostAuthSetup({
+        platformId,
+        engineId,
+        accountId,
+        label: matchedAcc?.label || fallbackLabel,
+        monthlyCost:
+          typeof matchedAcc?.monthlyCostUsd === "number" ? String(matchedAcc.monthlyCostUsd) : "",
+        currency: matchedAcc?.currency?.toUpperCase() === "CNY" ? "CNY" : "USD",
+        renewalDay: typeof matchedAcc?.renewalDay === "number" ? String(matchedAcc.renewalDay) : "",
+        renewalDaySource: matchedAcc?.renewalDaySource ?? null,
+        autoRenewalDay: autoRenewal,
+        overrideAutoRenewal: false,
+        proxyUrl: matchedAcc?.proxyUrl ?? "",
+      });
+    },
+    [],
+  );
+
   const checkOAuthPollOnce = useCallback(
-    async (target: { platformId: PlatformSection["id"]; engineId: AiEngineId; accountId: string; label: string; startedAt: number }) => {
+    async (target: {
+      platformId: PlatformSection["id"];
+      engineId: AiEngineId;
+      accountId: string;
+      label: string;
+      isPendingCreated: boolean;
+      baselineWasAuthed: boolean;
+      baselineFingerprint: string;
+      startedAt: number;
+    }) => {
       const fresh = await fetchEnginesStatusFresh();
       if (!fresh?.engines) return false;
       const eng = fresh.engines.find((e) => e.engine === target.engineId);
       const matchedAcc = eng?.accounts?.find((a) => a.id === target.accountId);
       const isDefaultTarget = target.accountId.startsWith("default_");
-      const authed = Boolean(
-        matchedAcc?.authenticated ||
-          hasLiveQuotaSignal(matchedAcc?.quota) ||
-          (isDefaultTarget && (eng?.available || hasLiveQuotaSignal(eng?.quota))),
-      );
+
+      let authed = false;
+      if (target.isPendingCreated) {
+        // Strict check for newly created pending account: NEVER false-positive on engine.available
+        authed = Boolean(
+          matchedAcc &&
+            !matchedAcc.pending &&
+            (matchedAcc.authenticated || hasLiveQuotaSignal(matchedAcc.quota)),
+        );
+      } else {
+        const nowAuthed = Boolean(
+          matchedAcc?.authenticated ||
+            hasLiveQuotaSignal(matchedAcc?.quota) ||
+            (isDefaultTarget && (eng?.available || hasLiveQuotaSignal(eng?.quota))),
+        );
+        const nowFp = buildAuthFingerprint(eng, matchedAcc);
+        // If already authed before launch, require fingerprint change so installed CLI never false-positives on tick 1
+        authed = Boolean(
+          (!target.baselineWasAuthed && nowAuthed) ||
+            (nowAuthed && nowFp !== target.baselineFingerprint),
+        );
+      }
+
       if (authed) {
         setOauthPolling(null);
-        setConnectPanelPlatform((cur) => (cur === target.platformId ? null : cur));
-        setPlatformFeedback({
-          platformId: target.platformId,
-          text: `「${target.label}」已完成终端登录并同步实时额度`,
-        });
+        setPlatformFeedback(null);
+        openPostAuthStep(target.platformId, target.engineId, target.accountId, target.label, matchedAcc);
         window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
         onReloadRef.current(true);
         return true;
@@ -719,47 +848,73 @@ export function AiSettingsTab({
       onReloadRef.current(false);
       return false;
     },
-    [],
+    [openPostAuthStep],
   );
 
   useEffect(() => {
     if (!oauthPolling) return;
     let cancelled = false;
+
+    const onSseAuth = (e: Event) => {
+      const detail = (e as CustomEvent<{ engine?: AiEngineId; accountId?: string }>).detail;
+      if (!detail || cancelled) return;
+      if (detail.accountId === oauthPolling.accountId || detail.engine === oauthPolling.engineId) {
+        void checkOAuthPollOnce(oauthPolling);
+      }
+    };
+    window.addEventListener("3pace:engine-account-authenticated", onSseAuth);
+
     const timer = window.setInterval(() => {
       if (cancelled) return;
       if (Date.now() - oauthPolling.startedAt > 120_000) {
-        setOauthPolling(null);
-        setPlatformFeedback({
-          platformId: oauthPolling.platformId,
-          text: "等待终端登录超时（120 秒），完成登录后可点击「刷新状态」手动同步",
-        });
+        void cancelPendingOAuth(
+          oauthPolling,
+          "等待终端登录超时（120 秒），已清理未完成的临时账号，可随时重新发起登录",
+        );
         return;
       }
       void checkOAuthPollOnce(oauthPolling);
     }, 2500);
     return () => {
       cancelled = true;
+      window.removeEventListener("3pace:engine-account-authenticated", onSseAuth);
       window.clearInterval(timer);
     };
-  }, [oauthPolling, checkOAuthPollOnce]);
+  }, [oauthPolling, checkOAuthPollOnce, cancelPendingOAuth]);
 
   const handleOneClickOAuth = async (section: PlatformSection) => {
     if (launchingOAuthFor) return;
+    if (oauthPolling) {
+      await cancelPendingOAuth(oauthPolling);
+    }
+
     const isFirstAccount = section.accounts.length === 0;
-    const trimmedRemark = connectRemark.trim();
     const defaultLabel = isFirstAccount ? section.name : `账号 ${section.accounts.length + 1}`;
-    const effectiveLabel = trimmedRemark || defaultLabel;
 
     setLaunchingOAuthFor(section.id);
     setPlatformFeedback(null);
+    setPostAuthSetup(null);
     try {
+      // Capture strict baseline auth/quota fingerprint BEFORE launching Terminal
+      const baselineEng = engines.find((e) => e.engine === section.addEngineId);
+      const baselineDefaultAcc = baselineEng?.accounts?.find((a) => a.isDefault);
+      const baselineWasAuthed = Boolean(
+        baselineDefaultAcc?.authenticated ||
+          hasLiveQuotaSignal(baselineDefaultAcc?.quota) ||
+          baselineEng?.available ||
+          hasLiveQuotaSignal(baselineEng?.quota),
+      );
+      const baselineFingerprint = buildAuthFingerprint(baselineEng, baselineDefaultAcc);
+
       let targetAccountId = `default_${section.addEngineId}`;
-      if (!isFirstAccount || trimmedRemark) {
+      let isPendingCreated = false;
+      if (!isFirstAccount) {
         const created = await desktopApi.addEngineAccount({
           engine: section.addEngineId,
-          label: effectiveLabel,
-          setDefault: isFirstAccount,
-        });
+          label: defaultLabel,
+          setDefault: false,
+          pending: true,
+        } as Parameters<typeof desktopApi.addEngineAccount>[0]);
         if (!created.ok || !created.account?.id) {
           setPlatformFeedback({
             platformId: section.id,
@@ -768,25 +923,29 @@ export function AiSettingsTab({
           return;
         }
         targetAccountId = created.account.id;
+        isPendingCreated = true;
       }
 
       const loginRes = await desktopApi.launchEngineAccountLogin(targetAccountId);
       if (loginRes.ok) {
-        setConnectRemark("");
         setOauthPolling({
           platformId: section.id,
           engineId: section.addEngineId,
           accountId: targetAccountId,
-          label: effectiveLabel,
+          label: defaultLabel,
+          isPendingCreated,
+          baselineWasAuthed,
+          baselineFingerprint,
           startedAt: Date.now(),
         });
         setPlatformFeedback({
           platformId: section.id,
-          text: loginRes.message ?? `已为「${effectiveLabel}」拉起终端 OAuth 登录，完成后将自动刷新额度`,
+          text: loginRes.message ?? `已拉起终端 OAuth 登录，完成后将进入信息配置`,
         });
-        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
-        onReload(true);
       } else {
+        if (isPendingCreated) {
+          await desktopApi.deleteEngineAccount(targetAccountId).catch(() => {});
+        }
         setPlatformFeedback({
           platformId: section.id,
           text: loginRes.error ?? `启动 ${section.name} 终端登录失败`,
@@ -801,16 +960,22 @@ export function AiSettingsTab({
   const handleConnectApiKey = async (section: PlatformSection) => {
     const trimmedKey = connectApiKey.trim();
     if (!trimmedKey || savingConnectKey) return;
+    if (oauthPolling) {
+      await cancelPendingOAuth(oauthPolling);
+    }
+
     const isFirstAccount = section.accounts.length === 0;
-    const trimmedRemark = connectRemark.trim();
-    const effectiveLabel = trimmedRemark || (isFirstAccount ? section.name : `账号 ${section.accounts.length + 1}`);
+    const effectiveLabel = isFirstAccount ? section.name : `账号 ${section.accounts.length + 1}`;
 
     setSavingConnectKey(true);
     setPlatformFeedback(null);
     try {
       let ok = false;
       let errMsg: string | undefined;
-      if (isFirstAccount && !trimmedRemark) {
+      let connectedAccountId = `default_${section.addEngineId}`;
+      let matchedAcc: EngineAccountProfile | undefined;
+
+      if (isFirstAccount) {
         const res = await desktopApi.saveEngineConfig({
           engine: section.addEngineId,
           apiKey: trimmedKey,
@@ -822,22 +987,22 @@ export function AiSettingsTab({
           engine: section.addEngineId,
           label: effectiveLabel,
           apiKey: trimmedKey,
-          setDefault: isFirstAccount,
+          setDefault: false,
         });
         ok = res.ok;
         errMsg = res.error;
+        if (res.account?.id) {
+          connectedAccountId = res.account.id;
+          matchedAcc = res.account;
+        }
       }
 
       if (ok) {
         setConnectApiKey("");
-        setConnectRemark("");
-        setConnectPanelPlatform(null);
-        setPlatformFeedback({
-          platformId: section.id,
-          text: `已保存「${effectiveLabel}」API Key 并连接`,
-        });
         window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
         onReload(true);
+        // Step 2: Post-Auth details (name, cost, renewal day, proxy URL)
+        openPostAuthStep(section.id, section.addEngineId, connectedAccountId, effectiveLabel, matchedAcc);
       } else {
         setPlatformFeedback({
           platformId: section.id,
@@ -846,6 +1011,74 @@ export function AiSettingsTab({
       }
     } finally {
       setSavingConnectKey(false);
+    }
+  };
+
+  const handleSavePostAuthDetails = async () => {
+    if (!postAuthSetup || savingPostAuth) return;
+    const trimmedLabel = postAuthSetup.label.trim();
+    const trimmedCost = postAuthSetup.monthlyCost.trim();
+    const trimmedDay = postAuthSetup.renewalDay.trim();
+    const trimmedProxy = postAuthSetup.proxyUrl.trim();
+
+    let parsedCost: number | null = null;
+    if (trimmedCost) {
+      const n = Number(trimmedCost);
+      if (!Number.isFinite(n) || n < 0) {
+        setPlatformFeedback({ platformId: postAuthSetup.platformId, text: "月费请输入有效的非负数字" });
+        return;
+      }
+      parsedCost = Number(n.toFixed(2));
+    }
+
+    const preserveAuto =
+      postAuthSetup.renewalDaySource === "auto" &&
+      postAuthSetup.autoRenewalDay !== null &&
+      !postAuthSetup.overrideAutoRenewal;
+    let parsedDay: number | null = null;
+    if (!preserveAuto && trimmedDay) {
+      const d = Math.floor(Number(trimmedDay));
+      if (!Number.isFinite(d) || d < 1 || d > 31) {
+        setPlatformFeedback({ platformId: postAuthSetup.platformId, text: "续费日期请输入 1–31 之间的数字" });
+        return;
+      }
+      parsedDay = d;
+    }
+
+    setSavingPostAuth(true);
+    setPlatformFeedback(null);
+    try {
+      const patch = {
+        engine: postAuthSetup.engineId,
+        ...(trimmedLabel ? { label: trimmedLabel } : {}),
+        monthlyCostUsd: parsedCost,
+        currency: postAuthSetup.currency,
+        billingCycle: "monthly" as const,
+        ...(!preserveAuto ? { renewalDay: parsedDay } : {}),
+        proxyUrl: trimmedProxy || null,
+        pending: false,
+      } as Parameters<typeof desktopApi.updateEngineAccount>[1];
+
+      const res = await desktopApi.updateEngineAccount(postAuthSetup.accountId, patch);
+      if (res.ok) {
+        const pid = postAuthSetup.platformId;
+        const savedLabel = trimmedLabel || postAuthSetup.label;
+        setPostAuthSetup(null);
+        setConnectPanelPlatform(null);
+        setPlatformFeedback({
+          platformId: pid,
+          text: `已保存「${savedLabel}」账号配置`,
+        });
+        window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+        onReload(true);
+      } else {
+        setPlatformFeedback({
+          platformId: postAuthSetup.platformId,
+          text: res.error ?? "保存账号配置失败",
+        });
+      }
+    } finally {
+      setSavingPostAuth(false);
     }
   };
 
@@ -949,122 +1182,319 @@ export function AiSettingsTab({
           const isPanelOpen = connectPanelPlatform === section.id;
           const isDisconnected = section.accounts.length === 0;
           const isPollingHere = oauthPolling?.platformId === section.id;
+          const isPostAuthHere = postAuthSetup?.platformId === section.id;
           const msg = platformFeedback?.platformId === section.id ? platformFeedback.text : null;
+          const hasExistingLocalOAuth = section.accounts.some((a) => !a.account.apiKeyConfigured);
+          const localOAuthBlockedBySingleLimit = !section.supportsMultiLocalOAuth && hasExistingLocalOAuth;
 
-          const renderUnifiedConnectPanel = (insideCard: boolean) => (
-            <div
-              className={cn("flex flex-col gap-2.5", insideCard ? "px-3.5 py-3" : "rounded-[12px] p-3")}
-              style={{
-                background: "var(--bg-subtle)",
-                borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
-                border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              {/* Optional Account Remark (shared by both OAuth and API Key paths) */}
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={connectRemark}
-                  onChange={(e) => setConnectRemark(e.target.value)}
-                  placeholder={
-                    isDisconnected
-                      ? "账号备注（可选，留空为默认主账号）"
-                      : `账号备注（可选，留空默认「账号 ${section.accounts.length + 1}」）`
-                  }
-                  className="tp-input min-w-0 flex-1"
-                  style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
-                />
-                {!isDisconnected ? (
+          const togglePlatformConnectPanel = () => {
+            if (isPanelOpen) {
+              if (isPollingHere && oauthPolling) {
+                void cancelPendingOAuth(oauthPolling);
+              }
+              setPostAuthSetup((cur) => (cur?.platformId === section.id ? null : cur));
+              setConnectPanelPlatform(null);
+            } else {
+              if (oauthPolling && oauthPolling.platformId !== section.id) {
+                void cancelPendingOAuth(oauthPolling);
+              }
+              setPostAuthSetup(null);
+              setConnectPanelPlatform(section.id);
+              setConnectApiKey("");
+              setPlatformFeedback(null);
+            }
+          };
+
+          const renderPostAuthPanel = (insideCard: boolean) => {
+            if (!isPostAuthHere || !postAuthSetup) return null;
+            const showAutoRenewalReadonly =
+              postAuthSetup.renewalDaySource === "auto" &&
+              postAuthSetup.autoRenewalDay !== null &&
+              !postAuthSetup.overrideAutoRenewal;
+
+            return (
+              <div
+                className={cn(
+                  "flex flex-col gap-3",
+                  insideCard ? "px-3.5 py-3" : "rounded-[12px] px-3.5 py-3",
+                )}
+                style={{
+                  background: "var(--bg-canvas)",
+                  borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
+                  border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    账号已连接 · 补充可选信息
+                  </span>
                   <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                    独立隔离目录，互不串号，不会覆盖当前默认
+                    随时可在账号详情中修改
                   </span>
-                ) : null}
-              </div>
+                </div>
 
-              {/* Path 1: Official Subscription OAuth */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                      账号名称
+                    </span>
+                    <input
+                      autoFocus
+                      type="text"
+                      value={postAuthSetup.label}
+                      onChange={(e) =>
+                        setPostAuthSetup((prev) => (prev ? { ...prev, label: e.target.value } : prev))
+                      }
+                      placeholder={section.name}
+                      className="tp-input"
+                      style={{ height: 30, fontSize: 12 }}
+                    />
+                  </label>
+
+                  <div className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                      月费与币种（可选）
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <div
+                        className="inline-flex h-[30px] shrink-0 items-center rounded-[7px] p-0.5"
+                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        {(["USD", "CNY"] as const).map((cur) => {
+                          const active = postAuthSetup.currency === cur;
+                          return (
+                            <button
+                              key={cur}
+                              type="button"
+                              onClick={() =>
+                                setPostAuthSetup((prev) => (prev ? { ...prev, currency: cur } : prev))
+                              }
+                              className="h-full rounded-[5px] border-0 px-2 cursor-pointer"
+                              style={{
+                                fontSize: 11,
+                                fontWeight: active ? 500 : 400,
+                                background: active ? "var(--ink-primary)" : "transparent",
+                                color: active ? "var(--bg-canvas)" : "var(--ink-tertiary)",
+                              }}
+                            >
+                              {cur}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={postAuthSetup.monthlyCost}
+                        onChange={(e) =>
+                          setPostAuthSetup((prev) =>
+                            prev ? { ...prev, monthlyCost: e.target.value } : prev,
+                          )
+                        }
+                        placeholder={postAuthSetup.currency === "CNY" ? "如 100" : "如 20"}
+                        className="tp-input tp-tabular min-w-0 flex-1"
+                        style={{ height: 30, fontSize: 12 }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1">
+                    <span className="flex items-center justify-between gap-1" style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                      <span>续费日期（可选，每月 1–31 日）</span>
+                      {showAutoRenewalReadonly ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPostAuthSetup((prev) =>
+                              prev ? { ...prev, overrideAutoRenewal: true } : prev,
+                            )
+                          }
+                          className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                          style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
+                        >
+                          手动覆盖
+                        </button>
+                      ) : null}
+                    </span>
+                    {showAutoRenewalReadonly ? (
+                      <div
+                        className="tp-tabular flex h-[30px] items-center rounded-[7px] px-2.5"
+                        style={{
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 11.5,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        每月 {postAuthSetup.autoRenewalDay} 日 · 自动读取
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        min={1}
+                        max={31}
+                        value={postAuthSetup.renewalDay}
+                        onChange={(e) =>
+                          setPostAuthSetup((prev) =>
+                            prev ? { ...prev, renewalDay: e.target.value } : prev,
+                          )
+                        }
+                        placeholder="如 15（留空不设）"
+                        className="tp-input tp-tabular"
+                        style={{ height: 30, fontSize: 12 }}
+                      />
+                    )}
+                  </div>
+
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                      独立代理 URL（可选）
+                    </span>
+                    <input
+                      type="text"
+                      value={postAuthSetup.proxyUrl}
+                      onChange={(e) =>
+                        setPostAuthSetup((prev) =>
+                          prev ? { ...prev, proxyUrl: e.target.value } : prev,
+                        )
+                      }
+                      placeholder="http://127.0.0.1:7890 或 socks5://..."
+                      className="tp-input font-mono-code"
+                      style={{ height: 30, fontSize: 11.5 }}
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    多账号同引擎可配不同代理隔离出口 IP，未配时自动串行防风控
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={savingPostAuth}
+                      onClick={() => {
+                        setPostAuthSetup(null);
+                        setConnectPanelPlatform(null);
+                      }}
+                    >
+                      跳过
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={savingPostAuth}
+                      onClick={() => void handleSavePostAuthDetails()}
+                    >
+                      {savingPostAuth ? "保存中…" : "完成保存"}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          };
+
+          const renderUnifiedConnectPanel = (insideCard: boolean) => {
+            if (isPostAuthHere) {
+              return renderPostAuthPanel(insideCard);
+            }
+            return (
               <div
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2.5"
+                className={cn(
+                  "flex flex-col divide-y",
+                  insideCard ? "" : "overflow-hidden rounded-[12px]",
+                )}
                 style={{
-                  background: "var(--bg-panel)",
-                  border: "0.5px solid var(--edge-hairline)",
+                  background: "var(--bg-canvas)",
+                  borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
+                  border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
+                  borderColor: "var(--edge-hairline)",
                 }}
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <Terminal size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
-                    <span
-                      className="font-medium"
-                      style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                    >
-                      订阅账号登录 (官方 OAuth)
-                    </span>
-                  </div>
-                  <p
-                    className="mt-1 mb-0"
-                    style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
-                  >
-                    一键创建隔离档案并拉起终端 OAuth，完成登录后自动检测状态与实时额度
-                  </p>
-                </div>
-                <Button
-                  size="xs"
-                  variant="primary"
-                  disabled={launchingOAuthFor === section.id}
-                  onClick={() => void handleOneClickOAuth(section)}
+                {/* Path 1: Direct Local OAuth Login (no pre-login form) */}
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                  style={{ borderColor: "var(--edge-hairline)" }}
                 >
-                  {launchingOAuthFor === section.id ? (
-                    <Loader2 size={11.5} className="animate-spin" />
-                  ) : (
-                    <Terminal size={11.5} />
-                  )}
-                  <span>{launchingOAuthFor === section.id ? "启动中…" : "一键终端登录"}</span>
-                </Button>
-              </div>
-
-              {/* Path 2: API Key Direct */}
-              <div
-                className="flex flex-col gap-2 rounded-[10px] px-3 py-2.5"
-                style={{
-                  background: "var(--bg-panel)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <KeyRound size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
-                    <span
-                      className="font-medium"
-                      style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <Terminal size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                      <span
+                        className="font-medium"
+                        style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                      >
+                        本机 OAuth 登录
+                      </span>
+                    </div>
+                    <p
+                      className="mt-0.5 mb-0"
+                      style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}
                     >
-                      API Key 直连
-                    </span>
+                      {localOAuthBlockedBySingleLimit
+                        ? "本机 Antigravity 仅支持单个本地 OAuth 账号，如需多账号请使用下方 API Key 直连"
+                        : "直接拉起终端完成官方 OAuth，登录成功后可再配置名称、月费与独立代理"}
+                    </p>
                   </div>
-                  <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                    无需安装 CLI，密钥仅加密保存在本机
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="password"
-                    value={connectApiKey}
-                    onChange={(e) => setConnectApiKey(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && void handleConnectApiKey(section)}
-                    placeholder={section.keyPlaceholder}
-                    className="tp-input font-mono-code flex-1"
-                    style={{ height: 30, fontSize: 12, background: "var(--bg-elevated)" }}
-                  />
                   <Button
                     size="xs"
-                    variant="secondary"
-                    disabled={!connectApiKey.trim() || savingConnectKey}
-                    onClick={() => void handleConnectApiKey(section)}
+                    variant="primary"
+                    disabled={launchingOAuthFor === section.id || localOAuthBlockedBySingleLimit}
+                    onClick={() => void handleOneClickOAuth(section)}
                   >
-                    {savingConnectKey ? "连接中…" : "保存并连接"}
+                    {launchingOAuthFor === section.id ? (
+                      <Loader2 size={11.5} className="animate-spin" />
+                    ) : (
+                      <Terminal size={11.5} />
+                    )}
+                    <span>{launchingOAuthFor === section.id ? "启动中…" : "立即登录"}</span>
                   </Button>
                 </div>
+
+                {/* Path 2: API Key Direct */}
+                <div
+                  className="flex flex-col gap-2 px-3.5 py-2.5"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <KeyRound size={13} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />
+                      <span
+                        className="font-medium"
+                        style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                      >
+                        API Key 直连
+                      </span>
+                    </div>
+                    <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                      无需安装 CLI，密钥仅加密保存在本机
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={connectApiKey}
+                      onChange={(e) => setConnectApiKey(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && void handleConnectApiKey(section)}
+                      placeholder={section.keyPlaceholder}
+                      className="tp-input font-mono-code flex-1"
+                      style={{ height: 30, fontSize: 12 }}
+                    />
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={!connectApiKey.trim() || savingConnectKey}
+                      onClick={() => void handleConnectApiKey(section)}
+                    >
+                      {savingConnectKey ? "连接中…" : "连接"}
+                    </Button>
+                  </div>
+                </div>
               </div>
-            </div>
-          );
+            );
+          };
 
           const renderPollingBanner = (insideCard: boolean) =>
             isPollingHere && oauthPolling ? (
@@ -1074,7 +1504,7 @@ export function AiSettingsTab({
                   insideCard ? "px-3.5 py-2" : "rounded-[10px] px-3 py-2",
                 )}
                 style={{
-                  background: "var(--bg-subtle)",
+                  background: "var(--bg-canvas)",
                   borderTop: insideCard ? "0.5px solid var(--edge-hairline)" : undefined,
                   border: insideCard ? undefined : "0.5px solid var(--edge-hairline)",
                   fontSize: 11.5,
@@ -1083,7 +1513,7 @@ export function AiSettingsTab({
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Loader2 size={12} className="animate-spin shrink-0" />
-                  <span>正在等待终端登录完成…（{oauthPolling.label}）</span>
+                  <span>正在等待终端 OAuth 完成…（未完成前不会写入正式账号）</span>
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button
@@ -1091,9 +1521,13 @@ export function AiSettingsTab({
                     variant="secondary"
                     onClick={() => void checkOAuthPollOnce(oauthPolling)}
                   >
-                    <RefreshCw size={11} /> 立即刷新
+                    <RefreshCw size={11} /> 立即检测
                   </Button>
-                  <Button size="xs" variant="ghost" onClick={() => setOauthPolling(null)}>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void cancelPendingOAuth(oauthPolling, "已取消登录并清理临时状态")}
+                  >
                     取消
                   </Button>
                 </div>
@@ -1140,12 +1574,7 @@ export function AiSettingsTab({
                   <Button
                     size="xs"
                     variant={isPanelOpen ? "secondary" : "primary"}
-                    onClick={() => {
-                      setConnectPanelPlatform(isPanelOpen ? null : section.id);
-                      setConnectRemark("");
-                      setConnectApiKey("");
-                      setPlatformFeedback(null);
-                    }}
+                    onClick={togglePlatformConnectPanel}
                   >
                     {isPanelOpen ? "收起" : "连接账号"}
                   </Button>
@@ -1195,12 +1624,7 @@ export function AiSettingsTab({
                 <Button
                   size="xs"
                   variant={isPanelOpen ? "secondary" : "ghost"}
-                  onClick={() => {
-                    setConnectPanelPlatform(isPanelOpen ? null : section.id);
-                    setConnectRemark("");
-                    setConnectApiKey("");
-                    setPlatformFeedback(null);
-                  }}
+                  onClick={togglePlatformConnectPanel}
                 >
                   {isPanelOpen ? "收起" : (
                     <>
@@ -1481,7 +1905,7 @@ export function AiSettingsTab({
                       <div
                         className="flex flex-col gap-2.5 px-3.5 py-3"
                         style={{
-                          background: "var(--bg-subtle)",
+                          background: "var(--bg-canvas)",
                           borderTop: "0.5px solid var(--edge-hairline)",
                         }}
                       >
@@ -1778,7 +2202,7 @@ export function AiSettingsTab({
                       <div
                         className="flex flex-col gap-2.5 px-3.5 py-3"
                         style={{
-                          background: "var(--bg-subtle)",
+                          background: "var(--bg-canvas)",
                           borderTop: "0.5px solid var(--edge-hairline)",
                         }}
                       >

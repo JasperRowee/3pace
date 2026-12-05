@@ -369,7 +369,7 @@ export function SubscriptionBillingModal({
 
                         <div className="flex flex-col gap-1">
                           <span className="flex items-center justify-between gap-1" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                            <span>续费日</span>
+                            <span>续费日（每月 1-31）</span>
                             {row.renewalDaySource === "auto" && row.renewalDay && manualRenewalForId !== row.id ? (
                               <button
                                 type="button"
@@ -389,7 +389,7 @@ export function SubscriptionBillingModal({
                                 className="border-0 bg-transparent p-0 cursor-pointer hover:underline"
                                 style={{ fontSize: 10.5, color: "var(--ink-muted)" }}
                               >
-                                收起
+                                恢复自动
                               </button>
                             ) : null}
                           </span>
@@ -405,32 +405,12 @@ export function SubscriptionBillingModal({
                             >
                               每月 {row.renewalDay} 日 · 自动读取
                             </div>
-                          ) : !row.renewalDay && manualRenewalForId !== row.id ? (
-                            <div
-                              className="flex h-8 items-center justify-between gap-1.5 rounded-[8px] px-2.5"
-                              style={{
-                                background: "var(--bg-elevated)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              <span className="truncate" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                                平台自动重置
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => setManualRenewalForId(row.id)}
-                                className="shrink-0 border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                                style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)" }}
-                              >
-                                记录账单日
-                              </button>
-                            </div>
                           ) : (
                             <input
                               type="number"
                               min={1}
                               max={31}
-                              placeholder="1-31"
+                              placeholder="可选 1-31"
                               value={draft.renewalDay}
                               onChange={(e) => setDraft((d) => ({ ...d, renewalDay: e.target.value }))}
                               className="tp-input tp-tabular h-8 px-2.5"

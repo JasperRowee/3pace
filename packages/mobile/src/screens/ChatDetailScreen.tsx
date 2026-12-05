@@ -11,6 +11,7 @@ import type {
   Group,
   GroupRecipientRouting,
   Message,
+  MessageReaction,
   ReviewDiffItem,
   ServerEvent,
   SkillSharePayload,
@@ -18,7 +19,24 @@ import type {
   WorkflowExecutionMode,
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { AlertCircle, ArrowLeft, AtSign, Check, ChevronDown, GitBranch, MessageCircle, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowLeft,
+  AtSign,
+  Check,
+  ChevronDown,
+  Copy,
+  Forward,
+  GitBranch,
+  Layers,
+  Repeat,
+  Search,
+  Send,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { appendAuthTokenToUrl, getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
@@ -99,6 +117,7 @@ export function ChatDetailScreen({
   const [composerPickerOpen, setComposerPickerOpen] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [pinnedMessageIds, setPinnedMessageIds] = useState<Record<string, boolean>>({});
+  const [reactionOverrides, setReactionOverrides] = useState<Record<string, MessageReaction[]>>({});
   const [streamsByMsgId, setStreamsByMsgId] = useState<Record<string, LiveMobileStream>>({});
   const [stopping, setStopping] = useState(false);
   const [selectedHeaderBotId, setSelectedHeaderBotId] = useState<string | null>(null);
@@ -116,6 +135,20 @@ export function ChatDetailScreen({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<MobileFilePreviewTarget | null>(null);
   const [forwardSource, setForwardSource] = useState<ForwardSourcePayload | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
+  const [batchForwardMode, setBatchForwardMode] = useState<"separate" | "merged" | null>(null);
+  const [batchForwardQuery, setBatchForwardQuery] = useState("");
+  const [batchForwardFilter, setBatchForwardFilter] = useState<"all" | "friend_dm" | "group" | "bot_dm">("all");
+  const [batchForwardSendingId, setBatchForwardSendingId] = useState<string | null>(null);
+  const [batchForwardSentIds, setBatchForwardSentIds] = useState<Record<string, boolean>>({});
+  const [batchForwardError, setBatchForwardError] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchToast, setBatchToast] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const batchToastTimerRef = useRef<number | null>(null);
+  const lastMarkedReadKeyRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
   const topNavRef = useRef<HTMLDivElement | null>(null);
@@ -235,11 +268,119 @@ export function ChatDetailScreen({
   const isRemovedFriend = Boolean(targetFriend?.removedByPeer);
   const isRemovedByPeer = isRemovedGroup || isRemovedFriend;
 
+  const [loopEnabled, setLoopEnabled] = useState<boolean>(
+    () => targetGroup?.loopEnabled ?? thread.loopEnabled ?? false,
+  );
+  const [loopMaxRounds, setLoopMaxRounds] = useState<number | null>(() => {
+    if (targetGroup && targetGroup.loopMaxRounds !== undefined) return targetGroup.loopMaxRounds;
+    if (thread.loopMaxRounds !== undefined) return thread.loopMaxRounds;
+    return 10;
+  });
+
+  useEffect(() => {
+    setLoopEnabled(targetGroup?.loopEnabled ?? thread.loopEnabled ?? false);
+  }, [thread.id, thread.loopEnabled, targetGroup?.loopEnabled]);
+
+  useEffect(() => {
+    if (targetGroup && targetGroup.loopMaxRounds !== undefined) {
+      setLoopMaxRounds(targetGroup.loopMaxRounds);
+    } else if (thread.loopMaxRounds !== undefined) {
+      setLoopMaxRounds(thread.loopMaxRounds);
+    } else {
+      setLoopMaxRounds(10);
+    }
+  }, [thread.id, thread.loopMaxRounds, targetGroup?.loopMaxRounds]);
+
+  const handleToggleLoop = (nextEnabled: boolean) => {
+    setLoopEnabled(nextEnabled);
+    if (targetGroup) {
+      void api.updateGroupMembers(targetGroup.id, {
+        loopEnabled: nextEnabled,
+        loopMaxRounds,
+      });
+    }
+    void api.updateThreadFlags(thread.id, {
+      loopEnabled: nextEnabled,
+      loopMaxRounds,
+    });
+  };
+
+  const handleSelectLoopMaxRounds = (nextMaxRounds: number | null) => {
+    setLoopMaxRounds(nextMaxRounds);
+    if (targetGroup) {
+      void api.updateGroupMembers(targetGroup.id, {
+        loopEnabled,
+        loopMaxRounds: nextMaxRounds,
+      });
+    }
+    void api.updateThreadFlags(thread.id, {
+      loopEnabled,
+      loopMaxRounds: nextMaxRounds,
+    });
+  };
+
+  const handleJumpToMessage = (messageId: string) => {
+    setInspectorOpen(false);
+    window.setTimeout(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(messageId)
+          : messageId.replace(/["\\]/g, "\\$&");
+      const targetEl = container.querySelector(`[data-message-id="${escaped}"]`);
+      if (targetEl instanceof HTMLElement) {
+        userScrolledUpRef.current = true;
+        targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedMsgId(null);
+        requestAnimationFrame(() => {
+          setHighlightedMsgId(messageId);
+          if (highlightTimerRef.current !== null) {
+            window.clearTimeout(highlightTimerRef.current);
+          }
+          highlightTimerRef.current = window.setTimeout(() => {
+            setHighlightedMsgId(null);
+            highlightTimerRef.current = null;
+          }, 1500);
+        });
+      }
+    }, 60);
+  };
+
   useEffect(() => {
     setSelectedHeaderBotId(null);
     setReplyingTo(null);
     setClearedAfterTs(0);
+    setReactionOverrides({});
+    setMultiSelectMode(false);
+    setSelectedMsgIds(new Set());
+    setBatchForwardMode(null);
+    setBatchForwardSentIds({});
+    setBatchForwardError(null);
+    lastMarkedReadKeyRef.current = null;
   }, [thread.id]);
+
+  useEffect(() => {
+    return () => {
+      if (batchToastTimerRef.current !== null) {
+        window.clearTimeout(batchToastTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showBatchToast = (msg: string) => {
+    setBatchToast(msg);
+    if (batchToastTimerRef.current !== null) {
+      window.clearTimeout(batchToastTimerRef.current);
+    }
+    batchToastTimerRef.current = window.setTimeout(() => {
+      setBatchToast(null);
+      batchToastTimerRef.current = null;
+    }, 2000);
+  };
 
   useEffect(() => {
     const unsub = subscribeTts(setSpeakingMessageId);
@@ -380,8 +521,14 @@ export function ChatDetailScreen({
     const extras = localMessages.filter((m) => !seen.has(m.id) && m.createdAt > clearedAfterTs);
     const merged = [...serverMsgs, ...extras].map((m) => {
       const live = streamsByMsgId[m.id];
-      if (live && live.text.length >= m.text.length) {
-        return { ...m, text: live.text };
+      const overriddenReactions = reactionOverrides[m.id];
+      const nextText = live && live.text.length >= m.text.length ? live.text : m.text;
+      if (nextText !== m.text || overriddenReactions !== undefined) {
+        return {
+          ...m,
+          text: nextText,
+          ...(overriddenReactions !== undefined ? { reactions: overriddenReactions } : {}),
+        };
       }
       return m;
     });
@@ -402,9 +549,154 @@ export function ChatDetailScreen({
         };
       });
     return [...merged, ...streamOrphans].sort((a, b) => a.createdAt - b.createdAt);
-  }, [snapshot.messagesByThread, thread.id, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap]);
+  }, [snapshot.messagesByThread, thread.id, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
+
+  const latestServerMsgId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m && !m.id.startsWith("local-")) return m.id;
+    }
+    return null;
+  }, [messages]);
+
+  // Send human read receipt (POST /api/threads/:threadId/read) when viewing friend_dm / group
+  // and whenever new incoming messages arrive (deduped by threadId + latestMsgId).
+  useEffect(() => {
+    if (!thread.id || (thread.kind !== "friend_dm" && thread.kind !== "group")) return;
+    const markIfVisible = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const key = `${thread.id}:${latestServerMsgId ?? "empty"}`;
+      if (lastMarkedReadKeyRef.current === key && (thread.unreadCount ?? 0) <= 0) return;
+      lastMarkedReadKeyRef.current = key;
+      void api.markThreadRead(thread.id, latestServerMsgId);
+    };
+    markIfVisible();
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", markIfVisible);
+    return () => document.removeEventListener("visibilitychange", markIfVisible);
+  }, [api, thread.id, thread.kind, thread.unreadCount, latestServerMsgId]);
+
+  const handleEnterMultiSelect = (msgId: string) => {
+    setModeSheet(null);
+    setSelectedHeaderBotId(null);
+    setMultiSelectMode(true);
+    setSelectedMsgIds(new Set([msgId]));
+  };
+
+  const handleToggleSelectMsg = (msgId: string) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  };
+
+  const handleExitMultiSelect = () => {
+    setMultiSelectMode(false);
+    setSelectedMsgIds(new Set());
+    setBatchForwardMode(null);
+    setBatchForwardSentIds({});
+    setBatchForwardError(null);
+  };
+
+  const selectedOrderedMessages = useMemo(
+    () => messages.filter((m) => selectedMsgIds.has(m.id)),
+    [messages, selectedMsgIds],
+  );
+
+  const handleBatchCopy = async () => {
+    if (selectedOrderedMessages.length === 0) return;
+    const text =
+      selectedOrderedMessages.length === 1
+        ? (selectedOrderedMessages[0]?.text ?? "")
+        : selectedOrderedMessages
+            .map((m) => {
+              const sender = m.senderName || (m.role === "user" ? snapshot.me.name || "我" : "AI");
+              return `${sender}: ${m.text || (m.attachments?.length ? `[附件] ${m.attachments[0]?.name ?? ""}` : "")}`;
+            })
+            .join("\n\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      showBatchToast(`已复制 ${selectedOrderedMessages.length} 条消息`);
+    } catch {
+      showBatchToast("复制失败，请检查剪贴板权限");
+    }
+    handleExitMultiSelect();
+  };
+
+  const handleBatchDelete = async () => {
+    if (selectedOrderedMessages.length === 0 || batchBusy) return;
+    const serverIds = selectedOrderedMessages.map((m) => m.id).filter((id) => !id.startsWith("local-"));
+    setBatchBusy(true);
+    try {
+      for (const id of serverIds) {
+        await api.deleteMessage(thread.id, id);
+      }
+      showBatchToast(`已删除 ${serverIds.length || selectedOrderedMessages.length} 条消息`);
+      handleExitMultiSelect();
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleOpenBatchForward = (mode: "separate" | "merged") => {
+    if (selectedOrderedMessages.length === 0) return;
+    setBatchForwardQuery("");
+    setBatchForwardFilter("all");
+    setBatchForwardSentIds({});
+    setBatchForwardError(null);
+    setBatchForwardMode(mode);
+  };
+
+  const handleSendBatchForwardTo = async (targetThreadId: string) => {
+    if (!batchForwardMode || batchForwardSendingId || batchForwardSentIds[targetThreadId]) return;
+    const serverIds = selectedOrderedMessages.map((m) => m.id).filter((id) => !id.startsWith("local-"));
+    if (serverIds.length === 0) {
+      setBatchForwardError("所选消息尚未同步完成，请稍后重试");
+      return;
+    }
+    setBatchForwardSendingId(targetThreadId);
+    setBatchForwardError(null);
+    try {
+      const res = await api.forwardMessagesBatch({
+        messageIds: serverIds,
+        mode: batchForwardMode,
+        targetThreadId,
+        sourceThreadId: thread.id,
+      });
+      if (res.ok) {
+        setBatchForwardSentIds((prev) => ({ ...prev, [targetThreadId]: true }));
+        showBatchToast(
+          batchForwardMode === "merged"
+            ? `已合并转发 ${serverIds.length} 条消息`
+            : `已逐条转发 ${serverIds.length} 条消息`,
+        );
+      } else {
+        setBatchForwardError(res.error ?? "批量转发失败");
+      }
+    } finally {
+      setBatchForwardSendingId(null);
+    }
+  };
+
+  const batchForwardCandidates = useMemo(() => {
+    const q = batchForwardQuery.trim().toLowerCase();
+    return snapshot.threads
+      .filter((t) => {
+        if (batchForwardFilter !== "all" && t.kind !== batchForwardFilter) return false;
+        if (q && !t.title.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const rank = (k: string) => (k === "friend_dm" ? 0 : k === "group" ? 1 : 2);
+        const rDiff = rank(a.kind) - rank(b.kind);
+        if (rDiff !== 0) return rDiff;
+        return b.lastMessageAt - a.lastMessageAt;
+      });
+  }, [snapshot.threads, batchForwardFilter, batchForwardQuery]);
 
   // Snap straight to the bottom on initial enter / thread switch (no visible scroll jump),
   // and re-pin briefly while Markdown/cards settle unless the user scrolls up.
@@ -485,17 +777,27 @@ export function ChatDetailScreen({
   const activeTaskCount = snapshot.taskLines.filter(
     (t) => t.threadId === thread.id && (t.status === "running" || t.status === "waiting_user"),
   ).length;
-  const inspectorBadge = pendingDiffCount + activeTaskCount;
+  const pendingWakeupCount = (snapshot.wakeups ?? []).filter(
+    (w) => w.threadId === thread.id && w.status === "pending",
+  ).length;
+  const inspectorBadge = pendingDiffCount + activeTaskCount + pendingWakeupCount;
 
   const handleSend = async (
     text: string,
     capsule: FileContextCapsule | null,
     attachments?: ChatAttachment[],
-    opts?: { replyToId?: string | null; workMode?: MobileComposerWorkMode },
+    opts?: {
+      replyToId?: string | null;
+      workMode?: MobileComposerWorkMode;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
+    },
   ) => {
     if (isRemovedByPeer || isOffline) return;
     const replyToId = opts?.replyToId ?? replyingTo?.id ?? null;
     const effectiveMode = opts?.workMode ?? workMode;
+    const effectiveLoopEnabled = opts?.loopEnabled ?? loopEnabled;
+    const effectiveLoopMaxRounds = opts && "loopMaxRounds" in opts ? opts.loopMaxRounds : loopMaxRounds;
 
     const optimistic: Message = {
       id: `local-${Date.now()}`,
@@ -519,6 +821,9 @@ export function ChatDetailScreen({
     await api.sendMessage(thread.id, text, capsule, attachments, {
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
+      ...(effectiveLoopEnabled
+        ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
+        : { loopEnabled: false }),
     });
   };
 
@@ -533,6 +838,34 @@ export function ChatDetailScreen({
     if (!msg.id.startsWith("local-")) {
       void api.togglePinMessage(thread.id, msg.id, nextPinned);
     }
+  };
+
+  const handleToggleReaction = (msgId: string, emoji: string) => {
+    if (msgId.startsWith("local-")) return;
+    const targetMsg = messageById.get(msgId);
+    const current = reactionOverrides[msgId] ?? targetMsg?.reactions ?? [];
+    const alreadyMine = current.some((r) => r.emoji === emoji && localActorIds.has(r.userId));
+    const next: MessageReaction[] = alreadyMine
+      ? current.filter((r) => !(r.emoji === emoji && localActorIds.has(r.userId)))
+      : [
+          ...current,
+          {
+            emoji,
+            userId: snapshot.me.id,
+            userName: snapshot.me.name || "我",
+            avatar: snapshot.me.avatarUrl ?? null,
+            createdAt: Date.now(),
+          },
+        ];
+    setReactionOverrides((prev) => ({ ...prev, [msgId]: next }));
+    void api.toggleMessageReaction(thread.id, msgId, emoji).finally(() => {
+      setReactionOverrides((prev) => {
+        if (!(msgId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[msgId];
+        return copy;
+      });
+    });
   };
 
   const mentionCandidates = useMemo(() => {
@@ -1412,49 +1745,63 @@ export function ChatDetailScreen({
           style={{
             display: "flex",
             flexDirection: "column",
-            gap: 24,
+            gap: 16,
           }}
         >
           {messages.map((msg) => (
-            <ChatMessageItem
+            <div
               key={msg.id}
-              msg={msg}
-              quotedMsg={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
-              apiBase={api.baseUrl}
-              botMap={botMap}
-              friends={snapshot.friends}
-              groupBots={targetGroup ? groupBots : []}
-              fallbackBot={targetBot}
-              conversationMembers={conversationMembers}
-              localActorIds={localActorIds}
-              skills={snapshot.skills}
-              cardStatusOverrides={cardStatusOverrides}
-              installedSkillOverrides={installedSkillOverrides}
-              isSpeaking={speakingMessageId === msg.id}
-              isStreaming={Boolean(streamsByMsgId[msg.id])}
-              isPinned={pinnedMessageIds[msg.id]}
-              onReply={isRemovedByPeer ? undefined : (m) => setReplyingTo(m)}
-              onForward={(m) => setForwardSource(buildMessageForwardSource(m))}
-              onPickBot={
-                isRemovedByPeer || !targetGroup
-                  ? undefined
-                  : (messageId, botId) => void handlePickBot(messageId, botId)
-              }
-              onToggleSpeak={(m) => speakMessage(m.id, m.text, { apiBase: api.baseUrl })}
-              onTogglePin={() => handleTogglePin(msg)}
-              onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
-              blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
-              onApproveTaskCard={handleApproveTaskCard}
-              onCancelTaskCard={handleCancelTaskCard}
-              onStopTaskCard={handleStopTaskCard}
-              onAdoptBlind={handleAdoptBlind}
-              onSaveBlindReference={handleSaveBlindReference}
-              onInstallSkill={(id) => void handleInstallSkill(id)}
-              onImportSharedSkill={handleImportSharedSkill}
-              onOpenCapsule={openCapsule}
-              onOpenAttachment={handleOpenAttachment}
-              onOpenLocalFileLink={handleOpenLocalFileLink}
-            />
+              data-message-id={msg.id}
+              className={highlightedMsgId === msg.id ? "tp-m-msg-jump-highlight" : undefined}
+            >
+              <ChatMessageItem
+                msg={msg}
+                quotedMsg={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
+                apiBase={api.baseUrl}
+                botMap={botMap}
+                friends={snapshot.friends}
+                groupBots={targetGroup ? groupBots : []}
+                fallbackBot={targetBot}
+                conversationMembers={conversationMembers}
+                localActorIds={localActorIds}
+                skills={snapshot.skills}
+                cardStatusOverrides={cardStatusOverrides}
+                installedSkillOverrides={installedSkillOverrides}
+                isSpeaking={speakingMessageId === msg.id}
+                isStreaming={Boolean(streamsByMsgId[msg.id])}
+                isPinned={pinnedMessageIds[msg.id]}
+                threadKind={thread.kind}
+                threadTargetId={thread.targetId}
+                readReceipts={thread.readReceipts}
+                multiSelectMode={multiSelectMode}
+                isSelected={selectedMsgIds.has(msg.id)}
+                onToggleSelect={handleToggleSelectMsg}
+                onEnterMultiSelect={handleEnterMultiSelect}
+                onReply={isRemovedByPeer ? undefined : (m) => setReplyingTo(m)}
+                onForward={(m) => setForwardSource(buildMessageForwardSource(m))}
+                onPickBot={
+                  isRemovedByPeer || !targetGroup
+                    ? undefined
+                    : (messageId, botId) => void handlePickBot(messageId, botId)
+                }
+                onToggleSpeak={(m) => speakMessage(m.id, m.text, { apiBase: api.baseUrl })}
+                onTogglePin={() => handleTogglePin(msg)}
+                onToggleReaction={isRemovedByPeer ? undefined : handleToggleReaction}
+                onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
+                blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
+                onApproveTaskCard={handleApproveTaskCard}
+                onCancelTaskCard={handleCancelTaskCard}
+                onStopTaskCard={handleStopTaskCard}
+                onControlThreadLoop={(action) => api.controlThreadLoop(thread.id, action)}
+                onAdoptBlind={handleAdoptBlind}
+                onSaveBlindReference={handleSaveBlindReference}
+                onInstallSkill={(id) => void handleInstallSkill(id)}
+                onImportSharedSkill={handleImportSharedSkill}
+                onOpenCapsule={openCapsule}
+                onOpenAttachment={handleOpenAttachment}
+                onOpenLocalFileLink={handleOpenLocalFileLink}
+              />
+            </div>
           ))}
         </div>
       </div>
@@ -1661,9 +2008,15 @@ export function ChatDetailScreen({
                 });
               })()}
 
-              {modeSheet === "workflow" && targetGroup && (() => {
+              {modeSheet === "workflow" && (targetGroup || targetBot) && (() => {
+                const roundOptions: Array<{ value: number | null; label: string }> = [
+                  { value: 5, label: "5 轮" },
+                  { value: 10, label: "10 轮" },
+                  { value: 20, label: "20 轮" },
+                  { value: null, label: "不限" },
+                ];
                 const rhythms = snapshot.coreWorkflows ?? [];
-                const cur = targetGroup.activeRhythmId ?? null;
+                const cur = targetGroup?.activeRhythmId ?? null;
                 const buildGroupPatchForRhythm = (rhythm: CoreWorkflowRhythm | null) => {
                   if (!rhythm) {
                     return {
@@ -1706,54 +2059,149 @@ export function ChatDetailScreen({
                     requirePlanApproval,
                   };
                 };
-                return [
-                  { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏", rhythm: null as CoreWorkflowRhythm | null },
-                  ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "", rhythm: r as CoreWorkflowRhythm | null })),
-                ].map((item, idx) => {
-                  const active = cur === item.id;
-                  return (
-                    <button
-                      key={item.id ?? "none"}
-                      type="button"
-                      onClick={() => {
-                        void api.updateGroupMembers(targetGroup.id, buildGroupPatchForRhythm(item.rhythm));
-                        setModeSheet(null);
-                      }}
-                      className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                return (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {/* Orthogonal Continuous Loop Toggle + Round Limit */}
+                    <div
                       style={{
-                        width: "100%",
-                        padding: "7px 8px",
-                        border: "none",
-                        background: "transparent",
-                        color: "var(--m-ink)",
+                        padding: "8px 9px",
+                        borderRadius: 12,
+                        background: "var(--m-card-soft)",
+                        border: "0.5px solid var(--m-border)",
                         display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
+                        flexDirection: "column",
                         gap: 8,
-                        textAlign: "left",
+                        marginBottom: targetGroup ? 4 : 0,
                       }}
                     >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{item.name}</div>
-                        {item.description && (
-                          <div
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 13, fontWeight: 620, color: "var(--m-ink)" }}>
+                            <Repeat size={13} strokeWidth={2} />
+                            <span>持续循环</span>
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            自动迭代优化直至达标或达到轮次上限
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={loopEnabled}
+                          aria-label="切换持续循环"
+                          onClick={() => handleToggleLoop(!loopEnabled)}
+                          style={{
+                            width: 42,
+                            height: 24,
+                            borderRadius: 999,
+                            border: "none",
+                            padding: 2,
+                            background: loopEnabled ? "var(--m-capsule-bg)" : "var(--m-border-strong)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: loopEnabled ? "flex-end" : "flex-start",
+                            cursor: "pointer",
+                            flexShrink: 0,
+                            transition: "background-color 150ms ease",
+                          }}
+                        >
+                          <span
                             style={{
-                              fontSize: 11,
-                              color: "var(--m-ink-3)",
-                              marginTop: 1,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
+                              width: 20,
+                              height: 20,
+                              borderRadius: 999,
+                              background: loopEnabled ? "var(--m-capsule-ink)" : "#ffffff",
+                              boxShadow: "0 1px 3px rgba(0, 0, 0, 0.18)",
+                            }}
+                          />
+                        </button>
+                      </div>
+
+                      {loopEnabled && (
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>最大轮次</span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            {roundOptions.map((opt) => {
+                              const active = loopMaxRounds === opt.value;
+                              return (
+                                <button
+                                  key={opt.label}
+                                  type="button"
+                                  onClick={() => handleSelectLoopMaxRounds(opt.value)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 25,
+                                    minHeight: 25,
+                                    minWidth: 0,
+                                    padding: "0 9px",
+                                    borderRadius: 999,
+                                    border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                    background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                    color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                    fontSize: 11.5,
+                                    fontWeight: active ? 600 : 450,
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {targetGroup &&
+                      [
+                        { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏", rhythm: null as CoreWorkflowRhythm | null },
+                        ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "", rhythm: r as CoreWorkflowRhythm | null })),
+                      ].map((item, idx) => {
+                        const active = cur === item.id;
+                        return (
+                          <button
+                            key={item.id ?? "none"}
+                            type="button"
+                            onClick={() => {
+                              void api.updateGroupMembers(targetGroup.id, buildGroupPatchForRhythm(item.rhythm));
+                              setModeSheet(null);
+                            }}
+                            className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                            style={{
+                              width: "100%",
+                              padding: "7px 8px",
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--m-ink)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              textAlign: "left",
                             }}
                           >
-                            {item.description}
-                          </div>
-                        )}
-                      </div>
-                      {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
-                    </button>
-                  );
-                });
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{item.name}</div>
+                              {item.description && (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--m-ink-3)",
+                                    marginTop: 1,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {item.description}
+                                </div>
+                              )}
+                            </div>
+                            {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                          </button>
+                        );
+                      })}
+                  </div>
+                );
               })()}
 
               {modeSheet === "preset" && (() => {
@@ -1766,7 +2214,7 @@ export function ChatDetailScreen({
                 if (presets.length === 0) {
                   return (
                     <div style={{ padding: "12px 8px", fontSize: 12, color: "var(--m-ink-3)", textAlign: "center" }}>
-                      暂无可用方案，可在「工作台 → 工作流」中查看
+                      暂无可用方案，可在「插件 → 工作流」中查看
                     </div>
                   );
                 }
@@ -1956,8 +2404,171 @@ export function ChatDetailScreen({
           </div>
         )}
 
-        {/* Sleek Mode Strip (@ · Routing · Workflow · 方案) — always visible below the drawer */}
-        {!isRemovedByPeer && (targetGroup || targetBot) && (
+        {batchToast && (
+          <div
+            role="status"
+            style={{
+              position: "absolute",
+              left: "50%",
+              bottom: "calc(100% + 10px)",
+              transform: "translateX(-50%)",
+              padding: "6px 14px",
+              borderRadius: 999,
+              background: "var(--m-capsule-bg)",
+              color: "var(--m-capsule-ink)",
+              fontSize: 12,
+              fontWeight: 550,
+              whiteSpace: "nowrap",
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.18)",
+              zIndex: 40,
+              pointerEvents: "none",
+            }}
+          >
+            {batchToast}
+          </div>
+        )}
+
+        {multiSelectMode ? (
+          <div
+            className="tp-composer-safe-bottom tp-hairline-t"
+            style={{
+              paddingTop: 10,
+              paddingLeft: 14,
+              paddingRight: 14,
+              background: "var(--m-surface)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink)" }}>
+                已选 {selectedMsgIds.size} 条
+              </span>
+              <button
+                type="button"
+                onClick={handleExitMultiSelect}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 12px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                }}
+              >
+                取消
+              </button>
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                gap: 8,
+              }}
+            >
+              <button
+                type="button"
+                disabled={selectedMsgIds.size === 0 || batchBusy}
+                onClick={() => handleOpenBatchForward("separate")}
+                className="tp-tap"
+                style={{
+                  height: 52,
+                  minHeight: 52,
+                  borderRadius: 13,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: selectedMsgIds.size === 0 ? "var(--m-ink-muted)" : "var(--m-ink)",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  opacity: selectedMsgIds.size === 0 ? 0.55 : 1,
+                }}
+              >
+                <Forward size={16} strokeWidth={1.85} />
+                <span style={{ fontSize: 11, fontWeight: 550, whiteSpace: "nowrap" }}>逐条转发</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedMsgIds.size === 0 || batchBusy}
+                onClick={() => handleOpenBatchForward("merged")}
+                className="tp-tap"
+                style={{
+                  height: 52,
+                  minHeight: 52,
+                  borderRadius: 13,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: selectedMsgIds.size === 0 ? "var(--m-ink-muted)" : "var(--m-ink)",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  opacity: selectedMsgIds.size === 0 ? 0.55 : 1,
+                }}
+              >
+                <Layers size={16} strokeWidth={1.85} />
+                <span style={{ fontSize: 11, fontWeight: 550, whiteSpace: "nowrap" }}>合并转发</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedMsgIds.size === 0 || batchBusy}
+                onClick={() => void handleBatchCopy()}
+                className="tp-tap"
+                style={{
+                  height: 52,
+                  minHeight: 52,
+                  borderRadius: 13,
+                  border: "none",
+                  background: "var(--m-subtle)",
+                  color: selectedMsgIds.size === 0 ? "var(--m-ink-muted)" : "var(--m-ink)",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  opacity: selectedMsgIds.size === 0 ? 0.55 : 1,
+                }}
+              >
+                <Copy size={16} strokeWidth={1.85} />
+                <span style={{ fontSize: 11, fontWeight: 550, whiteSpace: "nowrap" }}>复制</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedMsgIds.size === 0 || batchBusy}
+                onClick={() => void handleBatchDelete()}
+                className="tp-tap"
+                style={{
+                  height: 52,
+                  minHeight: 52,
+                  borderRadius: 13,
+                  border: "none",
+                  background: "rgba(220, 38, 38, 0.09)",
+                  color: selectedMsgIds.size === 0 ? "var(--m-ink-muted)" : "#DC2626",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  opacity: selectedMsgIds.size === 0 ? 0.55 : 1,
+                }}
+              >
+                <Trash2 size={16} strokeWidth={1.85} />
+                <span style={{ fontSize: 11, fontWeight: 550, whiteSpace: "nowrap" }}>删除</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Sleek Mode Strip (@ · Routing · Workflow · 方案) — always visible below the drawer */}
+            {!isRemovedByPeer && (targetGroup || targetBot) && (
           <div
             className="tp-no-scrollbar"
             style={{
@@ -2034,7 +2645,14 @@ export function ChatDetailScreen({
                 {(() => {
                   const rhythms = snapshot.coreWorkflows ?? [];
                   const activeRhythm = rhythms.find((r) => r.id === targetGroup.activeRhythmId);
-                  const isOn = Boolean(activeRhythm) || modeSheet === "workflow";
+                  const isOn = Boolean(activeRhythm) || loopEnabled || modeSheet === "workflow";
+                  const label = activeRhythm
+                    ? loopEnabled
+                      ? `${activeRhythm.name} · 循环`
+                      : activeRhythm.name
+                    : loopEnabled
+                      ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
+                      : "工作流";
                   return (
                     <button
                       type="button"
@@ -2055,37 +2673,62 @@ export function ChatDetailScreen({
                         flexShrink: 0,
                       }}
                     >
-                      <GitBranch size={12} />
-                      <span>{activeRhythm ? activeRhythm.name : "工作流"}</span>
+                      {loopEnabled ? <Repeat size={12} /> : <GitBranch size={12} />}
+                      <span>{label}</span>
                       <ChevronDown size={11} style={{ opacity: 0.7 }} />
                     </button>
                   );
                 })()}
               </>
             ) : targetBot ? (
-              <button
-                type="button"
-                onClick={() => setSelectedHeaderBotId(targetBot.id)}
-                className="tp-tap"
-                style={{
-                  height: 30,
-                  minHeight: 30,
-                  padding: "0 11px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink)",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  gap: 4,
-                  whiteSpace: "nowrap",
-                  flexShrink: 0,
-                }}
-              >
-                <Sparkles size={12} />
-                <span>{targetBot.model || targetBot.engine}</span>
-                <ChevronDown size={11} style={{ opacity: 0.7 }} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSelectedHeaderBotId(targetBot.id)}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    gap: 4,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Sparkles size={12} />
+                  <span>{targetBot.model || targetBot.engine}</span>
+                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModeSheet((prev) => (prev === "workflow" ? null : "workflow"))}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: loopEnabled || modeSheet === "workflow" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: loopEnabled || modeSheet === "workflow" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    gap: 4,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Repeat size={12} />
+                  <span>{loopEnabled ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}` : "持续循环"}</span>
+                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
+                </button>
+              </>
             ) : null}
 
             {/* Thinking Preset (方案) Quick Trigger */}
@@ -2149,12 +2792,16 @@ export function ChatDetailScreen({
           onCancelReply={() => setReplyingTo(null)}
           workMode={workMode}
           onWorkModeChange={setWorkMode}
+          loopEnabled={loopEnabled}
+          loopMaxRounds={loopMaxRounds}
           onUploadAttachment={(file) => api.uploadAttachment(file)}
           onStop={() => void handleStopGeneration()}
           onSlashQueryChange={handleSlashQueryChange}
           clearDraftSignal={clearDraftSignal}
           onSend={(text, cap, atts, opts) => void handleSend(text, cap, atts, opts)}
         />
+          </>
+        )}
       </div>
 
       {inspectorOpen && (
@@ -2170,6 +2817,7 @@ export function ChatDetailScreen({
             setInspectorOpen(false);
             onOpenThread?.(nextThreadId);
           }}
+          onJumpToMessage={handleJumpToMessage}
           onPreviewArtifact={(art) => {
             setInspectorOpen(false);
             setPreviewTarget({ artifact: art });
@@ -2220,6 +2868,231 @@ export function ChatDetailScreen({
           onClose={() => setForwardSource(null)}
         />
       )}
+
+      {batchForwardMode && (
+        <div
+          className="tp-sheet-backdrop"
+          onClick={() => setBatchForwardMode(null)}
+          style={{ zIndex: 112 }}
+        >
+          <div
+            className="tp-sheet-panel tp-safe-bottom"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxHeight: "82vh", display: "flex", flexDirection: "column" }}
+          >
+            <div
+              className="tp-hairline-b"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "14px 14px 12px 16px",
+                gap: 10,
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: 15.5, fontWeight: 550, color: "var(--m-ink)" }}>
+                  {batchForwardMode === "merged" ? "合并转发至" : "逐条转发至"}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 2 }}>
+                  已选 {selectedOrderedMessages.length} 条消息
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭批量转发"
+                onClick={() => setBatchForwardMode(null)}
+                className="tp-tap"
+                style={{
+                  width: 32,
+                  minWidth: 32,
+                  height: 32,
+                  minHeight: 32,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div style={{ padding: "10px 16px 8px", display: "flex", flexDirection: "column", gap: 8 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  height: 36,
+                  padding: "0 11px",
+                  borderRadius: 11,
+                  background: "var(--m-subtle)",
+                }}
+              >
+                <Search size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                <input
+                  type="text"
+                  value={batchForwardQuery}
+                  onChange={(e) => setBatchForwardQuery(e.target.value)}
+                  placeholder="搜索好友或群聊…"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink)",
+                    fontSize: 13.5,
+                    outline: "none",
+                  }}
+                />
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {(
+                  [
+                    { id: "all", label: "全部" },
+                    { id: "friend_dm", label: "好友" },
+                    { id: "group", label: "群聊" },
+                    { id: "bot_dm", label: "AI 助理" },
+                  ] as const
+                ).map((seg) => {
+                  const active = batchForwardFilter === seg.id;
+                  return (
+                    <button
+                      key={seg.id}
+                      type="button"
+                      onClick={() => setBatchForwardFilter(seg.id)}
+                      style={{
+                        height: 28,
+                        padding: "0 11px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: active ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                        fontSize: 12,
+                        fontWeight: 500,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {seg.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {batchForwardError && (
+                <div style={{ fontSize: 12, color: "var(--status-danger, #DC2626)" }}>
+                  {batchForwardError}
+                </div>
+              )}
+            </div>
+
+            <div
+              className="tp-scroll-y"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                padding: "2px 16px 18px",
+                display: "flex",
+                flexDirection: "column",
+              }}
+            >
+              {batchForwardCandidates.length === 0 ? (
+                <div style={{ padding: "28px 0", textAlign: "center", fontSize: 13, color: "var(--m-ink-3)" }}>
+                  没有找到匹配的会话
+                </div>
+              ) : (
+                batchForwardCandidates.map((t, idx) => {
+                  const friend = t.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === t.targetId) : undefined;
+                  const bot = t.kind === "bot_dm" ? botMap.get(t.targetId) : undefined;
+                  const grp = t.kind === "group" ? snapshot.groups.find((g) => g.id === t.targetId) : undefined;
+                  const grpBots = grp
+                    ? grp.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b))
+                    : [];
+                  const isSending = batchForwardSendingId === t.id;
+                  const isSent = Boolean(batchForwardSentIds[t.id]);
+
+                  return (
+                    <div
+                      key={t.id}
+                      className={idx > 0 ? "tp-hairline-t" : undefined}
+                      style={{
+                        padding: "10px 0",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+                        {t.kind === "bot_dm" ? (
+                          <BotAvatar bot={bot} size={34} />
+                        ) : t.kind === "group" ? (
+                          <GroupAvatar members={grpBots} size={34} label={t.title} />
+                        ) : (
+                          <PersonAvatar
+                            name={friend?.name ?? t.title}
+                            avatarUrl={friend?.avatarUrl}
+                            size={34}
+                            online={friend?.status === "online"}
+                          />
+                        )}
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontSize: 14,
+                              fontWeight: 500,
+                              color: "var(--m-ink)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {t.title}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            {t.kind === "friend_dm"
+                              ? friend?.status === "online"
+                                ? "好友 · 在线"
+                                : "好友 · 离线"
+                              : t.kind === "group"
+                                ? `群聊 · ${(grp?.memberBotIds.length ?? 0) + (grp?.memberFriendIds.length ?? 0) + 1} 成员`
+                                : "AI 助理"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isSending || isSent}
+                        onClick={() => void handleSendBatchForwardTo(t.id)}
+                        className="tp-tap"
+                        style={{
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 12px",
+                          borderRadius: 999,
+                          border: isSent ? "0.5px solid var(--m-border)" : "none",
+                          background: isSent ? "var(--m-surface)" : "var(--m-capsule-bg)",
+                          color: isSent ? "var(--m-ink-3)" : "var(--m-capsule-ink)",
+                          fontSize: 12,
+                          fontWeight: 500,
+                          gap: 4,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isSent ? <Check size={12} /> : <Send size={11.5} />}
+                        <span>{isSent ? "已转发" : isSending ? "发送中…" : "发送"}</span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 
@@ -2248,7 +3121,14 @@ export function ChatDetailScreen({
   return (
     <SwipeBackScreen
       onBack={onBack}
-      disabled={inspectorOpen || Boolean(selectedHeaderBotId) || Boolean(previewTarget) || Boolean(forwardSource)}
+      disabled={
+        inspectorOpen ||
+        Boolean(selectedHeaderBotId) ||
+        Boolean(previewTarget) ||
+        Boolean(forwardSource) ||
+        multiSelectMode ||
+        Boolean(batchForwardMode)
+      }
     >
       {screenContent}
     </SwipeBackScreen>

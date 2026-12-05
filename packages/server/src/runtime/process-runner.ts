@@ -4,6 +4,7 @@ import path from "node:path";
 import type { BackgroundProcessItem, TerminalActivityItem } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { notifyProcessExitedForWakeups } from "./wakeups.ts";
 
 const activeChildren = new Map<string, ChildProcess>();
 
@@ -261,6 +262,11 @@ function spawnIntoProcess(
       }
       clearTimeout(waitTimer);
       done();
+      try {
+        notifyProcessExitedForWakeups(store, procId, finalExitCode, collected.slice(-20).join("\n"));
+      } catch {
+        // ignore wakeup dispatch error during shutdown
+      }
     });
 
     child.on("close", (code, signal) => {
@@ -288,6 +294,13 @@ function spawnIntoProcess(
       }
       clearTimeout(waitTimer);
       done();
+      if (stillCurrent) {
+        try {
+          notifyProcessExitedForWakeups(store, procId, finalExitCode, collected.slice(-20).join("\n"));
+        } catch {
+          // ignore wakeup dispatch error during shutdown
+        }
+      }
     });
   });
 }

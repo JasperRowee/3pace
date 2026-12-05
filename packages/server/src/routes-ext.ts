@@ -56,6 +56,11 @@ import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./mi
 import type { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
 import {
+  isImPluginId,
+  listImPlugins,
+  queryImPluginMessages,
+} from "./runtime/im-plugins.ts";
+import {
   addHeartbeatFeedbackRule,
   loadAssistantHeartbeatConfig,
   normalizeInboxItemBucket,
@@ -68,6 +73,8 @@ import {
   recordTerminalActivity,
 } from "./runtime/process-runner.ts";
 import { scanSkillSecurity } from "./runtime/skill-security.ts";
+import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
+import { createWakeup } from "./runtime/wakeups.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
@@ -629,6 +636,50 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, assignments } };
   }
 
+  if (cleanPath === "/api/internal/im/messages") {
+    const rawPluginId = query?.get("pluginId")?.trim() || "";
+    const q = query?.get("query") ?? query?.get("q") ?? "";
+    const limitRaw = query?.get("limit");
+    const limit = limitRaw !== null && limitRaw !== undefined ? Number(limitRaw) : undefined;
+    if (rawPluginId) {
+      if (!isImPluginId(rawPluginId)) {
+        return { handled: true, status: 404, payload: { ok: false, error: `IM plugin not found: ${rawPluginId}` } };
+      }
+      const res = await queryImPluginMessages(store.dataDir, rawPluginId, {
+        query: q,
+        limit: Number.isFinite(limit) ? limit : undefined,
+      });
+      return { handled: true, status: 200, payload: res };
+    }
+    const connected = listImPlugins(store.dataDir).filter((p) => p.connected && p.enabled);
+    if (connected.length === 0) {
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: false,
+          messages: [],
+          count: 0,
+          connectedPlugins: [],
+          hint: "当前尚未连接任何外部 IM 插件（Telegram / 飞书 / Lark / iMessage）。请前往「设置 → IM 插件」完成连接。",
+        },
+      };
+    }
+    const first = connected[0]!;
+    const res = await queryImPluginMessages(store.dataDir, first.id, {
+      query: q,
+      limit: Number.isFinite(limit) ? limit : undefined,
+    });
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ...res,
+        connectedPlugins: connected.map((p) => ({ id: p.id, name: p.name, accountLabel: p.accountLabel })),
+      },
+    };
+  }
+
   if (cleanPath === "/api/model-lab/runs") {
     const runs = listModelLabRuns(store.dataDir);
     return { handled: true, status: 200, payload: { ok: true, runs } };
@@ -757,8 +808,10 @@ export async function handleExtendedMutationRoute(
       apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
       baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
       defaultModel: typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+      proxyUrl: body.proxyUrl === null ? null : typeof body.proxyUrl === "string" ? body.proxyUrl : undefined,
+      pending: Boolean(body.pending),
       setDefault: Boolean(body.setDefault),
-      renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
+      renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : typeof body.renewalDay === "string" && body.renewalDay.trim() ? Number(body.renewalDay) : undefined,
       monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
       currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
       billingCycle: body.billingCycle === null ? null : typeof body.billingCycle === "string" ? (body.billingCycle as "monthly" | "yearly" | "payg") : undefined,
@@ -800,6 +853,8 @@ export async function handleExtendedMutationRoute(
         "apiKey" in body ||
         "baseUrl" in body ||
         "defaultModel" in body ||
+        "proxyUrl" in body ||
+        "pending" in body ||
         "engine" in body;
       if (hasBillingOrExtra) {
         const accountPatch: UpdateEngineAccountInput & { quotaGuard?: AccountQuotaGuard | null } = {
@@ -807,7 +862,9 @@ export async function handleExtendedMutationRoute(
           apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
           baseUrl: body.baseUrl === null ? null : typeof body.baseUrl === "string" ? body.baseUrl : undefined,
           defaultModel: body.defaultModel === null ? null : typeof body.defaultModel === "string" ? body.defaultModel : undefined,
-          renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : undefined,
+          proxyUrl: body.proxyUrl === null ? null : typeof body.proxyUrl === "string" ? body.proxyUrl : undefined,
+          pending: typeof body.pending === "boolean" ? body.pending : undefined,
+          renewalDay: body.renewalDay === null ? null : typeof body.renewalDay === "number" ? body.renewalDay : typeof body.renewalDay === "string" && body.renewalDay.trim() ? Number(body.renewalDay) : undefined,
           monthlyCostUsd: body.monthlyCostUsd === null ? null : typeof body.monthlyCostUsd === "number" ? body.monthlyCostUsd : undefined,
           currency: body.currency === null ? null : typeof body.currency === "string" ? body.currency : undefined,
           billingCycle:
@@ -1414,6 +1471,41 @@ export async function handleExtendedMutationRoute(
         message: created.message,
         needsYou: created.needsYou,
       },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/wakeups") {
+    const created = createWakeup(store, {
+      threadId: typeof body.threadId === "string" ? body.threadId : "",
+      subscriberBotId: typeof body.subscriberBotId === "string" ? body.subscriberBotId : (typeof body.botId === "string" ? body.botId : ""),
+      triggerKind: body.triggerKind as Parameters<typeof createWakeup>[1]["triggerKind"],
+      targetBotId: typeof body.targetBotId === "string" ? body.targetBotId : null,
+      targetProcessId: typeof body.targetProcessId === "string" ? body.targetProcessId : null,
+      targetFilePath: typeof body.targetFilePath === "string" ? body.targetFilePath : null,
+      triggerAt: typeof body.triggerAt === "number" ? body.triggerAt : null,
+      delaySeconds: typeof body.delaySeconds === "number" ? body.delaySeconds : null,
+      instruction: typeof body.instruction === "string" ? body.instruction : "",
+      createdBy: body.createdBy === "user" ? "user" : "bot",
+      cardMessageId: typeof body.cardMessageId === "string" ? body.cardMessageId : null,
+    });
+    return {
+      handled: true,
+      status: created.ok ? 200 : 400,
+      payload: created,
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/memory/save") {
+    const res = savePersistentMemory(store, {
+      scope: body.scope as SaveMemoryScope,
+      content: typeof body.content === "string" ? body.content : "",
+      action: body.action === "replace" ? ("replace" as SaveMemoryAction) : "append",
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+    });
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res,
     };
   }
 

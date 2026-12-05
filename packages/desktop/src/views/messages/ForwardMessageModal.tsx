@@ -24,6 +24,8 @@ type ExternalBridge = NonNullable<Window["threePace"]> & {
 export interface ForwardMessageTarget {
   sourceThreadId?: string;
   messageId?: string;
+  messageIds?: string[];
+  mode?: "separate" | "merged";
   artifactId?: string;
   text?: string;
   attachments?: ChatAttachment[];
@@ -146,8 +148,15 @@ export function ForwardMessageModal({
 
   if (!target || typeof document === "undefined") return null;
 
+  const batchCount = target.messageIds?.length ?? 0;
+  const isBatchForward = batchCount > 0;
+  const batchModeLabel = target.mode === "merged" ? "合并转发" : "逐条转发";
+
   const summaryLabel = (() => {
     if (target.title?.trim()) return target.title.trim();
+    if (isBatchForward) {
+      return `${batchModeLabel} · 共 ${batchCount} 条消息`;
+    }
     if (target.attachments && target.attachments.length > 0) {
       return target.attachments.length === 1
         ? target.attachments[0]!.name
@@ -281,9 +290,8 @@ export function ForwardMessageModal({
     setToast(null);
     try {
       const trimmedNote = note.trim();
-      const textPayload = target.messageId
-        ? trimmedNote || undefined
-        : target.artifactId
+      const textPayload =
+        isBatchForward || target.messageId || target.artifactId
           ? trimmedNote || undefined
           : trimmedNote
             ? target.text?.trim()
@@ -293,7 +301,9 @@ export function ForwardMessageModal({
 
       const res = await desktopApi.forwardMessage({
         targetThreadId: dest.id,
-        messageId: target.messageId,
+        messageId: isBatchForward ? undefined : target.messageId,
+        messageIds: isBatchForward ? target.messageIds : undefined,
+        mode: isBatchForward ? target.mode : undefined,
         sourceThreadId: effectiveSourceThreadId,
         artifactId: target.artifactId,
         text: textPayload,
@@ -346,7 +356,7 @@ export function ForwardMessageModal({
           <div className="flex min-w-0 items-center gap-2">
             <Forward size={14} strokeWidth={1.8} className="shrink-0 text-[var(--ink-secondary)]" />
             <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
-              转发给好友或群聊
+              {isBatchForward ? `${batchModeLabel}给好友或群聊` : "转发给好友或群聊"}
             </span>
           </div>
           <button

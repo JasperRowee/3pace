@@ -331,6 +331,9 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "post_to_room",
       "propose_execution_plan",
       "spawn_workers",
+      "im_read_messages",
+      "schedule_wakeup",
+      "save_memory",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };
@@ -1008,7 +1011,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     expect(soloDelivered).toHaveLength(1);
     expect(soloDelivered[0]?.text).toContain("已完成权限模型审计");
 
-    // 4) Legacy thinkingPresets migration preserves custom user presets while migrating built-ins to [preset_none, preset_all_in]
+    // 4) Legacy thinkingPresets migration preserves custom user presets while migrating built-ins to [preset_all_in]
     srv.store.mutate("inject_legacy_presets_for_migration_test", (draft) => {
       draft.thinkingPresets = [
         {
@@ -1037,7 +1040,6 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     });
     const migratedSnap = srv.store.getSnapshot();
     expect(migratedSnap.thinkingPresets?.map((p) => p.id)).toEqual([
-      "preset_none",
       "preset_all_in",
       "preset_user_custom_1",
     ]);

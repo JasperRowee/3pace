@@ -139,7 +139,59 @@ func pollStatus(ctx context.Context, lc *local.Client, port int) {
 	}
 }
 
+type whoIsCacheEntry struct {
+	login     string
+	expiresAt time.Time
+}
+
+type whoIsCache struct {
+	mu      sync.RWMutex
+	entries map[string]whoIsCacheEntry
+	ttl     time.Duration
+}
+
+func newWhoIsCache(ttl time.Duration) *whoIsCache {
+	return &whoIsCache{
+		entries: make(map[string]whoIsCacheEntry),
+		ttl:     ttl,
+	}
+}
+
+func (c *whoIsCache) get(key string, now time.Time) (string, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return "", false
+	}
+	return entry.login, true
+}
+
+func (c *whoIsCache) set(key string, login string, now time.Time) {
+	c.mu.Lock()
+	if len(c.entries) > 1024 {
+		for k, v := range c.entries {
+			if now.After(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+	c.entries[key] = whoIsCacheEntry{
+		login:     login,
+		expiresAt: now.Add(c.ttl),
+	}
+	c.mu.Unlock()
+}
+
+func remoteAddrIP(remoteAddr string) string {
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
+		return h
+	}
+	return strings.TrimSpace(remoteAddr)
+}
+
 func buildReverseProxy(targetURL *url.URL, lc *local.Client) *httputil.ReverseProxy {
+	cache := newWhoIsCache(60 * time.Second)
 	return &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -149,24 +201,34 @@ func buildReverseProxy(targetURL *url.URL, lc *local.Client) *httputil.ReversePr
 			// Ensure X-Forwarded-For is always present so 3pace Bearer auth middleware
 			// recognizes every Tailnet request as external/remote.
 			if strings.TrimSpace(pr.Out.Header.Get("X-Forwarded-For")) == "" {
-				host := pr.In.RemoteAddr
-				if h, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil && h != "" {
-					host = h
-				}
+				host := remoteAddrIP(pr.In.RemoteAddr)
 				if host == "" {
 					host = "tailscale"
 				}
 				pr.Out.Header.Set("X-Forwarded-For", host)
 			}
 
-			// Inject Tailscale-User-Login from LocalClient.WhoIs when available.
+			// Inject Tailscale-User-Login from LocalClient.WhoIs with a 60s TTL cache keyed by remote IP.
 			if lc != nil && pr.In.RemoteAddr != "" {
-				whoCtx, cancel := context.WithTimeout(pr.In.Context(), 500*time.Millisecond)
-				who, err := lc.WhoIs(whoCtx, pr.In.RemoteAddr)
-				cancel()
-				if err == nil && who != nil && who.UserProfile != nil {
-					if login := strings.TrimSpace(who.UserProfile.LoginName); login != "" {
-						pr.Out.Header.Set("Tailscale-User-Login", login)
+				cacheKey := remoteAddrIP(pr.In.RemoteAddr)
+				now := time.Now()
+				if cachedLogin, ok := cache.get(cacheKey, now); ok {
+					if cachedLogin != "" {
+						pr.Out.Header.Set("Tailscale-User-Login", cachedLogin)
+					}
+				} else {
+					whoCtx, cancel := context.WithTimeout(pr.In.Context(), 500*time.Millisecond)
+					who, err := lc.WhoIs(whoCtx, pr.In.RemoteAddr)
+					cancel()
+					if err == nil {
+						login := ""
+						if who != nil && who.UserProfile != nil {
+							login = strings.TrimSpace(who.UserProfile.LoginName)
+						}
+						cache.set(cacheKey, login, now)
+						if login != "" {
+							pr.Out.Header.Set("Tailscale-User-Login", login)
+						}
 					}
 				}
 			}

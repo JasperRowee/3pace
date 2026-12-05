@@ -46,7 +46,7 @@ export function MobileTabBar({
   const items = [
     { id: "chats", label: t("nav.messages", "消息"), Icon: MessageSquare, badge: totalUnread },
     { id: "plans", label: t("nav.routines", "计划"), Icon: CalendarCheck2, badge: 0 },
-    { id: "hub", label: t("nav.studio", "工作台"), Icon: AppWindow, badge: needsYouCount },
+    { id: "hub", label: t("nav.studio", "插件"), Icon: AppWindow, badge: needsYouCount },
     { id: "contacts", label: t("nav.contacts", "通讯录"), Icon: Users, badge: 0 },
     { id: "me", label: t("nav.me", "我的"), Icon: User, badge: 0 },
   ] as const;

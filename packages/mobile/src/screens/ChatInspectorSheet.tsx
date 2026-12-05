@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type {
+  AgentWakeup,
   AppBootstrapSnapshot,
   ArtifactItem,
   AssistantHeartbeatConfig,
@@ -7,10 +8,27 @@ import type {
   Group,
   Project,
   ReviewDiffItem,
+  TaskLineItem,
   ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, SelectMenu } from "@3pace/ui";
-import { Activity, Check, Loader2, Minimize2, Pin, RefreshCw, Trash2, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { Badge, BotAvatar, PersonAvatar, SelectMenu } from "@3pace/ui";
+import {
+  Activity,
+  ArrowUpRight,
+  Bell,
+  Check,
+  Loader2,
+  Minimize2,
+  Pin,
+  RefreshCw,
+  Repeat,
+  Trash2,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+  Zap,
+} from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
@@ -25,6 +43,7 @@ export interface ChatInspectorSheetProps {
   onTogglePinnedLocal?: (threadId: string, pinned: boolean) => void;
   onUpdateDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
   onOpenThread?: (threadId: string) => void;
+  onJumpToMessage?: (messageId: string) => void;
   onPreviewArtifact?: (artifact: ArtifactItem) => void;
   onThreadCleared?: () => void;
   onGroupDeleted?: () => void;
@@ -42,6 +61,31 @@ const DEFAULT_HEARTBEAT_FALLBACK: AssistantHeartbeatConfig = {
   lastSummary: null,
 };
 
+function describeWakeupTrigger(w: AgentWakeup): string {
+  switch (w.triggerKind) {
+    case "on_bot_complete":
+      return `等待 ${w.targetBotName || "成员"} 完成后唤醒`;
+    case "on_process_exit":
+      return `等待后台进程${w.targetProcessId ? ` (${w.targetProcessId.slice(0, 8)})` : ""} 结束后唤醒`;
+    case "on_file_change":
+      return `监听文件变更${w.targetFilePath ? `：${w.targetFilePath.split("/").pop() || w.targetFilePath}` : ""}`;
+    case "after_delay":
+      return `定时唤醒${w.triggerAt ? ` · ${formatShortTime(w.triggerAt)}` : ""}`;
+    default:
+      return "条件触发唤醒";
+  }
+}
+
+function taskStatusLabel(status: TaskLineItem["status"], phase?: string): { label: string; tone: "online" | "warning" | "neutral" } {
+  if (phase === "awaiting_approval") return { label: "待确认方案", tone: "warning" };
+  if (phase === "cancelled") return { label: "已取消", tone: "neutral" };
+  if (status === "running") return { label: "运行中", tone: "online" };
+  if (status === "waiting_user") return { label: "等待确认", tone: "warning" };
+  if (status === "done") return { label: "已完成", tone: "neutral" };
+  if (status === "failed") return { label: "已失败", tone: "warning" };
+  return { label: status, tone: "neutral" };
+}
+
 export function ChatInspectorSheet({
   thread,
   snapshot,
@@ -51,6 +95,7 @@ export function ChatInspectorSheet({
   onTogglePinnedLocal,
   onUpdateDiffLocal,
   onOpenThread,
+  onJumpToMessage,
   onPreviewArtifact,
   onThreadCleared,
   onGroupDeleted,
@@ -106,6 +151,10 @@ export function ChatInspectorSheet({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  // Wakeup action state
+  const [wakeupBusyId, setWakeupBusyId] = useState<string | null>(null);
+  const [dismissedWakeupIds, setDismissedWakeupIds] = useState<Record<string, boolean>>({});
+
   // Personal Assistant Heartbeat state
   const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
     () => snapshot.assistantHeartbeat ?? DEFAULT_HEARTBEAT_FALLBACK,
@@ -155,11 +204,79 @@ export function ChatInspectorSheet({
     setDmGroupError(null);
   }, [thread.id]);
 
-  const threadTasks = snapshot.taskLines.filter((t) => t.threadId === thread.id);
+  const threadMessages = snapshot.messagesByThread[thread.id] ?? [];
+  const msgIdByTaskLineId = new Map<string, string>();
+  for (const m of threadMessages) {
+    if (m.liveTaskCard?.taskLineId) {
+      msgIdByTaskLineId.set(m.liveTaskCard.taskLineId, m.id);
+    }
+  }
+  const baseThreadTasks = snapshot.taskLines.filter((t) => t.threadId === thread.id);
+  const seenTaskIds = new Set(baseThreadTasks.map((t) => t.id));
+  const p2pMessageTasks: TaskLineItem[] = [];
+  for (const m of threadMessages) {
+    const card = m.liveTaskCard;
+    if (!card || seenTaskIds.has(card.taskLineId)) continue;
+    seenTaskIds.add(card.taskLineId);
+    const derivedStatus: TaskLineItem["status"] =
+      card.phase === "completed"
+        ? "done"
+        : card.phase === "cancelled"
+          ? "failed"
+          : card.phase === "awaiting_approval"
+            ? "waiting_user"
+            : "running";
+    p2pMessageTasks.push({
+      id: card.taskLineId,
+      threadId: thread.id,
+      title: card.title || "协作任务",
+      status: derivedStatus,
+      leadBotId: card.leadBotId,
+      steps: (card.steps ?? []).map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+      })),
+      subagents: [],
+      liveTaskCard: card,
+      cardMessageId: m.id,
+      updatedAt: card.updatedAt,
+    });
+  }
+  const threadTasks = [...baseThreadTasks, ...p2pMessageTasks].sort((a, b) => b.updatedAt - a.updatedAt);
+  const pendingWakeups = (snapshot.wakeups ?? []).filter(
+    (w) => w.threadId === thread.id && w.status === "pending" && !dismissedWakeupIds[w.id],
+  );
   const threadArtifacts = snapshot.artifacts.filter((a) => a.threadId === thread.id);
   const threadDiffs = snapshot.reviewDiffs
     .filter((d) => d.threadId === thread.id)
     .map((d) => ({ ...d, status: diffStatusOverrides[d.id] ?? d.status }));
+
+  const handleFireWakeup = async (wakeupId: string) => {
+    if (wakeupBusyId) return;
+    setWakeupBusyId(wakeupId);
+    try {
+      const ok = await api.fireWakeup(wakeupId);
+      if (ok) {
+        setDismissedWakeupIds((prev) => ({ ...prev, [wakeupId]: true }));
+      }
+    } finally {
+      setWakeupBusyId(null);
+    }
+  };
+
+  const handleCancelWakeup = async (wakeupId: string) => {
+    if (wakeupBusyId) return;
+    setWakeupBusyId(wakeupId);
+    try {
+      const ok = await api.cancelWakeup(wakeupId);
+      if (ok) {
+        setDismissedWakeupIds((prev) => ({ ...prev, [wakeupId]: true }));
+      }
+    } finally {
+      setWakeupBusyId(null);
+    }
+  };
 
   const pullFriend = async (friendId: string) => {
     if (!group || friendIds.includes(friendId)) return;
@@ -471,7 +588,7 @@ export function ChatInspectorSheet({
                 onClick={() => setTab("tasks")}
                 className={`tp-capsule-pill ${tab === "tasks" ? "is-active" : ""}`}
               >
-                {t("dock.tasks", "任务")} {threadTasks.length + threadDiffs.length > 0 ? `· ${threadTasks.length + threadDiffs.length}` : ""}
+                {t("dock.tasks", "任务")} {threadTasks.length + pendingWakeups.length + threadDiffs.length > 0 ? `· ${threadTasks.length + pendingWakeups.length + threadDiffs.length}` : ""}
               </button>
               <button
                 type="button"
@@ -1122,15 +1239,279 @@ export function ChatInspectorSheet({
             </>
           )}
 
-          {/* TAB 3: TASKS */}
+          {/* TAB 3: TASKS (Pending Wakeups + Tasks with 前往气泡 + Artifacts + Diffs) */}
           {tab === "tasks" && (
-            <InspectorTasksView
-              tasks={threadTasks}
-              diffs={threadDiffs}
-              artifacts={threadArtifacts}
-              onRevertDiff={handleRevertDiff}
-              onPreviewArtifact={onPreviewArtifact}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {/* Pending Agent Wakeups */}
+              {pendingWakeups.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--m-ink-3)" }}>
+                    <Bell size={12.5} />
+                    <span>待触发唤醒 ({pendingWakeups.length})</span>
+                  </div>
+                  {pendingWakeups.map((w) => {
+                    const busy = wakeupBusyId === w.id;
+                    return (
+                      <div
+                        key={w.id}
+                        className="tp-hairline-box"
+                        style={{
+                          borderRadius: 13,
+                          padding: "10px 12px",
+                          background: "var(--m-surface)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink)" }}>
+                            {w.subscriberBotName}
+                          </span>
+                          <Badge tone="warning">待唤醒</Badge>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--m-ink-2)", lineHeight: 1.4 }}>
+                          {describeWakeupTrigger(w)}
+                        </div>
+                        {w.instruction && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: "var(--m-ink-3)",
+                              lineHeight: 1.45,
+                              background: "var(--m-card-soft)",
+                              borderRadius: 8,
+                              padding: "6px 8px",
+                            }}
+                          >
+                            {w.instruction}
+                          </div>
+                        )}
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
+                          {w.cardMessageId && onJumpToMessage && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMessage(w.cardMessageId!)}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                minWidth: 0,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink-2)",
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                gap: 4,
+                              }}
+                            >
+                              <ArrowUpRight size={12} />
+                              <span>前往气泡</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleCancelWakeup(w.id)}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              minHeight: 28,
+                              minWidth: 0,
+                              padding: "0 10px",
+                              borderRadius: 999,
+                              border: "1px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              color: "var(--m-ink-2)",
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              opacity: busy ? 0.6 : 1,
+                            }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleFireWakeup(w.id)}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              minHeight: 28,
+                              minWidth: 0,
+                              padding: "0 11px",
+                              borderRadius: 999,
+                              border: "none",
+                              background: "var(--m-capsule-bg)",
+                              color: "var(--m-capsule-ink)",
+                              fontSize: 11.5,
+                              fontWeight: 550,
+                              gap: 4,
+                              opacity: busy ? 0.6 : 1,
+                            }}
+                          >
+                            {busy ? <Loader2 size={11} className="animate-spin" /> : <Zap size={11.5} />}
+                            <span>立即唤醒</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Active & Historical Tasks (Local & P2P) with One-Click 前往气泡 */}
+              {threadTasks.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-3)" }}>
+                    协作任务 ({threadTasks.length})
+                  </div>
+                  {threadTasks.map((tl) => {
+                    const targetMessageId =
+                      tl.cardMessageId ||
+                      tl.liveTaskCard?.loopState?.cardMessageId ||
+                      msgIdByTaskLineId.get(tl.id) ||
+                      null;
+                    const statusInfo = taskStatusLabel(tl.status, tl.liveTaskCard?.phase);
+                    const loopState = tl.liveTaskCard?.loopState;
+                    return (
+                      <div
+                        key={tl.id}
+                        className="tp-hairline-box"
+                        style={{
+                          borderRadius: 13,
+                          padding: "11px 12px",
+                          background: "var(--m-surface)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: 600,
+                              color: "var(--m-ink)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {tl.title}
+                          </span>
+                          <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                        </div>
+
+                        {loopState && (
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              fontSize: 11.5,
+                              color: "var(--m-ink-2)",
+                            }}
+                          >
+                            <Repeat size={11.5} />
+                            <span className="tp-tabular">
+                              持续循环 · 第 {loopState.currentRound}
+                              {loopState.maxRounds ? `/${loopState.maxRounds}` : ""} 轮
+                            </span>
+                          </div>
+                        )}
+
+                        {tl.steps.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {tl.steps.map((s) => (
+                              <div
+                                key={s.id}
+                                style={{
+                                  fontSize: 12.5,
+                                  color: "var(--m-ink-2)",
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                }}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {s.status === "done" ? "✓" : s.status === "running" ? "●" : "○"} {s.title}
+                                </span>
+                                {s.assigneeName && (
+                                  <span style={{ color: "var(--m-ink-3)", flexShrink: 0 }}>{s.assigneeName}</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {tl.subagents.length > 0 && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {tl.subagents.map((sub) => (
+                              <Badge key={sub.id} tone={sub.status === "running" ? "online" : "neutral"}>
+                                子代理 · {sub.role}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+
+                        {onJumpToMessage && (
+                          <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 2 }}>
+                            <button
+                              type="button"
+                              disabled={!targetMessageId}
+                              onClick={() => {
+                                if (targetMessageId) onJumpToMessage(targetMessageId);
+                              }}
+                              className="tp-tap"
+                              style={{
+                                height: 28,
+                                minHeight: 28,
+                                minWidth: 0,
+                                padding: "0 11px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: targetMessageId ? "var(--m-subtle)" : "transparent",
+                                color: targetMessageId ? "var(--m-ink)" : "var(--m-ink-muted)",
+                                fontSize: 11.5,
+                                fontWeight: 550,
+                                gap: 4,
+                                opacity: targetMessageId ? 1 : 0.5,
+                              }}
+                            >
+                              <ArrowUpRight size={12.5} />
+                              <span>前往气泡</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Artifacts & Review Diffs */}
+              {(threadArtifacts.length > 0 || threadDiffs.length > 0) && (
+                <InspectorTasksView
+                  tasks={[]}
+                  diffs={threadDiffs}
+                  artifacts={threadArtifacts}
+                  onRevertDiff={handleRevertDiff}
+                  onPreviewArtifact={onPreviewArtifact}
+                />
+              )}
+
+              {pendingWakeups.length === 0 &&
+                threadTasks.length === 0 &&
+                threadDiffs.length === 0 &&
+                threadArtifacts.length === 0 && (
+                  <div style={{ fontSize: 13, color: "var(--m-ink-3)" }}>
+                    暂无运行中任务、待触发唤醒、产出文件或待审变更。
+                  </div>
+                )}
+            </div>
           )}
 
           {/* TAB 4: SETTINGS (NEW) */}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ActionCardPayload,
   Bot,
@@ -6,15 +6,42 @@ import type {
   FileContextCapsule,
   Friend,
   Message,
+  MessageReaction,
   SkillItem,
   SkillSharePayload,
+  ThreadReadReceipt,
+  ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
-import { Check, ChevronDown, ChevronRight, Download, FileCode2, FileSpreadsheet, FileText, Loader2, Sparkles, Square, Wrench, X } from "lucide-react";
+import {
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  Forward,
+  ListChecks,
+  Loader2,
+  Pause,
+  Pin,
+  Play,
+  Repeat,
+  Reply,
+  SmilePlus,
+  Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+} from "lucide-react";
 import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
-import { MobileActionCard } from "./MobileActionCard.tsx";
 import {
   isTaskCardConfirmed,
   MobileBlindResultCard,
@@ -121,81 +148,397 @@ function CompactReplyQuote({ quotedMsg, align = "left" }: { quotedMsg: Message; 
   );
 }
 
-function MobileToolCallCapsule({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
-  const [expanded, setExpanded] = useState(false);
-  if (toolCalls.length === 0) return null;
+const QUICK_REACTIONS = ["👌", "👍", "❤️", "😂", "🔥"] as const;
 
-  const runningTool = [...toolCalls].reverse().find((t) => t.status === "running");
-  const uniqueNames = Array.from(new Set(toolCalls.map((t) => t.name.trim()).filter(Boolean)));
-  const previewNames =
-    uniqueNames.length <= 3
-      ? uniqueNames.join(" / ")
-      : `${uniqueNames.slice(0, 3).join(" / ")} +${uniqueNames.length - 3}`;
-  const label = runningTool
-    ? runningTool.summary?.startsWith("正在")
-      ? runningTool.summary
-      : `正在调用工具: ${runningTool.name}…`
-    : `已调用 ${toolCalls.length} 个工具${previewNames ? ` · ${previewNames}` : ""}`;
+const EMOJI_PICKER_CATEGORIES: ReadonlyArray<{
+  id: string;
+  label: string;
+  emojis: readonly string[];
+}> = [
+  {
+    id: "common",
+    label: "常用",
+    emojis: ["👌", "👍", "❤️", "😂", "🔥", "🎉", "👏", "🙌", "✨", "💯", "🙏", "👀"],
+  },
+  {
+    id: "emotion",
+    label: "情绪",
+    emojis: ["😀", "😊", "🥹", "😍", "🤣", "😅", "🤔", "😮", "😢", "😡", "🤯", "🥳"],
+  },
+  {
+    id: "gesture",
+    label: "手势",
+    emojis: ["🤝", "✌️", "🤞", "💪", "🫶", "🫡", "🤙", "👋", "✊", "👆", "🫵", "🤷"],
+  },
+  {
+    id: "symbol",
+    label: "符号",
+    emojis: ["✅", "❌", "⚡", "💡", "🚀", "🎯", "📌", "💬", "⭐", "💎", "🏆", "🔔"],
+  },
+];
+
+const ACTION_CARD_RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "pending">, string> = {
+  approved_once: "已允许本次执行",
+  approved_session: "已允许本次会话",
+  approved_always: "已设为始终允许",
+  signed_in: "已完成登录验证",
+  denied: "已拒绝本次操作",
+};
+
+function MessageReactionPills({
+  reactions,
+  localActorIds,
+  align = "left",
+  onToggleReaction,
+}: {
+  reactions?: MessageReaction[];
+  localActorIds?: Set<string>;
+  align?: "left" | "right";
+  onToggleReaction?: (emoji: string) => void;
+}) {
+  const groups = useMemo(() => {
+    if (!reactions || reactions.length === 0) return [];
+    const map = new Map<string, MessageReaction[]>();
+    for (const r of reactions) {
+      if (!r?.emoji) continue;
+      const list = map.get(r.emoji) ?? [];
+      list.push(r);
+      map.set(r.emoji, list);
+    }
+    return Array.from(map.entries()).map(([emoji, items]) => {
+      const isMine = Boolean(localActorIds && items.some((it) => localActorIds.has(it.userId)));
+      return { emoji, items, isMine };
+    });
+  }, [reactions, localActorIds]);
+
+  if (groups.length === 0) return null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", maxWidth: "100%" }}>
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
+    <div
+      className="tp-reaction-row"
+      style={{ justifyContent: align === "right" ? "flex-end" : "flex-start" }}
+    >
+      {groups.map(({ emoji, items, isMine }) => {
+        const single = items.length === 1 ? items[0] : null;
+        return (
+          <button
+            key={emoji}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleReaction?.(emoji);
+            }}
+            className={`tp-reaction-pill ${isMine ? "is-mine" : ""}`}
+          >
+            <span style={{ fontSize: 13, lineHeight: 1 }}>{emoji}</span>
+            {single ? (
+              single.avatar ? (
+                <img
+                  src={single.avatar}
+                  alt={single.userName}
+                  style={{ width: 14, height: 14, borderRadius: 999, objectFit: "cover" }}
+                />
+              ) : (
+                <span
+                  style={{
+                    width: 14,
+                    height: 14,
+                    borderRadius: 999,
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 9.5,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  {(single.userName || "我").trim().slice(0, 1).toUpperCase()}
+                </span>
+              )
+            ) : (
+              <span className="tp-tabular" style={{ fontSize: 11 }}>
+                {items.length}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function MessageActionPopover({
+  open,
+  msg,
+  localActorIds,
+  canPickBot,
+  effectivePinned,
+  isSpeaking,
+  copied,
+  onClose,
+  onToggleReaction,
+  onReply,
+  onCopy,
+  onForward,
+  onMultiSelect,
+  onOpenPickBot,
+  onTogglePin,
+  onToggleSpeak,
+}: {
+  open: boolean;
+  msg: Message;
+  localActorIds?: Set<string>;
+  canPickBot: boolean;
+  effectivePinned: boolean;
+  isSpeaking: boolean;
+  copied: boolean;
+  onClose: () => void;
+  onToggleReaction?: (emoji: string) => void;
+  onReply?: () => void;
+  onCopy?: () => void;
+  onForward?: () => void;
+  onMultiSelect?: () => void;
+  onOpenPickBot?: () => void;
+  onTogglePin?: () => void;
+  onToggleSpeak?: () => void;
+}) {
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [emojiCategory, setEmojiCategory] = useState<string>(EMOJI_PICKER_CATEGORIES[0]!.id);
+
+  useEffect(() => {
+    if (!open) {
+      setEmojiPickerOpen(false);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const myEmojis = new Set(
+    (msg.reactions ?? [])
+      .filter((r) => localActorIds?.has(r.userId))
+      .map((r) => r.emoji),
+  );
+
+  const activeCategory =
+    EMOJI_PICKER_CATEGORIES.find((c) => c.id === emojiCategory) ?? EMOJI_PICKER_CATEGORIES[0]!;
+
+  const actions: Array<{ key: string; label: string; icon: React.ReactNode; onClick: () => void; active?: boolean }> = [];
+  if (onReply) {
+    actions.push({ key: "reply", label: "回复", icon: <Reply size={16} strokeWidth={1.8} />, onClick: onReply });
+  }
+  if (msg.text && onCopy) {
+    actions.push({
+      key: "copy",
+      label: copied ? "已复制" : "复制",
+      icon: copied ? <Check size={16} strokeWidth={2} /> : <Copy size={16} strokeWidth={1.8} />,
+      onClick: onCopy,
+      active: copied,
+    });
+  }
+  if (onForward) {
+    actions.push({ key: "forward", label: "转发", icon: <Forward size={16} strokeWidth={1.8} />, onClick: onForward });
+  }
+  if (onMultiSelect) {
+    actions.push({
+      key: "multiselect",
+      label: "多选",
+      icon: <ListChecks size={16} strokeWidth={1.8} />,
+      onClick: onMultiSelect,
+    });
+  }
+  if (canPickBot && onOpenPickBot) {
+    actions.push({ key: "pick", label: "选 AI", icon: <Sparkles size={16} strokeWidth={1.8} />, onClick: onOpenPickBot });
+  }
+  if (onTogglePin) {
+    actions.push({
+      key: "pin",
+      label: effectivePinned ? "取消置顶" : "置顶",
+      icon: <Pin size={16} strokeWidth={1.8} />,
+      onClick: onTogglePin,
+      active: effectivePinned,
+    });
+  }
+  if (isTtsSupported() && msg.text && onToggleSpeak) {
+    actions.push({
+      key: "speak",
+      label: isSpeaking ? "停止朗读" : "朗读",
+      icon: isSpeaking ? <VolumeX size={16} strokeWidth={1.8} /> : <Volume2 size={16} strokeWidth={1.8} />,
+      onClick: onToggleSpeak,
+      active: isSpeaking,
+    });
+  }
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 95,
+        background: "rgba(0, 0, 0, 0.28)",
+        backdropFilter: "blur(2px)",
+        WebkitBackdropFilter: "blur(2px)",
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "flex-end",
+        padding: "0 12px calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 10px) + 8px)",
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
         style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 6,
-          maxWidth: "100%",
-          padding: "5px 10px",
-          borderRadius: 999,
-          border: "1px solid var(--m-border)",
-          background: "var(--m-subtle)",
-          color: "var(--m-ink-2)",
-          fontSize: 11.5,
-          fontWeight: 550,
-          cursor: "pointer",
+          width: "100%",
+          maxWidth: 420,
+          margin: "0 auto",
+          borderRadius: 20,
+          background: "var(--m-surface)",
+          border: "0.5px solid var(--m-border)",
+          boxShadow: "0 16px 42px rgba(0, 0, 0, 0.18)",
+          padding: "12px 12px 10px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
-        {runningTool ? (
-          <span style={{ width: 6, height: 6, borderRadius: 999, background: "#16A34A", flexShrink: 0 }} />
-        ) : (
-          <Wrench size={11} style={{ opacity: 0.72, flexShrink: 0 }} />
-        )}
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
-        {expanded ? <ChevronDown size={12} style={{ flexShrink: 0 }} /> : <ChevronRight size={12} style={{ flexShrink: 0 }} />}
-      </button>
-
-      {expanded && (
-        <div
-          style={{
-            marginTop: 6,
-            padding: "8px 11px",
-            borderRadius: 12,
-            border: "1px solid var(--m-border)",
-            background: "var(--m-card-soft)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 5,
-            width: "100%",
-            maxWidth: 320,
-          }}
-        >
-          {toolCalls.map((step) => (
-            <div key={step.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
-              <span style={{ color: step.status === "running" ? "#D97706" : "#16A34A", fontWeight: 700 }}>
-                {step.status === "running" ? "●" : "✓"}
-              </span>
-              <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--m-ink)" }}>{step.name}</span>
-              {step.summary && (
-                <span style={{ color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {step.summary}
-                </span>
-              )}
+        {/* Quick Emoji Reactions + SmilePlus ("更多表情") */}
+        {onToggleReaction && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                padding: "2px 2px",
+              }}
+            >
+              {QUICK_REACTIONS.map((emoji) => {
+                const active = myEmojis.has(emoji);
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => {
+                      onToggleReaction(emoji);
+                      onClose();
+                    }}
+                    className="tp-tap"
+                    style={{
+                      flex: 1,
+                      height: 40,
+                      minHeight: 40,
+                      borderRadius: 12,
+                      border: active ? "1px solid var(--m-border-strong)" : "0.5px solid var(--m-hairline)",
+                      background: active ? "var(--m-subtle-hover)" : "var(--m-card-soft)",
+                      fontSize: 20,
+                      lineHeight: 1,
+                    }}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                aria-label="更多表情"
+                title="更多表情"
+                onClick={() => setEmojiPickerOpen((v) => !v)}
+                className="tp-tap"
+                style={{
+                  width: 40,
+                  minWidth: 40,
+                  height: 40,
+                  minHeight: 40,
+                  borderRadius: 12,
+                  border: emojiPickerOpen ? "1px solid var(--m-border-strong)" : "0.5px solid var(--m-hairline)",
+                  background: emojiPickerOpen ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
+                  color: emojiPickerOpen ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                  flexShrink: 0,
+                }}
+              >
+                <SmilePlus size={18} strokeWidth={1.85} />
+              </button>
             </div>
-          ))}
-        </div>
-      )}
+
+            {emojiPickerOpen && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="tp-emoji-picker-tabs">
+                  {EMOJI_PICKER_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setEmojiCategory(cat.id)}
+                      className={`tp-emoji-picker-tab ${activeCategory.id === cat.id ? "is-active" : ""}`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="tp-emoji-picker-grid">
+                  {activeCategory.emojis.map((emoji) => {
+                    const active = myEmojis.has(emoji);
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => {
+                          onToggleReaction(emoji);
+                          onClose();
+                        }}
+                        className={`tp-tap tp-emoji-picker-cell ${active ? "is-active" : ""}`}
+                      >
+                        {emoji}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Compact Action Row */}
+        {actions.length > 0 && (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: `repeat(${Math.min(actions.length, 4)}, minmax(0, 1fr))`,
+              gap: 6,
+            }}
+          >
+            {actions.map((act) => (
+              <button
+                key={act.key}
+                type="button"
+                onClick={() => {
+                  act.onClick();
+                  onClose();
+                }}
+                className="tp-tap"
+                style={{
+                  height: 52,
+                  minHeight: 52,
+                  borderRadius: 12,
+                  border: "none",
+                  background: act.active ? "var(--m-subtle-hover)" : "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  padding: "4px 2px",
+                }}
+              >
+                {act.icon}
+                <span style={{ fontSize: 11, fontWeight: 500, whiteSpace: "nowrap" }}>{act.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -357,16 +700,25 @@ export interface ChatMessageItemProps {
   isSpeaking?: boolean;
   isStreaming?: boolean;
   isPinned?: boolean;
+  threadKind?: ThreadSummary["kind"];
+  threadTargetId?: string;
+  readReceipts?: Record<string, ThreadReadReceipt>;
+  multiSelectMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (msgId: string) => void;
+  onEnterMultiSelect?: (msgId: string) => void;
   onReply?: (msg: Message) => void;
   onForward?: (msg: Message) => void;
   onPickBot?: (messageId: string, botId: string) => void | Promise<void>;
   onToggleSpeak?: (msg: Message) => void;
   onTogglePin?: (msgId: string) => void;
+  onToggleReaction?: (msgId: string, emoji: string) => void;
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
   blindTaskLineId?: string | null;
   onApproveTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onCancelTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onStopTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onControlThreadLoop?: (action: "pause" | "resume" | "stop") => Promise<boolean> | boolean | void;
   onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
   onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
   onInstallSkill: (skillId: string) => void;
@@ -428,15 +780,18 @@ function InlineMemberChip({
       : "var(--m-ink)";
   return (
     <span
+      className="inline-flex items-center gap-1.5 align-middle leading-none"
       style={{
-        display: "inline-block",
-        verticalAlign: "baseline",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        verticalAlign: "middle",
+        lineHeight: 1,
         padding: 0,
         margin: "0 2px",
         color: nameColor,
         fontSize: "inherit",
         fontWeight: 500,
-        lineHeight: "inherit",
         whiteSpace: "nowrap",
         maxWidth: "100%",
       }}
@@ -446,23 +801,22 @@ function InlineMemberChip({
           display: "inline-flex",
           alignItems: "center",
           justifyContent: "center",
-          verticalAlign: "-0.32em",
-          marginRight: 5,
+          flexShrink: 0,
           lineHeight: 0,
         }}
       >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={22}
+            size={19}
             staticOnly
             bleed
           />
         ) : (
-          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={18} />
+          <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={17} />
         )}
       </span>
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{member.name}</span>
+      <span style={{ overflow: "hidden", textOverflow: "ellipsis", lineHeight: 1.2 }}>{member.name}</span>
     </span>
   );
 }
@@ -734,16 +1088,25 @@ export function ChatMessageItem({
   isSpeaking = false,
   isStreaming = false,
   isPinned = false,
+  threadKind,
+  threadTargetId,
+  readReceipts,
+  multiSelectMode = false,
+  isSelected = false,
+  onToggleSelect,
+  onEnterMultiSelect,
   onReply,
   onForward,
   onPickBot,
   onToggleSpeak,
   onTogglePin,
+  onToggleReaction,
   onResolveCard,
   blindTaskLineId,
   onApproveTaskCard,
   onCancelTaskCard,
   onStopTaskCard,
+  onControlThreadLoop,
   onAdoptBlind,
   onSaveBlindReference,
   onInstallSkill,
@@ -755,9 +1118,15 @@ export function ChatMessageItem({
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
-  const [pickedHint, setPickedHint] = useState<string | null>(null);
+  const [actionSheetOpen, setActionSheetOpen] = useState(false);
+  const [processExpanded, setProcessExpanded] = useState(false);
+  const [approvalDetailsOpen, setApprovalDetailsOpen] = useState(false);
+  const [taskApprovalBusy, setTaskApprovalBusy] = useState<"approve" | "cancel" | null>(null);
+  const [loopControlBusy, setLoopControlBusy] = useState<"pause" | "resume" | "stop" | null>(null);
   const [installingSkill, setInstallingSkill] = useState(false);
   const [skillInstallError, setSkillInstallError] = useState<string | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
 
   const memberMatcher = useMemo(() => {
     if (conversationMembers) {
@@ -795,7 +1164,107 @@ export function ChatMessageItem({
     return undefined;
   }, [isRemoteHuman, friends, msg.senderFriendId, msg.senderName]);
 
+  const rawSenderBot = useMemo<Bot | undefined>(() => {
+    if (msg.role === "user" || msg.role === "system" || isRemoteHuman) return undefined;
+    if (msg.senderBotId) {
+      const exact = botMap.get(msg.senderBotId);
+      if (exact) return exact;
+      for (const candidate of botMap.values()) {
+        if (candidate.id.endsWith(`:${msg.senderBotId}`) || msg.senderBotId.endsWith(`:${candidate.id}`)) {
+          return candidate;
+        }
+      }
+    }
+    if (msg.senderName) {
+      const normalizedName = msg.senderName.trim().toLowerCase();
+      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
+      if (fromGroup) return fromGroup;
+      for (const candidate of botMap.values()) {
+        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
+      }
+    }
+    return fallbackBot;
+  }, [msg.role, isRemoteHuman, msg.senderBotId, msg.senderName, botMap, groupBots, fallbackBot]);
+
+  const msgMeta = msg as Message & {
+    senderAvatarShape?: string | null;
+    senderAvatarColor?: string | null;
+    avatarShape?: string | null;
+    avatarColor?: string | null;
+  };
+  const senderBot = useMemo(() => {
+    if (msg.role === "user" || msg.role === "system" || isRemoteHuman) return undefined;
+    const syncedShape =
+      rawSenderBot?.avatarShape?.trim() ||
+      msgMeta.senderAvatarShape?.trim() ||
+      msgMeta.avatarShape?.trim() ||
+      undefined;
+    const syncedColor =
+      rawSenderBot?.avatarColor?.trim() ||
+      msgMeta.senderAvatarColor?.trim() ||
+      msgMeta.avatarColor?.trim() ||
+      undefined;
+    if (rawSenderBot) {
+      return {
+        ...rawSenderBot,
+        avatarShape: syncedShape,
+        avatarColor: syncedColor,
+      };
+    }
+    if (syncedShape || syncedColor || msg.senderBotId || msg.senderName) {
+      return {
+        id: msg.senderBotId || msg.senderName || "remote-bot",
+        name: msg.senderName || "AI",
+        avatarShape: syncedShape,
+        avatarColor: syncedColor,
+      };
+    }
+    return undefined;
+  }, [msg.role, isRemoteHuman, rawSenderBot, msgMeta.senderAvatarShape, msgMeta.avatarShape, msgMeta.senderAvatarColor, msgMeta.avatarColor, msg.senderBotId, msg.senderName]);
+
   const canPickBot = Boolean(onPickBot && groupBots.length > 0 && !msg.id.startsWith("local-"));
+  const effectivePinned = isPinned || Boolean(msg.pinned);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const isInteractiveTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(target.closest("button, a, input, textarea, select, pre, img"));
+  };
+
+  const handleBubbleClick = (e: React.MouseEvent) => {
+    if (multiSelectMode) return;
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      return;
+    }
+    if (isStreaming || isInteractiveTarget(e.target)) return;
+    if (typeof window !== "undefined") {
+      const sel = window.getSelection?.()?.toString();
+      if (sel && sel.trim().length > 0) return;
+    }
+    setActionSheetOpen(true);
+  };
+
+  const handleBubbleTouchStart = (e: React.TouchEvent) => {
+    if (multiSelectMode || isStreaming || isInteractiveTarget(e.target)) return;
+    longPressFiredRef.current = false;
+    clearLongPress();
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressFiredRef.current = true;
+      setActionSheetOpen(true);
+    }, 420);
+  };
+
+  const handleBubbleTouchEnd = () => {
+    clearLongPress();
+  };
 
   const handleCopy = async () => {
     if (!msg.text) return;
@@ -810,20 +1279,8 @@ export function ChatMessageItem({
 
   const handleSelectPickBot = (bot: Bot) => {
     setPickOpen(false);
-    setPickedHint(`已唤醒 ${bot.name}`);
-    window.setTimeout(() => setPickedHint(null), 1600);
     void onPickBot?.(msg.id, bot.id);
   };
-
-  const actionBtnStyle = (active = false): React.CSSProperties => ({
-    border: "none",
-    background: "transparent",
-    padding: 0,
-    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-    fontWeight: active ? 600 : 450,
-    fontSize: 11.5,
-    cursor: "pointer",
-  });
 
   const skill = msg.skillShare;
   const isSkillInstalled = skill
@@ -857,13 +1314,6 @@ export function ChatMessageItem({
         style={{
           width: "100%",
           maxWidth: 320,
-          border: "0.5px solid var(--m-border)",
-          borderRadius: 14,
-          padding: "11px 12px",
-          background: "var(--m-surface)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 7,
           textAlign: "left",
         }}
       >
@@ -958,6 +1408,135 @@ export function ChatMessageItem({
     );
   };
 
+  const renderLightbox = () =>
+    lightboxUrl ? (
+      <div
+        onClick={() => setLightboxUrl(null)}
+        style={{
+          position: "fixed",
+          inset: 0,
+          zIndex: 999,
+          background: "rgba(0,0,0,0.88)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 16,
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setLightboxUrl(null)}
+          style={{
+            position: "fixed",
+            top: "calc(var(--tp-safe-top, 44px) + 12px)",
+            right: 16,
+            width: 36,
+            height: 36,
+            borderRadius: 999,
+            border: "none",
+            background: "rgba(255,255,255,0.18)",
+            color: "#fff",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            cursor: "pointer",
+          }}
+        >
+          <X size={18} />
+        </button>
+        <img src={lightboxUrl} alt="" style={{ maxWidth: "100%", maxHeight: "88vh", borderRadius: 10 }} />
+      </div>
+    ) : null;
+
+  const renderActionPopover = () => (
+    <MessageActionPopover
+      open={actionSheetOpen}
+      msg={msg}
+      localActorIds={localActorIds}
+      canPickBot={canPickBot}
+      effectivePinned={effectivePinned}
+      isSpeaking={isSpeaking}
+      copied={copied}
+      onClose={() => setActionSheetOpen(false)}
+      onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+      onReply={onReply ? () => onReply(msg) : undefined}
+      onCopy={msg.text ? () => void handleCopy() : undefined}
+      onForward={onForward ? () => onForward(msg) : undefined}
+      onMultiSelect={onEnterMultiSelect ? () => onEnterMultiSelect(msg.id) : undefined}
+      onOpenPickBot={canPickBot ? () => setPickOpen(true) : undefined}
+      onTogglePin={onTogglePin ? () => onTogglePin(msg.id) : undefined}
+      onToggleSpeak={
+        isTtsSupported() && msg.text
+          ? () => (onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text, { apiBase }))
+          : undefined
+      }
+    />
+  );
+
+  const renderSelectableRow = (rowContent: React.ReactNode) => {
+    if (!multiSelectMode) return rowContent;
+    return (
+      <div
+        className={`tp-msg-select-wrap is-selectable ${isSelected ? "is-selected" : ""}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSelect?.(msg.id);
+        }}
+      >
+        <span className={`tp-msg-select-check ${isSelected ? "is-checked" : ""}`} aria-checked={isSelected} role="checkbox">
+          {isSelected && <Check size={12.5} strokeWidth={2.6} />}
+        </span>
+        <div style={{ flex: 1, minWidth: 0, pointerEvents: "none" }}>{rowContent}</div>
+      </div>
+    );
+  };
+
+  const hasReactions = Boolean(msg.reactions && msg.reactions.length > 0);
+
+  const renderUserReadReceipt = () => {
+    if (msg.role !== "user") return null;
+    const isLocal = msg.id.startsWith("local-");
+    if (threadKind === "friend_dm") {
+      let peerReceipt: ThreadReadReceipt | undefined;
+      if (readReceipts) {
+        if (threadTargetId && readReceipts[threadTargetId]) {
+          peerReceipt = readReceipts[threadTargetId];
+        } else {
+          for (const [uid, rec] of Object.entries(readReceipts)) {
+            if (!localActorIds?.has(uid) && rec) {
+              peerReceipt = rec;
+              break;
+            }
+          }
+        }
+      }
+      const isRead = Boolean(!isLocal && peerReceipt && peerReceipt.lastReadAt >= msg.createdAt);
+      if (isRead) {
+        return <CheckCheck size={12.5} strokeWidth={2.2} style={{ color: "#16A34A", flexShrink: 0 }} />;
+      }
+      return <Check size={11.5} strokeWidth={2} style={{ opacity: 0.78, flexShrink: 0 }} />;
+    }
+    if (threadKind === "group" && !isLocal && readReceipts) {
+      let readCount = 0;
+      for (const [uid, rec] of Object.entries(readReceipts)) {
+        if (!localActorIds?.has(uid) && rec && rec.lastReadAt >= msg.createdAt) {
+          readCount += 1;
+        }
+      }
+      if (readCount >= 1) {
+        return <span style={{ fontSize: 10, fontWeight: 500 }}>{readCount}人已读</span>;
+      }
+    }
+    return null;
+  };
+
+  const renderUserMeta = (inline: boolean) => (
+    <span className={inline ? "tp-msg-meta-inline" : "tp-msg-time"}>
+      <span>{formatShortTime(msg.createdAt)}</span>
+      {renderUserReadReceipt()}
+    </span>
+  );
+
   if (msg.role === "system") {
     return (
       <div style={{ textAlign: "center", fontSize: 11.5, color: "var(--m-ink-3)", padding: "2px 12px" }}>
@@ -966,10 +1545,11 @@ export function ChatMessageItem({
     );
   }
 
+  // ── 1. ME (Right-Aligned Crisp Tactile Bubble) ────────────────────────────
   if (msg.role === "user") {
     const capMeta = msg.contextCapsule ? capsulePrefix(msg.contextCapsule.targetKind) : null;
     const CapIcon = capMeta?.Icon ?? FileText;
-    return (
+    return renderSelectableRow(
       <div className="tp-msg-row-user">
         {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="right" />}
 
@@ -999,6 +1579,7 @@ export function ChatMessageItem({
             </span>
           </button>
         )}
+
         {msg.attachments && msg.attachments.length > 0 && (
           <div style={{ marginBottom: msg.text ? 6 : 0 }}>
             <MobileAttachmentsStrip
@@ -1009,61 +1590,77 @@ export function ChatMessageItem({
             />
           </div>
         )}
-        {msg.kind === "skill_share" && skill ? (
-          renderSkillShareCard()
-        ) : (
-          msg.text && (
-            <div className="tp-msg-bubble-user">
-              {renderPlainTextWithMentions(msg.text, memberMatcher, true)}
-            </div>
-          )
-        )}
 
-        {(onReply || onForward || canPickBot || msg.text) && (
+        {msg.kind === "skill_share" && skill ? (
           <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "flex-end",
-              gap: 6,
-              marginTop: 4,
-              fontSize: 11.5,
-              color: "var(--m-ink-3)",
+            onClick={handleBubbleClick}
+            onTouchStart={handleBubbleTouchStart}
+            onTouchEnd={handleBubbleTouchEnd}
+            onTouchCancel={handleBubbleTouchEnd}
+            onContextMenu={(e) => {
+              if (multiSelectMode) return;
+              e.preventDefault();
+              setActionSheetOpen(true);
+            }}
+            style={{ maxWidth: "84%" }}
+          >
+            {renderSkillShareCard()}
+            <div className="tp-msg-bottom-row">
+              {hasReactions && (
+                <MessageReactionPills
+                  reactions={msg.reactions}
+                  localActorIds={localActorIds}
+                  align="left"
+                  onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                />
+              )}
+              {renderUserMeta(false)}
+            </div>
+          </div>
+        ) : msg.text ? (
+          <div
+            className="tp-msg-bubble-user"
+            onClick={handleBubbleClick}
+            onTouchStart={handleBubbleTouchStart}
+            onTouchEnd={handleBubbleTouchEnd}
+            onTouchCancel={handleBubbleTouchEnd}
+            onContextMenu={(e) => {
+              if (multiSelectMode) return;
+              e.preventDefault();
+              setActionSheetOpen(true);
             }}
           >
-            {onReply && (
-              <button type="button" onClick={() => onReply(msg)} style={actionBtnStyle()}>
-                回复
-              </button>
-            )}
-            {onForward && (
+            {!hasReactions ? (
+              <div className="tp-msg-inline-flow">
+                <span>{renderPlainTextWithMentions(msg.text, memberMatcher, true)}</span>
+                {renderUserMeta(true)}
+              </div>
+            ) : (
               <>
-                {onReply && <span>·</span>}
-                <button type="button" onClick={() => onForward(msg)} style={actionBtnStyle()}>
-                  转发
-                </button>
+                <div>{renderPlainTextWithMentions(msg.text, memberMatcher, true)}</div>
+                <div className="tp-msg-bottom-row">
+                  <MessageReactionPills
+                    reactions={msg.reactions}
+                    localActorIds={localActorIds}
+                    align="left"
+                    onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                  />
+                  {renderUserMeta(false)}
+                </div>
               </>
             )}
-            {canPickBot && (
-              <>
-                {(onReply || onForward) && <span>·</span>}
-                <button
-                  type="button"
-                  onClick={() => setPickOpen((v) => !v)}
-                  style={actionBtnStyle(pickOpen || Boolean(pickedHint))}
-                >
-                  {pickedHint ?? "选 AI"}
-                </button>
-              </>
+          </div>
+        ) : (
+          <div className="tp-msg-bottom-row" style={{ width: "fit-content", maxWidth: "82%" }}>
+            {hasReactions && (
+              <MessageReactionPills
+                reactions={msg.reactions}
+                localActorIds={localActorIds}
+                align="right"
+                onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+              />
             )}
-            {msg.text && (
-              <>
-                {(onReply || onForward || canPickBot) && <span>·</span>}
-                <button type="button" onClick={() => void handleCopy()} style={actionBtnStyle(copied)}>
-                  {copied ? "已复制" : "复制"}
-                </button>
-              </>
-            )}
+            {renderUserMeta(false)}
           </div>
         )}
 
@@ -1071,119 +1668,152 @@ export function ChatMessageItem({
           <InlineBotPickerStrip bots={groupBots} align="right" onSelect={handleSelectPickBot} />
         )}
 
-        {lightboxUrl && (
-          <div
-            onClick={() => setLightboxUrl(null)}
-            style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 999,
-              background: "rgba(0,0,0,0.88)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 16,
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setLightboxUrl(null)}
-              style={{
-                position: "fixed",
-                top: "calc(var(--tp-safe-top, 44px) + 12px)",
-                right: 16,
-                width: 36,
-                height: 36,
-                borderRadius: 999,
-                border: "none",
-                background: "rgba(255,255,255,0.18)",
-                color: "#fff",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: "pointer",
-              }}
-            >
-              <X size={18} />
-            </button>
-            <img src={lightboxUrl} alt="" style={{ maxWidth: "100%", maxHeight: "88vh", borderRadius: 10 }} />
-          </div>
-        )}
-      </div>
+        {renderActionPopover()}
+        {renderLightbox()}
+      </div>,
     );
   }
 
   const presentation = parseBotMessagePresentation(msg);
-  const rawSenderBot = useMemo<Bot | undefined>(() => {
-    if (isRemoteHuman) return undefined;
-    if (msg.senderBotId) {
-      const exact = botMap.get(msg.senderBotId);
-      if (exact) return exact;
-      // Match remote bot IDs where local copy may carry a remote prefix/suffix
-      for (const candidate of botMap.values()) {
-        if (candidate.id.endsWith(`:${msg.senderBotId}`) || msg.senderBotId.endsWith(`:${candidate.id}`)) {
-          return candidate;
-        }
-      }
-    }
-    if (msg.senderName) {
-      const normalizedName = msg.senderName.trim().toLowerCase();
-      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
-      if (fromGroup) return fromGroup;
-      for (const candidate of botMap.values()) {
-        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
-      }
-    }
-    return fallbackBot;
-  }, [isRemoteHuman, msg.senderBotId, msg.senderName, botMap, groupBots, fallbackBot]);
-
-  const msgMeta = msg as Message & {
-    senderAvatarShape?: string | null;
-    senderAvatarColor?: string | null;
-    avatarShape?: string | null;
-    avatarColor?: string | null;
-  };
-  const senderBot = useMemo(() => {
-    if (isRemoteHuman) return undefined;
-    const syncedShape =
-      rawSenderBot?.avatarShape?.trim() ||
-      msgMeta.senderAvatarShape?.trim() ||
-      msgMeta.avatarShape?.trim() ||
-      undefined;
-    const syncedColor =
-      rawSenderBot?.avatarColor?.trim() ||
-      msgMeta.senderAvatarColor?.trim() ||
-      msgMeta.avatarColor?.trim() ||
-      undefined;
-    if (rawSenderBot) {
-      return {
-        ...rawSenderBot,
-        avatarShape: syncedShape,
-        avatarColor: syncedColor,
-      };
-    }
-    if (syncedShape || syncedColor || msg.senderBotId || msg.senderName) {
-      return {
-        id: msg.senderBotId || msg.senderName || "remote-bot",
-        name: msg.senderName || "AI",
-        avatarShape: syncedShape,
-        avatarColor: syncedColor,
-      };
-    }
-    return undefined;
-  }, [isRemoteHuman, rawSenderBot, msgMeta.senderAvatarShape, msgMeta.avatarShape, msgMeta.senderAvatarColor, msgMeta.avatarColor, msg.senderBotId, msg.senderName]);
-
   const senderDisplayName = isRemoteHuman
     ? (matchedFriend?.name ?? msg.senderName ?? "好友")
     : (msg.senderName ?? rawSenderBot?.name ?? "AI");
   const remoteAvatarUrl = msg.senderAvatarUrl ?? matchedFriend?.avatarUrl ?? null;
 
+  // ── 2. HUMAN TEAMMATE (Left-Aligned True Elevated IM Chat Bubble) ─────────
+  if (isRemoteHuman) {
+    return renderSelectableRow(
+      <div className="tp-msg-row-human">
+        <div style={{ paddingTop: 2, flexShrink: 0 }}>
+          <PersonAvatar
+            name={senderDisplayName}
+            avatarUrl={remoteAvatarUrl}
+            size={36}
+            online={matchedFriend?.status === "online"}
+          />
+        </div>
+
+        <div style={{ flex: 1, minWidth: 0, maxWidth: "82%", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: 2 }}>
+            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink-2)", letterSpacing: "-0.01em" }}>
+              {senderDisplayName}
+            </span>
+            {effectivePinned && (
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 600,
+                  color: "var(--m-capsule-ink)",
+                  background: "var(--m-capsule-bg)",
+                  padding: "1px 6px",
+                  borderRadius: 999,
+                }}
+              >
+                已置顶
+              </span>
+            )}
+          </div>
+
+          {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="left" />}
+
+          {msg.attachments && msg.attachments.length > 0 && (
+            <MobileAttachmentsStrip
+              attachments={msg.attachments}
+              apiBase={apiBase}
+              onPreview={setLightboxUrl}
+              onOpenAttachment={onOpenAttachment}
+            />
+          )}
+
+          {skill ? (
+            <div
+              onClick={handleBubbleClick}
+              onTouchStart={handleBubbleTouchStart}
+              onTouchEnd={handleBubbleTouchEnd}
+              onTouchCancel={handleBubbleTouchEnd}
+              onContextMenu={(e) => {
+                if (multiSelectMode) return;
+                e.preventDefault();
+                setActionSheetOpen(true);
+              }}
+              style={{ width: "100%" }}
+            >
+              {renderSkillShareCard()}
+              <div className="tp-msg-bottom-row">
+                {hasReactions && (
+                  <MessageReactionPills
+                    reactions={msg.reactions}
+                    localActorIds={localActorIds}
+                    align="left"
+                    onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                  />
+                )}
+                <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+              </div>
+            </div>
+          ) : presentation.bodyText ? (
+            <div
+              className="tp-msg-bubble-human"
+              onClick={handleBubbleClick}
+              onTouchStart={handleBubbleTouchStart}
+              onTouchEnd={handleBubbleTouchEnd}
+              onTouchCancel={handleBubbleTouchEnd}
+              onContextMenu={(e) => {
+                if (multiSelectMode) return;
+                e.preventDefault();
+                setActionSheetOpen(true);
+              }}
+            >
+              {!hasReactions ? (
+                <div className="tp-msg-inline-flow">
+                  <span>{renderPlainTextWithMentions(presentation.bodyText, memberMatcher, false)}</span>
+                  <span className="tp-msg-meta-inline">{formatShortTime(msg.createdAt)}</span>
+                </div>
+              ) : (
+                <>
+                  <div>{renderPlainTextWithMentions(presentation.bodyText, memberMatcher, false)}</div>
+                  <div className="tp-msg-bottom-row">
+                    <MessageReactionPills
+                      reactions={msg.reactions}
+                      localActorIds={localActorIds}
+                      align="left"
+                      onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                    />
+                    <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="tp-msg-bottom-row" style={{ width: "fit-content", maxWidth: "100%" }}>
+              {hasReactions && (
+                <MessageReactionPills
+                  reactions={msg.reactions}
+                  localActorIds={localActorIds}
+                  align="left"
+                  onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                />
+              )}
+              <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+            </div>
+          )}
+
+          {pickOpen && canPickBot && (
+            <InlineBotPickerStrip bots={groupBots} align="left" onSelect={handleSelectPickBot} />
+          )}
+        </div>
+
+        {renderActionPopover()}
+        {renderLightbox()}
+      </div>,
+    );
+  }
+
+  // ── 3. AI BOT (Left-Aligned Three-State Bot Bubble) ───────────────────────
   const card: ActionCardPayload | null = msg.actionCard
     ? { ...msg.actionCard, status: cardStatusOverrides[msg.actionCard.id] ?? msg.actionCard.status }
     : null;
-  const effectivePinned = isPinned || Boolean(msg.pinned);
 
-  // Confirm-Before-Render: don't prematurely render an empty planning card or avatar before backend confirms steps/workers/text
   const taskPhase = String(msg.liveTaskCard?.phase ?? "");
   const isTerminalTaskCard =
     taskPhase === "cancelled" ||
@@ -1196,7 +1826,6 @@ export function ChatMessageItem({
     !isTerminalTaskCard &&
     !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
   const isUnconfirmedEmptyStream =
-    !isRemoteHuman &&
     isStreaming &&
     !presentation.bodyText.trim() &&
     presentation.toolCalls.length === 0 &&
@@ -1205,57 +1834,562 @@ export function ChatMessageItem({
     !skill &&
     !(msg.attachments && msg.attachments.length > 0);
 
-  if (isUnconfirmedTaskCard || isUnconfirmedEmptyStream) {
+  const isConfirmBeforeRender = isUnconfirmedTaskCard || isUnconfirmedEmptyStream;
+
+  const runningTool = [...presentation.toolCalls].reverse().find((t) => t.status === "running");
+  const workflowSteps = msg.workflowSteps ?? [];
+  const runningWorkflowStep = workflowSteps.find((ws) => ws.status === "running");
+  const loopState = msg.liveTaskCard?.loopState ?? null;
+  const hasActiveLoop = Boolean(
+    loopState && loopState.status !== "completed" && loopState.status !== "stopped",
+  );
+  const hasPendingActionCard = Boolean(card && card.status === "pending");
+  const hasPendingTaskApproval = Boolean(msg.liveTaskCard && msg.liveTaskCard.phase === "awaiting_approval");
+  const isApprovalState = hasPendingActionCard || hasPendingTaskApproval;
+  const hasActiveTaskCard = Boolean(msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval);
+  const isLiveState =
+    !isApprovalState &&
+    (isConfirmBeforeRender ||
+      isStreaming ||
+      Boolean(runningTool) ||
+      hasActiveTaskCard ||
+      hasActiveLoop ||
+      Boolean(runningWorkflowStep));
+
+  const handleLoopControl = async (action: "pause" | "resume" | "stop") => {
+    if (!onControlThreadLoop || loopControlBusy) return;
+    setLoopControlBusy(action);
+    try {
+      await onControlThreadLoop(action);
+    } finally {
+      setLoopControlBusy(null);
+    }
+  };
+
+  const renderLoopControlsStrip = () => {
+    if (!loopState) return null;
+    const isTerminalLoop = loopState.status === "completed" || loopState.status === "stopped";
+    const isPausedOrWaitingApproval =
+      loopState.status === "paused" || loopState.status === "awaiting_approval";
+    const statusLabel =
+      loopState.status === "running"
+        ? "循环中"
+        : loopState.status === "waiting_process"
+          ? "等待进程"
+          : loopState.status === "paused"
+            ? "已暂停"
+            : loopState.status === "awaiting_approval"
+              ? "待确认继续"
+              : loopState.status === "completed"
+                ? "已完成"
+                : "已停止";
+    const roundText = `第 ${loopState.currentRound}${loopState.maxRounds ? `/${loopState.maxRounds}` : ""} 轮`;
+
     return (
-      <div style={{ display: "flex", alignItems: "center", gap: 7, padding: "2px 2px" }}>
-        <Loader2 size={12.5} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-        <span style={{ fontSize: 12.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
-          正在规划与确认方案…
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <div className="tp-msg-row-bot">
-      <div style={{ paddingTop: 1, flexShrink: 0 }}>
-        {isRemoteHuman ? (
-          <PersonAvatar
-            name={senderDisplayName}
-            avatarUrl={remoteAvatarUrl}
-            size={28}
-            online={matchedFriend?.status === "online"}
-          />
-        ) : (
-          <BotAvatar bot={senderBot} size={28} showBusyDot={isStreaming} />
-        )}
-      </div>
-
-      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
-        {/* Compact Header Line */}
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minHeight: 22, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 14, fontWeight: 700, color: "var(--m-ink)", letterSpacing: "-0.01em" }}>
-            {senderDisplayName}
-          </span>
-          {!isRemoteHuman && rawSenderBot?.engine && (
+      <div
+        style={{
+          padding: "7px 9px",
+          borderRadius: 10,
+          background: "var(--m-card-soft)",
+          border: "0.5px solid var(--m-border)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <Repeat size={12.5} strokeWidth={2} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink)" }}>
+              持续循环 · {roundText}
+            </span>
             <span
               style={{
                 fontSize: 10.5,
-                fontWeight: 500,
-                color: "var(--m-ink-3)",
-                background: "var(--m-subtle)",
-                padding: "1.5px 7px",
+                fontWeight: 550,
+                padding: "1px 7px",
                 borderRadius: 999,
+                background:
+                  loopState.status === "running"
+                    ? "rgba(22, 163, 74, 0.12)"
+                    : isPausedOrWaitingApproval
+                      ? "rgba(217, 119, 6, 0.12)"
+                      : "var(--m-subtle)",
+                color:
+                  loopState.status === "running"
+                    ? "#16A34A"
+                    : isPausedOrWaitingApproval
+                      ? "#D97706"
+                      : "var(--m-ink-3)",
               }}
             >
-              {isStreaming ? "实时输出中" : rawSenderBot.engine}
+              {statusLabel}
+            </span>
+          </div>
+
+          {!isTerminalLoop && onControlThreadLoop && (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+              {isPausedOrWaitingApproval ? (
+                <button
+                  type="button"
+                  disabled={loopControlBusy !== null}
+                  onClick={() => void handleLoopControl("resume")}
+                  className="tp-tap"
+                  style={{
+                    height: 25,
+                    minHeight: 25,
+                    minWidth: 0,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 11,
+                    fontWeight: 550,
+                    gap: 4,
+                    opacity: loopControlBusy ? 0.65 : 1,
+                  }}
+                >
+                  {loopControlBusy === "resume" ? <Loader2 size={10.5} className="animate-spin" /> : <Play size={10} fill="currentColor" />}
+                  <span>继续</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loopControlBusy !== null}
+                  onClick={() => void handleLoopControl("pause")}
+                  className="tp-tap"
+                  style={{
+                    height: 25,
+                    minHeight: 25,
+                    minWidth: 0,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 11,
+                    fontWeight: 550,
+                    gap: 4,
+                    opacity: loopControlBusy ? 0.65 : 1,
+                  }}
+                >
+                  {loopControlBusy === "pause" ? <Loader2 size={10.5} className="animate-spin" /> : <Pause size={10} />}
+                  <span>暂停</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={loopControlBusy !== null}
+                onClick={() => void handleLoopControl("stop")}
+                className="tp-tap"
+                style={{
+                  height: 25,
+                  minHeight: 25,
+                  minWidth: 0,
+                  padding: "0 9px",
+                  borderRadius: 999,
+                  border: "0.5px solid rgba(220, 38, 38, 0.28)",
+                  background: "rgba(220, 38, 38, 0.08)",
+                  color: "#DC2626",
+                  fontSize: 11,
+                  fontWeight: 550,
+                  gap: 4,
+                  opacity: loopControlBusy ? 0.65 : 1,
+                }}
+              >
+                {loopControlBusy === "stop" ? <Loader2 size={10.5} className="animate-spin" /> : <Square size={8.5} fill="currentColor" />}
+                <span>停止</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {loopState.waitingReason && (
+          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", lineHeight: 1.4 }}>
+            {loopState.waitingReason}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const liveStatusHeader = isConfirmBeforeRender
+    ? "正在规划与确认方案…"
+    : runningTool
+      ? `协作中 · ${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+      : runningWorkflowStep
+        ? `协作中 · ${runningWorkflowStep.botName} ${runningWorkflowStep.title}`
+        : hasActiveTaskCard
+          ? `协作中 · ${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
+          : "草稿中 · 正在思考";
+
+  const liveTaskStepCount =
+    (msg.liveTaskCard?.steps?.length ?? 0) +
+    (msg.liveTaskCard?.workers?.length ?? 0) +
+    (msg.liveTaskCard?.claimPool?.tasks?.length ?? 0);
+  const resolvedCard = card && card.status !== "pending" ? card : null;
+  const settledStepCount =
+    presentation.toolCalls.length +
+    workflowSteps.length +
+    (resolvedCard ? 1 : 0) +
+    (msg.liveTaskCard && isTerminalTaskCard ? Math.max(1, liveTaskStepCount) : 0);
+
+  const settledFooterLabel =
+    resolvedCard && presentation.toolCalls.length === 0 && workflowSteps.length === 0 && !msg.liveTaskCard
+      ? `${ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}`
+      : `已完成 · ${settledStepCount} 步`;
+
+  const renderCollapsibleProcessDetails = () => (
+    <div
+      style={{
+        marginTop: 4,
+        paddingTop: 6,
+        borderTop: "0.5px solid var(--m-hairline)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 5,
+      }}
+    >
+      {presentation.toolCalls.map((step) => (
+        <div key={step.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
+          <span style={{ color: step.status === "running" ? "#D97706" : "#16A34A", fontWeight: 700, flexShrink: 0 }}>
+            {step.status === "running" ? "●" : "✓"}
+          </span>
+          <span style={{ fontFamily: "var(--font-mono)", fontWeight: 550, color: "var(--m-ink)", flexShrink: 0 }}>
+            {step.name}
+          </span>
+          {step.summary && (
+            <span style={{ color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {step.summary}
             </span>
           )}
-          <span style={{ fontSize: 11, color: "var(--m-ink-3)" }}>{formatShortTime(msg.createdAt)}</span>
+        </div>
+      ))}
+
+      {workflowSteps.map((ws) => (
+        <div key={ws.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5 }}>
+          <span style={{ color: "var(--m-ink-2)" }}>
+            {ws.status === "done" ? "✓" : ws.status === "running" ? "●" : "○"} {ws.title}
+          </span>
+          <span style={{ color: "var(--m-ink-3)", flexShrink: 0 }}>{ws.botName}</span>
+        </div>
+      ))}
+
+      {resolvedCard && (
+        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {resolvedCard.targetName}
+          </span>
+          <span style={{ flexShrink: 0, color: "var(--m-ink-2)" }}>
+            {ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}
+          </span>
+        </div>
+      )}
+
+      {msg.liveTaskCard && (
+        <MobileLiveTaskCard
+          card={msg.liveTaskCard}
+          onApprove={onApproveTaskCard}
+          onCancel={onCancelTaskCard}
+          onStop={onStopTaskCard}
+          onAdoptBlind={onAdoptBlind}
+          onSaveBlindReference={onSaveBlindReference}
+        />
+      )}
+    </div>
+  );
+
+  // Approval Bubble helpers
+  const renderApprovalBubble = () => {
+    const isEligibleApprover =
+      !card?.eligibleApproverIds ||
+      card.eligibleApproverIds.length === 0 ||
+      (localActorIds ? card.eligibleApproverIds.some((id) => localActorIds.has(id)) : true);
+    const requiredApprovals = card?.requiredApprovals ?? 0;
+    const isMultisig = requiredApprovals > 1;
+    const currentApprovals = card?.approvals?.length ?? 0;
+    const hasLocalApproved = Boolean(
+      localActorIds && card?.approvals?.some((a) => localActorIds.has(a.actorId)),
+    );
+    const summaryTitle = card?.targetName || msg.liveTaskCard?.title || "需要你确认执行";
+    const summaryBody = card?.actionSummary || presentation.bodyText;
+    const hasDetails = Boolean(
+      (card?.planSteps && card.planSteps.length > 0) ||
+        (card?.planDispatches && card.planDispatches.length > 0) ||
+        msg.liveTaskCard ||
+        (card?.actionSummary && presentation.bodyText && presentation.bodyText !== card.actionSummary),
+    );
+
+    return (
+      <div className="tp-msg-bubble-bot-approval">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span style={{ width: 6.5, height: 6.5, borderRadius: 999, background: "#D97706", flexShrink: 0 }} />
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: "#B45309" }}>
+              {card?.kind === "login_required"
+                ? "待拍板 · 需登录验证"
+                : card?.kind === "execution_plan" || hasPendingTaskApproval
+                  ? "待确认执行方案"
+                  : "待你审批"}
+            </span>
+          </div>
+          {isMultisig && (
+            <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
+              已同意 {currentApprovals}/{requiredApprovals}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)", lineHeight: 1.4 }}>
+            {summaryTitle}
+          </div>
+          {summaryBody && (
+            <div
+              style={{
+                fontSize: 13,
+                color: "var(--m-ink-2)",
+                lineHeight: 1.5,
+                display: "-webkit-box",
+                WebkitLineClamp: approvalDetailsOpen ? undefined : 2,
+                WebkitBoxOrient: "vertical",
+                overflow: approvalDetailsOpen ? "visible" : "hidden",
+              }}
+            >
+              {summaryBody}
+            </div>
+          )}
+        </div>
+
+        {hasDetails && (
+          <button
+            type="button"
+            onClick={() => setApprovalDetailsOpen((v) => !v)}
+            style={{
+              alignSelf: "flex-start",
+              border: "none",
+              background: "transparent",
+              padding: 0,
+              color: "var(--m-ink-3)",
+              fontSize: 11.5,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3,
+              cursor: "pointer",
+            }}
+          >
+            <span>{approvalDetailsOpen ? "收起详情" : "查看详情"}</span>
+            {approvalDetailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+        )}
+
+        {approvalDetailsOpen && (
+          <div
+            style={{
+              paddingTop: 6,
+              borderTop: "0.5px solid var(--m-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            {card?.planSteps && card.planSteps.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {card.planSteps.map((step, idx) => (
+                  <div key={idx} style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.45 }}>
+                    <span className="tp-tabular" style={{ color: "var(--m-ink-3)", marginRight: 5 }}>
+                      {idx + 1}.
+                    </span>
+                    {step}
+                  </div>
+                ))}
+              </div>
+            )}
+            {card?.planDispatches && card.planDispatches.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {card.planDispatches.map((d, idx) => (
+                  <div key={idx} style={{ fontSize: 12, color: "var(--m-ink-2)" }}>
+                    <strong style={{ fontWeight: 600, color: "var(--m-ink)" }}>{d.botName}</strong>：{d.task}
+                  </div>
+                ))}
+              </div>
+            )}
+            {msg.liveTaskCard && (
+              <MobileLiveTaskCard
+                card={msg.liveTaskCard}
+                onApprove={onApproveTaskCard}
+                onCancel={onCancelTaskCard}
+                onStop={onStopTaskCard}
+                onAdoptBlind={onAdoptBlind}
+                onSaveBlindReference={onSaveBlindReference}
+              />
+            )}
+          </div>
+        )}
+
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
+          {hasPendingActionCard && card ? (
+            !isEligibleApprover ? (
+              <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>等待有权限成员审批</span>
+            ) : isMultisig && hasLocalApproved ? (
+              <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+                你已同意（{currentApprovals}/{requiredApprovals}），等待其他成员
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onResolveCard(card.id, card.kind === "login_required" ? "signed_in" : "approved_once")}
+                  className="tp-tap"
+                  style={{
+                    height: 32,
+                    minHeight: 32,
+                    padding: "0 15px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                  }}
+                >
+                  {card.kind === "login_required" ? "已登录，继续" : "批准执行"}
+                </button>
+                {card.kind === "permission_confirm" && (
+                  <button
+                    type="button"
+                    onClick={() => onResolveCard(card.id, "approved_always")}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink-2)",
+                      fontSize: 12,
+                      fontWeight: 500,
+                    }}
+                  >
+                    始终允许
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onResolveCard(card.id, "denied")}
+                  className="tp-tap"
+                  style={{
+                    height: 32,
+                    minHeight: 32,
+                    padding: "0 13px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                  }}
+                >
+                  拒绝
+                </button>
+              </>
+            )
+          ) : hasPendingTaskApproval && msg.liveTaskCard ? (
+            <>
+              <button
+                type="button"
+                disabled={taskApprovalBusy !== null}
+                onClick={async () => {
+                  if (!onApproveTaskCard || !msg.liveTaskCard) return;
+                  setTaskApprovalBusy("approve");
+                  try {
+                    await onApproveTaskCard(msg.liveTaskCard.taskLineId);
+                  } finally {
+                    setTaskApprovalBusy(null);
+                  }
+                }}
+                className="tp-tap"
+                style={{
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 15px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                }}
+              >
+                {taskApprovalBusy === "approve" ? "启动中…" : "批准执行"}
+              </button>
+              <button
+                type="button"
+                disabled={taskApprovalBusy !== null}
+                onClick={async () => {
+                  if (!onCancelTaskCard || !msg.liveTaskCard) return;
+                  setTaskApprovalBusy("cancel");
+                  try {
+                    await onCancelTaskCard(msg.liveTaskCard.taskLineId);
+                  } finally {
+                    setTaskApprovalBusy(null);
+                  }
+                }}
+                className="tp-tap"
+                style={{
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 13px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                }}
+              >
+                拒绝
+              </button>
+            </>
+          ) : null}
+        </div>
+
+        <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+      </div>
+    );
+  };
+
+  const botAccentColor = senderBot ? botInk(senderBot) : undefined;
+  const botHasRichBlocks = Boolean(
+    (msg.attachments && msg.attachments.length > 0) ||
+      presentation.isStopped ||
+      msg.blindResult ||
+      skill ||
+      settledStepCount > 0 ||
+      presentation.bodyText.includes("```") ||
+      /(^|\n)\s*(#{1,3}\s+|[-*•]\s+)/.test(presentation.bodyText),
+  );
+  const botInlineTrailingTime = Boolean(presentation.bodyText && !botHasRichBlocks && !hasReactions);
+
+  return renderSelectableRow(
+    <div className="tp-msg-row-bot">
+      <div style={{ paddingTop: 2, flexShrink: 0 }}>
+        <BotAvatar bot={senderBot} size={28} showBusyDot={isLiveState} />
+      </div>
+
+      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+        {/* Clean Bot Name Header (NO noisy engine pill badge!) */}
+        <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: 2 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--m-ink-2)", letterSpacing: "-0.01em" }}>
+            {senderDisplayName}
+          </span>
           {effectivePinned && (
             <span
               style={{
-                fontSize: 10.5,
+                fontSize: 10,
                 fontWeight: 600,
                 color: "var(--m-capsule-ink)",
                 background: "var(--m-capsule-bg)",
@@ -1268,226 +2402,247 @@ export function ChatMessageItem({
           )}
         </div>
 
-        {/* Sleek Single-Line Reply Quote */}
         {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="left" />}
 
-        {/* Collapsible Tool-Call Capsule */}
-        {!isRemoteHuman && presentation.toolCalls.length > 0 && (
-          <MobileToolCallCapsule toolCalls={presentation.toolCalls} />
-        )}
-
-        {/* Attachments */}
-        {msg.attachments && msg.attachments.length > 0 && (
-          <MobileAttachmentsStrip
-            attachments={msg.attachments}
-            apiBase={apiBase}
-            onPreview={setLightboxUrl}
-            onOpenAttachment={onOpenAttachment}
-          />
-        )}
-
-        {/* Bubble-Free Clean Prose */}
-        {presentation.bodyText && (
-          <div className="tp-msg-prose-bot">
-            {isRemoteHuman
-              ? renderPlainTextWithMentions(presentation.bodyText, memberMatcher, false)
-              : renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
-            {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
-          </div>
-        )}
-
-        {/* Distinct Stopped Pill */}
-        {presentation.isStopped && (
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              padding: "4px 10px",
-              borderRadius: 999,
-              background: "var(--m-subtle)",
-              color: "var(--m-ink-3)",
-              fontSize: 11.5,
-              fontWeight: 550,
-            }}
-          >
-            <Square size={10} fill="currentColor" />
-            <span>已手动停止生成</span>
-          </div>
-        )}
-
-        {lightboxUrl && (
-          <div
-            onClick={() => setLightboxUrl(null)}
-            style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 999,
-              background: "rgba(0,0,0,0.88)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 16,
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setLightboxUrl(null)}
-              style={{
-                position: "fixed",
-                top: "calc(var(--tp-safe-top, 44px) + 12px)",
-                right: 16,
-                width: 36,
-                height: 36,
-                borderRadius: 999,
-                border: "none",
-                background: "rgba(255,255,255,0.18)",
-                color: "#fff",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: "pointer",
-              }}
-            >
-              <X size={18} />
-            </button>
-            <img src={lightboxUrl} alt="" style={{ maxWidth: "100%", maxHeight: "88vh", borderRadius: 10 }} />
-          </div>
-        )}
-
-        {/* Workflow Orchestration Steps */}
-        {msg.workflowSteps && msg.workflowSteps.length > 0 && (
-          <div className="tp-action-card" style={{ gap: 5 }}>
-            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--m-ink-3)" }}>协作执行编排</div>
-            {msg.workflowSteps.map((ws) => (
-              <div
-                key={ws.id}
-                style={{ fontSize: 13, padding: "2px 0", display: "flex", justifyContent: "space-between", gap: 8 }}
-              >
-                <span style={{ color: "var(--m-ink)" }}>
-                  {ws.status === "done" ? "✓" : ws.status === "running" ? "●" : "○"} {ws.title}
-                </span>
-                <span style={{ color: "var(--m-ink-3)", fontSize: 12 }}>{ws.botName}</span>
+        {isApprovalState ? (
+          renderApprovalBubble()
+        ) : isLiveState ? (
+          /* State 1 — 热聊天气泡 (Live Draft Bubble — 0ms instant wrapper) */
+          <div className="tp-msg-bubble-bot-live-wrap">
+            <div className="tp-msg-bubble-bot-live-inner">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span className="tp-m-live-dot" />
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 550,
+                      color: "var(--m-ink-2)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {liveStatusHeader}
+                  </span>
+                </div>
+                {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || workflowSteps.length > 0 || hasActiveTaskCard) && (
+                  <button
+                    type="button"
+                    onClick={() => setProcessExpanded((v) => !v)}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      color: "var(--m-ink-3)",
+                      fontSize: 11,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 2,
+                      flexShrink: 0,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span>{processExpanded ? "收起" : "详情"}</span>
+                    {processExpanded ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                  </button>
+                )}
               </div>
-            ))}
+
+              {/* Loop Round Progress & Controls inside Live Draft Bubble */}
+              {loopState && renderLoopControlsStrip()}
+
+              {/* Single compact rolling line for tools / steps inside live bubble */}
+              {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || workflowSteps.length > 0) && !processExpanded && (
+                <button
+                  type="button"
+                  onClick={() => setProcessExpanded(true)}
+                  style={{
+                    width: "100%",
+                    border: "none",
+                    background: "var(--m-card-soft)",
+                    borderRadius: 9,
+                    padding: "5px 9px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    color: "var(--m-ink-3)",
+                    fontSize: 11.5,
+                    textAlign: "left",
+                    cursor: "pointer",
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                    <Wrench size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {runningTool
+                        ? runningTool.summary || `正在调用 ${runningTool.name}`
+                        : runningWorkflowStep
+                          ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
+                          : `已执行 ${presentation.toolCalls.length + workflowSteps.length} 步`}
+                    </span>
+                  </span>
+                  <ChevronRight size={11.5} style={{ flexShrink: 0 }} />
+                </button>
+              )}
+
+              {!isConfirmBeforeRender && processExpanded && renderCollapsibleProcessDetails()}
+
+              {!isConfirmBeforeRender && msg.attachments && msg.attachments.length > 0 && (
+                <MobileAttachmentsStrip
+                  attachments={msg.attachments}
+                  apiBase={apiBase}
+                  onPreview={setLightboxUrl}
+                  onOpenAttachment={onOpenAttachment}
+                />
+              )}
+
+              {!isConfirmBeforeRender && presentation.bodyText && (
+                <div className="tp-msg-prose-bot">
+                  {renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
+                  {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
+                </div>
+              )}
+
+              <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+            </div>
+          </div>
+        ) : (
+          /* State 3 — 正式机器人气泡 (Crisp Airy White Bubble + Character Accent) */
+          <div
+            className={`tp-msg-bubble-bot ${botHasRichBlocks ? "is-wide" : ""}`}
+            style={
+              botAccentColor
+                ? ({ "--m-bot-accent": botAccentColor } as React.CSSProperties)
+                : undefined
+            }
+            onClick={handleBubbleClick}
+            onTouchStart={handleBubbleTouchStart}
+            onTouchEnd={handleBubbleTouchEnd}
+            onTouchCancel={handleBubbleTouchEnd}
+            onContextMenu={(e) => {
+              if (multiSelectMode) return;
+              e.preventDefault();
+              setActionSheetOpen(true);
+            }}
+          >
+            {botInlineTrailingTime ? (
+              <div className="tp-msg-prose-bot tp-msg-inline-flow" style={{ whiteSpace: "pre-wrap" }}>
+                <span>{renderInlineMarkdown(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}</span>
+                <span className="tp-msg-meta-inline">{formatShortTime(msg.createdAt)}</span>
+              </div>
+            ) : (
+              <>
+                {msg.attachments && msg.attachments.length > 0 && (
+                  <MobileAttachmentsStrip
+                    attachments={msg.attachments}
+                    apiBase={apiBase}
+                    onPreview={setLightboxUrl}
+                    onOpenAttachment={onOpenAttachment}
+                  />
+                )}
+
+                {presentation.bodyText && (
+                  <div className="tp-msg-prose-bot">
+                    {renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
+                  </div>
+                )}
+
+                {presentation.isStopped && (
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      padding: "3px 9px",
+                      borderRadius: 999,
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-3)",
+                      fontSize: 11,
+                      fontWeight: 500,
+                      alignSelf: "flex-start",
+                    }}
+                  >
+                    <Square size={9} fill="currentColor" />
+                    <span>已手动停止生成</span>
+                  </div>
+                )}
+
+                {/* Standalone BlindResult summary & Adopt card */}
+                {msg.blindResult && !msg.liveTaskCard?.blindResult && (
+                  <MobileBlindResultCard
+                    blindResult={msg.blindResult}
+                    taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
+                    onAdoptBlind={onAdoptBlind}
+                    onSaveBlindReference={onSaveBlindReference}
+                  />
+                )}
+
+                {/* Skill Share Card */}
+                {skill && renderSkillShareCard()}
+
+                {/* Quiet Bottom Hairline Footer (auto-folds all intermediate tools / steps / resolved approvals; omitted when 0) */}
+                {settledStepCount > 0 && (
+                  <div style={{ paddingTop: 5, borderTop: "0.5px solid var(--m-hairline)" }}>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setProcessExpanded((v) => !v);
+                      }}
+                      style={{
+                        width: "100%",
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        color: "var(--m-ink-3)",
+                        fontSize: 11.5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span>{settledFooterLabel}</span>
+                      {processExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </button>
+                    {processExpanded && renderCollapsibleProcessDetails()}
+                  </div>
+                )}
+
+                <div className="tp-msg-bottom-row">
+                  {hasReactions && (
+                    <MessageReactionPills
+                      reactions={msg.reactions}
+                      localActorIds={localActorIds}
+                      align="left"
+                      onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                    />
+                  )}
+                  <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+                </div>
+              </>
+            )}
           </div>
         )}
 
-        {/* Live Task Card (confirmed steps / workers / approval) */}
-        {msg.liveTaskCard && (
-          <MobileLiveTaskCard
-            card={msg.liveTaskCard}
-            onApprove={onApproveTaskCard}
-            onCancel={onCancelTaskCard}
-            onStop={onStopTaskCard}
-            onAdoptBlind={onAdoptBlind}
-            onSaveBlindReference={onSaveBlindReference}
-          />
-        )}
-
-        {/* Standalone BlindResult summary & Adopt card (persists after liveTaskCard clears) */}
-        {msg.blindResult && !msg.liveTaskCard?.blindResult && (
-          <MobileBlindResultCard
-            blindResult={msg.blindResult}
-            taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
-            onAdoptBlind={onAdoptBlind}
-            onSaveBlindReference={onSaveBlindReference}
-          />
-        )}
-
-        {/* Action Card */}
-        {card && (
-          <MobileActionCard
-            card={card}
+        {(isApprovalState || isLiveState) && hasReactions && (
+          <MessageReactionPills
+            reactions={msg.reactions}
             localActorIds={localActorIds}
-            onResolve={(decision) => onResolveCard(card.id, decision)}
+            align="left"
+            onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
           />
         )}
 
-        {/* Skill Share Card */}
-        {skill && renderSkillShareCard()}
-
-        {/* Clean Action Strip: 回复 · 转发 · 选 AI · 复制 · 置顶 · 朗读 */}
-        {!isStreaming && (msg.text || onReply || onForward || canPickBot) && (
-          <>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 6,
-                marginTop: 1,
-                fontSize: 11.5,
-                color: "var(--m-ink-3)",
-              }}
-            >
-              {onReply && (
-                <>
-                  <button type="button" onClick={() => onReply(msg)} style={actionBtnStyle()}>
-                    回复
-                  </button>
-                  <span>·</span>
-                </>
-              )}
-
-              {onForward && (
-                <>
-                  <button type="button" onClick={() => onForward(msg)} style={actionBtnStyle()}>
-                    转发
-                  </button>
-                  <span>·</span>
-                </>
-              )}
-
-              {canPickBot && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setPickOpen((v) => !v)}
-                    style={actionBtnStyle(pickOpen || Boolean(pickedHint))}
-                  >
-                    {pickedHint ?? "选 AI"}
-                  </button>
-                  <span>·</span>
-                </>
-              )}
-
-              <button type="button" onClick={() => void handleCopy()} style={actionBtnStyle(copied)}>
-                {copied ? "已复制" : "复制"}
-              </button>
-
-              <span>·</span>
-
-              <button
-                type="button"
-                onClick={() => onTogglePin?.(msg.id)}
-                style={actionBtnStyle(effectivePinned)}
-              >
-                {effectivePinned ? "取消置顶" : "置顶"}
-              </button>
-
-              {isTtsSupported() && msg.text && (
-                <>
-                  <span>·</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text, { apiBase })
-                    }
-                    style={actionBtnStyle(isSpeaking)}
-                  >
-                    {isSpeaking ? "停止朗读" : "朗读"}
-                  </button>
-                </>
-              )}
-            </div>
-
-            {pickOpen && canPickBot && (
-              <InlineBotPickerStrip bots={groupBots} align="left" onSelect={handleSelectPickBot} />
-            )}
-          </>
+        {pickOpen && canPickBot && (
+          <InlineBotPickerStrip bots={groupBots} align="left" onSelect={handleSelectPickBot} />
         )}
       </div>
-    </div>
+
+      {renderActionPopover()}
+      {renderLightbox()}
+    </div>,
   );
 }

@@ -472,6 +472,7 @@ export function AccountDetailModal({
   const [draftMonthlyCost, setDraftMonthlyCost] = useState<string>("");
   const [draftCurrency, setDraftCurrency] = useState<"USD" | "CNY">("USD");
   const [draftBillingCycle, setDraftBillingCycle] = useState<"monthly" | "yearly" | "payg">("monthly");
+  const [draftProxyUrl, setDraftProxyUrl] = useState<string>("");
 
   // Per-account Quota Guard state
   const [draftMaxSingleTurnPct, setDraftMaxSingleTurnPct] = useState<string>("");
@@ -554,6 +555,7 @@ export function AccountDetailModal({
         ? resolvedAccount.billingCycle
         : "monthly",
     );
+    setDraftProxyUrl(resolvedAccount.proxyUrl ?? "");
     const g = resolvedAccount.quotaGuard;
     setDraftMaxSingleTurnPct(
       typeof g?.maxSingleTurnPct === "number" && Number.isFinite(g.maxSingleTurnPct)
@@ -585,6 +587,7 @@ export function AccountDetailModal({
     resolvedAccount?.monthlyCostUsd,
     resolvedAccount?.currency,
     resolvedAccount?.billingCycle,
+    resolvedAccount?.proxyUrl,
     resolvedAccount?.quotaGuard,
   ]);
 
@@ -932,15 +935,15 @@ export function AccountDetailModal({
     setBusyAction("billing");
     setFeedback(null);
     try {
-      const payload: Parameters<typeof desktopApi.updateEngineAccount>[1] = {
+      const trimmedProxy = draftProxyUrl.trim();
+      const payload = {
         engine: resolvedEngine.engine,
         monthlyCostUsd: parsedCost,
         currency: draftCurrency,
         billingCycle: draftBillingCycle,
-      };
-      if (!preserveAutoRenewal) {
-        payload.renewalDay = parsedDay;
-      }
+        proxyUrl: trimmedProxy || null,
+        ...(!preserveAutoRenewal ? { renewalDay: parsedDay } : {}),
+      } as Parameters<typeof desktopApi.updateEngineAccount>[1];
       const res = await desktopApi.updateEngineAccount(resolvedAccount.id, payload);
       if (res.ok) {
         setManualRenewalEdit(false);
@@ -1478,27 +1481,6 @@ export function AccountDetailModal({
                     >
                       <span>每月 {resolvedAccount.renewalDay} 日续订 · 自动读取</span>
                     </div>
-                  ) : !manualRenewalEdit && (resolvedAccount.renewalDay === null || resolvedAccount.renewalDay === undefined) ? (
-                    <div
-                      className="flex h-[32px] items-center justify-between gap-2 rounded-[8px] px-2.5"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <span className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                        由平台按周期自动重置
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => setManualRenewalEdit(true)}
-                        className="shrink-0 border-0 bg-transparent p-0 cursor-pointer hover:underline"
-                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)" }}
-                      >
-                        记录账单日
-                      </button>
-                    </div>
                   ) : (
                     <input
                       type="number"
@@ -1562,6 +1544,24 @@ export function AccountDetailModal({
                   </div>
                 </div>
               </div>
+
+                <div className="flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    独立代理 URL（可选）
+                  </span>
+                  <input
+                    type="text"
+                    value={draftProxyUrl}
+                    disabled={isBusy}
+                    onChange={(e) => setDraftProxyUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                    className="tp-input"
+                    style={{ height: 32, fontSize: 12, background: "var(--bg-elevated)" }}
+                  />
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    多账号同引擎可配不同代理隔离出口 IP，未配时自动串行防风控
+                  </span>
+                </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex flex-wrap items-center gap-1.5">

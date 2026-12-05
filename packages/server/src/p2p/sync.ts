@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc } from "@3pace/shared";
+import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc, ThreadReadReceipt, ThreadSummary } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
@@ -1503,6 +1503,9 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/doc") {
         return this.handleIncomingDocSync(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/read-receipt") {
+        return this.handleIncomingReadReceipt(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/miniapp") {
         return this.handleIncomingMiniAppSync(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -4389,6 +4392,198 @@ export class P2pSyncCoordinator {
     });
   }
 
+  public async pushReadReceipt(
+    thread: ThreadSummary,
+    receipt: ThreadReadReceipt,
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    if (thread.kind !== "friend_dm" && thread.kind !== "group") {
+      return { ok: true, attempted: 0, delivered: 0, results: [] };
+    }
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId || status?.nodeId || "");
+    const targetFriendIds = new Set<string>();
+    let resolvedGroupId: string | null = null;
+
+    if (thread.kind === "friend_dm") {
+      const friend = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id);
+      if (friend) targetFriendIds.add(friend.id);
+    } else if (thread.kind === "group") {
+      const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+      if (!grp || grp.removedByPeer) {
+        return { ok: true, attempted: 0, delivered: 0, results: [] };
+      }
+      resolvedGroupId = grp.id;
+      for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+    }
+
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of targetFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const fromName = snap.me.name;
+    const payload: Record<string, unknown> = {
+      fromNodeId,
+      fromName,
+      threadId: thread.id,
+      groupId: resolvedGroupId,
+      lastReadMessageId: receipt.lastReadMessageId ?? null,
+      lastReadAt: receipt.lastReadAt,
+    };
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/sync/read-receipt",
+        payload,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 4_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingReadReceipt(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; threadId?: string; receipt?: ThreadReadReceipt; skippedStale?: boolean; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Invalid read receipt payload: missing fromNodeId" };
+    }
+
+    const incomingThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const incomingGroupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+    const lastReadMessageId =
+      typeof body.lastReadMessageId === "string" && body.lastReadMessageId.trim()
+        ? body.lastReadMessageId.trim()
+        : null;
+    const now = Date.now();
+    const lastReadAt =
+      typeof body.lastReadAt === "number" && Number.isFinite(body.lastReadAt) && body.lastReadAt > 0
+        ? body.lastReadAt
+        : now;
+
+    const result = this.store.mutate("thread_read_receipt", (snap) => {
+      const friend = snap.friends.find(
+        (f) =>
+          normalizeRawNodeId(f.irohNodeId) === rawId &&
+          !f.removedByPeer &&
+          f.status !== "pending_in" &&
+          f.status !== "pending_out",
+      );
+      if (!friend) {
+        return { ok: false as const, error: "Rejected read receipt from unknown or unaccepted peer" };
+      }
+
+      let targetThread: ThreadSummary | undefined;
+      const isGroupTarget =
+        Boolean(incomingGroupId) ||
+        Boolean(
+          incomingThreadId &&
+            snap.groups.some((g) => g.threadId === incomingThreadId || g.id === incomingThreadId),
+        );
+
+      if (isGroupTarget) {
+        const grp = snap.groups.find(
+          (g) =>
+            (incomingGroupId && g.id === incomingGroupId) ||
+            (incomingThreadId && (g.threadId === incomingThreadId || g.id === incomingThreadId)),
+        );
+        if (!grp || grp.removedByPeer || !grp.memberFriendIds.includes(friend.id)) {
+          return { ok: false as const, error: "Rejected read receipt: sender is not a member of target group" };
+        }
+        targetThread = snap.threads.find(
+          (t) => t.id === grp.threadId || (t.kind === "group" && t.targetId === grp.id),
+        );
+      } else {
+        targetThread = snap.threads.find(
+          (t) => t.id === friend.dmThreadId || (t.kind === "friend_dm" && t.targetId === friend.id),
+        );
+      }
+
+      if (!targetThread) {
+        return { ok: false as const, error: "Target thread not found for read receipt" };
+      }
+
+      targetThread.readReceipts ??= {};
+      const existing = targetThread.readReceipts[friend.id];
+      if (existing && lastReadAt < existing.lastReadAt) {
+        return {
+          ok: true as const,
+          threadId: targetThread.id,
+          receipt: existing,
+          skippedStale: true,
+        };
+      }
+
+      const receipt: ThreadReadReceipt = {
+        userId: friend.id,
+        userName:
+          friend.name ||
+          (typeof body.fromName === "string" && body.fromName.trim() ? body.fromName.trim() : "好友"),
+        avatar: friend.avatarUrl ?? null,
+        lastReadMessageId: lastReadMessageId ?? existing?.lastReadMessageId ?? null,
+        lastReadAt,
+      };
+      targetThread.readReceipts[friend.id] = receipt;
+      friend.status = "online";
+      friend.lastSeenAt = now;
+      this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
+
+      return {
+        ok: true as const,
+        threadId: targetThread.id,
+        receipt,
+        skippedStale: false,
+      };
+    });
+
+    if (result.ok && !result.skippedStale && result.threadId && result.receipt) {
+      this.store.broadcast({
+        type: "thread_read_receipt",
+        threadId: result.threadId,
+        receipt: result.receipt,
+        at: Date.now(),
+      });
+    }
+
+    return result;
+  }
+
   public async pushMiniAppUpdate(
     miniApp: MiniAppItem,
     opts?: { timeoutMs?: number; threadId?: string | null; shareGlobally?: boolean },
@@ -5501,12 +5696,16 @@ export class P2pSyncCoordinator {
         if (existingAuthorizedMsg.attachments?.length) {
           this.enqueueMissingAttachmentsForMessage(fromNodeId, existingAuthorizedThreadId, existingAuthorizedMsg);
         }
+        const incomingReactionsChanged =
+          Array.isArray(msg.reactions) &&
+          JSON.stringify(msg.reactions) !== JSON.stringify(existingAuthorizedMsg.reactions ?? []);
         const incomingCardChanged =
           (msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingAuthorizedMsg.liveTaskCard)) ||
           (msg.actionCard && JSON.stringify(msg.actionCard) !== JSON.stringify(existingAuthorizedMsg.actionCard)) ||
           (msg.blindResult !== undefined &&
             JSON.stringify(msg.blindResult) !== JSON.stringify(existingAuthorizedMsg.blindResult)) ||
-          (Boolean(msg.text?.trim()) && !existingAuthorizedMsg.text?.trim());
+          (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
+          incomingReactionsChanged;
         if (incomingCardChanged) {
           this.store.mutate("p2p_sync_message_update", (snap, helpers) => {
             const liveFriend = snap.friends.find(
@@ -5525,7 +5724,37 @@ export class P2pSyncCoordinator {
             if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
             if (msg.actionCard) target.actionCard = msg.actionCard;
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
-            if (msg.text?.trim() && !target.text?.trim()) target.text = msg.text;
+            let textUpdated = false;
+            if (msg.text?.trim() && (!target.text?.trim() || msg.text !== target.text)) {
+              target.text = msg.text;
+              textUpdated = true;
+            }
+            if (textUpdated && targetList && targetList[targetList.length - 1]?.id === target.id) {
+              const resolvedThread = snap.threads.find((t) => t.id === existingAuthorizedThreadId);
+              if (resolvedThread) {
+                resolvedThread.lastMessagePreview = target.text.slice(0, 120);
+                resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, target.createdAt);
+              }
+            }
+            if (Array.isArray(msg.reactions)) {
+              target.reactions = msg.reactions
+                .filter(
+                  (r) =>
+                    r &&
+                    typeof r.emoji === "string" &&
+                    r.emoji.trim().length > 0 &&
+                    Array.from(r.emoji.trim()).length <= 16 &&
+                    typeof r.userId === "string" &&
+                    r.userId.trim().length > 0,
+                )
+                .map((r) => ({
+                  emoji: r.emoji.trim(),
+                  userId: r.userId.trim(),
+                  userName: typeof r.userName === "string" && r.userName.trim() ? r.userName.trim() : r.userId.trim(),
+                  avatar: r.avatar ?? null,
+                  createdAt: typeof r.createdAt === "number" && Number.isFinite(r.createdAt) ? r.createdAt : Date.now(),
+                }));
+            }
             helpers.emitMessage(target);
           });
         }

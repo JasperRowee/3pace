@@ -14,6 +14,8 @@ import { ensureBundledToolingBackground } from "./runtime/im-plugins.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
 import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
+import { setUpdaterEventBroadcaster } from "./runtime/updater.ts";
+import { hydrateWakeupWatchers, stopAllWakeupWatchers } from "./runtime/wakeups.ts";
 
 export { ThreePaceStore, resolveDataDir } from "./db.ts";
 export {
@@ -119,8 +121,10 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
 
   scheduler.start();
   heartbeatScheduler.start();
+  setUpdaterEventBroadcaster((evt) => store.broadcast(evt));
   remoteAccess.syncRuntimeState();
   recoverInterruptedRunsOnStartup(store);
+  hydrateWakeupWatchers(store);
   void p2p.start();
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
     ensureBundledToolingBackground(store.dataDir);
@@ -137,11 +141,13 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     port: activePort,
     baseUrl: `http://${host}:${activePort}`,
     close: async () => {
+      setUpdaterEventBroadcaster(null);
       scheduler.stop();
       heartbeatScheduler.stop();
       remoteAccess.stop();
       stopAllAiRuns();
       stopAllProcesses();
+      stopAllWakeupWatchers();
       await p2p.close();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());

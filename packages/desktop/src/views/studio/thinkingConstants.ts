@@ -98,7 +98,7 @@ export function formatPresetShortLabel(preset: ThinkingModulePreset): string {
 
 export interface SkillModelRuleBadge {
   family: ModelFamily;
-  label: "Claude" | "GPT" | "Gemini";
+  label: "Claude" | "GPT" | "Gemini" | "Grok";
   actionLabels: string[];
   rules: SkillModelRule[];
 }
@@ -124,20 +124,22 @@ export function extractSkillModelRuleBadges(
     claude: [],
     gpt: [],
     gemini: [],
+    grok: [],
   };
   for (const rule of rules) {
     if (!rule || !rule.targetValue?.trim()) continue;
     const raw = rule.targetValue.trim().toLowerCase();
     const fam: ModelFamily =
-      rule.targetType === "family" && (raw === "claude" || raw === "gpt" || raw === "gemini")
+      rule.targetType === "family" && (raw === "claude" || raw === "gpt" || raw === "gemini" || raw === "grok")
         ? raw
         : detectModelFamily(rule.targetValue);
     grouped[fam].push(rule);
   }
-  const order: ReadonlyArray<{ family: ModelFamily; label: "Claude" | "GPT" | "Gemini" }> = [
+  const order: ReadonlyArray<{ family: ModelFamily; label: "Claude" | "GPT" | "Gemini" | "Grok" }> = [
     { family: "claude", label: "Claude" },
     { family: "gpt", label: "GPT" },
     { family: "gemini", label: "Gemini" },
+    { family: "grok", label: "Grok" },
   ];
   const out: SkillModelRuleBadge[] = [];
   for (const item of order) {

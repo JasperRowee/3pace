@@ -92,7 +92,7 @@ body,
   position: absolute;
   left: 50%;
   top: 50%;
-  transform: translate(-50%, -50%);
+  transform: translate(calc(-50% - 2px), -50%);
   line-height: 0;
   display: inline-flex;
   align-items: center;
@@ -203,4 +203,170 @@ html[data-chat-width="wide"] .max-w-\[46rem\] {
 }
 html[data-chat-width="wide"] .max-w-\[43rem\] {
   max-width: 64rem !important;
+}
+
+/* 3-way IM bubble visual distinction + Three-State Bot Bubble (WeChat/TG bright palette) */
+.tp-user-bubble {
+  background: #d9fdd3;
+  color: #111827;
+  border: none;
+  box-shadow: 0 1px 2px rgba(22, 101, 52, 0.06);
+}
+
+.tp-user-bubble .tp-inline-ts-badge {
+  color: #4e8c5b !important;
+}
+
+[data-theme="dark"] .tp-user-bubble,
+.dark .tp-user-bubble {
+  background: #183b2b;
+  color: #ecfdf5;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+}
+
+[data-theme="dark"] .tp-user-bubble .tp-inline-ts-badge,
+.dark .tp-user-bubble .tp-inline-ts-badge {
+  color: rgba(134, 239, 172, 0.74) !important;
+}
+
+.tp-human-bubble {
+  background: #ffffff;
+  border: 0.5px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="dark"] .tp-human-bubble,
+.dark .tp-human-bubble {
+  background: #1e2025;
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+.tp-bot-bubble {
+  background: #ffffff;
+  border: 0.5px solid rgba(15, 23, 42, 0.07);
+  box-shadow:
+    inset 2.5px 0 0 color-mix(in srgb, var(--tp-bot-accent, #64748b) 26%, transparent),
+    0 1px 3px rgba(15, 23, 42, 0.035);
+}
+
+[data-theme="dark"] .tp-bot-bubble,
+.dark .tp-bot-bubble {
+  background: #1c1e23;
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 2.5px 0 0 color-mix(in srgb, var(--tp-bot-accent, #94a3b8) 34%, transparent),
+    0 1px 3px rgba(0, 0, 0, 0.24);
+}
+
+/* Telegram/WhatsApp-style inline trailing timestamp (last line without forced newline) */
+.tp-inline-ts-wrap {
+  position: relative;
+}
+
+.tp-inline-ts-spacer {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: baseline;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  margin-left: 10px;
+  font-size: 10.5px;
+  line-height: 1;
+}
+
+.tp-inline-ts-badge {
+  position: absolute;
+  right: 0;
+  bottom: 1px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  font-size: 10.5px;
+  line-height: 1;
+  user-select: none;
+}
+
+@keyframes tp-draft-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.tp-bot-bubble-live {
+  position: relative;
+  border: 1px solid transparent;
+  background:
+    linear-gradient(#ffffff, #ffffff) padding-box,
+    linear-gradient(
+      118deg,
+      rgba(148, 163, 184, 0.28) 0%,
+      rgba(96, 165, 250, 0.52) 34%,
+      rgba(226, 232, 240, 0.65) 52%,
+      rgba(148, 163, 184, 0.26) 100%
+    ) border-box;
+  background-size: 100% 100%, 240% 240%;
+  animation: tp-draft-shimmer 3.8s ease-in-out infinite;
+  box-shadow: 0 2px 12px -4px rgba(100, 140, 190, 0.14);
+}
+
+[data-theme="dark"] .tp-bot-bubble-live,
+.dark .tp-bot-bubble-live {
+  background:
+    linear-gradient(#1c1e23, #1c1e23) padding-box,
+    linear-gradient(
+      118deg,
+      rgba(148, 163, 184, 0.22) 0%,
+      rgba(147, 197, 253, 0.42) 34%,
+      rgba(241, 245, 249, 0.32) 52%,
+      rgba(148, 163, 184, 0.2) 100%
+    ) border-box;
+  background-size: 100% 100%, 240% 240%;
+  box-shadow: 0 2px 14px -4px rgba(100, 149, 237, 0.18);
+}
+
+.tp-bot-bubble-approval {
+  background: color-mix(in srgb, rgba(217, 119, 6, 0.06) 100%, var(--bg-elevated));
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  box-shadow: 0 2px 10px -4px rgba(217, 119, 6, 0.14);
+}
+
+[data-theme="dark"] .tp-bot-bubble-approval,
+.dark .tp-bot-bubble-approval {
+  background: color-mix(in srgb, rgba(245, 158, 11, 0.09) 100%, var(--bg-card));
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+@keyframes tp-msg-jump-highlight {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ink-primary) 0%, transparent);
+    background-color: transparent;
+  }
+  18% {
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ink-primary) 42%, transparent);
+    background-color: color-mix(in srgb, var(--ink-primary) 7%, transparent);
+  }
+  65% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink-primary) 26%, transparent);
+    background-color: color-mix(in srgb, var(--ink-primary) 4%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ink-primary) 0%, transparent);
+    background-color: transparent;
+  }
+}
+
+.tp-msg-jump-highlight {
+  animation: tp-msg-jump-highlight 1.5s cubic-bezier(0.22, 1, 0.36, 1) both;
 }

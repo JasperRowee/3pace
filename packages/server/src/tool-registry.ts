@@ -24,7 +24,10 @@ import {
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
+import { isImPluginId, listImPlugins, queryImPluginMessages } from "./runtime/im-plugins.ts";
+import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
+import { createWakeup } from "./runtime/wakeups.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
 import {
   type MiniAppDomCommand,
@@ -53,7 +56,7 @@ export {
 
 export interface ToolDescriptor {
   name: string;
-  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os" | "media";
+  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os" | "media" | "im";
   description: string;
   surface: "doc_write" | "sheet_write" | "mini_app_read" | "mini_app_write" | "read" | "shell" | "os_control";
 }
@@ -81,6 +84,9 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "os_applescript", category: "os", description: "执行 macOS AppleScript 系统控制脚本（未始终允许时强制生成 ActionCard）", surface: "os_control" },
   { name: "generate_image", category: "media", description: "调用已绑定的多模态模型（OpenAI / Gemini / Grok / 豆包 / GLM / Qwen / 混元 / Fal 等）生成图片并保存到本地附件目录", surface: "read" },
   { name: "generate_video", category: "media", description: "调用已绑定的视频生成模型（Sora / Veo / 豆包 Seedance / MiniMax 海螺 / GLM CogVideoX / Fal 等）生成视频并保存到本地附件目录", surface: "read" },
+  { name: "im_read_messages", category: "im", description: "读取已连接的外部 IM 插件消息（支持 telegram / feishu / lark / imessage），支持关键词筛选与条数限制", surface: "read" },
+  { name: "schedule_wakeup", category: "automation", description: "注册零 Token 事件驱动唤醒器（支持 on_bot_complete / on_process_exit / on_file_change / after_delay），满足条件时自动唤醒目标成员", surface: "read" },
+  { name: "save_memory", category: "project", description: "持久化保存长期记忆（bot_general 通用记忆、bot_private 主人私密记忆、user_profile 用户画像），自动去重", surface: "doc_write" },
 ];
 
 export interface ToolInvokeInput {
@@ -162,6 +168,46 @@ function toCardResult(
 }
 
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
+  if (input.tool === "schedule_wakeup") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const fallbackBotId = input.botId || snapNow.bots[0]?.id || "";
+    const created = createWakeup(store, {
+      threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : (input.threadId ?? ""),
+      subscriberBotId:
+        typeof args.subscriberBotId === "string" && args.subscriberBotId.trim()
+          ? args.subscriberBotId.trim()
+          : fallbackBotId,
+      triggerKind: args.triggerKind as Parameters<typeof createWakeup>[1]["triggerKind"],
+      targetBotId: typeof args.targetBotId === "string" ? args.targetBotId : null,
+      targetProcessId: typeof args.targetProcessId === "string" ? args.targetProcessId : null,
+      targetFilePath: typeof args.targetFilePath === "string" ? args.targetFilePath : null,
+      triggerAt: typeof args.triggerAt === "number" ? args.triggerAt : null,
+      delaySeconds: typeof args.delaySeconds === "number" ? args.delaySeconds : null,
+      instruction: typeof args.instruction === "string" ? args.instruction : "",
+      createdBy: args.createdBy === "user" ? "user" : "bot",
+      cardMessageId: typeof args.cardMessageId === "string" ? args.cardMessageId : null,
+    });
+    if (!created.ok) {
+      return { ok: false, status: "confirmation_required", code: "WAKEUP_INVALID", reason: created.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: { wakeup: created.wakeup } };
+  }
+
+  if (input.tool === "save_memory") {
+    const args = input.args ?? {};
+    const saved = savePersistentMemory(store, {
+      scope: args.scope as SaveMemoryScope,
+      content: typeof args.content === "string" ? args.content : "",
+      action: args.action === "replace" ? ("replace" as SaveMemoryAction) : "append",
+      botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
+    });
+    if (!saved.ok) {
+      return { ok: false, status: "confirmation_required", code: "MEMORY_SAVE_FAILED", reason: saved.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: saved as unknown as Record<string, unknown> };
+  }
+
   const sideEffects: {
     p2pMessageToPush: { threadId: string; message: Message } | null;
     updatedDocToPush: DocItem | null;
@@ -650,6 +696,33 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         };
       }
 
+      case "im_read_messages": {
+        const connected = listImPlugins(store.dataDir).filter((p) => p.connected && p.enabled);
+        const requested = typeof args.pluginId === "string" ? args.pluginId.trim() : "";
+        const targetPlugin = requested && isImPluginId(requested)
+          ? requested
+          : connected[0]?.id;
+        if (!targetPlugin) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: "IM_PLUGIN_NOT_CONNECTED",
+            reason: "当前尚未连接任何外部 IM 插件（Telegram / 飞书 / Lark / iMessage），请前往「设置 → IM 插件」完成连接。",
+          };
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            pluginId: targetPlugin,
+            query: typeof args.query === "string" ? args.query : "",
+            limit: typeof args.limit === "number" ? args.limit : 20,
+            connectedPlugins: connected.map((p) => ({ id: p.id, name: p.name, accountLabel: p.accountLabel })),
+          },
+        };
+      }
+
       default:
         return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
     }
@@ -705,4 +778,33 @@ export async function invokeMediaToolAsync(
     return { ok: true, status: "executed", code: "OK", data: { ...res } };
   }
   return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持媒体工具 ${input.tool}` };
+}
+
+export async function invokeImReadMessagesAsync(
+  store: ThreePaceStore,
+  args?: { pluginId?: string; query?: string; limit?: number },
+): Promise<ToolInvokeResult> {
+  const connected = listImPlugins(store.dataDir).filter((p) => p.connected && p.enabled);
+  const requested = typeof args?.pluginId === "string" ? args.pluginId.trim() : "";
+  const targetPlugin =
+    requested && isImPluginId(requested) ? requested : connected[0]?.id;
+  if (!targetPlugin) {
+    return {
+      ok: false,
+      status: "confirmation_required",
+      code: "IM_PLUGIN_NOT_CONNECTED",
+      reason: "当前尚未连接任何外部 IM 插件（Telegram / 飞书 / Lark / iMessage）。",
+    };
+  }
+  const res = await queryImPluginMessages(store.dataDir, targetPlugin, {
+    query: typeof args?.query === "string" ? args.query : "",
+    limit: typeof args?.limit === "number" ? args.limit : undefined,
+  });
+  return {
+    ok: res.ok,
+    status: "executed",
+    code: res.ok ? "OK" : "IM_READ_FAILED",
+    ...(res.error ? { reason: res.error } : res.hint ? { reason: res.hint } : {}),
+    data: { ...res },
+  };
 }

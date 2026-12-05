@@ -53,8 +53,8 @@ export function MobileSubscriptionSheet({
 
   const startEdit = (row: QuotaResetCardRow) => {
     setEditingId(row.accountId);
-    setRenewalDayDraft(row.renewalDay && row.renewalDaySource !== "auto" ? String(row.renewalDay) : "");
-    setManualRenewalOpen(Boolean(row.renewalDay && row.renewalDaySource === "custom"));
+    setRenewalDayDraft(row.renewalDay ? String(row.renewalDay) : "");
+    setManualRenewalOpen(false);
     setCostDraft(typeof row.monthlyCostUsd === "number" ? String(row.monthlyCostUsd) : "");
   };
 
@@ -88,9 +88,10 @@ export function MobileSubscriptionSheet({
       const parsedCost = costDraft.trim() ? Number(costDraft.trim()) : null;
       const validCost = parsedCost !== null && Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : null;
 
+      const shouldSendRenewalDay = !isAutoRenewal || manualRenewalOpen;
       const ok = await onSaveAccountBilling(row.accountId, {
         engine: row.engine,
-        ...(isAutoRenewal ? {} : { renewalDay: validDay }),
+        ...(shouldSendRenewalDay ? { renewalDay: validDay } : {}),
         monthlyCostUsd: validCost,
         billingCycle: row.billingCycle ?? "monthly",
       });
@@ -364,11 +365,11 @@ export function MobileSubscriptionSheet({
                       <div
                         style={{
                           display: "grid",
-                          gridTemplateColumns: row.renewalDaySource === "auto" ? "1fr 1fr" : "1fr",
+                          gridTemplateColumns: "1fr 1fr",
                           gap: 8,
                         }}
                       >
-                        {row.renewalDaySource === "auto" && (
+                        {row.renewalDaySource === "auto" && !manualRenewalOpen ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                             <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>每月续费日（自动读取）</span>
                             <div
@@ -390,6 +391,32 @@ export function MobileSubscriptionSheet({
                               <span>{row.renewalDay ? `每月 ${row.renewalDay} 日` : "自动识别"}</span>
                             </div>
                           </div>
+                        ) : (
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                              {row.renewalDaySource === "auto" ? "手动校准续费日 (1-31)" : "每月续费日 (选填 1-31)"}
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={31}
+                              inputMode="numeric"
+                              value={renewalDayDraft}
+                              onChange={(e) => setRenewalDayDraft(e.target.value)}
+                              placeholder="选填，如 15"
+                              className="tp-tabular"
+                              style={{
+                                height: 36,
+                                padding: "0 10px",
+                                borderRadius: 10,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 13.5,
+                                outline: "none",
+                              }}
+                            />
+                          </label>
                         )}
                         <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                           <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>月费 (USD)</span>
@@ -416,60 +443,26 @@ export function MobileSubscriptionSheet({
                         </label>
                       </div>
 
-                      {row.renewalDaySource !== "auto" && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          <button
-                            type="button"
-                            onClick={() => setManualRenewalOpen((v) => !v)}
-                            style={{
-                              alignSelf: "flex-start",
-                              border: "none",
-                              background: "transparent",
-                              padding: 0,
-                              color: "var(--m-ink-3)",
-                              fontSize: 11.5,
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                              cursor: "pointer",
-                            }}
-                          >
-                            {manualRenewalOpen ? <ChevronDown size={12.5} /> : <ChevronRight size={12.5} />}
-                            <span>
-                              {manualRenewalOpen
-                                ? "收起手动续费日"
-                                : renewalDayDraft.trim()
-                                  ? `手动续费日：每月 ${renewalDayDraft.trim()} 日`
-                                  : "可选：手动设置每月续费日"}
-                            </span>
-                          </button>
-
-                          {manualRenewalOpen && (
-                            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>每月续费日 (1-31，留空不设置)</span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={31}
-                                inputMode="numeric"
-                                value={renewalDayDraft}
-                                onChange={(e) => setRenewalDayDraft(e.target.value)}
-                                placeholder="选填，如 15"
-                                className="tp-tabular"
-                                style={{
-                                  height: 36,
-                                  padding: "0 10px",
-                                  borderRadius: 10,
-                                  border: "0.5px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink)",
-                                  fontSize: 13.5,
-                                  outline: "none",
-                                }}
-                              />
-                            </label>
-                          )}
-                        </div>
+                      {row.renewalDaySource === "auto" && (
+                        <button
+                          type="button"
+                          onClick={() => setManualRenewalOpen((v) => !v)}
+                          style={{
+                            alignSelf: "flex-start",
+                            border: "none",
+                            background: "transparent",
+                            padding: 0,
+                            color: "var(--m-ink-3)",
+                            fontSize: 11.5,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {manualRenewalOpen ? <ChevronDown size={12.5} /> : <ChevronRight size={12.5} />}
+                          <span>{manualRenewalOpen ? "恢复自动识别续费日" : "手动校准续费日"}</span>
+                        </button>
                       )}
 
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>

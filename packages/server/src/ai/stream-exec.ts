@@ -21,6 +21,7 @@ export interface RunCliEngineOptions {
   cwd?: string;
   addDirs?: string[];
   autoApprove?: boolean;
+  readOnly?: boolean;
   imagePaths?: string[];
   resumeSessionId?: string;
   claudeMcpConfigPath?: string;
@@ -581,7 +582,7 @@ export function buildCliEngineArgs(
   prompt: string,
   options?: Pick<
     RunCliEngineOptions,
-    "model" | "effortLevel" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "claudeMcpConfigPath" | "codexConfigOverrides"
+    "model" | "effortLevel" | "imagePaths" | "resumeSessionId" | "cwd" | "addDirs" | "autoApprove" | "readOnly" | "claudeMcpConfigPath" | "codexConfigOverrides"
   >,
 ): string[] {
   const imageFlags = options?.imagePaths?.length ? options.imagePaths.flatMap((p) => ["-i", p]) : [];
@@ -621,6 +622,9 @@ export function buildCliEngineArgs(
   }
   if (engine === "claude") {
     const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
+    const readOnlyFlags = options?.readOnly
+      ? ["--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
+      : [];
     return [
       "-p",
       prompt,
@@ -630,6 +634,7 @@ export function buildCliEngineArgs(
       "--include-partial-messages",
       "--permission-mode",
       permissionMode,
+      ...readOnlyFlags,
       ...(validEffort ? ["--effort", validEffort] : []),
       ...claudeMcpFlags,
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),

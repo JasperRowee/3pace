@@ -11,6 +11,7 @@ import type {
   TeamPermissionDomain,
   TeamPermissionsConfig,
   TeamRole,
+  ThreadReadReceipt,
   UserProfile,
 } from "@3pace/shared";
 import { getEngineStatuses } from "./ai/engines.ts";
@@ -230,6 +231,27 @@ function sanitizeSlashCommands(raw?: BotSlashCommand[]): BotSlashCommand[] {
   return out;
 }
 
+const VALID_DISCUSSION_STYLES = new Set<string>([
+  "auto",
+  "listen_collect",
+  "research_first",
+  "interview",
+  "free",
+  "listen",
+  "parallel",
+]);
+
+function normalizeDiscussionState(raw: Group["discussionState"]): Group["discussionState"] {
+  if (!raw || typeof raw !== "object") return raw ?? null;
+  const styleRaw = typeof raw.style === "string" ? raw.style.trim() : "auto";
+  const style = (VALID_DISCUSSION_STYLES.has(styleRaw) ? styleRaw : "auto") as NonNullable<Group["discussionState"]>["style"];
+  return {
+    ...raw,
+    enabled: Boolean(raw.enabled),
+    style,
+  };
+}
+
 export function handleEntityMutations(store: ThreePaceStore) {
   return {
     ...handleAssetAndStudioMutations(store),
@@ -257,7 +279,17 @@ export function handleEntityMutations(store: ThreePaceStore) {
       });
     },
 
-    patchThread(threadId: string, body: { pinned?: boolean; hidden?: boolean; markRead?: boolean; unreadCount?: number }) {
+    patchThread(
+      threadId: string,
+      body: {
+        pinned?: boolean;
+        hidden?: boolean;
+        markRead?: boolean;
+        unreadCount?: number;
+        loopEnabled?: boolean;
+        loopMaxRounds?: number | null;
+      },
+    ) {
       return store.mutate("thread_patched", (snap) => {
         const thread = snap.threads.find((t) => t.id === threadId);
         if (!thread) throw new Error(`Thread not found: ${threadId}`);
@@ -265,7 +297,55 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if (typeof body.hidden === "boolean") thread.hidden = body.hidden;
         if (typeof body.unreadCount === "number") thread.unreadCount = body.unreadCount;
         if (body.markRead) thread.unreadCount = 0;
+        if (typeof body.loopEnabled === "boolean") thread.loopEnabled = body.loopEnabled;
+        if ("loopMaxRounds" in body) {
+          thread.loopMaxRounds =
+            body.loopMaxRounds === null
+              ? null
+              : typeof body.loopMaxRounds === "number" && Number.isFinite(body.loopMaxRounds)
+                ? Math.max(1, Math.min(100, Math.round(body.loopMaxRounds)))
+                : thread.loopMaxRounds;
+        }
         return { ok: true, thread };
+      });
+    },
+
+    markThreadRead(threadId: string, body?: { lastReadMessageId?: string | null; lastReadAt?: number }) {
+      return store.mutate("thread_read_receipt", (snap) => {
+        const thread = snap.threads.find((t) => t.id === threadId);
+        if (!thread) throw makeHttpError(404, `Thread not found: ${threadId}`);
+        thread.unreadCount = 0;
+        const now = Date.now();
+        const msgs = snap.messagesByThread[threadId] ?? [];
+        const latestMsgId = msgs.length > 0 ? (msgs[msgs.length - 1]?.id ?? null) : null;
+        const requestedMsgId =
+          typeof body?.lastReadMessageId === "string" && body.lastReadMessageId.trim()
+            ? body.lastReadMessageId.trim()
+            : body?.lastReadMessageId === null
+              ? null
+              : latestMsgId;
+        const requestedAt =
+          typeof body?.lastReadAt === "number" && Number.isFinite(body.lastReadAt) && body.lastReadAt > 0
+            ? body.lastReadAt
+            : now;
+
+        thread.readReceipts ??= {};
+        const existing = thread.readReceipts[snap.me.id];
+        const effectiveLastReadAt = existing ? Math.max(existing.lastReadAt, requestedAt) : requestedAt;
+        const effectiveLastReadMessageId =
+          existing && requestedAt < existing.lastReadAt && !body?.lastReadMessageId
+            ? (existing.lastReadMessageId ?? requestedMsgId ?? null)
+            : (requestedMsgId ?? existing?.lastReadMessageId ?? null);
+
+        const receipt: ThreadReadReceipt = {
+          userId: snap.me.id,
+          userName: snap.me.name,
+          avatar: snap.me.avatarUrl ?? null,
+          lastReadMessageId: effectiveLastReadMessageId,
+          lastReadAt: effectiveLastReadAt,
+        };
+        thread.readReceipts[snap.me.id] = receipt;
+        return { ok: true as const, thread, receipt };
       });
     },
 
@@ -746,7 +826,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           ...(typeof body.requirePlanApproval === "boolean" ? { requirePlanApproval: body.requirePlanApproval } : {}),
           ...(body.activeWorkflowId !== undefined ? { activeWorkflowId: body.activeWorkflowId } : {}),
           ...(body.activeRhythmId !== undefined ? { activeRhythmId: body.activeRhythmId } : {}),
-          ...(body.discussionState !== undefined ? { discussionState: body.discussionState } : {}),
+          ...(body.discussionState !== undefined ? { discussionState: normalizeDiscussionState(body.discussionState) } : {}),
           ...(Array.isArray(body.normDocs) ? { normDocs: sanitizeNormDocs(body.normDocs, id, now) } : {}),
           ...(body.thinkingPresetId !== undefined ? { thinkingPresetId: body.thinkingPresetId } : {}),
           threadId,
@@ -787,8 +867,19 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if ("activeRhythmId" in body) {
           group.activeRhythmId = body.activeRhythmId ?? null;
         }
+        if ("loopEnabled" in body && typeof body.loopEnabled === "boolean") {
+          group.loopEnabled = body.loopEnabled;
+        }
+        if ("loopMaxRounds" in body) {
+          group.loopMaxRounds =
+            body.loopMaxRounds === null
+              ? null
+              : typeof body.loopMaxRounds === "number" && Number.isFinite(body.loopMaxRounds)
+                ? Math.max(1, Math.min(100, Math.round(body.loopMaxRounds)))
+                : group.loopMaxRounds;
+        }
         if ("discussionState" in body) {
-          group.discussionState = body.discussionState ?? null;
+          group.discussionState = normalizeDiscussionState(body.discussionState);
         }
         if ("sharedScreen" in body) {
           group.sharedScreen = sanitizeSharedScreenState(body.sharedScreen, prevSharedScreen, now);
@@ -1158,6 +1249,43 @@ export function handleEntityMutations(store: ThreePaceStore) {
           snap.me.assistantBotId = null;
         }
         return { ok: true, deletedId: botId };
+      });
+    },
+
+    toggleMessageReaction(
+      threadId: string,
+      msgId: string,
+      body: { emoji?: string; userId?: string; userName?: string; avatar?: string | null },
+    ) {
+      const emoji = typeof body.emoji === "string" ? body.emoji.trim() : "";
+      if (!emoji || Array.from(emoji).length > 16 || emoji.length > 32) {
+        return { ok: false as const, error: "Invalid emoji (must be non-empty and <= 16 chars)" };
+      }
+      return store.mutate("message_reaction_updated", (snap, helpers) => {
+        const list = snap.messagesByThread[threadId];
+        const message = list?.find((m) => m.id === msgId);
+        if (!message) {
+          return { ok: false as const, error: `Message not found: ${msgId}` };
+        }
+        const userId = (typeof body.userId === "string" && body.userId.trim()) ? body.userId.trim() : snap.me.id;
+        const userName = (typeof body.userName === "string" && body.userName.trim()) ? body.userName.trim() : snap.me.name;
+        const avatar = body.avatar !== undefined ? body.avatar : (snap.me.avatarUrl ?? null);
+        const current = Array.isArray(message.reactions) ? [...message.reactions] : [];
+        const existingIdx = current.findIndex((r) => r.emoji === emoji && r.userId === userId);
+        if (existingIdx >= 0) {
+          current.splice(existingIdx, 1);
+        } else {
+          current.push({
+            emoji,
+            userId,
+            userName,
+            avatar,
+            createdAt: Date.now(),
+          });
+        }
+        message.reactions = current;
+        helpers.emitMessage(message);
+        return { ok: true as const, message };
       });
     },
   };

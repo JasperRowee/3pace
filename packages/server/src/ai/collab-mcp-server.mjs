@@ -235,6 +235,108 @@ const TOOLS = [
       required: ["workers"],
     },
   },
+  {
+    name: "im_read_messages",
+    description:
+      "Read recent or searched messages from connected external IM plugins (telegram, feishu, lark, imessage).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pluginId: {
+          type: "string",
+          enum: ["telegram", "feishu", "lark", "imessage"],
+          description: "Optional IM plugin ID. Omit to automatically use the first connected IM plugin.",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword filter to search message text, sender, or chat name.",
+        },
+        limit: {
+          type: "integer",
+          description: "Optional max number of messages to return (1-100, default 20).",
+        },
+      },
+    },
+  },
+  {
+    name: "schedule_wakeup",
+    description:
+      "Schedule a zero-token passive wakeup trigger (on_bot_complete, on_process_exit, on_file_change, or after_delay) that automatically wakes a subscriber bot with an instruction when the event occurs.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        triggerKind: {
+          type: "string",
+          enum: ["on_bot_complete", "on_process_exit", "on_file_change", "after_delay"],
+          description: "Event type that fires the wakeup.",
+        },
+        instruction: {
+          type: "string",
+          description: "Actionable instruction delivered to the subscriber bot when triggered.",
+        },
+        subscriberBotId: {
+          type: "string",
+          description: "Bot ID or name to wake up (defaults to THREEPACE_BOT_ID).",
+        },
+        targetBotId: {
+          type: "string",
+          description: "Required for on_bot_complete: bot ID or name to wait on.",
+        },
+        targetProcessId: {
+          type: "string",
+          description: "Required for on_process_exit: background process ID to wait on.",
+        },
+        targetFilePath: {
+          type: "string",
+          description: "Required for on_file_change: absolute or workspace file path to watch.",
+        },
+        delaySeconds: {
+          type: "number",
+          description: "For after_delay: seconds to wait before firing.",
+        },
+        triggerAt: {
+          type: "number",
+          description: "For after_delay: target Unix epoch timestamp in ms.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+      },
+      required: ["triggerKind", "instruction"],
+    },
+  },
+  {
+    name: "save_memory",
+    description:
+      "Persist durable memory to SQLite/settings with automatic deduplication. Call this whenever the user asks you to remember a preference, rule, fact, or personal context.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["bot_general", "bot_private", "user_profile"],
+          description: "bot_general (general skills/rules), bot_private (owner-only private context), or user_profile (user About Me).",
+        },
+        content: {
+          type: "string",
+          description: "Concise memory content to persist.",
+        },
+        action: {
+          type: "string",
+          enum: ["append", "replace"],
+          description: "Whether to append (deduplicated, default) or replace existing memory.",
+        },
+        botId: {
+          type: "string",
+          description: "Optional target bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["scope", "content"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -340,6 +442,45 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.mode === "string" && safeArgs.mode.trim() ? { mode: safeArgs.mode.trim() } : {}),
       ...(typeof safeArgs.title === "string" && safeArgs.title.trim() ? { title: safeArgs.title.trim() } : {}),
       ...(Array.isArray(safeArgs.claimTasks) ? { claimTasks: safeArgs.claimTasks } : {}),
+    });
+  }
+
+  if (name === "im_read_messages") {
+    const qs = new URLSearchParams();
+    if (typeof safeArgs.pluginId === "string" && safeArgs.pluginId.trim()) {
+      qs.set("pluginId", safeArgs.pluginId.trim());
+    }
+    if (typeof safeArgs.query === "string" && safeArgs.query.trim()) {
+      qs.set("query", safeArgs.query.trim());
+    }
+    if (typeof safeArgs.limit === "number" && Number.isFinite(safeArgs.limit)) {
+      qs.set("limit", String(Math.max(1, Math.min(100, Math.round(safeArgs.limit)))));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return await callServer("GET", `/api/internal/im/messages${suffix}`);
+  }
+
+  if (name === "schedule_wakeup") {
+    return await callServer("POST", "/api/internal/wakeups", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      subscriberBotId: safeArgs.subscriberBotId || DEFAULT_BOT_ID,
+      triggerKind: safeArgs.triggerKind,
+      ...(typeof safeArgs.targetBotId === "string" ? { targetBotId: safeArgs.targetBotId } : {}),
+      ...(typeof safeArgs.targetProcessId === "string" ? { targetProcessId: safeArgs.targetProcessId } : {}),
+      ...(typeof safeArgs.targetFilePath === "string" ? { targetFilePath: safeArgs.targetFilePath } : {}),
+      ...(typeof safeArgs.delaySeconds === "number" ? { delaySeconds: safeArgs.delaySeconds } : {}),
+      ...(typeof safeArgs.triggerAt === "number" ? { triggerAt: safeArgs.triggerAt } : {}),
+      instruction: typeof safeArgs.instruction === "string" ? safeArgs.instruction : "",
+      createdBy: "bot",
+    });
+  }
+
+  if (name === "save_memory") {
+    return await callServer("POST", "/api/internal/memory/save", {
+      scope: safeArgs.scope,
+      content: typeof safeArgs.content === "string" ? safeArgs.content : "",
+      action: safeArgs.action === "replace" ? "replace" : "append",
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
     });
   }
 

@@ -112,6 +112,7 @@ export async function handlePluginsI18nMutationRoute(
     const appId = typeof body.appId === "string" ? body.appId : undefined;
     const appSecret = typeof body.appSecret === "string" ? body.appSecret : undefined;
     const token = typeof body.token === "string" ? body.token : undefined;
+    const botToken = typeof body.botToken === "string" ? body.botToken : undefined;
     const apiId = typeof body.apiId === "string" ? body.apiId : undefined;
     const apiHash = typeof body.apiHash === "string" ? body.apiHash : undefined;
     const phone = typeof body.phone === "string" ? body.phone : undefined;
@@ -121,6 +122,7 @@ export async function handlePluginsI18nMutationRoute(
       appId,
       appSecret,
       token,
+      botToken,
       apiId,
       apiHash,
       phone,

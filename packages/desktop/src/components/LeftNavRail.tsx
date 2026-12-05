@@ -59,7 +59,7 @@ const RAIL_ITEMS: Array<{
   { id: "routines", labelKey: "nav.routines", fallbackLabel: "计划", Icon: CalendarCheck2 },
   { id: "contacts", labelKey: "nav.contacts", fallbackLabel: "通讯录", Icon: Users },
   { id: "modellab", labelKey: "nav.modellab", fallbackLabel: "模型实验室", Icon: FlaskConical },
-  { id: "studio", labelKey: "nav.studio", fallbackLabel: "连接应用与技能", Icon: Puzzle },
+  { id: "studio", labelKey: "nav.studio", fallbackLabel: "插件", Icon: Puzzle },
 ];
 
 const ENGINE_DISPLAY_ORDER: ReadonlyArray<AiEngineId> = [
@@ -295,6 +295,8 @@ export function LeftNavRail() {
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
   const [readyUpdateVersion, setReadyUpdateVersion] = useState<string | null>(null);
   const [readyToRestart, setReadyToRestart] = useState(false);
+  const [downloadPhase, setDownloadPhase] = useState<string>("idle");
+  const [downloadPercent, setDownloadPercent] = useState<number>(0);
   const [restartingUpdate, setRestartingUpdate] = useState(false);
   const [updaterSnoozeUntil, setUpdaterSnoozeUntil] = useState<number>(() => {
     try {
@@ -359,31 +361,62 @@ export function LeftNavRail() {
     };
   }, [refreshQuotas]);
 
+  const applyUpdaterStatus = useCallback((status: UpdaterStatusWithReady | null) => {
+    if (!status) return;
+    const phase = status.downloadState?.phase ?? (status.readyToRestart ? "ready" : "idle");
+    const pct = typeof status.downloadState?.percent === "number" ? Math.round(status.downloadState.percent) : 0;
+    setDownloadPhase(phase);
+    setDownloadPercent(pct);
+
+    const isReady = Boolean(status.readyToRestart || phase === "ready");
+    const nextReadyVer =
+      status.readyVersion ||
+      status.downloadState?.version ||
+      status.latestRelease?.version ||
+      null;
+    setReadyToRestart(isReady);
+    if (isReady && nextReadyVer) {
+      setReadyUpdateVersion(nextReadyVer);
+    } else if (!isReady) {
+      setReadyUpdateVersion(null);
+    }
+    if (status.updateAvailable && status.latestRelease?.version) {
+      setAvailableUpdateVersion(status.latestRelease.version);
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const pollUpdaterStatus = async () => {
       try {
         const status = (await desktopApi.fetchUpdaterStatus()) as UpdaterStatusWithReady | null;
         if (cancelled || !status) return;
-        const isReady = Boolean(status.readyToRestart || status.downloadState?.phase === "ready");
-        const nextReadyVer =
-          status.readyVersion ||
-          status.downloadState?.version ||
-          status.latestRelease?.version ||
-          null;
-        setReadyToRestart(isReady);
-        if (isReady && nextReadyVer) {
-          setReadyUpdateVersion(nextReadyVer);
-        } else if (!isReady) {
-          setReadyUpdateVersion(null);
-        }
-        if (status.updateAvailable && status.latestRelease?.version) {
-          setAvailableUpdateVersion(status.latestRelease.version);
-        }
+        applyUpdaterStatus(status);
       } catch {
         // silent background status check
       }
     };
+
+    const onUpdaterSse = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        updateAvailable?: boolean;
+        readyToRestart?: boolean;
+        version?: string | null;
+        phase?: string;
+        percent?: number;
+      }>).detail;
+      if (!detail) return;
+      if (detail.phase) setDownloadPhase(detail.phase);
+      if (typeof detail.percent === "number") setDownloadPercent(Math.round(detail.percent));
+      if (detail.updateAvailable && detail.version) {
+        setAvailableUpdateVersion(detail.version);
+      }
+      if (detail.readyToRestart || detail.phase === "ready") {
+        setReadyToRestart(true);
+        if (detail.version) setReadyUpdateVersion(detail.version);
+      }
+    };
+    window.addEventListener("3pace:updater-status", onUpdaterSse);
 
     const bootTimer = window.setTimeout(() => {
       void pollUpdaterStatus();
@@ -408,10 +441,29 @@ export function LeftNavRail() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("3pace:updater-status", onUpdaterSse);
       window.clearTimeout(bootTimer);
       window.clearInterval(pollInterval);
     };
-  }, []);
+  }, [applyUpdaterStatus]);
+
+  // Fast 5s polling while actively downloading/verifying so ready state is reflected immediately
+  useEffect(() => {
+    if (downloadPhase !== "downloading" && downloadPhase !== "verifying") return;
+    let cancelled = false;
+    const fastTimer = window.setInterval(async () => {
+      try {
+        const status = (await desktopApi.fetchUpdaterStatus()) as UpdaterStatusWithReady | null;
+        if (!cancelled && status) applyUpdaterStatus(status);
+      } catch {
+        // silent
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(fastTimer);
+    };
+  }, [downloadPhase, applyUpdaterStatus]);
 
   const handleSnoozeUpdater = useCallback(() => {
     const until = Date.now() + UPDATER_SNOOZE_MS;
@@ -659,48 +711,73 @@ export function LeftNavRail() {
         })}
       </div>
 
-      {/* Bottom utilities: silent update restart pill + personal avatar */}
+      {/* Bottom utilities: silent update restart pill / downloading indicator + personal avatar */}
       <div className="app-no-drag mt-auto flex flex-col items-center gap-2">
-        {readyToRestart ? (
+        {readyToRestart && readyUpdateVersion ? (
           <button
             type="button"
             disabled={restartingUpdate}
-            aria-label={
-              readyUpdateVersion
-                ? `新版本 v${readyUpdateVersion} 已就绪，点击重启即更新`
-                : "新版本已就绪，点击重启即更新"
-            }
+            aria-label={`↑ v${readyUpdateVersion.replace(/^v/i, "")} 重启更新`}
             onMouseEnter={(e) =>
               showRailTip(
                 e.currentTarget,
-                readyUpdateVersion
-                  ? `新版本 v${readyUpdateVersion} 已就绪 · 点击重启即更新`
-                  : "新版本已就绪 · 点击重启即更新",
+                `↑ v${readyUpdateVersion.replace(/^v/i, "")} 重启更新 · 点击立即生效`,
               )
             }
             onMouseLeave={() => setHoveredTip(null)}
             onFocus={(e) =>
               showRailTip(
                 e.currentTarget,
-                readyUpdateVersion
-                  ? `新版本 v${readyUpdateVersion} 已就绪 · 点击重启即更新`
-                  : "新版本已就绪 · 点击重启即更新",
+                `↑ v${readyUpdateVersion.replace(/^v/i, "")} 重启更新 · 点击立即生效`,
               )
             }
             onBlur={() => setHoveredTip(null)}
             onClick={() => void handleInstallAndRestart()}
-            className="tp-press relative flex h-[32px] w-[48px] flex-col items-center justify-center rounded-full border-0 cursor-pointer outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 transition-all duration-150 disabled:opacity-60"
+            className="tp-press relative flex flex-col items-center justify-center rounded-full border-0 px-2 py-1 cursor-pointer outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 transition-all duration-150 disabled:opacity-60"
             style={{
               background: "var(--ink-primary)",
               color: "var(--bg-canvas)",
               boxShadow: "var(--shadow-xs)",
+              maxWidth: 62,
             }}
           >
-            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium leading-none">
-              <RotateCw size={10.5} strokeWidth={2.2} className={restartingUpdate ? "animate-spin" : ""} />
+            <span className="inline-flex items-center gap-0.5 text-[10px] font-medium leading-none whitespace-nowrap">
+              {restartingUpdate ? (
+                <RotateCw size={10} strokeWidth={2.2} className="animate-spin shrink-0" />
+              ) : (
+                <span aria-hidden="true">↑</span>
+              )}
               <span>{restartingUpdate ? "重启" : "更新"}</span>
             </span>
+            <span className="tp-tabular mt-0.5 max-w-[54px] truncate text-[8.5px] leading-none opacity-80">
+              v{readyUpdateVersion.replace(/^v/i, "")}
+            </span>
           </button>
+        ) : downloadPhase === "downloading" || downloadPhase === "verifying" ? (
+          <div
+            role="status"
+            aria-label={`正在后台下载更新 ${downloadPercent}%`}
+            onMouseEnter={(e) =>
+              showRailTip(
+                e.currentTarget,
+                downloadPhase === "verifying"
+                  ? "正在校验更新包…"
+                  : `正在后台下载更新 ${downloadPercent > 0 ? `${downloadPercent}%` : "…"}`,
+              )
+            }
+            onMouseLeave={() => setHoveredTip(null)}
+            className="flex h-6 items-center gap-1 rounded-full px-2 text-[10px] text-[var(--ink-tertiary)] select-none"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 animate-pulse rounded-full"
+              style={{ background: "var(--ink-primary)" }}
+            />
+            <span className="tp-tabular">{downloadPercent > 0 ? `${downloadPercent}%` : "…"}</span>
+          </div>
         ) : null}
 
         <button

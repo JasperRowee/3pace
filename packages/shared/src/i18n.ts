@@ -9,7 +9,7 @@ export const ZH_CN_STRINGS: Record<string, string> = {
   "nav.routines": "日程",
   "nav.contacts": "通讯录",
   "nav.modellab": "模型实验室",
-  "nav.studio": "工作台",
+  "nav.studio": "插件",
   "nav.settings": "设置",
   "nav.me": "我的",
 
@@ -110,7 +110,7 @@ export const EN_US_STRINGS: Record<string, string> = {
   "nav.routines": "Routines",
   "nav.contacts": "Contacts",
   "nav.modellab": "Model Lab",
-  "nav.studio": "Studio",
+  "nav.studio": "Plugins",
   "nav.settings": "Settings",
   "nav.me": "Me",
 
@@ -354,7 +354,7 @@ export const BUILTIN_INSTALLABLE_PACKS: LanguagePackPayload[] = [
       "nav.routines": "ルーティン",
       "nav.contacts": "連絡先",
       "nav.modellab": "モデルラボ",
-      "nav.studio": "スタジオ",
+      "nav.studio": "プラグイン",
       "nav.settings": "設定",
       "nav.me": "マイページ",
 
@@ -453,7 +453,7 @@ export const BUILTIN_INSTALLABLE_PACKS: LanguagePackPayload[] = [
       "nav.routines": "루틴",
       "nav.contacts": "연락처",
       "nav.modellab": "모델 랩",
-      "nav.studio": "스튜디오",
+      "nav.studio": "플러그인",
       "nav.settings": "설정",
       "nav.me": "나",
 
@@ -552,7 +552,7 @@ export const BUILTIN_INSTALLABLE_PACKS: LanguagePackPayload[] = [
       "nav.routines": "排程",
       "nav.contacts": "聯絡人",
       "nav.modellab": "模型實驗室",
-      "nav.studio": "工作台",
+      "nav.studio": "插件",
       "nav.settings": "設定",
       "nav.me": "我的",
 

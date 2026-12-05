@@ -177,9 +177,16 @@ function getImLoginModalMeta(plugin: ImPluginStatus | null): {
   }
   if (plugin.id === "telegram") {
     return {
-      title: "连接 Telegram",
-      subtitle: "填写从 my.telegram.org 获取的 API ID、API Hash 以及绑定手机号。",
-      submitLabel: "保存并连接",
+      title: "连接 Telegram Bot",
+      subtitle: "填入 @BotFather 颁发的 Bot Token，服务端将实时调用 getMe 验证有效性。",
+      submitLabel: "验证并连接",
+    };
+  }
+  if (plugin.id === "whatsapp") {
+    return {
+      title: "WhatsApp 接入说明",
+      subtitle: "WhatsApp 需通过本机 WhatsApp Desktop 或开源扫码桥接服务配对，当前不伪造连接状态。",
+      submitLabel: "关闭",
     };
   }
   return {
@@ -213,12 +220,10 @@ function ImPluginsPanel({
 
   // Platform-specific clean white login modal state
   const [loginModalPluginId, setLoginModalPluginId] = useState<ImPluginId | null>(null);
+  const [expandedGuideIds, setExpandedGuideIds] = useState<Record<string, boolean>>({});
   const [appIdDraft, setAppIdDraft] = useState("");
   const [appSecretDraft, setAppSecretDraft] = useState("");
   const [tokenDraft, setTokenDraft] = useState("");
-  const [apiIdDraft, setApiIdDraft] = useState("");
-  const [apiHashDraft, setApiHashDraft] = useState("");
-  const [phoneDraft, setPhoneDraft] = useState("");
   const [modalError, setModalError] = useState<string | null>(null);
 
   const loadPlugins = useCallback(async (silent = false) => {
@@ -272,9 +277,6 @@ function ImPluginsPanel({
     setAppIdDraft("");
     setAppSecretDraft("");
     setTokenDraft("");
-    setApiIdDraft("");
-    setApiHashDraft("");
-    setPhoneDraft("");
     setModalError(null);
   };
 
@@ -366,7 +368,12 @@ function ImPluginsPanel({
           setLoginModalPluginId(null);
         }
       } else {
-        const errText = res.error || "连接未完成，请检查配置后重试";
+        const rawErr = res.error?.trim();
+        const errText =
+          res.message?.trim() ||
+          (rawErr && rawErr !== "whatsapp_qr_bridge_required"
+            ? rawErr
+            : plugin.setupGuide?.steps?.[0] || "连接未完成，请检查配置后重试");
         if (fromModal) {
           setModalError(errText);
         } else {
@@ -445,17 +452,22 @@ function ImPluginsPanel({
     if (loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark") {
       return Boolean(appIdDraft.trim() && appSecretDraft.trim());
     }
-    if (loginModalPlugin.id === "slack" || loginModalPlugin.id === "discord") {
+    if (
+      loginModalPlugin.id === "slack" ||
+      loginModalPlugin.id === "discord" ||
+      loginModalPlugin.id === "telegram"
+    ) {
       return Boolean(tokenDraft.trim());
     }
-    if (loginModalPlugin.id === "telegram") {
-      return Boolean(apiIdDraft.trim() && apiHashDraft.trim() && phoneDraft.trim());
-    }
     return true;
-  }, [loginModalPlugin, appIdDraft, appSecretDraft, tokenDraft, apiIdDraft, apiHashDraft, phoneDraft]);
+  }, [loginModalPlugin, appIdDraft, appSecretDraft, tokenDraft]);
 
   const handleSubmitLoginModal = () => {
     if (!loginModalPlugin || !canSubmitLoginModal || loggingInId) return;
+    if (loginModalPlugin.id === "whatsapp") {
+      closeLoginModal();
+      return;
+    }
     if (loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark") {
       void handleLoginPlugin(
         loginModalPlugin,
@@ -464,20 +476,12 @@ function ImPluginsPanel({
       );
       return;
     }
-    if (loginModalPlugin.id === "slack" || loginModalPlugin.id === "discord") {
+    if (
+      loginModalPlugin.id === "slack" ||
+      loginModalPlugin.id === "discord" ||
+      loginModalPlugin.id === "telegram"
+    ) {
       void handleLoginPlugin(loginModalPlugin, { token: tokenDraft.trim() }, true);
-      return;
-    }
-    if (loginModalPlugin.id === "telegram") {
-      void handleLoginPlugin(
-        loginModalPlugin,
-        {
-          apiId: apiIdDraft.trim(),
-          apiHash: apiHashDraft.trim(),
-          phone: phoneDraft.trim().replace(/\s+/g, ""),
-        },
-        true,
-      );
       return;
     }
     void handleLoginPlugin(loginModalPlugin, undefined, true);
@@ -530,8 +534,10 @@ function ImPluginsPanel({
           const isToggling = togglingId === plugin.id;
           const isDisconnecting = disconnectingId === plugin.id;
           const cardFeedback = feedbackById[plugin.id];
-          const isZeroInstall = plugin.id === "imessage";
-          const isOneClickConnect = plugin.id === "imessage" || plugin.id === "whatsapp";
+          const isZeroInstall = plugin.id === "imessage" || plugin.id === "telegram";
+          const isOneClickConnect = plugin.id === "imessage";
+          const isGuideExpanded = Boolean(expandedGuideIds[plugin.id]);
+          const setupGuide = plugin.setupGuide;
 
           return (
             <div
@@ -575,14 +581,13 @@ function ImPluginsPanel({
                   />
                 </div>
 
-                {/* Badges Row: Transport + Region + Install Status */}
+                {/* Badges Row: Transport + Region + Install Status (flattened hairlines, zero nested gray pills) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                     style={{
                       fontSize: 10.5,
                       fontWeight: 500,
-                      background: "var(--bg-subtle)",
                       border: "0.5px solid var(--edge-hairline)",
                       color: "var(--ink-secondary)",
                     }}
@@ -597,7 +602,6 @@ function ImPluginsPanel({
                       style={{
                         fontSize: 10.5,
                         fontWeight: 400,
-                        background: "var(--bg-subtle)",
                         border: "0.5px solid var(--edge-hairline)",
                         color: "var(--ink-tertiary)",
                       }}
@@ -614,7 +618,11 @@ function ImPluginsPanel({
                       background:
                         plugin.installed || isZeroInstall
                           ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                          : "var(--bg-subtle)",
+                          : "transparent",
+                      border:
+                        plugin.installed || isZeroInstall
+                          ? "none"
+                          : "0.5px solid var(--edge-hairline)",
                       color:
                         plugin.installed || isZeroInstall
                           ? "var(--status-online)"
@@ -656,13 +664,61 @@ function ImPluginsPanel({
                   </p>
                 ) : null}
 
+                {/* Structured Setup Guide (portal link + numbered steps for all 7 IM plugins) */}
+                {setupGuide && (setupGuide.portalUrl || setupGuide.steps.length > 0) ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedGuideIds((prev) => ({ ...prev, [plugin.id]: !prev[plugin.id] }))
+                        }
+                        className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] font-medium cursor-pointer hover:underline"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        <span>{isGuideExpanded ? "收起配置指引" : "查看配置指引"}</span>
+                      </button>
+                      {setupGuide.portalUrl ? (
+                        <a
+                          href={setupGuide.portalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            openExternalUrlSafe(setupGuide.portalUrl!);
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[11.5px] font-medium hover:underline"
+                          style={{ color: "var(--ink-primary)" }}
+                        >
+                          <span>{setupGuide.portalLabel || "打开官方配置页"}</span>
+                          <ArrowUpRight size={11} />
+                        </a>
+                      ) : null}
+                    </div>
+                    {isGuideExpanded && setupGuide.steps.length > 0 ? (
+                      <ol
+                        className="m-0 flex flex-col gap-1 pl-4"
+                        style={{
+                          fontSize: 11.5,
+                          lineHeight: 1.5,
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        {setupGuide.steps.map((step, i) => (
+                          <li key={i}>{step}</li>
+                        ))}
+                      </ol>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 {cardFeedback ? (
                   <div
                     className="rounded-[8px] px-2.5 py-1.5"
                     style={{
                       fontSize: 11.5,
                       fontWeight: 400,
-                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
                       color: cardFeedback.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
                     }}
                   >
@@ -705,7 +761,15 @@ function ImPluginsPanel({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {!plugin.installed && !isZeroInstall ? (
+                    {plugin.id === "whatsapp" ? (
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => openLoginModal(plugin)}
+                      >
+                        <span>查看配对说明</span>
+                      </Button>
+                    ) : !plugin.installed && !isZeroInstall ? (
                       <Button
                         size="xs"
                         variant="secondary"
@@ -738,9 +802,7 @@ function ImPluginsPanel({
                             ? "连接中…"
                             : plugin.id === "imessage"
                               ? "连接本机 iMessage"
-                              : plugin.id === "whatsapp"
-                                ? "开始扫码配对"
-                                : "登录连接"}
+                              : "登录连接"}
                         </span>
                       </Button>
                     ) : (
@@ -785,6 +847,47 @@ function ImPluginsPanel({
       >
         {loginModalPlugin ? (
           <div className="flex flex-col gap-3.5">
+            {/* Inline Structured Setup Guide inside Modal */}
+            {loginModalPlugin.setupGuide &&
+            (loginModalPlugin.setupGuide.portalUrl || loginModalPlugin.setupGuide.steps.length > 0) ? (
+              <div
+                className="flex flex-col gap-1.5 rounded-[10px] px-3 py-2.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    配置步骤
+                  </span>
+                  {loginModalPlugin.setupGuide.portalUrl ? (
+                    <a
+                      href={loginModalPlugin.setupGuide.portalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        openExternalUrlSafe(loginModalPlugin.setupGuide!.portalUrl!);
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium hover:underline"
+                      style={{ color: "var(--ink-primary)" }}
+                    >
+                      <span>{loginModalPlugin.setupGuide.portalLabel || "打开官方后台"}</span>
+                      <ArrowUpRight size={11} />
+                    </a>
+                  ) : null}
+                </div>
+                {loginModalPlugin.setupGuide.steps.length > 0 ? (
+                  <ol
+                    className="m-0 flex flex-col gap-1 pl-4"
+                    style={{ fontSize: 11.5, lineHeight: 1.5, color: "var(--ink-tertiary)" }}
+                  >
+                    {loginModalPlugin.setupGuide.steps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ol>
+                ) : null}
+              </div>
+            ) : null}
+
             {loginModalPlugin.id === "feishu" || loginModalPlugin.id === "lark" ? (
               <>
                 <label className="flex flex-col gap-1.5">
@@ -868,59 +971,32 @@ function ImPluginsPanel({
                 />
               </label>
             ) : loginModalPlugin.id === "telegram" ? (
-              <>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label className="flex flex-col gap-1.5">
-                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                      API ID
-                    </span>
-                    <input
-                      autoFocus
-                      type="text"
-                      value={apiIdDraft}
-                      disabled={Boolean(loggingInId)}
-                      onChange={(e) => setApiIdDraft(e.target.value)}
-                      placeholder="例如：12345678"
-                      className="tp-input font-mono-code w-full"
-                      style={{ fontSize: 12.5 }}
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1.5">
-                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                      手机号 (+86...)
-                    </span>
-                    <input
-                      type="tel"
-                      value={phoneDraft}
-                      disabled={Boolean(loggingInId)}
-                      onChange={(e) => setPhoneDraft(e.target.value)}
-                      placeholder="+8613800138000"
-                      className="tp-input font-mono-code w-full"
-                      style={{ fontSize: 12.5 }}
-                    />
-                  </label>
-                </div>
+              <div className="flex flex-col gap-2">
                 <label className="flex flex-col gap-1.5">
                   <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    API Hash
+                    @BotFather Bot Token
                   </span>
                   <input
+                    autoFocus
                     type="password"
-                    value={apiHashDraft}
+                    value={tokenDraft}
                     disabled={Boolean(loggingInId)}
-                    onChange={(e) => setApiHashDraft(e.target.value)}
+                    onChange={(e) => setTokenDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && canSubmitLoginModal) {
                         e.preventDefault();
                         handleSubmitLoginModal();
                       }
                     }}
-                    placeholder="32 位 API Hash"
+                    placeholder="例如：123456789:AAHxxxxxxxxxxxxxxx"
                     className="tp-input font-mono-code w-full"
                     style={{ fontSize: 12.5 }}
                   />
                 </label>
-              </>
+                <p className="m-0" style={{ fontSize: 11.5, lineHeight: 1.5, color: "var(--ink-tertiary)" }}>
+                  提交后会实时调用 Telegram getMe 验证 Token 有效性。验证通过后，将此 Bot 拉入群聊或直接私聊它，3pace 成员即可通过 <code className="font-mono-code">im_read_messages</code> 读取最新消息。
+                </p>
+              </div>
             ) : null}
 
             {modalError ? (
@@ -2415,7 +2491,7 @@ export function StudioView() {
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h1 className="tp-title" style={{ fontSize: 22, fontWeight: 500, lineHeight: 1.2 }}>
-                连接应用与技能
+                {t("nav.studio", "插件")}
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                 连接常用外部应用与本地服务，一页配置思考模块方案与自适应技能。

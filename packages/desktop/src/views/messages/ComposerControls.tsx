@@ -14,19 +14,24 @@ import {
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
 } from "@3pace/shared";
-import { BotAvatar, Switch, cn } from "@3pace/ui";
+import { BotAvatar, cn } from "@3pace/ui";
 import {
   BrainCircuit,
   Check,
   ChevronDown,
   ChevronLeft,
+  GitBranch,
+  Hand,
+  Layers,
+  ListChecks,
   MessageSquare,
   Pencil,
   Plus,
+  Repeat,
+  Scale,
   Sparkles,
   Trash2,
-  Users,
-  X,
+  Workflow,
   Zap,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -453,6 +458,31 @@ export function resolveEffectiveRhythms(coreWorkflows?: CoreWorkflowRhythm[]): C
   return DEFAULT_CORE_WORKFLOW_RHYTHMS;
 }
 
+function getWorkflowRhythmIcon(rhythm: CoreWorkflowRhythm) {
+  switch (rhythm.id) {
+    case "smart":
+      return Sparkles;
+    case "fast-direct":
+      return Zap;
+    case "daily":
+      return ListChecks;
+    case "parallel":
+      return GitBranch;
+    case "pool":
+      return Hand;
+    case "blind-pk":
+      return Scale;
+    default: {
+      const mode = extractSlimFieldsFromRhythm(rhythm).workMode;
+      if (mode === "parallel") return GitBranch;
+      if (mode === "self_claim") return Hand;
+      if (mode === "blind") return Scale;
+      if (mode === "solo") return ListChecks;
+      return Workflow;
+    }
+  }
+}
+
 const DISCUSSION_STYLE_OPTIONS: Array<{
   id: DiscussionStyleId;
   label: string;
@@ -460,28 +490,16 @@ const DISCUSSION_STYLE_OPTIONS: Array<{
   subtitle: string;
 }> = [
   {
-    id: "auto",
-    label: "自动",
-    shortLabel: "自动",
-    subtitle: "按问题自动组织讨论方式",
-  },
-  {
-    id: "free",
-    label: "自由讨论",
-    shortLabel: "自由讨论",
-    subtitle: "开放交流想法，不设固定框架",
+    id: "listen_collect",
+    label: "倾听收集",
+    shortLabel: "倾听收集",
+    subtitle: "先倾听并结构化整理你的想法，不急于下结论",
   },
   {
     id: "research_first",
     label: "先调研再聊",
     shortLabel: "先调研",
     subtitle: "先只读查阅代码与文档事实再给结论",
-  },
-  {
-    id: "parallel",
-    label: "并行独立给意见",
-    shortLabel: "并行意见",
-    subtitle: "多位成员互不干扰独立给出判断",
   },
   {
     id: "interview",
@@ -509,6 +527,51 @@ function clampFloatingCoords(
     top = Math.max(pad, anchorY - height - 8);
   }
   return { left, top: Math.max(pad, top) };
+}
+
+const LOOP_ROUND_OPTIONS: ReadonlyArray<{ value: number | null; label: string }> = [
+  { value: 5, label: "5 轮" },
+  { value: 10, label: "10 轮" },
+  { value: 20, label: "20 轮" },
+  { value: null, label: "不限" },
+];
+
+function resolveExtraBrandSlug(model?: string | null, engine?: AiEngineId | string | null): string | null {
+  const m = (model ?? "").trim().toLowerCase();
+  const e = (engine ?? "").trim().toLowerCase();
+  if (e === "grok" || /(grok|\bxai\b)/.test(m)) return "grok";
+  if (e === "deepseek" || m.includes("deepseek")) return "deepseek";
+  if (e === "kimi" || /(kimi|moonshot)/.test(m)) return "kimi";
+  if (e === "qwen" || /(qwen|qwq|tongyi)/.test(m)) return "qwen";
+  if (e === "glm" || /(\bglm\b|glm[-_\s.]?\d|chatglm|zhipu)/.test(m)) return "glm";
+  return null;
+}
+
+export function ModelBrandIcon({
+  family,
+  model,
+  engine,
+  size = 12,
+  className,
+}: {
+  family: ModelFamily;
+  model?: string | null;
+  engine?: AiEngineId | string | null;
+  size?: number;
+  className?: string;
+}) {
+  const extraSlug = resolveExtraBrandSlug(model, engine);
+  if (extraSlug) {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("inline-flex shrink-0 items-center justify-center", className)}
+      >
+        <BrandLogo slug={extraSlug} iconSize={size} bare />
+      </span>
+    );
+  }
+  return <ModelFamilyIcon family={family} size={size} className={className} />;
 }
 
 export function ModelFamilyIcon({
@@ -1323,10 +1386,13 @@ export interface ComposerControlsProps {
   skills?: SkillItem[];
   coreWorkflows?: CoreWorkflowRhythm[];
   armedRhythmId?: string | null;
+  loopEnabled?: boolean;
+  loopMaxRounds?: number | null;
   discussion: DiscussionChannelState;
   thinkingPresets?: ThinkingModulePreset[];
   activeThinkingPreset: ThinkingModulePreset | undefined;
   onChangeArmedRhythm?: (rhythmId: string | null, rhythm?: CoreWorkflowRhythm) => void;
+  onChangeLoop?: (next: { loopEnabled: boolean; loopMaxRounds: number | null }) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
   onUpdateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
@@ -1337,6 +1403,7 @@ export interface ComposerControlsProps {
 interface GroupedRoomModel {
   normKey: string;
   modelId: string;
+  engine: AiEngineId;
   label: string;
   family: ModelFamily;
   bots: Bot[];
@@ -1352,10 +1419,13 @@ export function ComposerControls({
   skills = [],
   coreWorkflows,
   armedRhythmId,
+  loopEnabled = false,
+  loopMaxRounds = 10,
   discussion,
   thinkingPresets = [],
   activeThinkingPreset,
   onChangeArmedRhythm,
+  onChangeLoop,
   onChangeDiscussion,
   onUpdateBot,
   onUpdateGroup,
@@ -1455,6 +1525,7 @@ export function ComposerControls({
         map.set(normKey, {
           normKey,
           modelId: raw,
+          engine: bot.engine,
           label: optMatch ? optMatch.label : formatModelLabel(raw),
           family: detectModelFamily(raw, bot.engine),
           bots: [bot],
@@ -1477,19 +1548,33 @@ export function ComposerControls({
     const norm = slug.toLowerCase();
     const inRoom = groupedRoomModels.find((m) => m.normKey === norm);
     if (inRoom) {
-      return { family: inRoom.family, label: inRoom.label };
+      return { family: inRoom.family, modelId: inRoom.modelId, engine: inRoom.engine, label: inRoom.label };
     }
     const inOpts = modelOptions.find((o) => o.model.toLowerCase() === norm);
     return {
       family: inOpts ? inOpts.family : detectModelFamily(slug, null),
+      modelId: inOpts ? inOpts.model : slug,
+      engine: inOpts?.engine ?? null,
       label: inOpts ? inOpts.label : formatModelLabel(slug),
     };
   }, [currentRouting, groupedRoomModels, modelOptions]);
 
   const discussionStyleShortLabel = useMemo(() => {
     const found = DISCUSSION_STYLE_OPTIONS.find((s) => s.id === discussion.style);
-    return found ? found.shortLabel : "自动";
+    return found ? found.shortLabel : "讨论";
   }, [discussion.style]);
+
+  const visibleThinkingPresets = useMemo(
+    () => thinkingPresets.filter((p) => p.id !== "preset_none"),
+    [thinkingPresets],
+  );
+  const effectiveThinkingPreset = useMemo(
+    () =>
+      activeThinkingPreset && activeThinkingPreset.id !== "preset_none"
+        ? activeThinkingPreset
+        : null,
+    [activeThinkingPreset],
+  );
 
   const closeWorkflowPopover = () => {
     setWorkflowAnchor(null);
@@ -1602,8 +1687,11 @@ export function ComposerControls({
     activeRhythm.description?.trim() ||
     buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(activeRhythm));
 
+  const ActiveRhythmIcon = getWorkflowRhythmIcon(activeRhythm);
+
   const renderPresetRow = (rhythm: CoreWorkflowRhythm) => {
     const selected = activeRhythm.id === rhythm.id;
+    const RhythmIcon = getWorkflowRhythmIcon(rhythm);
     const subtitle =
       rhythm.description?.trim() || buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(rhythm));
     return (
@@ -1619,17 +1707,24 @@ export function ComposerControls({
           onClick={() => handleSelectRhythm(rhythm, true)}
           className="flex min-w-0 flex-1 items-center justify-between gap-2 border-0 bg-transparent py-1.5 pr-1 pl-2 text-left cursor-pointer outline-none focus:outline-none"
         >
-          <div className="min-w-0 flex-1">
-            <div
-              className={cn(
-                "truncate text-[12.5px] text-[var(--ink-primary)]",
-                selected && "font-medium",
-              )}
-            >
-              {rhythm.name}
+          <span className="flex min-w-0 flex-1 items-start gap-2">
+            <RhythmIcon
+              size={13}
+              strokeWidth={1.9}
+              className="mt-0.5 shrink-0 text-[var(--ink-secondary)]"
+            />
+            <div className="min-w-0 flex-1">
+              <div
+                className={cn(
+                  "truncate text-[12.5px] text-[var(--ink-primary)]",
+                  selected && "font-medium",
+                )}
+              >
+                {rhythm.name}
+              </div>
+              <div className="truncate text-[11px] text-[var(--ink-tertiary)]">{subtitle}</div>
             </div>
-            <div className="truncate text-[11px] text-[var(--ink-tertiary)]">{subtitle}</div>
-          </div>
+          </span>
           <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
             {selected ? <Check size={13} strokeWidth={2.25} /> : null}
           </span>
@@ -1652,135 +1747,127 @@ export function ComposerControls({
 
   const renderSharedControls = () => (
     <>
-      {/* 2. 讨论 (Read-Only Discussion Channel) */}
-      <div
-        className={cn(
-          "inline-flex items-center rounded-md transition-colors",
-          discussion.enabled && "bg-[var(--bg-subtle)]",
-        )}
-      >
-        <button
-          type="button"
-          title="只读讨论通道：只讨论出方案，不改文件"
-          className={cn(
-            BORDERLESS_CONTROL_CLS,
-            discussion.enabled && "pr-1 font-medium text-[var(--ink-primary)]",
-          )}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setDiscussionAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-          }}
-        >
-          <MessageSquare size={12.5} className="shrink-0" />
-          <span>{discussion.enabled ? `讨论 · ${discussionStyleShortLabel}` : "讨论"}</span>
-          {!discussion.enabled ? <ChevronDown size={11} className="opacity-65" /> : null}
-        </button>
-
-        {discussion.enabled ? (
-          <button
-            type="button"
-            aria-label="退出只读讨论"
-            title="退出讨论模式"
-            onClick={(e) => {
-              e.stopPropagation();
-              onChangeDiscussion({ ...discussion, enabled: false });
-            }}
-            className="tp-press mr-0.5 flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
-          >
-            <X size={11} />
-          </button>
-        ) : null}
-      </div>
-
-      {/* 3. 工作流 (Frameless plain-text + icon + ChevronDown, NO protruding pill or ×) */}
+      {/* 2. 讨论 (Read-Only Discussion Mode — frameless, NO extra pill or ×) */}
       <button
         type="button"
-        title={`工作流：${activeRhythm.name}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`}
-        className={BORDERLESS_CONTROL_CLS}
+        title={
+          discussion.enabled
+            ? `只读讨论：${discussionStyleShortLabel}（只讨论出方案，不改文件）`
+            : "只读讨论模式：只讨论出方案，不改文件"
+        }
+        className={cn(
+          BORDERLESS_CONTROL_CLS,
+          discussion.enabled && "font-medium text-[var(--ink-primary)]",
+        )}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setDiscussionAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
+      >
+        <MessageSquare size={12.5} className="shrink-0" />
+        <span>{discussion.enabled ? discussionStyleShortLabel : "讨论"}</span>
+        <ChevronDown size={11} className="opacity-65" />
+      </button>
+
+      {/* 3. 工作流 (Frameless plain-text + rhythm-specific icon or Repeat when loopEnabled + ChevronDown) */}
+      <button
+        type="button"
+        title={`工作流：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`}
+        className={cn(
+          BORDERLESS_CONTROL_CLS,
+          loopEnabled && "font-medium text-[var(--ink-primary)]",
+        )}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           setEditingDraft(null);
           setWorkflowAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
       >
-        <Zap size={12.5} className="shrink-0" />
-        <span className="max-w-[116px] truncate">{activeRhythm.name}</span>
+        {loopEnabled ? (
+          <Repeat size={12.5} strokeWidth={1.95} className="shrink-0" />
+        ) : (
+          <ActiveRhythmIcon size={12.5} strokeWidth={1.9} className="shrink-0" />
+        )}
+        <span className="max-w-[148px] truncate">
+          {loopEnabled ? `${activeRhythm.name} · 循环` : activeRhythm.name}
+        </span>
         <ChevronDown size={11} className="opacity-65" />
       </button>
 
-      {/* 4. 思考模块 (Thinking Module / Preset selector for both group chats & DMs; single skills via /) */}
-      <div
+      {/* 4. 思考模块 (Frameless plain-text + icon + ChevronDown, NO extra pill or ×) */}
+      <button
+        type="button"
+        title={
+          effectiveThinkingPreset
+            ? `当前思考模块：${effectiveThinkingPreset.name}（单项技能请在输入框输入 / 调用）`
+            : "选择思考模块预设（单项技能请在输入框输入 / 调用）"
+        }
         className={cn(
-          "inline-flex items-center rounded-md transition-colors",
-          activeThinkingPreset && "bg-[var(--bg-subtle)]",
+          BORDERLESS_CONTROL_CLS,
+          effectiveThinkingPreset && "font-medium text-[var(--ink-primary)]",
         )}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setThinkingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
       >
-        <button
-          type="button"
-          title={
-            activeThinkingPreset
-              ? `当前思考模块：${activeThinkingPreset.name}（单项技能请在输入框输入 / 调用）`
-              : "选择思考模块预设（单项技能请在输入框输入 / 调用）"
-          }
-          className={cn(
-            BORDERLESS_CONTROL_CLS,
-            activeThinkingPreset && "pr-1 font-medium text-[var(--ink-primary)]",
-          )}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setThinkingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-          }}
-        >
-          <BrainCircuit size={13} strokeWidth={1.85} className="shrink-0" />
-          <span className="max-w-[124px] truncate">
-            {activeThinkingPreset ? activeThinkingPreset.name : "思考模块"}
-          </span>
-          {!activeThinkingPreset ? <ChevronDown size={11} className="opacity-65" /> : null}
-        </button>
+        <BrainCircuit size={13} strokeWidth={1.85} className="shrink-0" />
+        <span className="max-w-[124px] truncate">
+          {effectiveThinkingPreset ? effectiveThinkingPreset.name : "思考模块"}
+        </span>
+        <ChevronDown size={11} className="opacity-65" />
+      </button>
 
-        {activeThinkingPreset ? (
-          <button
-            type="button"
-            aria-label="关闭思考模块"
-            title="切回默认（无思考模块）"
-            onClick={(e) => {
-              e.stopPropagation();
-              void onSelectThinkingPreset(null);
-            }}
-            className="tp-press mr-0.5 flex h-5 w-5 items-center justify-center rounded border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none focus:outline-none"
-          >
-            <X size={11} />
-          </button>
-        ) : null}
-      </div>
-
-      {/* Popover: 只读讨论通道 (264px) */}
+      {/* Popover: 只读讨论模式 (264px) */}
       <FloatingPopoverShell
         open={Boolean(discussionAnchor)}
         anchor={discussionAnchor}
         width={264}
-        ariaLabel="只读讨论通道"
+        ariaLabel="只读讨论模式"
         onClose={() => setDiscussionAnchor(null)}
       >
-        <div className="flex flex-col gap-2 p-2.5">
-          <div className="flex items-start justify-between gap-2.5 px-1 pt-0.5">
-            <div className="min-w-0 flex-1">
-              <div className="text-[12.5px] font-semibold text-[var(--ink-primary)]">只读讨论通道</div>
-              <div className="mt-0.5 text-[11px] leading-[1.42] text-[var(--ink-tertiary)]">
-                只读代码与资料、只讨论出方案，绝不改文件或执行写入
-              </div>
-            </div>
-            <div className="shrink-0 pt-0.5">
-              <Switch
-                checked={discussion.enabled}
-                onChange={(enabled) => onChangeDiscussion({ ...discussion, enabled })}
-              />
+        <div className="flex flex-col gap-1.5 p-2">
+          <div className="px-1.5 pt-0.5">
+            <div className="text-[12px] font-medium text-[var(--ink-primary)]">只读讨论</div>
+            <div className="mt-0.5 text-[11px] leading-[1.4] text-[var(--ink-tertiary)]">
+              只读代码与资料、只讨论出方案，不改文件
             </div>
           </div>
 
-          <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
           <div className="flex flex-col gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                onChangeDiscussion({ ...discussion, enabled: false, style: "auto" });
+                setDiscussionAnchor(null);
+              }}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                !discussion.enabled
+                  ? "bg-[var(--bg-raised)]"
+                  : "bg-transparent hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <div className="min-w-0 flex-1">
+                <div
+                  className={cn(
+                    "text-[12.5px] text-[var(--ink-primary)]",
+                    !discussion.enabled && "font-medium",
+                  )}
+                >
+                  关闭（自动）
+                </div>
+                <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                  按常规自动模式执行，不限制只读
+                </div>
+              </div>
+              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                {!discussion.enabled ? <Check size={13} strokeWidth={2.25} /> : null}
+              </span>
+            </button>
+
+            <div className="my-0.5" style={{ height: 0.5, background: "var(--edge-hairline)" }} />
+
             {DISCUSSION_STYLE_OPTIONS.map((opt) => {
               const checked = discussion.enabled && discussion.style === opt.id;
               return (
@@ -2082,82 +2169,100 @@ export function ComposerControls({
           </div>
         ) : (
           <div className="flex flex-col gap-1.5 p-2">
-            {/* Primary Section: 思考模块 (Thinking Module / Preset — distinct from / single skills) */}
-            <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
-              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">思考模块</span>
-              <span className="text-[10px] text-[var(--ink-muted)]">区别于 / 单项技能</span>
-            </div>
-
-            <div className="flex max-h-[140px] flex-col gap-0.5 overflow-y-auto">
-              <button
-                type="button"
-                onClick={() => {
-                  void onSelectThinkingPreset(null);
-                  closeWorkflowPopover();
-                }}
-                className={cn(
-                  "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                  !activeThinkingPreset
-                    ? "bg-[var(--bg-raised)]"
-                    : "bg-transparent hover:bg-[var(--bg-hover)]",
-                )}
-              >
-                <div className="min-w-0 flex-1">
-                  <div
+            {/* Orthogonal Top-Level 持续循环 (Loop) Toggle */}
+            <div
+              className="flex flex-col gap-2 rounded-[10px] px-2 py-2"
+              style={{
+                background: loopEnabled ? "var(--bg-raised)" : "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-start gap-2">
+                  <Repeat
+                    size={13}
+                    strokeWidth={2}
                     className={cn(
-                      "truncate text-[12.5px] text-[var(--ink-primary)]",
-                      !activeThinkingPreset && "font-medium",
+                      "mt-0.5 shrink-0",
+                      loopEnabled ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
                     )}
-                  >
-                    默认（无思考模块）
-                  </div>
-                  <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                    按模型默认思考方式响应
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12.5px] font-medium leading-tight text-[var(--ink-primary)]">
+                      持续循环
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]">
+                      自动多轮推进与校验，叠加于任意工作流之上
+                    </div>
                   </div>
                 </div>
-                <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                  {!activeThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
-                </span>
-              </button>
-
-              {thinkingPresets.map((preset) => {
-                const selected = activeThinkingPreset?.id === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      void onSelectThinkingPreset(preset.id);
-                      closeWorkflowPopover();
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={loopEnabled}
+                  aria-label="切换持续循环"
+                  onClick={() => {
+                    onChangeLoop?.({
+                      loopEnabled: !loopEnabled,
+                      loopMaxRounds: loopMaxRounds === undefined ? 10 : loopMaxRounds,
+                    });
+                  }}
+                  className="relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full border-0 p-0 outline-none transition-colors"
+                  style={{
+                    background: loopEnabled ? "var(--ink-primary)" : "var(--edge-strong)",
+                  }}
+                >
+                  <span
+                    className="block h-[14px] w-[14px] rounded-full transition-transform duration-150"
+                    style={{
+                      background: loopEnabled ? "var(--bg-canvas)" : "var(--bg-elevated)",
+                      transform: loopEnabled ? "translateX(16px)" : "translateX(2px)",
+                      boxShadow: "0 1px 2px rgba(0,0,0,0.16)",
                     }}
-                    className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                      selected
-                        ? "bg-[var(--bg-raised)]"
-                        : "bg-transparent hover:bg-[var(--bg-hover)]",
-                    )}
+                  />
+                </button>
+              </div>
+
+              {loopEnabled ? (
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="shrink-0 text-[10.5px] text-[var(--ink-tertiary)]">轮次上限</span>
+                  <div
+                    role="radiogroup"
+                    aria-label="循环轮次上限"
+                    className="grid flex-1 grid-cols-4 gap-0.5 rounded-[7px] p-0.5"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={cn(
-                          "truncate text-[12.5px] text-[var(--ink-primary)]",
-                          selected && "font-medium",
-                        )}
-                      >
-                        {preset.name}
-                      </div>
-                      {preset.description ? (
-                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                          {preset.description}
-                        </div>
-                      ) : null}
-                    </div>
-                    <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                      {selected ? <Check size={13} strokeWidth={2.25} /> : null}
-                    </span>
-                  </button>
-                );
-              })}
+                    {LOOP_ROUND_OPTIONS.map((opt) => {
+                      const selected = loopMaxRounds === opt.value;
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() =>
+                            onChangeLoop?.({
+                              loopEnabled: true,
+                              loopMaxRounds: opt.value,
+                            })
+                          }
+                          className={cn(
+                            "h-[22px] cursor-pointer rounded-[5px] border-0 px-1 text-[10.5px] outline-none transition-colors",
+                            selected
+                              ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                              : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
@@ -2166,7 +2271,7 @@ export function ComposerControls({
               工作流节奏
             </div>
 
-            <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto">
+            <div className="flex max-h-[280px] flex-col gap-0.5 overflow-y-auto">
               {builtInRhythms.map((r) => renderPresetRow(r))}
 
               {customRhythms.length > 0 ? (
@@ -2217,7 +2322,7 @@ export function ComposerControls({
               }}
               className={cn(
                 "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                !activeThinkingPreset
+                !effectiveThinkingPreset
                   ? "bg-[var(--bg-raised)]"
                   : "bg-transparent hover:bg-[var(--bg-hover)]",
               )}
@@ -2226,27 +2331,27 @@ export function ComposerControls({
                 <div
                   className={cn(
                     "truncate text-[12.5px] text-[var(--ink-primary)]",
-                    !activeThinkingPreset && "font-medium",
+                    !effectiveThinkingPreset && "font-medium",
                   )}
                 >
-                  默认（无思考模块）
+                  无
                 </div>
                 <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                  按模型默认思考方式响应
+                  不使用思考模块，按模型默认方式响应
                 </div>
               </div>
               <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                {!activeThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
+                {!effectiveThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
               </span>
             </button>
 
-            {thinkingPresets.length === 0 ? (
+            {visibleThinkingPresets.length === 0 ? (
               <div className="px-2 py-3 text-center text-[11.5px] text-[var(--ink-muted)]">
-                暂无思考模块，可前往「连接应用与技能」创建
+                暂无思考模块，可前往「插件」创建
               </div>
             ) : (
-              thinkingPresets.map((preset) => {
-                const selected = activeThinkingPreset?.id === preset.id;
+              visibleThinkingPresets.map((preset) => {
+                const selected = effectiveThinkingPreset?.id === preset.id;
                 return (
                   <button
                     key={preset.id}
@@ -2365,37 +2470,36 @@ export function ComposerControls({
   /* GROUP CHAT COMPOSER CONTROLS                                             */
   /* ======================================================================== */
   if (group) {
+    const isUnsetRouting = !currentRouting.startsWith("model:");
     return (
       <>
-        {/* 1. Recipient / Model Matching Trigger */}
+        {/* 1. Model Routing Trigger (模型 or specific model with brand icon) */}
         <button
           type="button"
-          title="选择发送路由：按模型匹配、按成员或指定群内模型"
-          className={BORDERLESS_CONTROL_CLS}
+          title={selectedModelRoutingMeta ? `指定模型：${selectedModelRoutingMeta.label}` : "指定模型（当前：自动）"}
+          className={cn(
+            BORDERLESS_CONTROL_CLS,
+            selectedModelRoutingMeta && "font-medium text-[var(--ink-primary)]",
+          )}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect();
             setRoutingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
           }}
         >
-          {currentRouting === "auto" ? (
+          {selectedModelRoutingMeta ? (
             <>
-              <Sparkles size={12.5} className="shrink-0" />
-              <span>按模型匹配</span>
-            </>
-          ) : currentRouting === "by_member" ? (
-            <>
-              <Users size={12.5} className="shrink-0" />
-              <span>按成员</span>
-            </>
-          ) : selectedModelRoutingMeta ? (
-            <>
-              <ModelFamilyIcon family={selectedModelRoutingMeta.family} size={12.5} />
+              <ModelBrandIcon
+                family={selectedModelRoutingMeta.family}
+                model={selectedModelRoutingMeta.modelId}
+                engine={selectedModelRoutingMeta.engine}
+                size={12.5}
+              />
               <span className="max-w-[152px] truncate">{selectedModelRoutingMeta.label}</span>
             </>
           ) : (
             <>
-              <Sparkles size={12.5} className="shrink-0" />
-              <span>按模型匹配</span>
+              <Layers size={12.5} className="shrink-0" />
+              <span>模型</span>
             </>
           )}
           <ChevronDown size={11} className="opacity-65" />
@@ -2403,49 +2507,16 @@ export function ComposerControls({
 
         {renderSharedControls()}
 
-        {/* Group Recipient / Room Models Floating Menu (288px) */}
+        {/* Group Model Routing Floating Menu (280px) */}
         <FloatingPopoverShell
           open={Boolean(routingAnchor)}
           anchor={routingAnchor}
-          width={288}
-          ariaLabel="发送与模型匹配方式"
+          width={280}
+          ariaLabel="指定模型"
           onClose={() => setRoutingAnchor(null)}
         >
           <div className="flex flex-col gap-0.5 p-1.5">
-            {/* Option 1: 按模型匹配 */}
-            <button
-              type="button"
-              onClick={() => {
-                void onUpdateGroup(group.id, { recipientRouting: "auto" });
-                setRoutingAnchor(null);
-              }}
-              className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-2 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                currentRouting === "auto"
-                  ? "bg-[var(--bg-raised)]"
-                  : "bg-transparent hover:bg-[var(--bg-hover)]",
-              )}
-            >
-              <span className="flex min-w-0 items-start gap-2">
-                <Sparkles size={13.5} className="mt-0.5 shrink-0 text-[var(--ink-secondary)]" />
-                <span className="flex min-w-0 flex-col">
-                  <span
-                    className={cn(
-                      "text-[12.5px] text-[var(--ink-primary)]",
-                      currentRouting === "auto" && "font-medium",
-                    )}
-                  >
-                    按模型匹配
-                  </span>
-                  <span className="text-[11px] text-[var(--ink-tertiary)]">自动匹配当前空闲成员</span>
-                </span>
-              </span>
-              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                {currentRouting === "auto" ? <Check size={13} strokeWidth={2.25} /> : null}
-              </span>
-            </button>
-
-            {/* Option 2: 按成员 (NEVER list individual members here) */}
+            {/* Option 1: 自动（不指定） */}
             <button
               type="button"
               onClick={() => {
@@ -2454,41 +2525,37 @@ export function ComposerControls({
               }}
               className={cn(
                 "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-2 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                currentRouting === "by_member"
+                isUnsetRouting
                   ? "bg-[var(--bg-raised)]"
                   : "bg-transparent hover:bg-[var(--bg-hover)]",
               )}
             >
               <span className="flex min-w-0 items-start gap-2">
-                <Users size={13.5} className="mt-0.5 shrink-0 text-[var(--ink-secondary)]" />
+                <Layers size={13.5} className="mt-0.5 shrink-0 text-[var(--ink-secondary)]" />
                 <span className="flex min-w-0 flex-col">
                   <span
                     className={cn(
                       "text-[12.5px] text-[var(--ink-primary)]",
-                      currentRouting === "by_member" && "font-medium",
+                      isUnsetRouting && "font-medium",
                     )}
                   >
-                    按成员
+                    自动（不指定）
                   </span>
                   <span className="text-[11px] text-[var(--ink-tertiary)]">
-                    按 @成员、回复或群默认成员发送
+                    按 @成员 或群默认成员响应
                   </span>
                 </span>
               </span>
               <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                {currentRouting === "by_member" ? <Check size={13} strokeWidth={2.25} /> : null}
+                {isUnsetRouting ? <Check size={13} strokeWidth={2.25} /> : null}
               </span>
             </button>
 
-            {/* Section 3: 群内模型 */}
+            {/* Direct list of available models */}
             {groupedRoomModels.length > 0 ? (
               <>
                 <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 6px" }} />
-                <div className="px-2.5 pt-0.5 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
-                  群内模型
-                </div>
-
-                <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
+                <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto">
                   {groupedRoomModels.map((entry) => {
                     const isSelected = currentRouting.toLowerCase() === `model:${entry.normKey}`;
                     return (
@@ -2508,7 +2575,12 @@ export function ComposerControls({
                       >
                         <div className="flex w-full items-center justify-between gap-2">
                           <span className="flex min-w-0 items-center gap-1.5">
-                            <ModelFamilyIcon family={entry.family} size={13} />
+                            <ModelBrandIcon
+                              family={entry.family}
+                              model={entry.modelId}
+                              engine={entry.engine}
+                              size={13}
+                            />
                             <span
                               className={cn(
                                 "truncate text-[12.5px] text-[var(--ink-primary)]",
@@ -2546,6 +2618,50 @@ export function ComposerControls({
                             {entry.bots.map((b) => b.name).join(" · ")}
                           </span>
                         </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            ) : modelOptions.length > 0 ? (
+              <>
+                <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 6px" }} />
+                <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto">
+                  {modelOptions.slice(0, 12).map((opt) => {
+                    const norm = opt.model.trim().toLowerCase();
+                    const isSelected = currentRouting.toLowerCase() === `model:${norm}`;
+                    return (
+                      <button
+                        key={opt.model}
+                        type="button"
+                        onClick={() => {
+                          void onUpdateGroup(group.id, { recipientRouting: `model:${opt.model}` });
+                          setRoutingAnchor(null);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
+                          isSelected
+                            ? "bg-[var(--bg-raised)]"
+                            : "bg-transparent hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <ModelBrandIcon
+                            family={opt.family}
+                            model={opt.model}
+                            engine={opt.engine}
+                            size={13}
+                          />
+                          <span
+                            className={cn(
+                              "truncate text-[12.5px] text-[var(--ink-primary)]",
+                              isSelected && "font-medium",
+                            )}
+                          >
+                            {opt.label}
+                          </span>
+                        </span>
+                        {isSelected ? <Check size={12.5} strokeWidth={2.25} /> : null}
                       </button>
                     );
                   })}

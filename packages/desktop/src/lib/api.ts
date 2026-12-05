@@ -33,6 +33,7 @@ import type {
   TerminalActivityItem,
   LiveTaskCardPayload,
   LocalFileNode,
+  LoopRunState,
   McpServerItem,
   MacPermissionId,
   MacPermissionItem,
@@ -52,6 +53,8 @@ import type {
   SkillItem,
   SkillSharePayload,
   ThinkingModulePreset,
+  ThreadReadReceipt,
+  ThreadSummary,
   TierRoutingDomainId,
   TtsVoiceOption,
   UsageHeatmapResponse,
@@ -297,7 +300,16 @@ export const desktopApi = {
       }
     };
     es.onmessage = (e) => handleRaw(e.data);
-    for (const evtName of ["ready", "snapshot_updated", "message_created", "stream_delta", "stream_done", "process_log", "mini_app_dom_cmd"]) {
+    for (const evtName of [
+      "ready",
+      "snapshot_updated",
+      "message_created",
+      "stream_delta",
+      "stream_done",
+      "process_log",
+      "mini_app_dom_cmd",
+      "thread_read_receipt",
+    ]) {
       es.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
     }
     return () => es.close();
@@ -316,6 +328,8 @@ export const desktopApi = {
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
+    loopEnabled?: boolean;
+    loopMaxRounds?: number | null;
   }): Promise<boolean> {
     let res = await reqJson(`/api/threads/${encodeURIComponent(payload.threadId)}/messages`, {
       method: "POST",
@@ -393,13 +407,85 @@ export const desktopApi = {
       body: JSON.stringify({ moduleRouting }),
     }).then((r) => r.ok),
 
-  patchThread: (threadId: string, patch: { pinned?: boolean; hidden?: boolean; unreadCount?: number; markRead?: boolean }) =>
+  patchThread: (
+    threadId: string,
+    patch: {
+      pinned?: boolean;
+      hidden?: boolean;
+      unreadCount?: number;
+      markRead?: boolean;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
+    },
+  ) =>
     reqJson(`/api/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  async controlThreadLoop(
+    threadId: string,
+    action: "pause" | "resume" | "stop",
+  ): Promise<{ ok: boolean; loopState?: LoopRunState | null; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; loopState?: LoopRunState | null; error?: string }>(
+      `/api/threads/${encodeURIComponent(threadId)}/loop/control`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      loopState: res.data?.loopState,
+      error: res.data?.error,
+    };
+  },
+
+  async fireWakeup(wakeupId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/wakeups/${encodeURIComponent(wakeupId)}/fire`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      error: res.data?.error,
+    };
+  },
+
+  async cancelWakeup(wakeupId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/wakeups/${encodeURIComponent(wakeupId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      error: res.data?.error,
+    };
+  },
+
+  markThreadRead: (threadId: string, lastReadMessageId?: string | null) =>
+    reqJson<{ ok?: boolean; thread?: ThreadSummary; receipt?: ThreadReadReceipt }>(
+      `/api/threads/${encodeURIComponent(threadId)}/read`,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          lastReadMessageId !== undefined ? { lastReadMessageId } : {},
+        ),
+      },
+    ).then((r) => r.ok),
 
   patchMessage: (threadId: string, messageId: string, patch: { pinned?: boolean; text?: string }) =>
     reqJson(`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }).then((r) => r.ok),
+
+  toggleMessageReaction: (threadId: string, msgId: string, emoji: string) =>
+    reqJson(`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(msgId)}/reactions`, {
+      method: "POST",
+      body: JSON.stringify({ emoji }),
     }).then((r) => r.ok),
 
   resolveActionCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) =>
@@ -1396,16 +1482,22 @@ export const desktopApi = {
   async forwardMessage(payload: {
     targetThreadId: string;
     messageId?: string;
+    messageIds?: string[];
+    mode?: "separate" | "merged";
     sourceThreadId?: string;
     artifactId?: string;
     text?: string;
     attachments?: ChatAttachment[];
-  }): Promise<{ ok: boolean; error?: string }> {
-    const res = await reqJson<{ ok?: boolean; error?: string }>(
+  }): Promise<{ ok: boolean; count?: number; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; count?: number; error?: string }>(
       "/api/messages/forward",
       { method: "POST", body: JSON.stringify(payload) },
     );
-    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      count: res.data?.count,
+      error: res.data?.error,
+    };
   },
 
   async fetchArtifactContent(artifactId: string): Promise<{

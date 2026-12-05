@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
 import { ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
@@ -52,6 +53,8 @@ import {
 import { RemoteAccessManager, checkApiBearerAuth } from "./runtime/remote-access.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
+import { controlThreadLoop } from "./runtime/loop-engine.ts";
+import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "./runtime/wakeups.ts";
 import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
 
@@ -101,10 +104,41 @@ export function applyCorsHeaders(
   res.setHeader("Access-Control-Allow-Credentials", "true");
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+const GZIP_MIN_BYTES = 4096;
+
+function appendVaryHeader(res: ServerResponse, token: string): void {
+  const existing = res.getHeader("Vary");
+  if (!existing) {
+    res.setHeader("Vary", token);
+    return;
+  }
+  const existingStr = Array.isArray(existing) ? existing.join(", ") : String(existing);
+  const parts = existingStr
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === token.toLowerCase())) {
+    parts.push(token);
+    res.setHeader("Vary", parts.join(", "));
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown, req?: IncomingMessage): void {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify(payload));
+  const json = JSON.stringify(payload);
+  const acceptEncoding = req?.headers["accept-encoding"];
+  const acceptsGzip =
+    typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding);
+  if (acceptsGzip && Buffer.byteLength(json, "utf8") > GZIP_MIN_BYTES) {
+    const compressed = gzipSync(Buffer.from(json, "utf8"));
+    res.setHeader("Content-Encoding", "gzip");
+    appendVaryHeader(res, "Accept-Encoding");
+    res.setHeader("Content-Length", String(compressed.byteLength));
+    res.end(compressed);
+    return;
+  }
+  res.end(json);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -186,15 +220,20 @@ export function createRequestHandler(
         return;
       }
 
-      if (method === "GET" && pathname === "/api/bootstrap") {
+      if (method === "GET" && (pathname === "/api/bootstrap" || pathname === "/api/snapshot")) {
         const i18nState = getI18nState(store.dataDir);
-        sendJson(res, 200, {
-          ...store.getSnapshot(),
-          locale: i18nState.locale,
-          languagePacks: i18nState.packs,
-          assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
-          imPlugins: listImPlugins(store.dataDir),
-        });
+        sendJson(
+          res,
+          200,
+          {
+            ...store.getSnapshot(),
+            locale: i18nState.locale,
+            languagePacks: i18nState.packs,
+            assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
+            imPlugins: listImPlugins(store.dataDir),
+          },
+          req,
+        );
         return;
       }
 
@@ -400,7 +439,56 @@ export function createRequestHandler(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/wakeups") {
+        const threadId = url.searchParams.get("threadId") || undefined;
+        sendJson(res, 200, { ok: true, wakeups: listWakeups(store, threadId) });
+        return;
+      }
+
       const body = await readJsonBody(req);
+
+      if (method === "POST" && pathname === "/api/wakeups") {
+        const created = createWakeup(store, {
+          threadId: typeof body.threadId === "string" ? body.threadId : "",
+          subscriberBotId: typeof body.subscriberBotId === "string" ? body.subscriberBotId : "",
+          triggerKind: body.triggerKind as Parameters<typeof createWakeup>[1]["triggerKind"],
+          targetBotId: typeof body.targetBotId === "string" ? body.targetBotId : null,
+          targetProcessId: typeof body.targetProcessId === "string" ? body.targetProcessId : null,
+          targetFilePath: typeof body.targetFilePath === "string" ? body.targetFilePath : null,
+          triggerAt: typeof body.triggerAt === "number" ? body.triggerAt : null,
+          delaySeconds: typeof body.delaySeconds === "number" ? body.delaySeconds : null,
+          instruction: typeof body.instruction === "string" ? body.instruction : "",
+          createdBy: body.createdBy === "bot" ? "bot" : "user",
+          cardMessageId: typeof body.cardMessageId === "string" ? body.cardMessageId : null,
+        });
+        sendJson(res, created.ok ? 200 : 400, created);
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/wakeups/:wakeupId/fire"))) {
+        const fired = fireWakeupNow(
+          store,
+          params.wakeupId!,
+          typeof body.triggerSummary === "string" ? body.triggerSummary : undefined,
+        );
+        sendJson(res, fired.ok ? 200 : 404, fired);
+        return;
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/wakeups/:wakeupId"))) {
+        const cancelled = cancelWakeup(store, params.wakeupId!);
+        sendJson(res, cancelled.ok ? 200 : 404, cancelled);
+        return;
+      }
+
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/loop/control"))) {
+        const action = String(body.action ?? "").trim();
+        if (action !== "pause" && action !== "resume" && action !== "stop") {
+          sendJson(res, 400, { ok: false, error: "action 必须是 pause / resume / stop" });
+          return;
+        }
+        const controlled = controlThreadLoop(store, params.threadId!, action);
+        sendJson(res, controlled.ok ? 200 : 404, controlled);
+        return;
+      }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/stop"))) {
         const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
@@ -582,6 +670,11 @@ export function createRequestHandler(
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
+      if (method === "POST" && pathname === "/api/p2p/sync/read-receipt") {
+        const out = p2pMiniApp.sync.handleIncomingReadReceipt(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
 
       if (method === "POST" && pathname === "/api/inbox/mark-all-read") {
         sendJson(res, 200, p2pMiniApp.sync.markAllInboxRead());
@@ -641,6 +734,26 @@ export function createRequestHandler(
         sendJson(res, 200, result);
         return;
       }
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:msgId/reactions"))) {
+        const threadId = params.threadId!;
+        const msgId = params.msgId!;
+        const result = crud.toggleMessageReaction(
+          threadId,
+          msgId,
+          body as { emoji?: string; userId?: string; userName?: string; avatar?: string | null },
+        );
+        if (!result.ok) {
+          const status = typeof result.error === "string" && result.error.includes("not found") ? 404 : 400;
+          sendJson(res, status, result);
+          return;
+        }
+        const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
+        if (result.message && (thread?.kind === "friend_dm" || thread?.kind === "group")) {
+          void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
+        }
+        sendJson(res, 200, result);
+        return;
+      }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId/pick"))) {
         const botId = String(body.botId ?? "").trim();
         if (!botId) {
@@ -659,6 +772,22 @@ export function createRequestHandler(
         sendJson(res, 200, retryOrEditThreadMessage(store, params.threadId!, params.messageId!, text));
         return;
       }
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/read"))) {
+        const out = crud.markThreadRead(params.threadId!, {
+          lastReadMessageId:
+            typeof body.lastReadMessageId === "string"
+              ? body.lastReadMessageId
+              : body.lastReadMessageId === null
+                ? null
+                : undefined,
+          lastReadAt: typeof body.lastReadAt === "number" ? body.lastReadAt : undefined,
+        });
+        if (out.thread.kind === "friend_dm" || out.thread.kind === "group") {
+          void p2pMiniApp.sync.pushReadReceipt(out.thread, out.receipt).catch(() => {});
+        }
+        sendJson(res, 200, out);
+        return;
+      }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/clear"))) {
         sendJson(res, 200, clearOrCompactThread(store, params.threadId!, "clear"));
         return;
@@ -668,7 +797,21 @@ export function createRequestHandler(
         return;
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/threads/:threadId"))) {
-        sendJson(res, 200, crud.patchThread(params.threadId!, body as { pinned?: boolean; hidden?: boolean; markRead?: boolean; unreadCount?: number }));
+        sendJson(
+          res,
+          200,
+          crud.patchThread(
+            params.threadId!,
+            body as {
+              pinned?: boolean;
+              hidden?: boolean;
+              markRead?: boolean;
+              unreadCount?: number;
+              loopEnabled?: boolean;
+              loopMaxRounds?: number | null;
+            },
+          ),
+        );
         return;
       }
       if (

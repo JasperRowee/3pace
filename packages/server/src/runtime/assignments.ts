@@ -821,12 +821,14 @@ function upsertLiveTaskCardMessage(
   card: LiveTaskCardPayload,
 ): Message {
   const list = (draft.messagesByThread[threadId] ??= []);
+  const targetTl = (draft.taskLines ?? []).find((t) => t.id === card.taskLineId);
   const existing = list.find(
     (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === card.taskLineId,
   );
   if (existing) {
     existing.text = card.title;
     existing.liveTaskCard = structuredClone(card);
+    if (targetTl) targetTl.cardMessageId = existing.id;
     return existing;
   }
   const msg: Message = {
@@ -841,6 +843,7 @@ function upsertLiveTaskCardMessage(
     createdAt: card.startedAt,
   };
   list.push(msg);
+  if (targetTl) targetTl.cardMessageId = msg.id;
   helpers.emitMessage(msg);
   return msg;
 }

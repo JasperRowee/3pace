@@ -338,9 +338,13 @@ export function useStandaloneBridge({
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
   const [failoverApiBase, setFailoverApiBase] = useState<string | null>(null);
   const probingRef = useRef(false);
+  const bootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
   const bootstrapInFlightRef = useRef(false);
   const bootstrapPendingRef = useRef(false);
   const bootstrapThrottleTimerRef = useRef<number | null>(null);
+  const nativeConnectedRef = useRef<boolean | undefined>(nativeConfig.isConnected);
+  nativeConnectedRef.current = nativeConfig.isConnected;
+  const onNativeReconnectRef = useRef<(() => void) | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
     demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
   );
@@ -378,9 +382,14 @@ export function useStandaloneBridge({
         setFailoverApiBase(null);
       }
       if (typeof merged.isConnected === "boolean") {
+        const wasOffline = nativeConnectedRef.current === false;
+        nativeConnectedRef.current = merged.isConnected;
         setIsOffline(!merged.isConnected);
         if (!merged.isConnected) {
           setConnectionState(merged.apiBase ? "reconnecting" : "offline");
+        } else if (wasOffline) {
+          // Promptly reset SSE backoff & recover without tearing down an existing healthy EventSource
+          onNativeReconnectRef.current?.();
         }
       }
     };
@@ -420,6 +429,10 @@ export function useStandaloneBridge({
 
   const fetchAutoBootstrap = useCallback(async (explicitBase?: string) => {
     if (demoMode) return false;
+    // Single in-flight guard: coalesce concurrent callers onto the active /api/bootstrap download
+    if (!explicitBase && bootstrapPromiseRef.current) {
+      return bootstrapPromiseRef.current;
+    }
     const targetBase = (explicitBase ?? effectiveApiBase).replace(/\/+$/, "");
     if (!targetBase && !canUseRelativeOrigin) {
       setIsOffline(true);
@@ -427,49 +440,61 @@ export function useStandaloneBridge({
       return false;
     }
     const headers = getAuthHeaders();
-    try {
-      let res = targetBase
-        ? await fetch(`${targetBase}/api/bootstrap`, { headers })
-        : await fetch("/api/bootstrap", { headers });
-      if (!res.ok && targetBase && canUseRelativeOrigin) {
-        res = await fetch("/api/bootstrap", { headers });
-      }
-      if (res.ok) {
-        const data = (await res.json()) as AppBootstrapSnapshot;
-        setAutoSnapshot(data);
-        saveCachedSnapshot(data);
-        setIsOffline(false);
-        setConnectionState("connected");
-        return true;
-      }
-      setIsOffline(true);
-      setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
-      return false;
-    } catch {
-      if (targetBase && canUseRelativeOrigin) {
-        try {
-          const fallback = await fetch("/api/bootstrap", { headers });
-          if (fallback.ok) {
-            const data = (await fallback.json()) as AppBootstrapSnapshot;
-            setAutoSnapshot(data);
-            saveCachedSnapshot(data);
-            setIsOffline(false);
-            setConnectionState("connected");
-            return true;
+    const run = (async (): Promise<boolean> => {
+      bootstrapInFlightRef.current = true;
+      try {
+        let res = targetBase
+          ? await fetch(`${targetBase}/api/bootstrap`, { headers })
+          : await fetch("/api/bootstrap", { headers });
+        if (!res.ok && targetBase && canUseRelativeOrigin) {
+          res = await fetch("/api/bootstrap", { headers });
+        }
+        if (res.ok) {
+          const data = (await res.json()) as AppBootstrapSnapshot;
+          setAutoSnapshot(data);
+          saveCachedSnapshot(data);
+          setIsOffline(false);
+          setConnectionState("connected");
+          return true;
+        }
+        setIsOffline(true);
+        setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+        return false;
+      } catch {
+        if (targetBase && canUseRelativeOrigin) {
+          try {
+            const fallback = await fetch("/api/bootstrap", { headers });
+            if (fallback.ok) {
+              const data = (await fallback.json()) as AppBootstrapSnapshot;
+              setAutoSnapshot(data);
+              saveCachedSnapshot(data);
+              setIsOffline(false);
+              setConnectionState("connected");
+              return true;
+            }
+          } catch {
+            // Keep last cached snapshot when offline
           }
-        } catch {
-          // Keep last cached snapshot when offline
+        }
+        setIsOffline(true);
+        setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+        return false;
+      } finally {
+        bootstrapInFlightRef.current = false;
+        if (!explicitBase) {
+          bootstrapPromiseRef.current = null;
         }
       }
-      setIsOffline(true);
-      setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
-      return false;
+    })();
+    if (!explicitBase) {
+      bootstrapPromiseRef.current = run;
     }
+    return run;
   }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken]);
 
   useEffect(() => {
     if (propSnapshot || demoMode) return;
-    if (nativeConfig.isConnected === false && !effectiveApiBase) {
+    if (nativeConnectedRef.current === false && !effectiveApiBase) {
       setIsOffline(true);
       return;
     }
@@ -564,26 +589,32 @@ export function useStandaloneBridge({
       }, delay);
     };
 
+    const clearThrottleTimer = () => {
+      if (bootstrapThrottleTimerRef.current !== null) {
+        window.clearTimeout(bootstrapThrottleTimerRef.current);
+        bootstrapThrottleTimerRef.current = null;
+      }
+    };
+
     const scheduleThrottledBootstrap = () => {
       if (disposed) return;
       if (bootstrapInFlightRef.current) {
         bootstrapPendingRef.current = true;
         return;
       }
-      if (bootstrapThrottleTimerRef.current !== null) return;
+      // 600ms trailing debounce so bursts of SSE events coalesce into a single bootstrap fetch
+      clearThrottleTimer();
       bootstrapThrottleTimerRef.current = window.setTimeout(() => {
         bootstrapThrottleTimerRef.current = null;
         if (disposed) return;
-        bootstrapInFlightRef.current = true;
         bootstrapPendingRef.current = false;
         void fetchAutoBootstrap().finally(() => {
-          bootstrapInFlightRef.current = false;
           if (!disposed && bootstrapPendingRef.current) {
             bootstrapPendingRef.current = false;
             scheduleThrottledBootstrap();
           }
         });
-      }, 320);
+      }, 600);
     };
 
     const connectSSE = () => {
@@ -619,12 +650,27 @@ export function useStandaloneBridge({
 
     connectSSE();
 
+    let lastResumeAt = 0;
     const onResume = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastResumeAt < 350) return;
+      lastResumeAt = now;
       retryAttempt = 0;
       clearRetryTimer();
       void probeAndRecover(false);
     };
+
+    onNativeReconnectRef.current = () => {
+      if (disposed) return;
+      retryAttempt = 0;
+      clearRetryTimer();
+      if (!es || es.readyState === EventSource.CLOSED) {
+        connectSSE();
+      }
+      scheduleThrottledBootstrap();
+    };
+
     const onBrowserOffline = () => {
       clearRetryTimer();
       closeEventSource();
@@ -639,7 +685,9 @@ export function useStandaloneBridge({
     window.addEventListener("focus", onResume);
     return () => {
       disposed = true;
+      onNativeReconnectRef.current = null;
       clearRetryTimer();
+      clearThrottleTimer();
       closeEventSource();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onResume);
@@ -653,7 +701,6 @@ export function useStandaloneBridge({
     demoMode,
     effectiveApiBase,
     activePairToken,
-    nativeConfig.isConnected,
     canUseRelativeOrigin,
     fetchAutoBootstrap,
     syncAlternateUrls,

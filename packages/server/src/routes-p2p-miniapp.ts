@@ -700,6 +700,11 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
   };
 
+  const onSyncReadReceipt = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingReadReceipt(body);
+    return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  };
+
   const onSyncReconcile = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     // Inbound reconcile request from a remote peer
     if (body.mode === "serve" || (typeof body.fromNodeId === "string" && !body.peerNodeId)) {
@@ -1583,9 +1588,205 @@ export function registerP2pAndMiniAppRoutes(
     }
 
     const sourceMessageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    const rawMessageIds = Array.isArray(body.messageIds)
+      ? Array.from(
+          new Set(
+            body.messageIds
+              .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+              .map((id) => id.trim()),
+          ),
+        )
+      : [];
+    const forwardMode: "separate" | "merged" = body.mode === "merged" ? "merged" : "separate";
     const sourceThreadId = typeof body.sourceThreadId === "string" ? body.sourceThreadId.trim() : "";
     const artifactId = typeof body.artifactId === "string" ? body.artifactId.trim() : "";
     const customText = typeof body.text === "string" ? body.text.trim() : "";
+
+    // Batch multi-select forward (separate | merged) when messageIds[] is provided
+    if (rawMessageIds.length > 0) {
+      const lists = sourceThreadId
+        ? [snap.messagesByThread[sourceThreadId] ?? []]
+        : Object.values(snap.messagesByThread);
+      const idSet = new Set(rawMessageIds);
+      const matchedMsgs: Message[] = [];
+      const seenMatched = new Set<string>();
+      for (const list of lists) {
+        for (const m of list) {
+          if (idSet.has(m.id) && !seenMatched.has(m.id)) {
+            seenMatched.add(m.id);
+            matchedMsgs.push(m);
+          }
+        }
+      }
+      if (matchedMsgs.length === 0) {
+        return {
+          handled: true,
+          status: 404,
+          payload: { ok: false, error: "No source messages found for messageIds" },
+        };
+      }
+      matchedMsgs.sort((a, b) => a.createdAt - b.createdAt);
+
+      if (forwardMode === "merged") {
+        const formatHHmm = (ts: number): string => {
+          const d = new Date(ts);
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        };
+        const mergedAttachments: ChatAttachment[] = [];
+        const seenAttIds = new Set<string>();
+        const digestLines: string[] = [];
+        for (const m of matchedMsgs) {
+          if (m.attachments?.length) {
+            for (const att of m.attachments) {
+              if (att && att.id && !seenAttIds.has(att.id)) {
+                seenAttIds.add(att.id);
+                mergedAttachments.push(structuredClone(att));
+              }
+            }
+          }
+          const sender =
+            m.senderName?.trim() ||
+            (m.role === "user" ? snap.me.name : m.role === "bot" ? "助手" : "系统");
+          const rawContent = m.text?.trim() || "";
+          const attNote =
+            !rawContent && m.attachments?.length
+              ? `[附件: ${m.attachments.map((a) => a.name).join("、")}]`
+              : !rawContent && m.skillShare
+                ? `[技能分享: ${m.skillShare.name}]`
+                : rawContent;
+          digestLines.push(`${sender} (${formatHHmm(m.createdAt)}): ${attNote || "(空消息)"}`);
+        }
+        const header = `[合并转发 · ${matchedMsgs.length} 条消息]`;
+        const digestText = customText
+          ? `${customText}\n\n${header}\n${digestLines.join("\n")}`
+          : `${header}\n${digestLines.join("\n")}`;
+
+        const mergedMsg = ctx.store.mutate("message_forwarded", (draft, helpers) => {
+          const now = Date.now();
+          const threadObj = draft.threads.find((t) => t.id === targetThreadId);
+          const msg: Message = {
+            id: makeShortId("msg"),
+            threadId: targetThreadId,
+            role: "user",
+            senderUserId: draft.me.id,
+            senderName: draft.me.name,
+            kind: "text",
+            text: digestText,
+            ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+            createdAt: now,
+          };
+          (draft.messagesByThread[targetThreadId] ??= []).push(msg);
+          if (threadObj) {
+            threadObj.hidden = false;
+            threadObj.lastMessagePreview = digestText.slice(0, 120);
+            threadObj.lastMessageAt = now;
+          }
+          helpers.emitMessage(msg);
+          return msg;
+        });
+
+        let p2pDelivery: Awaited<ReturnType<typeof sync.pushMessageToPeers>> | undefined;
+        if (targetThread.kind === "friend_dm" || targetThread.kind === "group") {
+          p2pDelivery = await sync
+            .pushMessageToPeers(targetThreadId, mergedMsg, { timeoutMs: 3_000 })
+            .catch((err) => ({
+              ok: false,
+              envelopeId: "",
+              attempted: 0,
+              delivered: 0,
+              results: [{ peerNodeId: "", transport: "none" as const, ok: false, error: String(err) }],
+            }));
+        }
+
+        return {
+          handled: true,
+          status: 200,
+          payload: {
+            ok: true,
+            mode: "merged",
+            count: matchedMsgs.length,
+            message: mergedMsg,
+            messages: [mergedMsg],
+            ...(p2pDelivery ? { p2pDelivery } : {}),
+          },
+        };
+      }
+
+      // mode === "separate": forward each selected message in chronological order
+      const createdMsgs = ctx.store.mutate("message_forwarded", (draft, helpers) => {
+        const baseNow = Date.now();
+        const threadObj = draft.threads.find((t) => t.id === targetThreadId);
+        const list = (draft.messagesByThread[targetThreadId] ??= []);
+        const out: Message[] = [];
+        matchedMsgs.forEach((src, idx) => {
+          const ts = baseNow + idx;
+          const atts = src.attachments?.length ? src.attachments.map((a) => structuredClone(a)) : [];
+          const skillShare = src.kind === "skill_share" && src.skillShare ? structuredClone(src.skillShare) : null;
+          let text = src.text || "";
+          if (!text && atts.length > 0) {
+            text = `转发附件：${atts.map((a) => a.name).join("、")}`;
+          }
+          if (customText && idx === 0 && matchedMsgs.length === 1 && customText !== text.trim()) {
+            text = text ? `${customText}\n\n${text}` : customText;
+          }
+          const msg: Message = {
+            id: makeShortId("msg"),
+            threadId: targetThreadId,
+            role: "user",
+            senderUserId: draft.me.id,
+            senderName: draft.me.name,
+            kind: skillShare ? "skill_share" : "text",
+            text,
+            ...(atts.length > 0 ? { attachments: atts } : {}),
+            ...(skillShare ? { skillShare } : {}),
+            createdAt: ts,
+          };
+          list.push(msg);
+          helpers.emitMessage(msg);
+          out.push(msg);
+        });
+        const lastMsg = out[out.length - 1];
+        if (threadObj && lastMsg) {
+          threadObj.hidden = false;
+          threadObj.lastMessagePreview =
+            lastMsg.text.slice(0, 120) ||
+            (lastMsg.attachments?.[0] ? `[附件] ${lastMsg.attachments[0].name}` : threadObj.lastMessagePreview);
+          threadObj.lastMessageAt = lastMsg.createdAt;
+        }
+        return out;
+      });
+
+      const p2pDeliveries: Array<Awaited<ReturnType<typeof sync.pushMessageToPeers>>> = [];
+      if (targetThread.kind === "friend_dm" || targetThread.kind === "group") {
+        for (const msg of createdMsgs) {
+          const delivery = await sync
+            .pushMessageToPeers(targetThreadId, msg, { timeoutMs: 3_000 })
+            .catch((err) => ({
+              ok: false,
+              envelopeId: "",
+              attempted: 0,
+              delivered: 0,
+              results: [{ peerNodeId: "", transport: "none" as const, ok: false, error: String(err) }],
+            }));
+          p2pDeliveries.push(delivery);
+        }
+      }
+
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          mode: "separate",
+          count: createdMsgs.length,
+          message: createdMsgs[createdMsgs.length - 1],
+          messages: createdMsgs,
+          ...(p2pDeliveries.length > 0
+            ? { p2pDelivery: p2pDeliveries[p2pDeliveries.length - 1], p2pDeliveries }
+            : {}),
+        },
+      };
+    }
 
     let sourceMsg: Message | undefined;
     if (sourceMessageId) {
@@ -1992,6 +2193,7 @@ export function registerP2pAndMiniAppRoutes(
   if (app?.post) {
     app.post("/api/p2p/sync/pull", (req) => onSyncPull(req.body ?? {}));
     app.post("/api/p2p/sync/envelope", (req) => onSyncEnvelope(req.body ?? {}));
+    app.post("/api/p2p/sync/read-receipt", (req) => onSyncReadReceipt(req.body ?? {}));
     app.post("/api/p2p/sync/reconcile", (req) => onSyncReconcile(req.body ?? {}));
     app.post("/api/p2p/sync/miniapp", (req) => onSyncMiniApp(req.body ?? {}));
     app.post("/api/p2p/attachment-blob", (req) => onAttachmentBlobPost(req.body ?? {}));
@@ -2131,6 +2333,7 @@ export function registerP2pAndMiniAppRoutes(
 
     if (pathname === "/api/p2p/sync/pull") return onSyncPull(body);
     if (pathname === "/api/p2p/sync/envelope") return onSyncEnvelope(body);
+    if (pathname === "/api/p2p/sync/read-receipt") return onSyncReadReceipt(body);
     if (pathname === "/api/p2p/sync/reconcile") return onSyncReconcile(body);
     if (pathname === "/api/p2p/sync/miniapp") return onSyncMiniApp(body);
     if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobPost(body);

@@ -85,18 +85,18 @@ function InlineMemberChip({
       ? botInk(member.bot ?? { id: member.id, name: member.name })
       : "var(--ink-primary)";
   const baseClassName =
-    "inline-block align-baseline p-0 m-0 mx-[2px] border-0 bg-transparent font-medium leading-[inherit] whitespace-nowrap";
+    "inline-flex items-center gap-1.5 align-middle p-0 m-0 mx-[2px] border-0 bg-transparent font-medium leading-none whitespace-nowrap";
 
   const inner = (
     <>
       <span
         className="inline-flex shrink-0 items-center justify-center leading-none"
-        style={{ verticalAlign: "-0.34em", marginInlineEnd: "0.28em" }}
+        style={{ transform: "translateY(-0.5px)" }}
       >
         {member.kind === "bot" ? (
           <BotAvatar
             bot={member.bot ?? { id: member.id, name: member.name }}
-            size={22}
+            size={18}
             staticOnly
             bleed
             title={null}
@@ -105,11 +105,11 @@ function InlineMemberChip({
           <PersonAvatar
             name={member.name}
             avatarUrl={member.avatarUrl ?? undefined}
-            size={18}
+            size={16}
           />
         )}
       </span>
-      <span className="group-hover/mchip:underline underline-offset-[3px]" style={{ color: nameColor }}>
+      <span className="leading-[1.2] group-hover/mchip:underline underline-offset-[3px]" style={{ color: nameColor }}>
         {member.name}
       </span>
     </>
@@ -617,12 +617,13 @@ function isTableSeparator(row: string): boolean {
 
 function RichMarkdownWithLocalFiles({
   text,
+  trailingSpacer,
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
   memberMatcher,
   onMentionBot,
-}: { text: string } & LocalFileHandlers) {
+}: { text: string; trailingSpacer?: ReactNode } & LocalFileHandlers) {
   const handlers: LocalFileHandlers = {
     onPreviewLocalFile,
     onForwardLocalFile,
@@ -630,13 +631,13 @@ function RichMarkdownWithLocalFiles({
     memberMatcher,
     onMentionBot,
   };
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const lines = text.replace(/\r\n/g, "\n").trimEnd().split("\n");
   const blocks: ReactNode[] = [];
   let para: string[] = [];
   let list: ListItem[] = [];
   let k = 0;
 
-  const flushPara = () => {
+  const flushPara = (appendSpacer?: ReactNode) => {
     if (para.length) {
       const key = `p${k++}`;
       blocks.push(
@@ -647,6 +648,7 @@ function RichMarkdownWithLocalFiles({
               {renderInlineWithFiles(l, `${key}-${i}`, handlers)}
             </Fragment>
           ))}
+          {appendSpacer ?? null}
         </p>,
       );
       para = [];
@@ -817,23 +819,25 @@ function RichMarkdownWithLocalFiles({
     flushList();
     para.push(line);
   }
-  flushPara();
+  flushPara(list.length === 0 ? trailingSpacer : undefined);
   flushList();
   return <div className="tp-md">{blocks}</div>;
 }
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   text,
+  trailingSpacer,
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
   memberMatcher,
   onMentionBot,
-}: { text: string } & LocalFileHandlers) {
-  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal || memberMatcher) {
+}: { text: string; trailingSpacer?: ReactNode } & LocalFileHandlers) {
+  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal || memberMatcher || trailingSpacer) {
     return (
       <RichMarkdownWithLocalFiles
         text={text}
+        trailingSpacer={trailingSpacer}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}
@@ -922,6 +926,7 @@ function advanceToWordBoundary(text: string, fromLen: number, rawNextLen: number
 export interface StreamingMarkdownProps {
   text: string;
   isStreaming?: boolean;
+  trailingSpacer?: ReactNode;
   inlineMembers?: InlineMemberEntity[];
   onMentionBot?: (name: string) => void;
   onPreviewLocalFile?: (filePath: string, label: string) => void;
@@ -932,6 +937,7 @@ export interface StreamingMarkdownProps {
 export function StreamingMarkdown({
   text,
   isStreaming = false,
+  trailingSpacer,
   inlineMembers,
   onMentionBot,
   onPreviewLocalFile,
@@ -1043,6 +1049,7 @@ export function StreamingMarkdown({
     return (
       <MemoMarkdownBlock
         text={text}
+        trailingSpacer={trailingSpacer}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}

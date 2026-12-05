@@ -75,6 +75,8 @@ export interface AppStateValue {
       recipientRouting?: GroupRecipientRouting;
       discussion?: DiscussionChannelState | null;
       rhythmId?: string | null;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
     },
   ) => Promise<void>;
   updateThreadFlags: (threadId: string, patch: { pinned?: boolean; hidden?: boolean; markRead?: boolean }) => Promise<void>;

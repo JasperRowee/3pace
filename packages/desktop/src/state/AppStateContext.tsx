@@ -155,6 +155,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       (ev) => {
         if (ev.type === "ready") return;
 
+        if (ev.type === "updater_status") {
+          window.dispatchEvent(new CustomEvent("3pace:updater-status", { detail: ev }));
+          return;
+        }
+
+        if (ev.type === "engine_account_authenticated") {
+          window.dispatchEvent(new CustomEvent("3pace:engine-account-authenticated", { detail: ev }));
+          window.dispatchEvent(new CustomEvent("3pace:engines-updated"));
+          return;
+        }
+
         if (ev.type === "stream_delta") {
           setSnapshot((prev) => {
             const existing = prev.messagesByThread[ev.threadId] ?? [];
@@ -243,6 +254,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           if (!found) {
             void refreshSnapshot();
           }
+          return;
+        }
+
+        if (ev.type === "thread_read_receipt") {
+          setSnapshot((prev) => ({
+            ...prev,
+            threads: prev.threads.map((t) =>
+              t.id === ev.threadId
+                ? {
+                    ...t,
+                    readReceipts: {
+                      ...(t.readReceipts ?? {}),
+                      [ev.receipt.userId]: ev.receipt,
+                    },
+                  }
+                : t,
+            ),
+          }));
           return;
         }
 
@@ -394,6 +423,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       recipientRouting: opts?.recipientRouting,
       discussion: opts?.discussion,
       rhythmId: opts?.rhythmId,
+      loopEnabled: opts?.loopEnabled,
+      loopMaxRounds: opts?.loopMaxRounds,
     });
     if (!ok) {
       setSnapshot((prev) => ({

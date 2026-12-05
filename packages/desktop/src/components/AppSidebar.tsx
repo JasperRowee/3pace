@@ -1,4 +1,4 @@
-import type { ThreadSummary } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Message, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, Button, ContextMenu, Modal, cn, type ContextMenuItem } from "@3pace/ui";
 import { PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
@@ -11,6 +11,67 @@ type DeleteTarget =
   | { kind: "bot"; id: string; name: string }
   | { kind: "group"; id: string; name: string }
   | { kind: "friend"; id: string; name: string };
+
+function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*[^\n]+(?:\r?\n+|$)/i, "")
+    .replace(/```[^\n]*\n?/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__|~~)/g, "")
+    .replace(/(^|\n)\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractMessagePreviewBody(msg: Message): string {
+  const cleaned = stripMarkdownPreview(msg.text ?? "");
+  if (cleaned) return cleaned;
+  if (msg.liveTaskCard?.title?.trim()) return msg.liveTaskCard.title.trim();
+  if (msg.actionCard?.targetName?.trim()) return msg.actionCard.targetName.trim();
+  if (msg.actionCard?.actionSummary?.trim()) return msg.actionCard.actionSummary.trim();
+  if (msg.skillShare?.name?.trim()) return `[技能] ${msg.skillShare.name.trim()}`;
+  if (msg.attachments && msg.attachments.length > 0) {
+    return msg.attachments.every((a) => a.kind === "image")
+      ? "[图片]"
+      : `[文件: ${msg.attachments[0]!.name}]`;
+  }
+  return "";
+}
+
+function computeThreadLatestPreview(t: ThreadSummary, snapshot: AppBootstrapSnapshot): string {
+  const msgs = snapshot.messagesByThread[t.id] ?? [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (!m) continue;
+    const body = extractMessagePreviewBody(m);
+    if (!body) continue;
+
+    if (t.kind === "group") {
+      const rawMsg = m as Message & { senderFriendId?: string | null };
+      let sender = "";
+      if (m.role === "bot") {
+        const bot = m.senderBotId ? snapshot.bots.find((b) => b.id === m.senderBotId) : undefined;
+        sender = bot?.name || m.senderName || "";
+      } else if (m.role === "user") {
+        if (m.senderUserId === snapshot.me.id && !rawMsg.senderFriendId) {
+          sender = "我";
+        } else {
+          const friend = rawMsg.senderFriendId
+            ? snapshot.friends.find((f) => f.id === rawMsg.senderFriendId)
+            : undefined;
+          sender = friend?.name || m.senderName || "";
+        }
+      }
+      return sender ? `${sender}: ${body}` : body;
+    }
+
+    return body;
+  }
+
+  return t.lastMessagePreview || "还没有消息";
+}
 
 function TopIcon({ label, onClick, children }: { label: string; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void; children: ReactNode }) {
   return (
@@ -87,7 +148,8 @@ export function AppSidebar() {
       .filter((t) => t.id !== assistantThread?.id && !t.hidden)
       .filter((t) => {
         if (q) {
-          return t.title.toLowerCase().includes(q) || (t.lastMessagePreview ?? "").toLowerCase().includes(q);
+          const preview = computeThreadLatestPreview(t, snapshot).toLowerCase();
+          return t.title.toLowerCase().includes(q) || preview.includes(q);
         }
         if (t.kind === "bot_dm" && groupMemberBotIds.has(t.targetId)) {
           if (t.pinned || t.id === activeThreadId) return true;
@@ -198,7 +260,7 @@ export function AppSidebar() {
             {t.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
           </span>
           <span className="mt-0.5 block truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-            {t.lastMessagePreview || "还没有消息"}
+            {computeThreadLatestPreview(t, snapshot)}
           </span>
         </span>
         {unread ? (

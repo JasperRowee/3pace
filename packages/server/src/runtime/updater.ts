@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ServerEvent } from "@3pace/shared";
 
 export const DEFAULT_GITHUB_REPO = "JasperRowee/3pace";
 
@@ -125,6 +126,38 @@ let backgroundUpdaterBaseDir: string | undefined;
 let backgroundInitialTimer: ReturnType<typeof setTimeout> | null = null;
 let backgroundIntervalTimer: ReturnType<typeof setInterval> | null = null;
 let backgroundCheckInFlight = false;
+
+export type UpdaterStatusEvent = Extract<ServerEvent, { type: "updater_status" }>;
+export type UpdaterEventBroadcaster = (event: UpdaterStatusEvent) => void;
+
+let updaterEventBroadcaster: UpdaterEventBroadcaster | null = null;
+
+export function setUpdaterEventBroadcaster(fn: UpdaterEventBroadcaster | null): void {
+  updaterEventBroadcaster = fn;
+}
+
+function broadcastUpdaterStatus(payload: {
+  updateAvailable: boolean;
+  readyToRestart: boolean;
+  version?: string | null;
+  phase?: string;
+  percent?: number;
+}): void {
+  if (!updaterEventBroadcaster) return;
+  try {
+    updaterEventBroadcaster({
+      type: "updater_status",
+      updateAvailable: payload.updateAvailable,
+      readyToRestart: payload.readyToRestart,
+      version: payload.version ?? null,
+      phase: payload.phase,
+      percent: payload.percent,
+      at: Date.now(),
+    });
+  } catch {
+    // Isolate SSE broadcast errors from updater runtime
+  }
+}
 
 function readPackageVersion(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -794,6 +827,15 @@ export async function checkForUpdates(baseDir = DEFAULT_BASE_DIR): Promise<Updat
       resetDownloadState();
     }
     const updateAvailable = compareSemver(manifest.version, effectiveVersion) > 0;
+    if (updateAvailable) {
+      broadcastUpdaterStatus({
+        updateAvailable: true,
+        readyToRestart: downloadState.phase === "ready" && downloadState.version === manifest.version,
+        version: manifest.version,
+        phase: downloadState.phase,
+        percent: downloadState.percent,
+      });
+    }
     return {
       ok: true,
       currentVersion,
@@ -1219,6 +1261,13 @@ async function runInstallerDownloadTask(
       downloadedBytes: 0,
       percent: 0,
     };
+    broadcastUpdaterStatus({
+      updateAvailable: true,
+      readyToRestart: false,
+      version: release.version,
+      phase: "downloading",
+      percent: 0,
+    });
 
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     writeStream = fs.createWriteStream(partPath);
@@ -1226,6 +1275,7 @@ async function runInstallerDownloadTask(
     const reader = res.body.getReader();
 
     let downloadedBytes = 0;
+    let lastBroadcastStep = 0;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -1248,6 +1298,17 @@ async function runInstallerDownloadTask(
           totalBytes,
           percent,
         };
+        const step = Math.floor(percent / 10);
+        if (step > lastBroadcastStep && step < 10) {
+          lastBroadcastStep = step;
+          broadcastUpdaterStatus({
+            updateAvailable: true,
+            readyToRestart: false,
+            version: release.version,
+            phase: "downloading",
+            percent,
+          });
+        }
       }
     }
 
@@ -1266,6 +1327,13 @@ async function runInstallerDownloadTask(
       totalBytes: totalBytes || downloadedBytes,
       percent: 100,
     };
+    broadcastUpdaterStatus({
+      updateAvailable: true,
+      readyToRestart: false,
+      version: release.version,
+      phase: "verifying",
+      percent: 100,
+    });
 
     const actualSha256 = hash.digest("hex").toLowerCase();
     let sha256Verified: boolean | undefined;
@@ -1313,6 +1381,13 @@ async function runInstallerDownloadTask(
       sha256Verified,
       error: undefined,
     };
+    broadcastUpdaterStatus({
+      updateAvailable: true,
+      readyToRestart: true,
+      version: release.version,
+      phase: "ready",
+      percent: 100,
+    });
 
     if (autoOpen) {
       openDownloadedInstaller(false);
@@ -1473,6 +1548,13 @@ export async function applyUpdate(version?: string, baseDir = DEFAULT_BASE_DIR):
         appliedAt: Date.now(),
       };
       fs.writeFileSync(getActiveBundlePath(baseDir), JSON.stringify(active, null, 2), "utf8");
+      broadcastUpdaterStatus({
+        updateAvailable: true,
+        readyToRestart: true,
+        version: cleanVer,
+        phase: "ready",
+        percent: 100,
+      });
       return {
         ok: true,
         version: cleanVer,
@@ -1529,6 +1611,13 @@ export async function applyUpdate(version?: string, baseDir = DEFAULT_BASE_DIR):
       sha256,
     };
     fs.writeFileSync(getActiveBundlePath(baseDir), JSON.stringify(active, null, 2), "utf8");
+    broadcastUpdaterStatus({
+      updateAvailable: true,
+      readyToRestart: true,
+      version: targetVersion,
+      phase: "ready",
+      percent: 100,
+    });
 
     return {
       ok: true,

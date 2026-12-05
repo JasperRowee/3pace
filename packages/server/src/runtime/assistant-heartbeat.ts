@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AssistantHeartbeatConfig, InboxItem } from "@3pace/shared";
+import type { AssistantHeartbeatConfig, InboxItem, Message } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
+import { listImPlugins } from "./im-plugins.ts";
+import { listPlans } from "./plans.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
@@ -260,7 +262,9 @@ export function normalizeInboxItemBucket(item: InboxItem): InboxItem {
   if (
     REMINDER_KINDS.has(kindStr) ||
     item.id.startsWith("hb_rem_card_") ||
-    item.id.startsWith("hb_rem_friend_")
+    item.id.startsWith("hb_rem_friend_") ||
+    item.id.startsWith("hb_rem_plan_") ||
+    item.id.startsWith("hb_rem_rt_")
   ) {
     bucket = "reminders";
   } else if (
@@ -402,6 +406,7 @@ function scanLocalEmailCaches(
   const candidates: Array<{ filename: string; defaultChannel: InboxSourceChannel }> = [
     { filename: "gmail-cache.json", defaultChannel: "gmail" },
     { filename: "mail-cache.json", defaultChannel: "gmail" },
+    { filename: "apple-mail-cache.json", defaultChannel: "gmail" },
     { filename: "composio-mail-cache.json", defaultChannel: "gmail" },
     { filename: "feishu-mail-cache.json", defaultChannel: "feishu" },
     { filename: "lark-mail-cache.json", defaultChannel: "lark" },
@@ -525,10 +530,17 @@ export async function runAssistantHeartbeatOnce(
     }
   }
 
-  // Collect real email signals outside store.mutate lock (Gmail / Composio / Feishu Mail / Lark Mail)
+  // Collect real email signals, due/overdue plans, and connected IM status outside store.mutate lock
   const externalEmailSignals: CuratedSignalCandidate[] = scanLocalEmailCaches(dataDir, config, nowMs);
+  const dueHorizonMs = nowMs + 2 * 60 * 60 * 1000;
+  const duePlans = listPlans(dataDir).filter(
+    (p) => p.status === "todo" && typeof p.dueAt === "number" && Number.isFinite(p.dueAt) && p.dueAt <= dueHorizonMs,
+  );
+  const connectedImNames = listImPlugins(dataDir)
+    .filter((p) => p.enabled && p.connected)
+    .map((p) => p.name);
 
-  const runOutcome = store.mutate("assistant_heartbeat_ran", (snap) => {
+  const runOutcome = store.mutate("assistant_heartbeat_ran", (snap, helpers) => {
     const rawInbox = snap.inbox ?? [];
     const cleanedInbox: InboxItem[] = [];
     for (const item of rawInbox) {
@@ -541,6 +553,7 @@ export async function runAssistantHeartbeatOnce(
     const existingIds = new Set(inbox.map((i) => i.id));
     let createdReminders = 0;
     let createdMailbox = 0;
+    const newlyCreatedItems: Array<{ id: string; bucket: "reminders" | "mailbox"; title: string; summary: string }> = [];
 
     const pushUnique = (item: InboxItem) => {
       if (existingIds.has(item.id)) return false;
@@ -549,6 +562,12 @@ export async function runAssistantHeartbeatOnce(
       inbox.unshift(normalized);
       if (normalized.bucket === "mailbox") createdMailbox += 1;
       else createdReminders += 1;
+      newlyCreatedItems.push({
+        id: normalized.id,
+        bucket: normalized.bucket ?? "reminders",
+        title: normalized.title,
+        summary: (normalized.summary ?? normalized.body ?? "").slice(0, 120),
+      });
       return true;
     };
 
@@ -612,7 +631,62 @@ export async function runAssistantHeartbeatOnce(
       });
     }
 
-    // 3. Mailbox: strictly real external emails (Gmail / Composio / Feishu Mail / Lark Mail)
+    // 3. Reminders: due within 2 hours or overdue plans
+    const activeDuePlanIds = new Set<string>();
+    for (const plan of duePlans) {
+      const remId = `hb_rem_plan_${plan.id}`;
+      activeDuePlanIds.add(remId);
+      const isOverdue = (plan.dueAt ?? nowMs) <= nowMs;
+      const diffMin = Math.max(1, Math.round(Math.abs((plan.dueAt ?? nowMs) - nowMs) / 60_000));
+      const timingNote = isOverdue ? `已逾期 ${diffMin} 分钟` : `将于 ${diffMin} 分钟内到期`;
+      const summary = plan.note?.trim() ? `${timingNote} · ${plan.note.trim().slice(0, 90)}` : timingNote;
+      pushUnique({
+        id: remId,
+        kind: "resource_shared",
+        title: `${isOverdue ? "已逾期计划" : "即将到期计划"} · ${plan.title}`,
+        body: summary,
+        summary,
+        fromNodeId: "local_assistant",
+        fromName: "个人助理",
+        status: "pending",
+        read: false,
+        createdAt: nowMs,
+        bucket: "reminders",
+        sourceChannel: "internal",
+      });
+    }
+    for (const item of inbox) {
+      if (item.id.startsWith("hb_rem_plan_") && item.status === "pending" && !activeDuePlanIds.has(item.id)) {
+        item.status = "info";
+        item.read = true;
+      }
+    }
+
+    // 4. Reminders: active enabled routines needing attention (failed or auth blocked)
+    const activeEnabledRoutines = (snap.routines ?? []).filter((r) => r.enabled);
+    for (const routine of activeEnabledRoutines) {
+      if (routine.lastStatus !== "failed" && routine.lastStatus !== "blocked_auth") continue;
+      const runStamp = routine.lastRunAt ?? 0;
+      const remId = `hb_rem_rt_${routine.id}_${runStamp}`;
+      const statusLabel = routine.lastStatus === "blocked_auth" ? "需要重新登录鉴权" : "最近一次执行失败";
+      const summary = routine.lastSummary?.trim() || `${statusLabel}（${routine.scheduleLabel || routine.cronExpr}）`;
+      pushUnique({
+        id: remId,
+        kind: "resource_shared",
+        title: `定时任务待处理 · ${routine.name}`,
+        body: summary,
+        summary: summary.slice(0, 140),
+        fromNodeId: "local_assistant",
+        fromName: "个人助理",
+        status: "pending",
+        read: false,
+        createdAt: runStamp || nowMs,
+        bucket: "reminders",
+        sourceChannel: "internal",
+      });
+    }
+
+    // 5. Mailbox: strictly real external emails (Gmail / Apple Mail / Composio / Feishu Mail / Lark Mail)
     for (const sig of externalEmailSignals) {
       if (!EMAIL_MAILBOX_CHANNELS.has(sig.sourceChannel)) continue;
       pushUnique({
@@ -639,6 +713,50 @@ export async function runAssistantHeartbeatOnce(
     }
 
     const totalCreated = createdReminders + createdMailbox;
+
+    // 6. Post a concise, deduped proactive briefing message to the user's primary Assistant DM thread
+    if (newlyCreatedItems.length > 0) {
+      const assistantBot =
+        (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+        snap.bots.find((b) => !b.isRemoteFriendBot) ??
+        null;
+      const dmThreadId = assistantBot?.dmThreadId;
+      const dmThread = dmThreadId ? snap.threads.find((t) => t.id === dmThreadId) : null;
+      if (assistantBot && dmThreadId && dmThread) {
+        const previewLines = newlyCreatedItems.slice(0, 6).map((it) => {
+          const detail = it.summary && it.summary !== it.title ? `：${it.summary}` : "";
+          return `- ${it.title}${detail}`;
+        });
+        if (newlyCreatedItems.length > 6) {
+          previewLines.push(`- 其余 ${newlyCreatedItems.length - 6} 项可在收件箱查看`);
+        }
+        const metaNotes: string[] = [];
+        if (activeEnabledRoutines.length > 0) {
+          metaNotes.push(`启用定时任务 ${activeEnabledRoutines.length} 条`);
+        }
+        if (connectedImNames.length > 0) {
+          metaNotes.push(`已连接消息通道：${connectedImNames.join("、")}`);
+        }
+        const footer = metaNotes.length > 0 ? `\n\n（${metaNotes.join(" · ")}）` : "";
+        const briefingText = `主动巡检简报 · 发现 ${newlyCreatedItems.length} 项新动态：\n${previewLines.join("\n")}${footer}`;
+        const briefingMsg: Message = {
+          id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+          threadId: dmThreadId,
+          role: "bot",
+          senderBotId: assistantBot.id,
+          senderName: assistantBot.name,
+          kind: "text",
+          text: briefingText,
+          createdAt: nowMs,
+        };
+        (snap.messagesByThread[dmThreadId] ??= []).push(briefingMsg);
+        dmThread.hidden = false;
+        dmThread.lastMessagePreview = briefingText.slice(0, 120);
+        dmThread.lastMessageAt = nowMs;
+        dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
+        helpers.emitMessage(briefingMsg);
+      }
+    }
     const pendingRemindersCount = (snap.inbox ?? []).filter(
       (i) => i.bucket === "reminders" && (i.status === "pending" || !i.read),
     ).length;

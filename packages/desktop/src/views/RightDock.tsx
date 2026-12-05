@@ -1,7 +1,9 @@
-import type { Bot, RoutineItem, SubagentRun, TaskLineItem } from "@3pace/shared";
+import type { AgentWakeup, Bot, Message, RoutineItem, SubagentRun, TaskLineItem } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, cn } from "@3pace/ui";
 import {
   AlertCircle,
+  ArrowUpRight,
+  Bell,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -17,6 +19,7 @@ import {
   Square,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ThreadFace } from "../components/ThreadFace.tsx";
@@ -41,26 +44,232 @@ export interface RightMenuCounts {
   pendingDiffCount: number;
 }
 
+/**
+ * Strictly scope tasks to the active thread AND merge P2P-synced liveTaskCard / actionCard
+ * messages from all members (deduped by taskLineId / message.id) so every member's tasks
+ * in this chat appear cleanly without ever leaking tasks from other chats.
+ */
+export function deriveThreadTaskLines(
+  threadId: string | undefined,
+  taskLines: readonly TaskLineItem[],
+  messagesByThread: Record<string, Message[]>,
+): TaskLineItem[] {
+  if (!threadId) return [];
+  const merged: TaskLineItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const t of taskLines) {
+    if (t.threadId !== threadId) continue;
+    merged.push(t);
+    seenIds.add(t.id);
+    if (t.liveTaskCard?.taskLineId) {
+      seenIds.add(t.liveTaskCard.taskLineId);
+    }
+  }
+
+  const msgs = messagesByThread[threadId] ?? [];
+  for (const msg of msgs) {
+    if (msg.liveTaskCard) {
+      const card = msg.liveTaskCard;
+      const taskId = card.taskLineId || msg.id;
+      if (seenIds.has(taskId) || seenIds.has(msg.id)) continue;
+      seenIds.add(taskId);
+      seenIds.add(msg.id);
+
+      const status: TaskLineItem["status"] =
+        card.phase === "completed"
+          ? "done"
+          : card.phase === "cancelled"
+            ? "failed"
+            : card.phase === "awaiting_approval"
+              ? "waiting_user"
+              : "running";
+
+      const steps: TaskLineItem["steps"] = card.steps?.length
+        ? card.steps.map((s) => ({
+            id: s.id,
+            title: s.title,
+            status: s.status,
+          }))
+        : card.claimPool?.tasks?.length
+          ? card.claimPool.tasks.map((t) => ({
+              id: t.id,
+              title: t.title,
+              status:
+                t.status === "done"
+                  ? "done"
+                  : t.status === "failed"
+                    ? "blocked"
+                    : t.status === "claimed"
+                      ? "running"
+                      : "pending",
+              assigneeName: t.claimedByLabel ?? undefined,
+            }))
+          : [];
+
+      const subagents: SubagentRun[] = card.workers?.length
+        ? card.workers.map((w) => ({
+            id: w.id,
+            role: w.role || w.model,
+            botId: card.leadBotId || msg.senderBotId || "",
+            status: w.status === "done" ? "done" : w.status === "failed" ? "failed" : "running",
+            summary: w.summary || w.task || "",
+            startedAt: w.startedAt ?? card.startedAt ?? msg.createdAt,
+          }))
+        : [];
+
+      merged.push({
+        id: taskId,
+        threadId,
+        title: card.title || msg.text.slice(0, 60) || "协作任务",
+        status,
+        leadBotId: card.leadBotId || msg.senderBotId || "",
+        steps,
+        subagents,
+        liveTaskCard: card,
+        createdAt: card.startedAt || msg.createdAt,
+        completedAt:
+          status === "done" || status === "failed" ? (card.updatedAt || msg.createdAt) : null,
+        updatedAt: card.updatedAt || msg.createdAt,
+        source: status === "done" || status === "failed" ? "history" : "live",
+      });
+    } else if (msg.actionCard) {
+      const ac = msg.actionCard;
+      const taskId = `ac:${ac.id}`;
+      if (seenIds.has(taskId) || seenIds.has(ac.id) || seenIds.has(msg.id)) continue;
+      seenIds.add(taskId);
+      seenIds.add(ac.id);
+      seenIds.add(msg.id);
+
+      const status: TaskLineItem["status"] =
+        ac.status === "pending"
+          ? "waiting_user"
+          : ac.status === "denied"
+            ? "failed"
+            : "done";
+
+      const steps: TaskLineItem["steps"] = (ac.planSteps ?? []).map((title, idx) => ({
+        id: `${ac.id}-step-${idx}`,
+        title,
+        status: status === "done" ? "done" : "pending",
+      }));
+
+      merged.push({
+        id: taskId,
+        threadId,
+        title: ac.targetName || ac.actionSummary || "执行审批",
+        status,
+        leadBotId: ac.botId || msg.senderBotId || "",
+        steps,
+        subagents: [],
+        createdAt: msg.createdAt,
+        completedAt:
+          status === "done" || status === "failed" ? (ac.resolvedAt ?? msg.createdAt) : null,
+        updatedAt: ac.resolvedAt ?? msg.createdAt,
+        source: status === "done" || status === "failed" ? "history" : "live",
+      });
+    }
+  }
+
+  return merged;
+}
+
+export function dispatchJumpToMessage(threadId: string, messageId: string): void {
+  if (typeof window === "undefined" || !messageId) return;
+  window.dispatchEvent(
+    new CustomEvent("3pace:jump-to-message", {
+      detail: { threadId, messageId },
+    }),
+  );
+}
+
+export function resolveTaskMessageId(
+  task: TaskLineItem,
+  threadMessages: readonly Message[],
+): string | null {
+  const directCardMsgId =
+    (task as TaskLineItem & { cardMessageId?: string | null }).cardMessageId ??
+    task.liveTaskCard?.loopState?.cardMessageId ??
+    null;
+  if (directCardMsgId && threadMessages.some((m) => m.id === directCardMsgId)) {
+    return directCardMsgId;
+  }
+
+  for (let i = threadMessages.length - 1; i >= 0; i -= 1) {
+    const m = threadMessages[i];
+    if (!m) continue;
+    if (m.id === task.id) return m.id;
+    if (m.liveTaskCard?.taskLineId && m.liveTaskCard.taskLineId === task.id) return m.id;
+    if (task.id.startsWith("ac:") && m.actionCard?.id === task.id.slice(3)) return m.id;
+    if (m.actionCard?.id && m.actionCard.id === task.id) return m.id;
+  }
+
+  if (task.leadBotId) {
+    const taskTime = task.updatedAt || task.createdAt || 0;
+    let closestMsgId: string | null = null;
+    let closestDelta = Number.POSITIVE_INFINITY;
+    for (let i = threadMessages.length - 1; i >= 0; i -= 1) {
+      const m = threadMessages[i];
+      if (!m || m.role !== "bot") continue;
+      if (m.senderBotId !== task.leadBotId && m.liveTaskCard?.leadBotId !== task.leadBotId) continue;
+      if (!taskTime) return m.id;
+      const delta = Math.abs(m.createdAt - taskTime);
+      if (delta < closestDelta) {
+        closestDelta = delta;
+        closestMsgId = m.id;
+      }
+    }
+    if (closestMsgId) return closestMsgId;
+  }
+
+  return directCardMsgId;
+}
+
+export function formatWakeupTriggerLabel(w: AgentWakeup): string {
+  switch (w.triggerKind) {
+    case "on_bot_complete":
+      return w.targetBotName ? `等 ${w.targetBotName} 完成` : "等成员完成";
+    case "on_process_exit":
+      return "等进程结束";
+    case "on_file_change": {
+      const base = w.targetFilePath?.trim().split(/[\\/]/).pop();
+      return base ? `等文件变更 · ${base}` : "等文件变更";
+    }
+    case "after_delay": {
+      if (w.triggerAt && Number.isFinite(w.triggerAt)) {
+        const diffSec = Math.max(0, Math.round((w.triggerAt - Date.now()) / 1000));
+        if (diffSec >= 60) {
+          return `延迟唤醒 · 约 ${Math.ceil(diffSec / 60)} 分钟后`;
+        }
+        if (diffSec > 0) {
+          return `延迟唤醒 · 约 ${diffSec} 秒后`;
+        }
+      }
+      return "延迟唤醒";
+    }
+    default:
+      return "等待唤醒";
+  }
+}
+
 export function useRightMenuCounts(): RightMenuCounts {
   const { snapshot, activeThreadId } = useAppState();
 
   return useMemo(() => {
     const thread = snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0];
-    const threadScoped = thread
-      ? snapshot.taskLines.filter((t) => t.threadId === thread.id)
-      : [];
-    const pool = threadScoped.length > 0 ? threadScoped : snapshot.taskLines;
+    const pool = deriveThreadTaskLines(thread?.id, snapshot.taskLines, snapshot.messagesByThread);
     const runningTaskCount = pool.filter(
       (t) => t.status === "running" || t.status === "waiting_user",
     ).length;
 
     const seenCards = new Set<string>();
     let pendingApprovalCount = 0;
-    for (const n of snapshot.needsYou) {
-      if (n.actionCardId) seenCards.add(n.actionCardId);
-      pendingApprovalCount += 1;
-    }
     if (thread) {
+      for (const n of snapshot.needsYou) {
+        if (n.threadId !== thread.id) continue;
+        if (n.actionCardId) seenCards.add(n.actionCardId);
+        pendingApprovalCount += 1;
+      }
       const msgs = snapshot.messagesByThread[thread.id] ?? [];
       for (const m of msgs) {
         if (m.actionCard && m.actionCard.status === "pending" && !seenCards.has(m.actionCard.id)) {
@@ -71,13 +280,9 @@ export function useRightMenuCounts(): RightMenuCounts {
     }
 
     const runningProcCount = snapshot.processes.filter((p) => p.status === "running").length;
-    const directPendingDiffs = thread
-      ? snapshot.reviewDiffs.filter((d) => d.threadId === thread.id && d.status === "pending")
-      : [];
-    const pendingDiffCount =
-      directPendingDiffs.length > 0
-        ? directPendingDiffs.length
-        : snapshot.reviewDiffs.filter((d) => d.status === "pending").length;
+    const pendingDiffCount = thread
+      ? snapshot.reviewDiffs.filter((d) => d.threadId === thread.id && d.status === "pending").length
+      : 0;
 
     return {
       runningTaskCount,
@@ -354,6 +559,8 @@ function RightMenuBody({
   const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
   const [togglingRoutineIds, setTogglingRoutineIds] = useState<Record<string, boolean>>({});
   const [runningRoutineIds, setRunningRoutineIds] = useState<Record<string, boolean>>({});
+  const [firingWakeupIds, setFiringWakeupIds] = useState<Record<string, boolean>>({});
+  const [cancellingWakeupIds, setCancellingWakeupIds] = useState<Record<string, boolean>>({});
 
   const prevExpandedRef = useRef<boolean>(false);
 
@@ -385,10 +592,7 @@ function RightMenuBody({
   }, [snapshot.bots]);
 
   const { activeTasks, completedTasks } = useMemo(() => {
-    const threadScoped = thread
-      ? snapshot.taskLines.filter((t) => t.threadId === thread.id)
-      : [];
-    const pool = threadScoped.length > 0 ? threadScoped : snapshot.taskLines;
+    const pool = deriveThreadTaskLines(thread?.id, snapshot.taskLines, snapshot.messagesByThread);
 
     const sortFocusedAndTime = (a: TaskLineItem, b: TaskLineItem) => {
       if (focusedBotId) {
@@ -416,7 +620,7 @@ function RightMenuBody({
       .slice(0, 20);
 
     return { activeTasks: active, completedTasks: completed };
-  }, [snapshot.taskLines, thread, focusedBotId]);
+  }, [snapshot.taskLines, snapshot.messagesByThread, thread, focusedBotId]);
 
   const activePillBots = useMemo(() => {
     const seen = new Set<string>();
@@ -434,9 +638,11 @@ function RightMenuBody({
   }, [activeTasks, botById]);
 
   const pendingApprovals = useMemo<UnifiedPendingItem[]>(() => {
+    if (!thread) return [];
     const seen = new Set<string>();
     const list: UnifiedPendingItem[] = [];
     for (const n of snapshot.needsYou) {
+      if (n.threadId !== thread.id) continue;
       if (n.actionCardId) seen.add(n.actionCardId);
       list.push({
         key: n.id,
@@ -447,20 +653,18 @@ function RightMenuBody({
         summary: n.summary,
       });
     }
-    if (thread) {
-      const msgs = snapshot.messagesByThread[thread.id] ?? [];
+    const msgs = snapshot.messagesByThread[thread.id] ?? [];
       for (const m of msgs) {
-        if (m.actionCard && m.actionCard.status === "pending" && !seen.has(m.actionCard.id)) {
-          seen.add(m.actionCard.id);
-          list.push({
-            key: `card:${m.actionCard.id}`,
-            threadId: thread.id,
-            actionCardId: m.actionCard.id,
-            botId: m.actionCard.botId || m.senderBotId,
-            botName: m.actionCard.botName || m.senderName,
-            summary: m.actionCard.actionSummary || m.actionCard.targetName || "需要你的确认",
-          });
-        }
+      if (m.actionCard && m.actionCard.status === "pending" && !seen.has(m.actionCard.id)) {
+        seen.add(m.actionCard.id);
+        list.push({
+          key: `card:${m.actionCard.id}`,
+          threadId: thread.id,
+          actionCardId: m.actionCard.id,
+          botId: m.actionCard.botId || m.senderBotId,
+          botName: m.actionCard.botName || m.senderName,
+          summary: m.actionCard.actionSummary || m.actionCard.targetName || "需要你的确认",
+        });
       }
     }
     return list;
@@ -567,7 +771,44 @@ function RightMenuBody({
     }
   };
 
-  const activeBadgeCount = activeTasks.length + pendingApprovals.length;
+  const pendingWakeups = useMemo(
+    () =>
+      thread
+        ? (snapshot.wakeups ?? []).filter(
+            (w) => w.threadId === thread.id && w.status === "pending",
+          )
+        : [],
+    [snapshot.wakeups, thread],
+  );
+
+  const threadMessages = useMemo(
+    () => (thread ? (snapshot.messagesByThread[thread.id] ?? []) : []),
+    [snapshot.messagesByThread, thread],
+  );
+
+  const handleFireWakeup = async (wakeupId: string) => {
+    if (firingWakeupIds[wakeupId]) return;
+    setFiringWakeupIds((prev) => ({ ...prev, [wakeupId]: true }));
+    try {
+      await desktopApi.fireWakeup(wakeupId);
+      await refreshSnapshot();
+    } finally {
+      setFiringWakeupIds((prev) => ({ ...prev, [wakeupId]: false }));
+    }
+  };
+
+  const handleCancelWakeup = async (wakeupId: string) => {
+    if (cancellingWakeupIds[wakeupId]) return;
+    setCancellingWakeupIds((prev) => ({ ...prev, [wakeupId]: true }));
+    try {
+      await desktopApi.cancelWakeup(wakeupId);
+      await refreshSnapshot();
+    } finally {
+      setCancellingWakeupIds((prev) => ({ ...prev, [wakeupId]: false }));
+    }
+  };
+
+  const activeBadgeCount = activeTasks.length + pendingApprovals.length + pendingWakeups.length;
 
   const groupMemberBots = useMemo(
     () =>
@@ -743,6 +984,7 @@ function RightMenuBody({
 
     const isActiveTask = task.status === "running" || task.status === "waiting_user";
     const isStopping = Boolean(stoppingTaskIds[task.id]);
+    const jumpMessageId = thread ? resolveTaskMessageId(task, threadMessages) : null;
 
     return (
       <div key={task.id} className="flex flex-col">
@@ -831,26 +1073,48 @@ function RightMenuBody({
             </div>
           </button>
 
-          {variant === "active" && isActiveTask ? (
-            <button
-              type="button"
-              disabled={isStopping}
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleStopTaskLine(task.id);
-              }}
-              title="停止此任务"
-              className="tp-press mt-0.5 inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium transition-colors disabled:opacity-50"
-              style={{
-                background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                color: "var(--status-danger)",
-              }}
-            >
-              <Square size={7} fill="currentColor" className="shrink-0" />
-              <span>{isStopping ? "停止中" : "停止"}</span>
-            </button>
-          ) : null}
+          <div className="mt-0.5 flex shrink-0 items-center gap-1">
+            {thread && jumpMessageId ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  dispatchJumpToMessage(thread.id, jumpMessageId);
+                  onClosePopover?.();
+                }}
+                title="跳转到对应消息气泡"
+                className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full border-0 px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span>前往气泡</span>
+                <ArrowUpRight size={10} strokeWidth={2} className="shrink-0" />
+              </button>
+            ) : null}
+
+            {variant === "active" && isActiveTask ? (
+              <button
+                type="button"
+                disabled={isStopping}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleStopTaskLine(task.id);
+                }}
+                title="停止此任务"
+                className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium transition-colors disabled:opacity-50"
+                style={{
+                  background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                  color: "var(--status-danger)",
+                }}
+              >
+                <Square size={7} fill="currentColor" className="shrink-0" />
+                <span>{isStopping ? "停止中" : "停止"}</span>
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {hasDetails && isExpanded ? (
@@ -1118,6 +1382,9 @@ function RightMenuBody({
               </div>
               {pendingApprovals.map((item) => {
                 const approvalBot = item.botId ? botById.get(item.botId) : undefined;
+                const approvalMsgId = item.actionCardId
+                  ? threadMessages.find((m) => m.actionCard?.id === item.actionCardId)?.id ?? null
+                  : null;
                 return (
                   <div
                     key={item.key}
@@ -1126,7 +1393,9 @@ function RightMenuBody({
                     <button
                       type="button"
                       onClick={() => {
-                        if (item.threadId !== activeThreadId) {
+                        if (approvalMsgId) {
+                          dispatchJumpToMessage(item.threadId, approvalMsgId);
+                        } else if (item.threadId !== activeThreadId) {
                           openThread(item.threadId);
                         }
                         onClosePopover?.();
@@ -1185,11 +1454,101 @@ function RightMenuBody({
             </div>
           ) : null}
 
+          {/* Pending Wakeups (待唤醒) */}
+          {pendingWakeups.length > 0 ? (
+            <div className="flex flex-col gap-1 pb-1">
+              <div className="flex items-center justify-between px-2 pt-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                <span className="inline-flex items-center gap-1">
+                  <Bell size={10.5} strokeWidth={2} />
+                  <span>待唤醒</span>
+                </span>
+                <span className="tp-tabular">{pendingWakeups.length}</span>
+              </div>
+              {pendingWakeups.map((w) => {
+                const subBot = botById.get(w.subscriberBotId);
+                const isFiring = Boolean(firingWakeupIds[w.id]);
+                const isCancelling = Boolean(cancellingWakeupIds[w.id]);
+                return (
+                  <div
+                    key={w.id}
+                    className="flex flex-col gap-1.5 rounded-[11px] px-2 py-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                  >
+                    <div className="flex items-start gap-2">
+                      <div className="mt-0.5 shrink-0">
+                        <BotAvatar bot={subBot} size={22} bleed={false} />
+                      </div>
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                            {subBot?.name || w.subscriberBotName}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {formatWakeupTriggerLabel(w)}
+                          </span>
+                        </div>
+                        {w.instruction ? (
+                          <p className="m-0 line-clamp-2 text-[11px] leading-[1.4] text-[var(--ink-tertiary)]">
+                            {w.instruction}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pl-7">
+                      <button
+                        type="button"
+                        disabled={isFiring || isCancelling}
+                        onClick={() => void handleFireWakeup(w.id)}
+                        className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[10.5px] font-medium outline-none transition-opacity hover:opacity-90 disabled:opacity-50"
+                        style={{
+                          background: "var(--accent)",
+                          color: "var(--accent-ink)",
+                        }}
+                      >
+                        <Zap size={10} strokeWidth={2.2} />
+                        <span>{isFiring ? "唤醒中" : "立即唤醒"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isFiring || isCancelling}
+                        onClick={() => void handleCancelWakeup(w.id)}
+                        className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[10.5px] font-normal text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                        style={{ background: "var(--bg-subtle)" }}
+                      >
+                        <X size={10} strokeWidth={2} />
+                        <span>{isCancelling ? "取消中" : "取消"}</span>
+                      </button>
+                      {thread && w.cardMessageId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            dispatchJumpToMessage(thread.id, w.cardMessageId!);
+                            onClosePopover?.();
+                          }}
+                          className="tp-press ml-auto inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                          style={{ background: "var(--bg-subtle)" }}
+                        >
+                          <span>前往气泡</span>
+                          <ArrowUpRight size={10} strokeWidth={2} />
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
           {activeTasks.length > 0 ? (
             <div className="flex flex-col gap-0.5">
               {activeTasks.map((task) => renderTaskCard(task, "active"))}
             </div>
-          ) : pendingApprovals.length === 0 ? (
+          ) : pendingApprovals.length === 0 && pendingWakeups.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-1 px-3 py-5 text-center">
               <span className="text-[12px] text-[var(--ink-muted)]">暂无进行中任务</span>
               {completedTasks.length > 0 ? (

@@ -118,7 +118,10 @@ export function MobileApp({
     [effectiveApiBase, onRefresh],
   );
 
+  const enginesInFlightRef = useRef(false);
   const refreshEngines = useCallback(async () => {
+    if (enginesInFlightRef.current) return;
+    enginesInFlightRef.current = true;
     setEnginesLoading(true);
     try {
       const list = await api.fetchEngines();
@@ -129,17 +132,17 @@ export function MobileApp({
     } catch {
       // Preserve last known cached engines on transient error
     } finally {
+      enginesInFlightRef.current = false;
       setEnginesLoading(false);
     }
   }, [api]);
 
+  const prevConnectionStateRef = useRef<string | null>(null);
   useEffect(() => {
-    void refreshEngines();
-  }, [refreshEngines]);
-
-  // Refresh engines silently whenever connection recovers
-  useEffect(() => {
-    if (connectionState === "connected") {
+    const prev = prevConnectionStateRef.current;
+    prevConnectionStateRef.current = connectionState;
+    // Fetch once on mount, or when transitioning back to connected
+    if (prev === null || (prev !== "connected" && connectionState === "connected")) {
       void refreshEngines();
     }
   }, [connectionState, refreshEngines]);

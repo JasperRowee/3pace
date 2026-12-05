@@ -7,7 +7,19 @@
   --m-subtle: #f3f4f6;
   --m-subtle-hover: #eaecf0;
   --m-card-soft: #fafafa;
-  --m-bubble-user: #f2f3f5;
+  --m-bubble-user: #d9fdd3;
+  --m-bubble-user-border: transparent;
+  --m-bubble-user-ink: #111827;
+  --m-bubble-user-meta: #4e8c5b;
+  --m-bubble-user-shadow: 0 1px 2px rgba(22, 101, 52, 0.06);
+  --m-bubble-human: #ffffff;
+  --m-bubble-human-border: rgba(0, 0, 0, 0.08);
+  --m-bubble-human-shadow: 0 1px 5px rgba(0, 0, 0, 0.045);
+  --m-bubble-bot: #fcfcfd;
+  --m-bubble-bot-border: rgba(0, 0, 0, 0.07);
+  --m-bubble-bot-shadow: 0 1px 4px rgba(0, 0, 0, 0.035);
+  --m-bubble-approval-bg: rgba(245, 158, 11, 0.055);
+  --m-bubble-approval-border: rgba(217, 119, 6, 0.34);
   --m-ink: #111315;
   --m-ink-2: #4a4f57;
   --m-ink-3: #8a8f98;
@@ -49,7 +61,19 @@
   --m-subtle: #1a1d22;
   --m-subtle-hover: #22262d;
   --m-card-soft: #14171c;
-  --m-bubble-user: #1d2127;
+  --m-bubble-user: #183b2b;
+  --m-bubble-user-border: transparent;
+  --m-bubble-user-ink: #ecfdf5;
+  --m-bubble-user-meta: rgba(134, 239, 172, 0.74);
+  --m-bubble-user-shadow: 0 1px 4px rgba(0, 0, 0, 0.26);
+  --m-bubble-human: #1e2025;
+  --m-bubble-human-border: rgba(255, 255, 255, 0.09);
+  --m-bubble-human-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+  --m-bubble-bot: #1c1e23;
+  --m-bubble-bot-border: rgba(255, 255, 255, 0.08);
+  --m-bubble-bot-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+  --m-bubble-approval-bg: rgba(245, 158, 11, 0.08);
+  --m-bubble-approval-border: rgba(245, 158, 11, 0.36);
   --m-ink: #f5f6f8;
   --m-ink-2: #c0c5ce;
   --m-ink-3: #8a8f98;
@@ -163,7 +187,7 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 .tp-mobile-root.tp-duo-wide {
   --m-tabbar-h: 0px;
   --tp-duo-pad-top: calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px)) + 16px);
-  --tp-duo-pad-bottom: calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px);
+  --tp-duo-pad-bottom: max(12px, var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
   --tp-duo-pad-left: calc(max(var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px)) + 18px);
   --tp-duo-pad-right: calc(max(var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px)) + 18px);
   padding-top: var(--tp-duo-pad-top);
@@ -172,9 +196,25 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   padding-right: var(--tp-duo-pad-right);
 }
 
-/* Avoid double safe-area top padding inside duo-wide since root already applies outer top breathing room */
+/* Avoid double safe-area top & bottom padding inside duo-wide since root already applies outer breathing room */
 .tp-mobile-root.tp-duo-wide .tp-safe-top {
   padding-top: 0px;
+}
+
+.tp-mobile-root.tp-duo-wide .tp-safe-bottom {
+  padding-bottom: 0px;
+}
+
+.tp-mobile-root.tp-duo-wide .tp-composer-safe-bottom {
+  padding-bottom: 0px;
+}
+
+.tp-mobile-root.tp-duo-wide .tp-composer-card {
+  margin-bottom: 0px;
+}
+
+.tp-mobile-root.tp-duo-wide .tp-tab-content-pad {
+  padding-bottom: 12px;
 }
 
 .tp-mobile-root.tp-duo-wide.tp-duo-rail-right {
@@ -491,7 +531,7 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   animation: tpSheetUp 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* User Messages: Sleek Right-Aligned Soft #F2F3F5 Pill */
+/* User Messages (Me — Right): Crisp Tactile Bubble with Bottom-Right Timestamp */
 .tp-msg-row-user {
   width: 100%;
   display: flex;
@@ -504,31 +544,364 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   margin-left: auto;
   margin-right: 0;
   max-width: 82%;
-  padding: 10px 14px;
+  padding: 9px 13px 8px;
   border-radius: 18px 18px 4px 18px;
   background: var(--m-bubble-user);
-  color: var(--m-ink);
+  border: 0.5px solid var(--m-bubble-user-border);
+  box-shadow: var(--m-bubble-user-shadow);
+  color: var(--m-bubble-user-ink);
   font-size: 15px;
-  line-height: 1.55;
+  line-height: 1.52;
   word-break: break-word;
   white-space: pre-wrap;
   text-align: left;
   user-select: text;
+  transition: transform 130ms ease, background-color 140ms ease;
 }
 
-/* Bot Messages: Bubble-Free Prose Directly on Pure #FFFFFF Canvas */
+.tp-msg-bubble-user:active {
+  transform: scale(0.99);
+}
+
+/* Human Teammate Messages (Left): True Elevated IM Chat Bubble */
+.tp-msg-row-human {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.tp-msg-bubble-human {
+  width: fit-content;
+  max-width: 100%;
+  padding: 9px 13px 8px;
+  border-radius: 4px 18px 18px 18px;
+  background: var(--m-bubble-human);
+  border: 0.5px solid var(--m-bubble-human-border);
+  box-shadow: var(--m-bubble-human-shadow);
+  color: var(--m-ink);
+  font-size: 15px;
+  line-height: 1.52;
+  word-break: break-word;
+  white-space: pre-wrap;
+  text-align: left;
+  user-select: text;
+  transition: transform 130ms ease, background-color 140ms ease;
+}
+
+.tp-msg-bubble-human:active {
+  transform: scale(0.99);
+}
+
+/* AI Bot Messages (Left): Crisp Airy White Bubble with Delicate Character Accent */
 .tp-msg-row-bot {
   width: 100%;
   display: flex;
   align-items: flex-start;
+  gap: 9px;
+}
+
+.tp-msg-bubble-bot {
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 13px 8px;
+  border-radius: 6px 18px 18px 18px;
+  background: var(--m-bubble-bot);
+  border: 0.5px solid color-mix(in srgb, var(--m-bot-accent, transparent) 16%, var(--m-bubble-bot-border));
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--m-bot-accent, transparent) 38%, transparent), var(--m-bubble-bot-shadow);
+  color: var(--m-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 220ms ease, background-color 220ms ease, box-shadow 220ms ease;
+}
+
+.tp-msg-bubble-bot.is-wide {
+  width: 100%;
+}
+
+/* State 1 — Live Draft Bubble (热聊天气泡) with subtle flowing shimmer border */
+@keyframes tp-m-draft-shimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes tp-m-live-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.84);
+  }
+}
+
+.tp-msg-bubble-bot-live-wrap {
+  width: 100%;
+  padding: 1px;
+  border-radius: 7px 19px 19px 19px;
+  background: linear-gradient(
+    115deg,
+    rgba(22, 163, 74, 0.24),
+    rgba(99, 102, 241, 0.28),
+    rgba(14, 165, 233, 0.24),
+    rgba(22, 163, 74, 0.24)
+  );
+  background-size: 240% 240%;
+  animation: tp-m-draft-shimmer 3.2s ease-in-out infinite;
+}
+
+.tp-msg-bubble-bot-live-inner {
+  width: 100%;
+  padding: 10px 13px 8px;
+  border-radius: 6px 18px 18px 18px;
+  background: var(--m-surface);
+  color: var(--m-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.tp-m-live-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: #16a34a;
+  flex-shrink: 0;
+  animation: tp-m-live-pulse 1.5s ease-in-out infinite;
+}
+
+/* State 2 — Approval Bubble (审批气泡) with warm amber hairline */
+.tp-msg-bubble-bot-approval {
+  width: 100%;
+  padding: 11px 13px 10px;
+  border-radius: 6px 18px 18px 18px;
+  background: var(--m-bubble-approval-bg);
+  border: 1px solid var(--m-bubble-approval-border);
+  color: var(--m-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Quiet bottom-right timestamp inside bubbles */
+.tp-msg-time {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  font-size: 10.5px;
+  line-height: 1.1;
+  color: var(--m-ink-3);
+  margin-top: 4px;
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  white-space: nowrap;
+  align-self: flex-end;
+}
+
+.tp-msg-inline-flow {
+  display: block;
+}
+
+.tp-msg-inline-flow::after {
+  content: "";
+  display: block;
+  clear: both;
+}
+
+.tp-msg-meta-inline {
+  float: right;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 5px 0 -1px 10px;
+  font-size: 10.5px;
+  line-height: 1.1;
+  color: var(--m-ink-3);
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.tp-msg-bottom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 5px;
+}
+
+.tp-msg-bottom-row .tp-reaction-row {
+  margin-top: 0;
+}
+
+.tp-msg-bottom-row .tp-msg-time {
+  margin-top: 0;
+  margin-left: auto;
+}
+
+.tp-msg-bubble-user .tp-msg-time,
+.tp-msg-bubble-user .tp-msg-meta-inline {
+  color: var(--m-bubble-user-meta);
+  opacity: 1;
+}
+
+/* Multi-select message row wrapper */
+.tp-msg-select-wrap {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
   gap: 10px;
+  border-radius: 14px;
+  transition: background-color 140ms ease;
+}
+
+.tp-msg-select-wrap.is-selectable {
+  padding: 4px 6px;
+  margin: -4px -6px;
+  cursor: pointer;
+}
+
+.tp-msg-select-wrap.is-selected {
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.tp-mobile-root[data-theme="dark"] .tp-msg-select-wrap.is-selected {
+  background: rgba(74, 222, 128, 0.11);
+}
+
+.tp-msg-select-check {
+  width: 21px;
+  height: 21px;
+  min-width: 21px;
+  min-height: 21px;
+  margin-top: 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--m-border-strong);
+  background: var(--m-surface);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.tp-msg-select-check.is-checked {
+  border-color: #16a34a;
+  background: #16a34a;
+}
+
+/* Compact Emoji Picker inside Message Action Sheet */
+.tp-emoji-picker-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--m-subtle);
+}
+
+.tp-emoji-picker-tab {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--m-ink-3);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.tp-emoji-picker-tab.is-active {
+  background: var(--m-surface);
+  color: var(--m-ink);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.tp-emoji-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  padding-top: 4px;
+}
+
+.tp-emoji-picker-cell {
+  height: 36px;
+  min-height: 36px;
+  border-radius: 10px;
+  border: 0.5px solid transparent;
+  background: var(--m-card-soft);
+  font-size: 19px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tp-emoji-picker-cell.is-active {
+  border-color: var(--m-border-strong);
+  background: var(--m-subtle-hover);
+}
+
+/* Telegram-style compact emoji reaction pills */
+.tp-reaction-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.tp-reaction-pill {
+  height: 24px;
+  padding: 0 7.5px;
+  border-radius: 999px;
+  border: 0.5px solid var(--m-border);
+  background: var(--m-surface);
+  color: var(--m-ink-2);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 120ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.tp-reaction-pill:active {
+  transform: scale(0.94);
+}
+
+.tp-reaction-pill.is-mine {
+  background: color-mix(in srgb, var(--m-ink) 8%, var(--m-surface));
+  border-color: var(--m-border-strong);
+  color: var(--m-ink);
+  font-weight: 600;
 }
 
 .tp-msg-prose-bot {
   width: 100%;
   color: var(--m-ink);
   font-size: 15px;
-  line-height: 1.72;
+  line-height: 1.65;
   letter-spacing: 0.005em;
   word-break: break-word;
   user-select: text;
@@ -604,16 +977,17 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   overflow-x: auto;
 }
 
-/* Crisp #FAFAFA Action Card */
+/* Crisp Light Action Card (slimmed from heavy gray box) */
 .tp-action-card {
   width: 100%;
-  background: var(--m-card-soft);
-  border: 1px solid var(--m-border);
-  border-radius: 16px;
-  padding: 13px 14px;
+  background: var(--m-surface);
+  border: 0.5px solid var(--m-border);
+  border-radius: 14px;
+  box-shadow: var(--m-card-shadow);
+  padding: 11px 13px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 /* Floating Rounded Composer Card (border-radius: 22px) */
@@ -739,4 +1113,25 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 
 .tp-panel-rise {
   animation: tpPanelRise 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 1.5s highlight pulse when jumping to a message bubble from Tasks panel */
+@keyframes tp-m-msg-jump-highlight {
+  0% {
+    background-color: rgba(245, 158, 11, 0.24);
+    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.16);
+  }
+  45% {
+    background-color: rgba(245, 158, 11, 0.14);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.09);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.tp-m-msg-jump-highlight {
+  border-radius: 14px;
+  animation: tp-m-msg-jump-highlight 1.5s ease-out forwards;
 }

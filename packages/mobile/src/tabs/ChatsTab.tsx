@@ -4,6 +4,7 @@ import type {
   AppBootstrapSnapshot,
   Bot,
   Friend,
+  Message,
   NeedsYouItem,
   ThreadSummary,
 } from "@3pace/shared";
@@ -47,6 +48,36 @@ function formatSpotlightPreview(raw?: string | null): string {
     }
   }
   return text.replace(/\*\*/g, "").replace(/`/g, "");
+}
+
+function extractMessageSnippet(m: Message): string {
+  let text = (m.text ?? "").trim();
+  if (/^\[digest\]/i.test(text)) {
+    const nl = text.indexOf("\n");
+    if (nl >= 0) {
+      text = text.slice(nl + 1).trim();
+    } else {
+      text = "";
+    }
+  }
+  const cleaned = text
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^>\s+/gm, "")
+    .replace(/^[-*•]\s+/gm, "")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned) return cleaned;
+  if (m.attachments && m.attachments.length > 0) {
+    const first = m.attachments[0]!;
+    return first.kind === "image" ? "[图片]" : `[文件] ${first.name}`;
+  }
+  if (m.actionCard) return `[审批] ${m.actionCard.actionSummary || m.actionCard.targetName}`;
+  if (m.liveTaskCard) return `[任务] ${m.liveTaskCard.title}`;
+  if (m.skillShare) return `[技能] ${m.skillShare.name}`;
+  if (m.contextCapsule) return `[引用] ${m.contextCapsule.title}`;
+  return "";
 }
 
 export function ChatsTab({
@@ -108,17 +139,50 @@ export function ChatsTab({
   }, [snapshot.inbox, pendingApprovals]);
 
   const normalizedThreads = useMemo(() => {
+    const localIds = new Set([snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v)));
     return snapshot.threads
-      .map((t) => ({
-        ...t,
-        hidden: hiddenOverrides[t.id] ?? t.hidden,
-        pinned: pinnedOverrides[t.id] ?? t.pinned,
-      }))
+      .map((t) => {
+        const threadMsgs = snapshot.messagesByThread[t.id] ?? [];
+        let computedPreview = "";
+        let computedAt = t.lastMessageAt;
+        for (let i = threadMsgs.length - 1; i >= 0; i--) {
+          const m = threadMsgs[i];
+          if (!m || m.role === "system") continue;
+          const snippet = extractMessageSnippet(m);
+          if (!snippet) continue;
+          if (t.kind === "group") {
+            let senderPrefix = "";
+            if (m.role === "bot") {
+              senderPrefix =
+                (m.senderBotId ? botMap.get(m.senderBotId)?.name : undefined) ||
+                m.senderName ||
+                "AI";
+            } else if (m.role === "user") {
+              const isMe = !m.senderUserId || localIds.has(m.senderUserId);
+              senderPrefix = isMe
+                ? "我"
+                : friendMap.get(m.senderUserId!)?.name || m.senderName || "好友";
+            }
+            computedPreview = senderPrefix ? `${senderPrefix}: ${snippet}` : snippet;
+          } else {
+            computedPreview = snippet;
+          }
+          computedAt = Math.max(t.lastMessageAt, m.createdAt);
+          break;
+        }
+        return {
+          ...t,
+          lastMessagePreview: computedPreview || t.lastMessagePreview || "还没有消息",
+          lastMessageAt: computedAt,
+          hidden: hiddenOverrides[t.id] ?? t.hidden,
+          pinned: pinnedOverrides[t.id] ?? t.pinned,
+        };
+      })
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return b.lastMessageAt - a.lastMessageAt;
       });
-  }, [snapshot.threads, hiddenOverrides, pinnedOverrides]);
+  }, [snapshot.threads, snapshot.messagesByThread, snapshot.me.id, snapshot.me.irohNodeId, botMap, friendMap, hiddenOverrides, pinnedOverrides]);
 
   const assistantBot = useMemo(() => {
     if (snapshot.me.assistantBotId) {

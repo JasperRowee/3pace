@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ImPluginId, ImPluginStatus } from "@3pace/shared";
+import type { ImPluginId, ImPluginSetupGuide, ImPluginStatus } from "@3pace/shared";
 import { ensureOpenCodeHarnessOnDemand, resolveCliBinary, resolveUserShellPath } from "../ai/engines.ts";
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +35,7 @@ interface ImPluginDefinition {
   npmInstallSpec?: string;
   installCommand?: string;
   notes: string;
+  setupGuide: ImPluginSetupGuide;
 }
 
 const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
@@ -46,6 +47,15 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     packageName: "macos-messages-db",
     domain: null,
     notes: "macOS 零安装即用，直接只读检索 ~/Library/Messages/chat.db（需授予完全磁盘访问权限）",
+    setupGuide: {
+      portalUrl: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+      portalLabel: "打开 macOS 完全磁盘访问设置",
+      steps: [
+        "打开 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」",
+        "勾选 3pace（或运行 3pace 的终端应用），重启应用使权限生效",
+        "返回此处点击「连接」，自动只读验证 ~/Library/Messages/chat.db",
+      ],
+    },
   },
   {
     id: "feishu",
@@ -58,6 +68,15 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     npmInstallSpec: "@larksuite/cli",
     installCommand: "npm install -g @larksuite/cli",
     notes: "官方 @larksuite/cli 国内飞书域名 (--domain feishu)，完全独立于 Composio，按需安装",
+    setupGuide: {
+      portalUrl: "https://open.feishu.cn/app",
+      portalLabel: "飞书开放平台",
+      steps: [
+        "前往飞书开放平台（open.feishu.cn/app）创建企业自建应用",
+        "在「凭证与基础信息」复制 App ID 与 App Secret，并在「权限管理」开通消息读取权限",
+        "点击「安装」安装官方 @larksuite/cli，填入 App ID 与 App Secret 后点击「登录连接」完成浏览器 OAuth 授权",
+      ],
+    },
   },
   {
     id: "lark",
@@ -70,6 +89,15 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     npmInstallSpec: "@larksuite/cli",
     installCommand: "npm install -g @larksuite/cli",
     notes: "官方 @larksuite/cli 海外版独立域名 (--domain lark)，可与国内飞书并存，完全独立于 Composio",
+    setupGuide: {
+      portalUrl: "https://open.larksuite.com/app",
+      portalLabel: "Lark Open Platform",
+      steps: [
+        "前往 Lark 开放平台（open.larksuite.com/app）创建应用",
+        "复制 App ID 与 App Secret，并开通 IM 消息读取相关权限",
+        "点击「安装」后填入凭据并完成浏览器 OAuth 授权，与国内飞书配置完全隔离",
+      ],
+    },
   },
   {
     id: "slack",
@@ -81,6 +109,15 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     npmInstallSpec: "@modelcontextprotocol/server-slack",
     installCommand: "npx -y @modelcontextprotocol/server-slack",
     notes: "通过 MCP 检索 Slack 工作区频道、讨论串与历史消息",
+    setupGuide: {
+      portalUrl: "https://api.slack.com/apps",
+      portalLabel: "Slack API Apps",
+      steps: [
+        "前往 api.slack.com/apps 创建 Slack App 并关联目标工作区",
+        "在「OAuth & Permissions」添加 channels:history、groups:history、im:history 等只读权限",
+        "安装到工作区后复制 xoxb- 或 xoxp- Token，粘贴到此处点击「登录连接」实时验证",
+      ],
+    },
   },
   {
     id: "discord",
@@ -92,28 +129,51 @@ const IM_PLUGIN_CATALOG: readonly ImPluginDefinition[] = [
     npmInstallSpec: "discord-mcp",
     installCommand: "npx -y discord-mcp",
     notes: "通过 MCP 连接 Discord 服务器频道、私信与历史记录",
+    setupGuide: {
+      portalUrl: "https://discord.com/developers/applications",
+      portalLabel: "Discord Developer Portal",
+      steps: [
+        "前往 discord.com/developers/applications 创建 Application 并添加 Bot",
+        "在 Bot 页面开启 Message Content Intent，并通过 OAuth2 链接将 Bot 邀请到目标服务器",
+        "复制 Bot Token 粘贴到此处点击「登录连接」，自动调用 Discord API 验证身份",
+      ],
+    },
   },
   {
     id: "telegram",
     name: "Telegram",
-    subtitle: "MTProto 个人号协议 MCP",
+    subtitle: "Bot API 即时连接 · 免验证码读取群聊与私聊消息",
     transport: "mcp",
-    packageName: "telegram-mcp",
+    packageName: "telegram-bot-api",
     domain: null,
-    npmInstallSpec: "telegram-mcp",
-    installCommand: "npx -y telegram-mcp",
-    notes: "MTProto 个人号协议，支持全部私聊/群聊历史与文件",
+    notes: "原生支持 Telegram Bot API（@BotFather），免 OTP 实时校验 Token 并缓存读取群聊/私聊消息",
+    setupGuide: {
+      portalUrl: "https://t.me/BotFather",
+      portalLabel: "打开 @BotFather",
+      steps: [
+        "在 Telegram 中打开 @BotFather（t.me/BotFather），发送 /newbot 创建机器人并复制 Bot Token",
+        "如需读取群消息，将机器人拉入目标群并在 @BotFather 中执行 /setprivacy 选择 Disable",
+        "粘贴 Bot Token 点击「登录连接」即时通过 Telegram 官方 getMe 接口校验并启用消息读取（个人号 MTProto API 凭据可另行在 my.telegram.org 申请）",
+      ],
+    },
   },
   {
     id: "whatsapp",
     name: "WhatsApp",
-    subtitle: "多端扫码配对 MCP 桥接",
+    subtitle: "本地桌面端 / 开源桥接配对",
     transport: "mcp",
-    packageName: "whatsapp-mcp",
+    packageName: "whatsapp-bridge",
     domain: null,
-    npmInstallSpec: "@lharries/whatsapp-mcp",
-    installCommand: "npx -y @lharries/whatsapp-mcp",
-    notes: "多端扫码配对，本机 SQLite 同步消息与媒体",
+    notes: "需在本地运行 WhatsApp Desktop 或开源 WhatsApp 桥接服务完成手机扫码配对（不提供虚假 npm 安装包）",
+    setupGuide: {
+      portalUrl: "https://www.whatsapp.com/download",
+      portalLabel: "WhatsApp 桌面端",
+      steps: [
+        "WhatsApp 官方未提供开放读取个人消息的 Bot API，需在本地运行 WhatsApp Desktop 或开源 WhatsApp 桥接（如 Go/Python whatsapp-mcp 桥接）",
+        "在本地桥接中完成手机端扫码配对，生成本地 SQLite 会话库（~/.whatsapp-mcp/store/messages.db）",
+        "完成扫码配对后返回此处点击「连接」，3pace 将自动检测本地已配对数据库",
+      ],
+    },
   },
 ] as const;
 
@@ -131,6 +191,7 @@ export interface ImPluginLoginPayload {
   appId?: string;
   appSecret?: string;
   token?: string;
+  botToken?: string;
   apiId?: string;
   apiHash?: string;
   phone?: string;
@@ -151,6 +212,7 @@ interface ImPluginSecretEntry {
   appId?: string;
   appSecret?: string;
   token?: string;
+  botToken?: string;
   apiId?: string;
   apiHash?: string;
   phone?: string;
@@ -372,6 +434,10 @@ function buildPluginStatus(
       installed = false;
       binaryPath = null;
     }
+  } else if (def.id === "telegram") {
+    // Built-in Telegram Bot API support (no external npm package required)
+    installed = true;
+    binaryPath = "telegram-bot-api";
   } else if (def.transport === "mcp") {
     const localPkg = resolveInstalledMcpPackagePath(dataDir, def);
     if (localPkg) {
@@ -395,6 +461,7 @@ function buildPluginStatus(
     accountLabel: persisted?.accountLabel ?? null,
     notes: def.notes,
     ...(def.installCommand ? { installCommand: def.installCommand } : {}),
+    setupGuide: def.setupGuide,
     lastCheckedAt: persisted?.lastCheckedAt ?? Date.now(),
   };
 }
@@ -570,6 +637,32 @@ export async function installImPlugin(
         error: "无法读取 ~/Library/Messages/chat.db，请在 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权后重试",
       };
     }
+  }
+
+  if (def.id === "telegram") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    persisted.plugins.telegram = {
+      ...persisted.plugins.telegram,
+      installed: true,
+      enabled: true,
+      binaryPath: "telegram-bot-api",
+      lastCheckedAt: now,
+    };
+    savePersistedImPlugins(dataDir, persisted);
+    return {
+      ok: true,
+      plugin: buildPluginStatus(dataDir, def, persisted.plugins.telegram),
+      output: "Telegram Bot API 已内置就绪，请填入 @BotFather 获取的 Bot Token 完成连接",
+    };
+  }
+
+  if (def.id === "whatsapp") {
+    const persisted = loadPersistedImPlugins(dataDir);
+    return {
+      ok: false,
+      plugin: buildPluginStatus(dataDir, def, persisted.plugins.whatsapp),
+      error: "WhatsApp 暂不支持自动安装，需在本地运行 WhatsApp Desktop 或开源 WhatsApp 桥接服务完成手机扫码配对（请参考配置指引）",
+    };
   }
 
   if (installingSet.has(def.id)) {
@@ -1411,108 +1504,151 @@ export async function startImPluginLogin(
   if (def.id === "telegram") {
     const persisted = loadPersistedImPlugins(dataDir);
     const prev = persisted.plugins.telegram ?? {};
-    const apiId = typeof payload?.apiId === "string" ? payload.apiId.trim() : "";
-    const apiHash = typeof payload?.apiHash === "string" ? payload.apiHash.trim() : "";
-    const rawPhone = typeof payload?.phone === "string" ? payload.phone.trim() : "";
-    const phone = rawPhone.replace(/[\s\-()]+/g, "");
+    const botToken = (
+      typeof payload?.botToken === "string"
+        ? payload.botToken
+        : typeof payload?.token === "string"
+          ? payload.token
+          : typeof payload?.credential === "string"
+            ? payload.credential
+            : ""
+    ).trim();
 
-    if (!apiId || !/^\d+$/.test(apiId)) {
+    if (!botToken) {
+      const hasLegacyFields = Boolean(
+        (typeof payload?.apiId === "string" && payload.apiId.trim()) ||
+          (typeof payload?.apiHash === "string" && payload.apiHash.trim()) ||
+          (typeof payload?.phone === "string" && payload.phone.trim()),
+      );
       return {
         ok: false,
         needsConfig: true,
-        message: "请填入有效的 Telegram API ID（纯数字，可在 my.telegram.org 获取）。",
-        error: "invalid_telegram_api_id",
-        plugin: buildPluginStatus(dataDir, def, prev),
-      };
-    }
-    if (!/^[0-9a-fA-F]{32}$/.test(apiHash)) {
-      return {
-        ok: false,
-        needsConfig: true,
-        message: "请填入有效的 Telegram API Hash（32 位十六进制字符）。",
-        error: "invalid_telegram_api_hash",
-        plugin: buildPluginStatus(dataDir, def, prev),
-      };
-    }
-    if (!/^\+[1-9]\d{6,14}$/.test(phone)) {
-      return {
-        ok: false,
-        needsConfig: true,
-        message: "请填入 E.164 格式手机号（例如 +8613800138000 或 +14155552671）。",
-        error: "invalid_telegram_phone",
+        message: hasLegacyFields
+          ? "Telegram 个人号 MTProto 无法免验证码直连。请改用 @BotFather 获取 Bot Token（打开 t.me/BotFather 发送 /newbot），填入即可免 OTP 即时验证并读取消息。"
+          : "请填入从 Telegram @BotFather 获取的 Bot Token（格式如 123456:ABC-DEF...），无需验证码即可即时连接。",
+        error: "请提供有效的 Telegram Bot Token",
         plugin: buildPluginStatus(dataDir, def, prev),
       };
     }
 
-    const secretsFile = loadImPluginSecrets(dataDir);
-    secretsFile.secrets.telegram = {
-      apiId,
-      apiHash,
-      phone,
-      updatedAt: now,
-    };
-    saveImPluginSecrets(dataDir, secretsFile);
+    const telegramApiBase = (
+      process.env.THREE_PACE_TELEGRAM_API_BASE?.trim() || "https://api.telegram.org"
+    ).replace(/\/+$/, "");
 
-    const computedLabel = labelInput || phone;
-    persisted.plugins.telegram = {
-      ...prev,
-      enabled: true,
-      connected: true,
-      accountLabel: computedLabel,
-      lastCheckedAt: now,
-    };
-    savePersistedImPlugins(dataDir, persisted);
+    try {
+      const res = await fetch(`${telegramApiBase}/bot${encodeURIComponent(botToken)}/getMe`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        description?: string;
+        result?: {
+          id?: number | string;
+          is_bot?: boolean;
+          first_name?: string;
+          username?: string;
+        };
+      };
+      if (!res.ok || !data.ok || !data.result) {
+        const tgErr =
+          typeof data.description === "string" && data.description.trim()
+            ? data.description.trim()
+            : res.status === 401 || res.status === 404
+              ? "Bot Token 无效或已被吊销"
+              : `HTTP ${res.status}`;
+        persisted.plugins.telegram = {
+          ...prev,
+          installed: true,
+          connected: false,
+          lastCheckedAt: now,
+        };
+        savePersistedImPlugins(dataDir, persisted);
+        return {
+          ok: false,
+          needsConfig: true,
+          message: `Telegram Bot Token 验证失败：${tgErr}`,
+          error: tgErr,
+          plugin: buildPluginStatus(dataDir, def, persisted.plugins.telegram),
+        };
+      }
 
-    return {
-      ok: true,
-      message: `Telegram MTProto 凭据已安全保存（${computedLabel}），配对状态已就绪。`,
-      plugin: buildPluginStatus(dataDir, def, persisted.plugins.telegram),
-    };
+      const username = typeof data.result.username === "string" ? data.result.username.trim() : "";
+      const firstName = typeof data.result.first_name === "string" ? data.result.first_name.trim() : "";
+      const userId = data.result.id !== undefined ? String(data.result.id) : undefined;
+      const computedLabel =
+        labelInput || (username ? `@${username}` : firstName || "Telegram Bot");
+
+      const secretsFile = loadImPluginSecrets(dataDir);
+      secretsFile.secrets.telegram = {
+        botToken,
+        token: botToken,
+        username: username || undefined,
+        userId,
+        updatedAt: now,
+      };
+      saveImPluginSecrets(dataDir, secretsFile);
+
+      persisted.plugins.telegram = {
+        ...prev,
+        installed: true,
+        enabled: true,
+        connected: true,
+        binaryPath: "telegram-bot-api",
+        accountLabel: computedLabel,
+        lastCheckedAt: now,
+      };
+      savePersistedImPlugins(dataDir, persisted);
+
+      return {
+        ok: true,
+        message: `Telegram Bot 验证成功，已连接 ${computedLabel}。`,
+        plugin: buildPluginStatus(dataDir, def, persisted.plugins.telegram),
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        message: `无法连接 Telegram Bot API：${errMsg}`,
+        error: errMsg,
+        plugin: buildPluginStatus(dataDir, def, prev),
+      };
+    }
   }
 
   // WhatsApp local pairing bridge — verify real local bridge & paired QR session exist; never fake connected=true
   const persisted = loadPersistedImPlugins(dataDir);
   const prev = persisted.plugins.whatsapp ?? {};
-  const bridgePkgPath = resolveInstalledMcpPackagePath(dataDir, def);
   const sessionCandidates = [
     path.join(dataDir, "whatsapp-session", "whatsapp.db"),
     path.join(dataDir, "whatsapp-session", "messages.db"),
     path.join(os.homedir(), ".whatsapp-mcp", "store", "whatsapp.db"),
     path.join(os.homedir(), ".whatsapp-mcp", "store", "messages.db"),
-    ...(bridgePkgPath
-      ? [
-          path.join(bridgePkgPath, "store", "whatsapp.db"),
-          path.join(bridgePkgPath, "store", "messages.db"),
-        ]
-      : []),
   ];
-  const hasPairedSession = Boolean(
-    bridgePkgPath &&
-      sessionCandidates.some((fp) => {
-        try {
-          return fs.existsSync(fp) && fs.statSync(fp).size > 0;
-        } catch {
-          return false;
-        }
-      }),
-  );
+  const matchedSessionDb = sessionCandidates.find((fp) => {
+    try {
+      return fs.existsSync(fp) && fs.statSync(fp).size > 0;
+    } catch {
+      return false;
+    }
+  });
+  const hasPairedSession = Boolean(matchedSessionDb);
 
   if (!hasPairedSession) {
     persisted.plugins.whatsapp = {
       ...prev,
-      ...(bridgePkgPath ? { installed: true, binaryPath: bridgePkgPath } : {}),
       connected: false,
       lastCheckedAt: now,
     };
     savePersistedImPlugins(dataDir, persisted);
-    const missingHint = bridgePkgPath
-      ? "未检测到已扫码配对的 WhatsApp 本地桥接会话。请先在终端启动本地 WhatsApp MCP 桥接并完成手机扫码配对后再点击连接。"
-      : "尚未安装 WhatsApp 本地 MCP 桥接且无已扫码会话。请先点击「安装」，启动本地 WhatsApp 桥接完成手机扫码配对后再连接。";
+    const missingHint =
+      "WhatsApp 需要先在本地运行 WhatsApp Desktop 或开源 WhatsApp 桥接服务并完成手机扫码配对（生成 ~/.whatsapp-mcp/store/messages.db 后再点击连接）。";
     return {
       ok: false,
       needsConfig: true,
       message: missingHint,
-      error: "whatsapp_qr_bridge_required",
+      error: "未检测到本地 WhatsApp 扫码配对会话，请先配置本地桥接服务",
       plugin: buildPluginStatus(dataDir, def, persisted.plugins.whatsapp),
     };
   }
@@ -1530,7 +1666,7 @@ export async function startImPluginLogin(
   persisted.plugins.whatsapp = {
     ...prev,
     installed: true,
-    binaryPath: bridgePkgPath,
+    binaryPath: matchedSessionDb ?? null,
     enabled: true,
     connected: true,
     accountLabel: deviceLabel,
@@ -1829,6 +1965,189 @@ async function queryLarkCliMessages(
   }
 }
 
+interface TelegramUpdatesCache {
+  lastUpdateId: number;
+  messages: ImPluginMessageItem[];
+}
+
+function getTelegramUpdatesCachePath(dataDir: string): string {
+  return path.join(dataDir, "telegram-updates-cache.json");
+}
+
+function loadTelegramUpdatesCache(dataDir: string): TelegramUpdatesCache {
+  const fp = getTelegramUpdatesCachePath(dataDir);
+  if (!fs.existsSync(fp)) return { lastUpdateId: 0, messages: [] };
+  try {
+    const raw = JSON.parse(fs.readFileSync(fp, "utf8")) as Partial<TelegramUpdatesCache>;
+    return {
+      lastUpdateId: typeof raw.lastUpdateId === "number" && Number.isFinite(raw.lastUpdateId) ? raw.lastUpdateId : 0,
+      messages: Array.isArray(raw.messages) ? raw.messages : [],
+    };
+  } catch {
+    return { lastUpdateId: 0, messages: [] };
+  }
+}
+
+function saveTelegramUpdatesCache(dataDir: string, cache: TelegramUpdatesCache): void {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const fp = getTelegramUpdatesCachePath(dataDir);
+  fs.writeFileSync(fp, `${JSON.stringify(cache, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(fp, 0o600);
+  } catch {
+    // ignore on non-posix
+  }
+}
+
+async function queryTelegramMessages(
+  dataDir: string,
+  status: ImPluginStatus,
+  query: string,
+  limit: number,
+): Promise<ImPluginMessagesResult> {
+  const secrets = loadImPluginSecrets(dataDir);
+  const botToken = secrets.secrets.telegram?.botToken?.trim() || secrets.secrets.telegram?.token?.trim() || "";
+  if (!botToken) {
+    return {
+      ok: false,
+      pluginId: "telegram",
+      transport: status.transport,
+      installed: true,
+      enabled: status.enabled,
+      connected: false,
+      messages: [],
+      count: 0,
+      hint: "请先在「设置 → IM 插件」中使用 @BotFather 获取的 Bot Token 完成 Telegram 连接。",
+    };
+  }
+
+  const cache = loadTelegramUpdatesCache(dataDir);
+  const telegramApiBase = (
+    process.env.THREE_PACE_TELEGRAM_API_BASE?.trim() || "https://api.telegram.org"
+  ).replace(/\/+$/, "");
+  const offsetParam = cache.lastUpdateId > 0 ? `&offset=${cache.lastUpdateId + 1}` : "";
+
+  try {
+    const res = await fetch(
+      `${telegramApiBase}/bot${encodeURIComponent(botToken)}/getUpdates?limit=100&timeout=0${offsetParam}`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: Array<Record<string, unknown>>;
+    };
+    if (!res.ok || !data.ok) {
+      const errMsg = data.description || `HTTP ${res.status}`;
+      return {
+        ok: false,
+        pluginId: "telegram",
+        transport: status.transport,
+        installed: true,
+        enabled: status.enabled,
+        connected: status.connected,
+        messages: [],
+        count: 0,
+        error: errMsg,
+        hint: `读取 Telegram 消息失败：${errMsg}`,
+      };
+    }
+
+    const updates = Array.isArray(data.result) ? data.result : [];
+    let maxUpdateId = cache.lastUpdateId;
+    const byId = new Map<string, ImPluginMessageItem>();
+    for (const existing of cache.messages) {
+      byId.set(existing.id, existing);
+    }
+
+    for (const upd of updates) {
+      const updateId = typeof upd.update_id === "number" ? upd.update_id : 0;
+      if (updateId > maxUpdateId) maxUpdateId = updateId;
+
+      const msgObj = (upd.message ?? upd.channel_post ?? upd.edited_message) as Record<string, unknown> | undefined;
+      if (!msgObj || typeof msgObj !== "object") continue;
+
+      const text =
+        (typeof msgObj.text === "string" && msgObj.text.trim()) ||
+        (typeof msgObj.caption === "string" && msgObj.caption.trim()) ||
+        "";
+      if (!text) continue;
+
+      const from = msgObj.from && typeof msgObj.from === "object" ? (msgObj.from as Record<string, unknown>) : null;
+      const chatObj = msgObj.chat && typeof msgObj.chat === "object" ? (msgObj.chat as Record<string, unknown>) : null;
+
+      const fromUsername = typeof from?.username === "string" && from.username.trim() ? `@${from.username.trim()}` : "";
+      const fromFullName = [from?.first_name, from?.last_name]
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .join(" ")
+        .trim();
+      const chatTitle =
+        (typeof chatObj?.title === "string" && chatObj.title.trim()) ||
+        (typeof chatObj?.username === "string" && chatObj.username.trim() ? `@${chatObj.username.trim()}` : "") ||
+        (chatObj?.id !== undefined ? String(chatObj.id) : "");
+
+      const sender = fromFullName || fromUsername || chatTitle || "Telegram User";
+      const msgId = `${chatObj?.id ?? "chat"}_${msgObj.message_id ?? updateId}`;
+      const ts =
+        typeof msgObj.date === "number" && Number.isFinite(msgObj.date)
+          ? new Date(msgObj.date * 1000).toISOString()
+          : null;
+
+      byId.set(msgId, {
+        id: msgId,
+        sender,
+        chat: chatTitle || null,
+        text,
+        timestamp: ts,
+        source: "telegram",
+      });
+    }
+
+    const merged = Array.from(byId.values())
+      .sort((a, b) => (b.timestamp ?? "").localeCompare(a.timestamp ?? ""))
+      .slice(0, 500);
+
+    if (updates.length > 0 || maxUpdateId !== cache.lastUpdateId) {
+      saveTelegramUpdatesCache(dataDir, { lastUpdateId: maxUpdateId, messages: merged });
+    }
+
+    const lowerQuery = query.trim().toLowerCase();
+    const filtered = lowerQuery
+      ? merged.filter((m) => `${m.text} ${m.sender} ${m.chat ?? ""}`.toLowerCase().includes(lowerQuery))
+      : merged;
+    const sliced = filtered.slice(0, limit);
+
+    return {
+      ok: true,
+      pluginId: "telegram",
+      transport: status.transport,
+      installed: true,
+      enabled: status.enabled,
+      connected: true,
+      messages: sliced,
+      count: sliced.length,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      pluginId: "telegram",
+      transport: status.transport,
+      installed: true,
+      enabled: status.enabled,
+      connected: status.connected,
+      messages: [],
+      count: 0,
+      error: errMsg,
+      hint: `无法拉取 Telegram 消息：${errMsg}`,
+    };
+  }
+}
+
 export async function queryImPluginMessages(
   dataDir: string,
   id: ImPluginId,
@@ -1848,7 +2167,11 @@ export async function queryImPluginMessages(
     return queryLarkCliMessages(status, def.domain ?? def.id, query, limit);
   }
 
-  // MCP-based plugins: whatsapp, telegram, slack, discord
+  if (def.id === "telegram") {
+    return queryTelegramMessages(dataDir, status, query, limit);
+  }
+
+  // MCP-based plugins: whatsapp, slack, discord
   if (!status.installed) {
     return {
       ok: false,
@@ -1859,7 +2182,9 @@ export async function queryImPluginMessages(
       connected: false,
       messages: [],
       count: 0,
-      hint: `${def.name} 插件尚未安装，请先点击安装（${def.installCommand}）。`,
+      hint: def.installCommand
+        ? `${def.name} 插件尚未安装，请先点击安装（${def.installCommand}）。`
+        : `${def.name} 需要本地桥接服务完成配对后才能读取消息，请查看配置指引。`,
     };
   }
 

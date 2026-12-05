@@ -83,7 +83,7 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
           migrated = true;
         }
         const tpl = defaultBuiltInById.get(sk.id);
-        if (tpl && (!Array.isArray(sk.modelRules) || sk.modelRules.length < 3)) {
+        if (tpl && (!Array.isArray(sk.modelRules) || sk.modelRules.length < 4)) {
           const existingTargets = new Set((sk.modelRules ?? []).map((r) => `${r.targetType}:${r.targetValue}`));
           const nextRules = [...(sk.modelRules ?? [])];
           for (const rule of tpl.modelRules ?? []) {
@@ -110,19 +110,19 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
   }
 
   if (Array.isArray(snap.thinkingPresets)) {
+    const hasRedundantNone = snap.thinkingPresets.some((p) => p?.id === "preset_none");
     const hasLegacyBuiltIn = snap.thinkingPresets.some(
       (p) =>
         Boolean(p && typeof p === "object") &&
         (LEGACY_BUILTIN_PRESET_IDS.has(p.id) ||
-          (p.isBuiltIn === true && p.id !== "preset_none" && p.id !== "preset_all_in") ||
+          (p.isBuiltIn === true && p.id !== "preset_all_in") ||
           /super\s*powers?/i.test(String(p.name ?? "")) ||
           p.name === "全栈严谨模式" ||
           p.name === "轻量快反"),
     );
 
-    if (hasLegacyBuiltIn) {
-      const [defaultNone, defaultAllIn] = createDefaultThinkingPresets(now);
-      const existingNone = snap.thinkingPresets.find((p) => p.id === "preset_none");
+    if (hasLegacyBuiltIn || hasRedundantNone) {
+      const [defaultAllIn] = createDefaultThinkingPresets(now);
       const existingAllIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
       const customPresets = snap.thinkingPresets.filter(
         (p) =>
@@ -137,7 +137,6 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
           p.name !== "轻量快反",
       );
       snap.thinkingPresets = [
-        existingNone ?? defaultNone!,
         existingAllIn ?? defaultAllIn!,
         ...customPresets,
       ];
@@ -145,7 +144,7 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
     } else {
       const allIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
       if (allIn && allIn.isBuiltIn) {
-        const [, defaultAllIn] = createDefaultThinkingPresets(now);
+        const [defaultAllIn] = createDefaultThinkingPresets(now);
         allIn.slotSkillMap ??= {};
         for (const [slot, skId] of Object.entries(defaultAllIn!.slotSkillMap)) {
           if (!(slot in allIn.slotSkillMap) && skId && snap.skills?.some((s) => s.id === skId)) {
@@ -157,13 +156,19 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
     }
   }
 
-  if (snap.activeThinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(snap.activeThinkingPresetId)) {
+  if (snap.activeThinkingPresetId === "preset_none") {
+    snap.activeThinkingPresetId = null;
+    migrated = true;
+  } else if (snap.activeThinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(snap.activeThinkingPresetId)) {
     snap.activeThinkingPresetId = "preset_all_in";
     migrated = true;
   }
   if (Array.isArray(snap.groups)) {
     for (const grp of snap.groups) {
-      if (grp?.thinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(grp.thinkingPresetId)) {
+      if (grp?.thinkingPresetId === "preset_none") {
+        grp.thinkingPresetId = null;
+        migrated = true;
+      } else if (grp?.thinkingPresetId && LEGACY_BUILTIN_PRESET_IDS.has(grp.thinkingPresetId)) {
         grp.thinkingPresetId = "preset_all_in";
         migrated = true;
       }
@@ -292,6 +297,7 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
 
   snap.taskLines ??= [];
   snap.inbox ??= [];
+  snap.wakeups ??= [];
   return migratedPresetsOrSkills;
 }
 
@@ -347,7 +353,7 @@ function pruneOrphanedNeedsYou(snap: AppBootstrapSnapshot): boolean {
 const ENTITY_COLLECTIONS = [
   "friends", "projects", "bots", "groups", "threads", "needsYou", "taskLines",
   "reviewDiffs", "artifacts", "processes", "docs", "mountedFolders",
-  "miniApps", "routines", "skills", "thinkingPresets", "workflows", "mcpServers", "models", "inbox",
+  "miniApps", "routines", "skills", "thinkingPresets", "workflows", "mcpServers", "models", "inbox", "wakeups",
 ] as const;
 
 export interface PendingCardOp {

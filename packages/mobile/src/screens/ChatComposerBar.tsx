@@ -33,6 +33,8 @@ export interface ChatComposerBarProps {
   onCancelReply?: () => void;
   workMode?: MobileComposerWorkMode;
   onWorkModeChange?: (mode: MobileComposerWorkMode) => void;
+  loopEnabled?: boolean;
+  loopMaxRounds?: number | null;
   onUploadAttachment?: (file: File) => Promise<ChatAttachment | null>;
   onStop?: () => void;
   /** Integrated upward-growing drawer rendered inside the composer rounded card */
@@ -45,7 +47,12 @@ export interface ChatComposerBarProps {
     text: string,
     capsule: FileContextCapsule | null,
     attachments?: ChatAttachment[],
-    opts?: { replyToId?: string | null; workMode?: MobileComposerWorkMode },
+    opts?: {
+      replyToId?: string | null;
+      workMode?: MobileComposerWorkMode;
+      loopEnabled?: boolean;
+      loopMaxRounds?: number | null;
+    },
   ) => void;
 }
 
@@ -72,6 +79,8 @@ export function ChatComposerBar({
   onCancelReply,
   workMode: controlledWorkMode,
   onWorkModeChange,
+  loopEnabled = false,
+  loopMaxRounds = 10,
   onUploadAttachment,
   onStop,
   topDrawer,
@@ -206,6 +215,8 @@ export function ChatComposerBar({
     onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined, {
       replyToId: replyingTo?.id ?? null,
       workMode,
+      loopEnabled,
+      loopMaxRounds,
     });
     setDraft("");
     setAttachedCapsule(null);

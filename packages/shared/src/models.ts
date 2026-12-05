@@ -142,7 +142,7 @@ export type ModelPlatformId =
   | "hunyuan"
   | "doubao";
 
-export type ModelFamily = "claude" | "gpt" | "gemini";
+export type ModelFamily = "claude" | "gpt" | "gemini" | "grok";
 
 export function detectModelPlatform(model?: string | null, engine?: AiEngineId | string | null, vendor?: string | null): ModelPlatformId {
   const m = (model ?? "").toLowerCase();
@@ -195,6 +195,9 @@ export function detectModelFamily(model?: string | null, engine?: AiEngineId | s
   }
   if (m.includes("gemini") || e === "gemini" || e === "antigravity" || e === "antigravity-acp") {
     return "gemini";
+  }
+  if (m.includes("grok") || e === "grok") {
+    return "grok";
   }
   return "gpt";
 }
@@ -386,11 +389,14 @@ export interface CoreWorkflowRhythm {
 
 export type DiscussionStyleId =
   | "auto"
+  | "listen_collect"
+  | "research_first"
+  | "interview"
   | "free"
   | "listen"
-  | "research_first"
-  | "parallel"
-  | "interview";
+  | "parallel";
+
+export type DiscussionStyle = DiscussionStyleId;
 
 export interface DiscussionChannelState {
   enabled: boolean;
@@ -456,6 +462,49 @@ export interface LiveTaskBlindResult {
   }>;
 }
 
+export type WakeupTriggerKind = "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay";
+
+export interface AgentWakeup {
+  id: string;
+  threadId: string;
+  subscriberBotId: string;
+  subscriberBotName: string;
+  triggerKind: WakeupTriggerKind;
+  targetBotId?: string | null;
+  targetBotName?: string | null;
+  targetProcessId?: string | null;
+  targetFilePath?: string | null;
+  triggerAt?: number | null;
+  instruction: string;
+  status: "pending" | "fired" | "cancelled";
+  createdBy: "user" | "bot";
+  createdAt: number;
+  firedAt?: number | null;
+  cardMessageId?: string | null;
+}
+
+export interface LoopLedgerEntry {
+  round: number;
+  summary: string;
+  metric?: string | null;
+  status: "running" | "passed" | "failed" | "no_progress";
+  finishedAt?: number | null;
+}
+
+export interface LoopRunState {
+  id: string;
+  threadId: string;
+  botId: string;
+  currentRound: number;
+  maxRounds: number | null;
+  status: "running" | "waiting_process" | "paused" | "awaiting_approval" | "completed" | "stopped";
+  consecutiveNoProgress: number;
+  ledger: LoopLedgerEntry[];
+  waitingReason?: string | null;
+  cardMessageId?: string | null;
+  updatedAt: number;
+}
+
 export interface LiveTaskCardPayload {
   taskLineId: string;
   mode: WorkflowExecutionMode;
@@ -489,6 +538,7 @@ export interface LiveTaskCardPayload {
     }>;
   };
   blindResult?: LiveTaskBlindResult;
+  loopState?: LoopRunState | null;
 }
 
 export type SharedScreenKind = "cloud_computer" | "sandbox" | "host_screen" | "miniapp" | "browser";
@@ -521,6 +571,10 @@ export interface Group {
   activeWorkflowId?: string | null;
   /** Optional sticky or last-used CoreWorkflowRhythm ID */
   activeRhythmId?: string | null;
+  /** Top-level continuous optimization loop toggle layered above any workflow rhythm */
+  loopEnabled?: boolean;
+  /** Max loop rounds (default 10; null = unlimited) */
+  loopMaxRounds?: number | null;
   /** Orthogonal plan-approval gate: require execution_plan ActionCard before edits/dispatch */
   requirePlanApproval?: boolean;
   /** Optional read-only discussion channel state for this group */
@@ -533,6 +587,14 @@ export interface Group {
   threadId: string;
   createdAt: number;
   updatedAt?: number;
+}
+
+export interface ThreadReadReceipt {
+  userId: string;
+  userName: string;
+  avatar?: string | null;
+  lastReadMessageId?: string | null;
+  lastReadAt: number;
 }
 
 export interface ThreadSummary {
@@ -549,6 +611,11 @@ export interface ThreadSummary {
   unreadCount: number;
   lastMessagePreview: string;
   lastMessageAt: number;
+  readReceipts?: Record<string, ThreadReadReceipt>;
+  /** Top-level continuous optimization loop toggle for DM/group threads */
+  loopEnabled?: boolean;
+  /** Max loop rounds (default 10; null = unlimited) */
+  loopMaxRounds?: number | null;
 }
 
 export interface FileContextCapsule {
@@ -618,6 +685,14 @@ export interface ChatAttachment {
   textPreview?: string;
 }
 
+export interface MessageReaction {
+  emoji: string;
+  userId: string;
+  userName: string;
+  avatar?: string | null;
+  createdAt: number;
+}
+
 export interface Message {
   id: string;
   threadId: string;
@@ -630,6 +705,7 @@ export interface Message {
   replyToId?: string | null;
   pinned?: boolean;
   editedAt?: number | null;
+  reactions?: MessageReaction[];
   attachments?: ChatAttachment[];
   reviewDiffIds?: string[];
   contextCapsule?: FileContextCapsule | null;
@@ -675,6 +751,7 @@ export interface TaskLineItem {
   steps: Array<{ id: string; title: string; status: "pending" | "running" | "done" | "blocked"; assigneeName?: string }>;
   subagents: SubagentRun[];
   liveTaskCard?: LiveTaskCardPayload | null;
+  cardMessageId?: string | null;
   progressPct?: number;
   createdAt?: number;
   completedAt?: number | null;
@@ -1065,6 +1142,7 @@ export interface AppBootstrapSnapshot {
   languagePacks?: LanguagePackMeta[];
   assistantHeartbeat?: AssistantHeartbeatConfig;
   imPlugins?: ImPluginStatus[];
+  wakeups?: AgentWakeup[];
 }
 
 export interface EngineModelOption {
@@ -1096,6 +1174,8 @@ export interface EngineAccountProfile {
   isDefault?: boolean;
   active?: boolean;
   authenticated?: boolean;
+  pending?: boolean;
+  proxyUrl?: string | null;
   quota?: EngineQuotaReading;
   /** Subscription billing metadata for Plans & Account overview */
   renewalDay?: number | null;
@@ -1279,6 +1359,7 @@ export interface EngineAccountStatus {
   accounts?: EngineAccountProfile[];
   activeAccountId?: string | null;
   quota?: EngineQuotaReading;
+  supportsMultiLocalOAuth?: boolean;
   available: boolean;
 }
 
@@ -1318,6 +1399,21 @@ export type ServerEvent =
       type: "engine_account_authenticated";
       engine: AiEngineId;
       accountId: string;
+      at: number;
+    }
+  | {
+      type: "updater_status";
+      updateAvailable: boolean;
+      readyToRestart: boolean;
+      version?: string | null;
+      phase?: string;
+      percent?: number;
+      at: number;
+    }
+  | {
+      type: "thread_read_receipt";
+      threadId: string;
+      receipt: ThreadReadReceipt;
       at: number;
     };
 
@@ -1375,6 +1471,12 @@ export type ImPluginId =
   | "slack"
   | "discord";
 
+export interface ImPluginSetupGuide {
+  portalUrl?: string;
+  portalLabel?: string;
+  steps: string[];
+}
+
 export interface ImPluginStatus {
   id: ImPluginId;
   name: string;
@@ -1390,6 +1492,7 @@ export interface ImPluginStatus {
   accountLabel?: string | null;
   notes?: string;
   installCommand?: string;
+  setupGuide?: ImPluginSetupGuide;
   lastCheckedAt?: number;
 }
 

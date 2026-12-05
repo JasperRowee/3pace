@@ -39,10 +39,15 @@ interface CacheEntry {
 const liveQuotaCache = new Map<string, CacheEntry>();
 const hydratedDataDirs = new Set<string>();
 
+function shouldSkipDiskQuotaCache(): boolean {
+  if (process.env.THREE_PACE_QUOTA_LIVE_TEST === "1") return false;
+  return process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST);
+}
+
 export function hydrateLiveQuotaCache(dataDir: string): void {
   if (!dataDir || hydratedDataDirs.has(dataDir)) return;
+  if (shouldSkipDiskQuotaCache()) return;
   hydratedDataDirs.add(dataDir);
-  if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") return;
   try {
     const cacheFile = path.join(dataDir, "live-quota-cache.json");
     if (!fs.existsSync(cacheFile)) return;
@@ -61,8 +66,7 @@ export function hydrateLiveQuotaCache(dataDir: string): void {
 }
 
 function persistLiveQuotaCache(dataDir: string): void {
-  if (!dataDir) return;
-  if (process.env.THREE_PACE_TEST_MODE === "1" && process.env.THREE_PACE_QUOTA_LIVE_TEST !== "1") return;
+  if (!dataDir || shouldSkipDiskQuotaCache()) return;
   try {
     const out: Record<string, LiveProviderQuotaSnapshot> = {};
     for (const [key, entry] of liveQuotaCache.entries()) {

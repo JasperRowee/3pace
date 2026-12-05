@@ -661,6 +661,16 @@ function stripCookieByName(cookieHeader: string, name: string): string {
     .join("; ");
 }
 
+function appendToken(rawUrl: string, token: string | null): string {
+  if (!token) return rawUrl;
+  const hashIdx = rawUrl.indexOf("#");
+  const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : "";
+  if (/[?&]token=/.test(base)) return rawUrl;
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}token=${encodeURIComponent(token)}${hash}`;
+}
+
 function rewriteProxyLocationHeader(
   rawLocation: string,
   targetOrigin: string,
@@ -993,15 +1003,41 @@ export async function handleMiniAppProxyRequest(
             try {
               const rawHtml = Buffer.concat(chunks).toString("utf8");
               const normalizedBase = proxyBasePath.replace(/\/+$/, "");
-              const escapedPrefix = normalizedBase.replace(/[$]/g, "$$$$");
-              // Rewrite root-relative src/href/action/poster="/..." (skip protocol-relative "//..." and already-prefixed paths)
+              const authToken = options.validAuthToken;
+              // Rewrite root-relative "/..." and relative "./..." src/href/action/poster attributes
+              // (skip protocol-relative "//...", http://, https://, data:, blob:, mailto:, javascript:, #)
               let rewritten = rawHtml.replace(
-                /\b(src|href|action|poster)=("|')\/(?!\/|api\/mini-apps\/)/gi,
-                `$1=$2${escapedPrefix}/`,
+                /\b(src|href|action|poster)=("|')([^"']*)\2/gi,
+                (full, attr: string, quote: string, val: string) => {
+                  const trimmed = val.trim();
+                  if (
+                    !trimmed ||
+                    /^(?:\/\/|https?:|data:|blob:|mailto:|javascript:|#)/i.test(trimmed)
+                  ) {
+                    return full;
+                  }
+                  let nextVal: string | null = null;
+                  if (trimmed.startsWith("/")) {
+                    if (
+                      trimmed === normalizedBase ||
+                      trimmed.startsWith(`${normalizedBase}/`) ||
+                      trimmed.startsWith(`${normalizedBase}?`)
+                    ) {
+                      nextVal = appendToken(trimmed, authToken);
+                    } else if (!trimmed.startsWith("/api/mini-apps/")) {
+                      nextVal = appendToken(`${normalizedBase}${trimmed}`, authToken);
+                    }
+                  } else if (trimmed.startsWith("./")) {
+                    nextVal = appendToken(`${normalizedBase}${trimmed.slice(1)}`, authToken);
+                  }
+                  return nextVal !== null ? `${attr}=${quote}${nextVal}${quote}` : full;
+                },
               );
+              const safeBaseJson = JSON.stringify(normalizedBase).replace(/<\//g, "<\\/");
+              const safeTokenJson = JSON.stringify(authToken || "").replace(/<\//g, "<\\/");
               const runtimeShim =
                 `<base href="${normalizedBase}/">` +
-                `<script>(function(){var P=${JSON.stringify(normalizedBase)};function rw(u){if(typeof u!=="string")return u;if(u.indexOf("/")===0&&u.indexOf("//")!==0&&u.indexOf(P+"/")!==0&&u!==P){return P+u;}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0&&parsed.pathname.indexOf(P+"/")!==0){var nextUrl=P+parsed.pathname+parsed.search+parsed.hash;return origFetch.call(this,new Request(nextUrl,input),init);}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
+                `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
               if (/<head(\s[^>]*)?>/i.test(rewritten)) {
                 rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);
               } else {

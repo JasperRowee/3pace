@@ -46,14 +46,16 @@ export function SubscriptionBillingModal({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [manualRenewalForId, setManualRenewalForId] = useState<string | null>(null);
+  const [focusField, setFocusField] = useState<"monthlyCost" | "renewalDay">("monthlyCost");
   const focusedOnceRef = useRef<string | null>(null);
 
   const totals = useMemo(() => summarizeBillingTotals(quotaCards), [quotaCards]);
 
-  const startEdit = (row: QuotaResetCardRow) => {
+  const startEdit = (row: QuotaResetCardRow, field: "monthlyCost" | "renewalDay" = "monthlyCost") => {
     setSaveError(null);
     setEditingId(row.id);
     setManualRenewalForId(null);
+    setFocusField(field);
     setDraft({
       renewalDay: row.renewalDay ? String(row.renewalDay) : "",
       monthlyCost:
@@ -83,7 +85,7 @@ export function SubscriptionBillingModal({
     if (saving) return;
     setSaveError(null);
 
-    const preserveAutoRenewal = row.renewalDaySource === "auto" && manualRenewalForId !== row.id;
+    const preserveAutoRenewal = row.renewalDaySource === "auto" && Boolean(row.renewalDay) && manualRenewalForId !== row.id;
     let renewalDay: number | null = null;
     if (!preserveAutoRenewal && draft.renewalDay.trim() !== "") {
       const parsedDay = Number(draft.renewalDay.trim());
@@ -267,13 +269,26 @@ export function SubscriptionBillingModal({
                             <>
                               <span>{costLabel ?? "未设置月费"}</span>
                               <span>·</span>
-                              <span>
-                                {nextRenewal
-                                  ? row.renewalDaySource === "auto"
+                              {nextRenewal ? (
+                                <span>
+                                  {row.renewalDaySource === "auto"
                                     ? `每月 ${row.renewalDay} 日续订 · 自动读取（${nextRenewal.countdownLabel}）`
-                                    : `每月 ${row.renewalDay} 日续费（${nextRenewal.countdownLabel}）`
-                                  : "由平台按周期自动重置"}
-                              </span>
+                                    : `每月 ${row.renewalDay} 日续费（${nextRenewal.countdownLabel}）`}
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => startEdit(row, "renewalDay")}
+                                  className="inline-flex items-center border-0 bg-transparent p-0 cursor-pointer underline underline-offset-2 transition-opacity hover:opacity-80"
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: 450,
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  未设置续费日 · 点击设置
+                                </button>
+                              )}
                             </>
                           )}
                           {sevenDisp && !isPayg ? (
@@ -319,7 +334,7 @@ export function SubscriptionBillingModal({
                         <label className="flex flex-col gap-1">
                           <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>金额</span>
                           <input
-                            autoFocus
+                            autoFocus={focusField === "monthlyCost"}
                             type="number"
                             min={0}
                             step="0.01"
@@ -407,6 +422,7 @@ export function SubscriptionBillingModal({
                             </div>
                           ) : (
                             <input
+                              autoFocus={focusField === "renewalDay"}
                               type="number"
                               min={1}
                               max={31}

@@ -921,6 +921,8 @@ function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): strin
     ];
   }
   return [
+    path.join(profileDir, ".gemini", "antigravity", "antigravity_state.pbtxt"),
+    path.join(profileDir, "antigravity", "antigravity_state.pbtxt"),
     path.join(profileDir, "antigravity", "auth.json"),
     path.join(profileDir, ".gemini", "antigravity", "auth.json"),
     path.join(profileDir, ".gemini", "oauth_creds.json"),
@@ -1035,6 +1037,7 @@ export function detectProfileDirAuthenticated(engine: AiEngineId, profileDir: st
       const st = fs.statSync(p);
       if (st.isFile()) {
         if (p.endsWith(".json")) return hasNonEmptyJsonAuthFile(p);
+        if (p.endsWith(".pbtxt")) return st.size > 16;
         return st.size > 2;
       }
       if (st.isDirectory()) {
@@ -1052,10 +1055,23 @@ export function detectProfileDirAuthenticated(engine: AiEngineId, profileDir: st
   }
 }
 
+function hasValidLiveQuotaSnapshot(engine: AiEngineId, profileDir: string): boolean {
+  const live = getCachedLiveQuota(engine, profileDir);
+  return Boolean(
+    live &&
+      (live.fiveHourAvailable ||
+        live.sevenDayAvailable ||
+        (Array.isArray(live.modelQuotas) && live.modelQuotas.length > 0)),
+  );
+}
+
 function toPublicAccountProfile(rec: StoredEngineAccountRecord): EngineAccountProfile {
   const apiKeyConfigured = Boolean(rec.apiKey && rec.apiKey.length > 0);
   const authenticated = Boolean(
-    rec.authenticated || apiKeyConfigured || detectProfileDirAuthenticated(rec.engine, rec.profileDir),
+    rec.authenticated ||
+      apiKeyConfigured ||
+      detectProfileDirAuthenticated(rec.engine, rec.profileDir) ||
+      hasValidLiveQuotaSnapshot(rec.engine, rec.profileDir),
   );
   return {
     id: rec.id,
@@ -1481,7 +1497,13 @@ function startEngineLoginAuthWatcher(
         try {
           const latest = loadStoredEngineAccounts(dataDir);
           const rec = latest.accounts.find((a) => a.id === accountId);
-          if (rec && rec.pending && !rec.authenticated && !detectProfileDirAuthenticated(rec.engine, rec.profileDir)) {
+          if (
+            rec &&
+            rec.pending &&
+            !rec.authenticated &&
+            !detectProfileDirAuthenticated(rec.engine, rec.profileDir) &&
+            !hasValidLiveQuotaSnapshot(rec.engine, rec.profileDir)
+          ) {
             deleteEngineAccount(dataDir, accountId);
             store?.mutate?.("engine_account_pending_expired", () => null);
           }
@@ -1493,7 +1515,9 @@ function startEngineLoginAuthWatcher(
     }
 
     const currentFingerprint = getProfileAuthFingerprint(engine, profileDir);
-    const hasAuthNow = detectProfileDirAuthenticated(engine, profileDir);
+    const hasAuthNow =
+      detectProfileDirAuthenticated(engine, profileDir) ||
+      hasValidLiveQuotaSnapshot(engine, profileDir);
     const detectedChange = isDefault
       ? hasAuthNow && currentFingerprint !== baselineFingerprint
       : hasAuthNow && (baselineFingerprint === "" || currentFingerprint !== baselineFingerprint);
@@ -1999,7 +2023,8 @@ export function getEngineStatuses(
   hydrateLiveQuotaCache(dataDir);
   const stored = loadStoredEngines(dataDir);
   const storedAccounts = loadStoredEngineAccounts(dataDir);
-  return ENGINE_META.map((meta) => {
+  let storedAccountsDirty = false;
+  const statuses = ENGINE_META.map((meta) => {
     const cliPath = resolveEngineCliBinary(meta);
     const saved = stored.engines[meta.engine];
     const envKey = resolveEnvApiKeyForEngine(meta.engine);
@@ -2044,6 +2069,11 @@ export function getEngineStatuses(
       ...(defaultConnected ? [defaultAccount] : []),
       ...customForEngine.map((rec) => {
         const pub = toPublicAccountProfile(rec);
+        if (pub.authenticated && (rec.pending || !rec.authenticated)) {
+          rec.authenticated = true;
+          rec.pending = false;
+          storedAccountsDirty = true;
+        }
         pub.quota = computeQuotaForEngine(meta.engine, pub.profileDir, pub.id, false, Boolean(pub.authenticated || cliInstalled), store);
         return pub;
       }),
@@ -2091,6 +2121,14 @@ export function getEngineStatuses(
       available,
     };
   });
+  if (storedAccountsDirty) {
+    try {
+      writeStoredEngineAccounts(dataDir, storedAccounts);
+    } catch {
+      // ignore non-fatal persistence update
+    }
+  }
+  return statuses;
 }
 
 // ─── Anti-Risk-Control: Same-Engine Same-IP Serial Concurrency Guard ─────────

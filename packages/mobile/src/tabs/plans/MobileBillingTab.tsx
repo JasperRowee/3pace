@@ -42,6 +42,7 @@ export function MobileSubscriptionSheet({
   const [editingId, setEditingId] = useState<string | null>(initialEditAccountId ?? null);
   const [renewalDayDraft, setRenewalDayDraft] = useState("");
   const [manualRenewalOpen, setManualRenewalOpen] = useState(false);
+  const [focusField, setFocusField] = useState<"cost" | "renewalDay">("cost");
   const [costDraft, setCostDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const appliedInitialEditRef = useRef<string | null>(null);
@@ -51,10 +52,11 @@ export function MobileSubscriptionSheet({
     [quotaCards],
   );
 
-  const startEdit = (row: QuotaResetCardRow) => {
+  const startEdit = (row: QuotaResetCardRow, field: "cost" | "renewalDay" = "cost") => {
     setEditingId(row.accountId);
     setRenewalDayDraft(row.renewalDay ? String(row.renewalDay) : "");
     setManualRenewalOpen(false);
+    setFocusField(field);
     setCostDraft(typeof row.monthlyCostUsd === "number" ? String(row.monthlyCostUsd) : "");
   };
 
@@ -80,7 +82,7 @@ export function MobileSubscriptionSheet({
     if (saving) return;
     setSaving(true);
     try {
-      const isAutoRenewal = row.renewalDaySource === "auto";
+      const isAutoRenewal = row.renewalDaySource === "auto" && Boolean(row.renewalDay);
       const parsedDay = renewalDayDraft.trim() ? Math.round(Number(renewalDayDraft.trim())) : null;
       const validDay =
         parsedDay !== null && Number.isFinite(parsedDay) && parsedDay >= 1 && parsedDay <= 31 ? parsedDay : null;
@@ -235,8 +237,10 @@ export function MobileSubscriptionSheet({
           ) : (
             quotaCards.map((row) => {
               const isEditing = editingId === row.accountId;
+              const isPayg = row.billingCycle === "payg";
+              const isAutoRenewal = row.renewalDaySource === "auto" && Boolean(row.renewalDay);
               const monthlyUsd = getEffectiveMonthlyUsd(row);
-              const nextRenewal = row.renewalDay ? getNextRenewalDate(row.renewalDay, nowMs) : null;
+              const nextRenewal = !isPayg && row.renewalDay ? getNextRenewalDate(row.renewalDay, nowMs) : null;
               const daysLeft = nextRenewal ? daysUntilDate(nextRenewal, nowMs) : null;
               const sevenDisp = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
 
@@ -305,12 +309,40 @@ export function MobileSubscriptionSheet({
                           color: "var(--m-ink-3)",
                         }}
                       >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 3.5 }}>
-                          <Calendar size={11.5} />
-                          {row.renewalDay
-                            ? `每月 ${row.renewalDay} 日续费${row.renewalDaySource === "auto" ? " · 自动识别" : ""}${daysLeft !== null ? `（${daysLeft === 0 ? "今天" : `${daysLeft}天后`}）` : ""}`
-                            : "未设续费日"}
-                        </span>
+                        {isPayg ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 3.5 }}>
+                            <Calendar size={11.5} />
+                            按量计费
+                          </span>
+                        ) : row.renewalDay ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 3.5 }}>
+                            <Calendar size={11.5} />
+                            {`每月 ${row.renewalDay} 日续费${row.renewalDaySource === "auto" ? " · 自动识别" : ""}${daysLeft !== null ? `（${daysLeft === 0 ? "今天" : `${daysLeft}天后`}）` : ""}`}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => startEdit(row, "renewalDay")}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3.5,
+                              border: "none",
+                              background: "transparent",
+                              padding: 0,
+                              fontSize: 12,
+                              fontWeight: 450,
+                              color: "var(--m-ink-2)",
+                              cursor: "pointer",
+                              textDecoration: "underline",
+                              textUnderlineOffset: 2,
+                              WebkitTapHighlightColor: "transparent",
+                            }}
+                          >
+                            <Calendar size={11.5} />
+                            <span>未设置续费日 · 点击设置</span>
+                          </button>
+                        )}
                         {sevenDisp && (
                           <span>
                             7天重置 {sevenDisp.exact || sevenDisp.countdown}
@@ -369,7 +401,7 @@ export function MobileSubscriptionSheet({
                           gap: 8,
                         }}
                       >
-                        {row.renewalDaySource === "auto" && !manualRenewalOpen ? (
+                        {isAutoRenewal && !manualRenewalOpen ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                             <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>每月续费日（自动读取）</span>
                             <div
@@ -397,6 +429,7 @@ export function MobileSubscriptionSheet({
                               {row.renewalDaySource === "auto" ? "手动校准续费日 (1-31)" : "每月续费日 (选填 1-31)"}
                             </span>
                             <input
+                              autoFocus={focusField === "renewalDay"}
                               type="number"
                               min={1}
                               max={31}
@@ -443,7 +476,7 @@ export function MobileSubscriptionSheet({
                         </label>
                       </div>
 
-                      {row.renewalDaySource === "auto" && (
+                      {isAutoRenewal && (
                         <button
                           type="button"
                           onClick={() => setManualRenewalOpen((v) => !v)}

@@ -198,20 +198,31 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
             }}
           >
             {quotaCards.map((row) => {
+              const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, true);
               const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
               const unifiedModel = getUnifiedModelQuota(row);
-              const primary =
-                row.sevenDayLeft !== null
-                  ? { label: "7d", pct: row.sevenDayLeft, reset: sevenReset }
-                  : unifiedModel
-                    ? {
-                        label: "池",
-                        pct: unifiedModel.leftPct,
-                        reset: formatResetDisplay(unifiedModel.resetsAt, nowMs, true),
-                      }
-                    : null;
 
-              const isLow = primary !== null && primary.pct < 20;
+              const windows: Array<{
+                key: string;
+                label: string;
+                pct: number;
+                reset: { countdown: string; exact: string; timestamp: number | null } | null;
+              }> = [];
+
+              if (row.fiveHourLeft !== null) {
+                windows.push({ key: "5h", label: "5h", pct: row.fiveHourLeft, reset: fiveReset });
+              }
+              if (row.sevenDayLeft !== null) {
+                windows.push({ key: "7d", label: "7d", pct: row.sevenDayLeft, reset: sevenReset });
+              }
+              if (windows.length === 0 && unifiedModel) {
+                windows.push({
+                  key: "pool",
+                  label: "池",
+                  pct: unifiedModel.leftPct,
+                  reset: formatResetDisplay(unifiedModel.resetsAt, nowMs, true),
+                });
+              }
 
               return (
                 <span
@@ -235,18 +246,23 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                     return brand ? <BrandLogoIcon brand={brand} size={12} /> : null;
                   })()}
                   <span style={{ fontWeight: 500, color: "var(--m-ink)" }}>{row.engineTag}</span>
-                  {primary ? (
-                    <>
-                      <span style={{ color: "var(--m-ink-muted)" }}>·</span>
-                      <span style={{ color: isLow ? "#D97706" : "var(--m-ink-2)", fontWeight: isLow ? 600 : 450 }}>
-                        {primary.label} {primary.pct}%
-                      </span>
-                      {primary.reset ? (
-                        <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
-                          {primary.reset.countdown}
-                        </span>
-                      ) : null}
-                    </>
+                  {windows.length > 0 ? (
+                    windows.map((win) => {
+                      const isLow = win.pct < 20;
+                      return (
+                        <React.Fragment key={win.key}>
+                          <span style={{ color: "var(--m-ink-muted)" }}>·</span>
+                          <span style={{ color: isLow ? "#D97706" : "var(--m-ink-2)", fontWeight: isLow ? 600 : 450 }}>
+                            {win.label} {win.pct}%
+                          </span>
+                          {win.reset ? (
+                            <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
+                              {win.reset.countdown}
+                            </span>
+                          ) : null}
+                        </React.Fragment>
+                      );
+                    })
                   ) : (
                     <span style={{ color: "var(--m-ink-3)" }}>已连接</span>
                   )}
@@ -310,8 +326,9 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
           }}
         >
           {quotaCards.map((row) => {
+            const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, false);
             const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
-            const hasWindows = row.sevenDayLeft !== null;
+            const hasWindows = row.fiveHourLeft !== null || row.sevenDayLeft !== null;
             const unifiedModel = getUnifiedModelQuota(row);
 
             return (
@@ -371,9 +388,14 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                   )}
                 </div>
 
-                {hasWindows && row.sevenDayLeft !== null && (
+                {hasWindows && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                    <QuotaProgressBar label="7 天窗口" leftPct={row.sevenDayLeft} resetInfo={sevenReset} />
+                    {row.fiveHourLeft !== null && (
+                      <QuotaProgressBar label="5h 窗口" leftPct={row.fiveHourLeft} resetInfo={fiveReset} />
+                    )}
+                    {row.sevenDayLeft !== null && (
+                      <QuotaProgressBar label="7 天窗口" leftPct={row.sevenDayLeft} resetInfo={sevenReset} />
+                    )}
                   </div>
                 )}
 

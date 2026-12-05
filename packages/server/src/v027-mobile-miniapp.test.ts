@@ -162,7 +162,7 @@ describe("v0.2.7 mobile MiniApp render, SDK auth & reverse proxy", () => {
           "X-Frame-Options": "DENY",
           "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; img-src *",
         });
-        res.end("<!doctype html><html><body><h1>Local Dev Server</h1></body></html>");
+        res.end('<!doctype html><html><head><link rel="stylesheet" href="./style.css?v=1"><script src="/app.js"></script></head><body><h1>Local Dev Server</h1></body></html>');
       });
     });
 
@@ -191,7 +191,16 @@ describe("v0.2.7 mobile MiniApp render, SDK auth & reverse proxy", () => {
       { headers: { "cf-connecting-ip": "203.0.113.42" } },
     );
     expect(proxyRes.status).toBe(200);
-    expect(await proxyRes.text()).toContain("Local Dev Server");
+    const proxyHtml = await proxyRes.text();
+    expect(proxyHtml).toContain("Local Dev Server");
+    const encodedToken = encodeURIComponent(pairToken);
+    expect(proxyHtml).toContain(
+      `src="/api/mini-apps/${encodeURIComponent(appId)}/proxy/app.js?token=${encodedToken}"`,
+    );
+    expect(proxyHtml).toContain(
+      `href="/api/mini-apps/${encodeURIComponent(appId)}/proxy/style.css?v=1&token=${encodedToken}"`,
+    );
+    expect(proxyHtml).toContain(`var T=${JSON.stringify(pairToken)};`);
     expect(proxyRes.headers.get("x-frame-options")).toBeNull();
     const csp = proxyRes.headers.get("content-security-policy") ?? "";
     expect(csp).not.toContain("frame-ancestors");

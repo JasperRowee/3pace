@@ -21,17 +21,15 @@ import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
+import { MediaStoryboardPreview } from "./docs/MediaStoryboardPreview.tsx";
+import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
+import { DOC_KIND_LABEL } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-const KIND_LABEL: Record<string, string> = {
-  doc: "文档",
-  sheet: "表格",
-  board: "白板",
-  slide: "幻灯片",
-};
+const KIND_LABEL: Record<string, string> = DOC_KIND_LABEL;
 
 function findFirstFileNode(nodes: LocalFileNode[]): LocalFileNode | null {
   for (const node of nodes) {
@@ -532,10 +530,14 @@ export function DocsWorkspaceView() {
         ) : activeDoc ? (
           activeDoc.kind === "sheet" ? (
             <SheetEditor doc={activeDoc} readOnly={activeDocReadOnly} />
-          ) : activeDoc.kind === "board" ? (
+          ) : activeDoc.kind === "pdf_template" ? (
+            <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "board" || activeDoc.kind === "design" ? (
             <BoardEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "slide" ? (
             <SlideEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "media" ? (
+            <MediaStoryboardPreview doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : (
             <DocEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           )
@@ -543,11 +545,11 @@ export function DocsWorkspaceView() {
           <div className="flex-1 overflow-y-auto">
             <EmptyState
               icon={<FileText size={24} strokeWidth={1.6} />}
-              title="还没有文档"
-              body="文档、表格、白板和幻灯片都放在这里，也可以把电脑上的代码文件夹挂进来。Bot 能直接读写，改动先给你过目。"
+              title="还没有创作或办公文档"
+              body="文档、表格、PDF 模板、代码与演示、UI 画布和媒体导演都放在这里，也可以挂载本地代码目录。"
               action={
                 <div className="flex flex-wrap justify-center gap-2">
-                  {(["doc", "sheet", "board", "slide"] as const).map((kind) => (
+                  {(["doc", "sheet", "pdf_template", "slide", "design", "media"] as const).map((kind) => (
                     <Button
                       key={kind}
                       variant={kind === "doc" ? "primary" : "secondary"}

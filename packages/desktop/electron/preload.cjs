@@ -5,6 +5,10 @@ const macPermBridge = {
   promptMacPermission: (permissionId) => ipcRenderer.invoke("threePace:promptMacPermission", permissionId),
 };
 
+const pdfBridge = {
+  printToPdf: (payload) => ipcRenderer.invoke("threePace:printToPdf", payload),
+};
+
 contextBridge.exposeInMainWorld("threePace", {
   isElectron: true,
   pickFolder: () => ipcRenderer.invoke("threePace:pickFolder"),
@@ -17,6 +21,7 @@ contextBridge.exposeInMainWorld("threePace", {
   showNativeShareMenu: (payload) => ipcRenderer.invoke("threePace:showNativeShareMenu", payload),
   setDockBadge: (count) => ipcRenderer.invoke("threePace:setDockBadge", Number(count) || 0),
   ...macPermBridge,
+  ...pdfBridge,
   getPathForFile: (file) => {
     try {
       return webUtils && typeof webUtils.getPathForFile === "function" ? webUtils.getPathForFile(file) : "";
@@ -29,4 +34,5 @@ contextBridge.exposeInMainWorld("threePace", {
 contextBridge.exposeInMainWorld("threePaceDesktop", {
   isElectron: true,
   ...macPermBridge,
+  ...pdfBridge,
 });

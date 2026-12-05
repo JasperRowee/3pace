@@ -36,6 +36,7 @@ const MIME_BY_EXT: Record<string, string> = {
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".pdf": "application/pdf",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
   ".csv": "text/csv; charset=utf-8",
@@ -126,6 +127,40 @@ export function serveAttachmentFile(
   const ext = path.extname(filename || match).toLowerCase();
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
   const stat = fs.statSync(fullPath);
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": String(stat.size),
+    "Cache-Control": "public, max-age=86400",
+  });
+  if ((req.method || "GET").toUpperCase() === "HEAD") {
+    res.end();
+  } else {
+    fs.createReadStream(fullPath).pipe(res);
+  }
+  return true;
+}
+
+export function serveDirectAttachmentFile(
+  store: ThreePaceStore,
+  filename: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): boolean {
+  const cleaned = path.basename(filename || "");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned !== filename || cleaned.includes("\0")) {
+    return false;
+  }
+  const dir = path.resolve(store.dataDir, "attachments");
+  if (!fs.existsSync(dir)) return false;
+
+  const fullPath = path.resolve(dir, cleaned);
+  if (!fullPath.startsWith(dir + path.sep) || !fs.existsSync(fullPath)) return false;
+  const stat = fs.statSync(fullPath);
+  if (!stat.isFile()) return false;
+
+  const ext = path.extname(cleaned).toLowerCase();
+  const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
 
   res.writeHead(200, {
     "Content-Type": contentType,

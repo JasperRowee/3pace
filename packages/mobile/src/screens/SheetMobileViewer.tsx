@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { CellAlign, DocItem, Friend, Project, ProjectContentPolicy, SheetCell, SheetTab } from "@3pace/shared";
 import { IconButton } from "@3pace/ui";
-import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Lock, Share2 } from "lucide-react";
+import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Download, Loader2, Lock, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { colIndexToLetter, evaluateSheetCell } from "../format.ts";
@@ -59,6 +59,8 @@ export function SheetMobileViewer({
   const [cellDraft, setCellDraft] = useState("");
   const [saved, setSaved] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
+  const [exportLabel, setExportLabel] = useState<string | null>(null);
 
   const lastDocIdRef = useRef<string>(doc.id);
   const isEditingCellRef = useRef<boolean>(false);
@@ -148,6 +150,37 @@ export function SheetMobileViewer({
     await api.updateDoc(doc.id, { sheets: nextTabs });
   };
 
+  const handleExportXlsx = async () => {
+    if (exportingXlsx) return;
+    setExportingXlsx(true);
+    setExportLabel(null);
+    try {
+      const res = await api.exportSheetXlsx(doc.id, doc.title || "sheet");
+      if (res.ok && res.blob) {
+        const url = URL.createObjectURL(res.blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.filename || `${doc.title || "sheet"}.xlsx`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setExportLabel("已导出");
+      } else if (res.ok && res.url) {
+        const a = document.createElement("a");
+        a.href = res.url;
+        a.download = res.filename || `${doc.title || "sheet"}.xlsx`;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.click();
+        setExportLabel("已导出");
+      } else {
+        setExportLabel("导出失败");
+      }
+      setTimeout(() => setExportLabel(null), 2200);
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
   const coordLabel = `${colIndexToLetter(sel.c)}${sel.r + 1}`;
 
   return (
@@ -189,6 +222,28 @@ export function SheetMobileViewer({
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              disabled={exportingXlsx}
+              onClick={() => void handleExportXlsx()}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+                opacity: exportingXlsx ? 0.6 : 1,
+              }}
+            >
+              {exportingXlsx ? <Loader2 size={12.5} className="animate-spin" /> : <Download size={12.5} />}
+              <span>{exportLabel ?? (exportingXlsx ? "导出中" : ".xlsx")}</span>
+            </button>
             {!doc.isRemoteShared && (
               <button
                 type="button"

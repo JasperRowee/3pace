@@ -1,0 +1,902 @@
+import type { DocItem } from "@3pace/shared";
+import { Button, cn } from "@3pace/ui";
+import {
+  Check,
+  Download,
+  FileText,
+  FolderOpen,
+  Loader2,
+  Plus,
+  RectangleHorizontal,
+  RectangleVertical,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAppState } from "../../state/AppStateContext.tsx";
+import {
+  PDF_PRESET_META,
+  buildPdfTemplateHtml,
+  computePdfTotals,
+  createPdfTemplatePreset,
+  exportHtmlAsVectorPdf,
+  formatMoney,
+  parsePdfTemplateData,
+  type PdfCurrency,
+  type PdfLineItem,
+  type PdfTemplateData,
+  type PdfTemplatePresetId,
+} from "./docTemplates.ts";
+
+export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
+  const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
+  const isDark = theme === "dark";
+
+  const [data, setData] = useState<PdfTemplateData>(() => parsePdfTemplateData(doc.content, doc.title));
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ tone: "ok" | "err"; text: string; savedPath?: string } | null>(null);
+  const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
+
+  const docIdRef = useRef(doc.id);
+  const lastCommittedRef = useRef(doc.content);
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setDocsSelectionLabel("A4 PDF 模板");
+  }, [setDocsSelectionLabel]);
+
+  // Sync on doc switch or external update
+  useEffect(() => {
+    if (docIdRef.current !== doc.id) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        if (!readOnly) {
+          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(dataRef.current, null, 2) });
+        }
+      }
+      docIdRef.current = doc.id;
+      lastCommittedRef.current = doc.content;
+      setData(parsePdfTemplateData(doc.content, doc.title));
+      setExportNotice(null);
+      setSaveState("saved");
+      return;
+    }
+    if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
+      lastCommittedRef.current = doc.content;
+      setData(parsePdfTemplateData(doc.content, doc.title));
+    }
+  }, [doc.id, doc.content, doc.title, readOnly, updateDocOptimistic]);
+
+  // Flush pending save on unmount
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        if (!readOnly) {
+          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(dataRef.current, null, 2) });
+        }
+      }
+    };
+  }, [readOnly, updateDocOptimistic]);
+
+  const commitData = useCallback(
+    (updater: (prev: PdfTemplateData) => PdfTemplateData) => {
+      if (readOnly) return;
+      setData((prev) => {
+        const next = updater(prev);
+        const serialized = JSON.stringify(next, null, 2);
+        lastCommittedRef.current = serialized;
+        setSaveState("saving");
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+        }
+        const targetDocId = doc.id;
+        saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = null;
+          void updateDocOptimistic(targetDocId, { content: serialized }).finally(() => {
+            if (saveTimerRef.current === null) setSaveState("saved");
+          });
+        }, 220);
+        return next;
+      });
+    },
+    [doc.id, readOnly, updateDocOptimistic],
+  );
+
+  const handleSwitchPreset = (preset: PdfTemplatePresetId) => {
+    if (readOnly || preset === data.preset) return;
+    const fresh = createPdfTemplatePreset(preset);
+    commitData((prev) => ({
+      ...fresh,
+      landscape: prev.landscape,
+    }));
+  };
+
+  const handleAddItem = () => {
+    const nextItem: PdfLineItem = {
+      id: `it-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: data.preset === "weekly_report" ? "新交付模块" : "新项目 / 服务项",
+      spec: "",
+      qty: data.preset === "weekly_report" ? 100 : 1,
+      unitPrice: data.preset === "weekly_report" ? 1 : 0,
+    };
+    commitData((prev) => ({ ...prev, items: [...prev.items, nextItem] }));
+  };
+
+  const handleUpdateItem = (itemId: string, patch: Partial<PdfLineItem>) => {
+    commitData((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => (it.id === itemId ? { ...it, ...patch } : it)),
+    }));
+  };
+
+  const handleRemoveItem = (itemId: string) => {
+    commitData((prev) => ({
+      ...prev,
+      items: prev.items.length > 1 ? prev.items.filter((it) => it.id !== itemId) : prev.items,
+    }));
+  };
+
+  const handleExportPdf = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setExportNotice(null);
+    try {
+      const html = buildPdfTemplateHtml(dataRef.current);
+      const filename = `${(dataRef.current.docNo || doc.title || "3pace-template").trim()}.pdf`;
+      const result = await exportHtmlAsVectorPdf({
+        docId: doc.id,
+        html,
+        landscape: dataRef.current.landscape,
+        filename,
+      });
+      if (result.ok) {
+        setExportNotice({
+          tone: "ok",
+          text: result.savedPath ? "已导出矢量 PDF" : "矢量 PDF 已生成并开始下载",
+          savedPath: result.savedPath,
+        });
+      } else if (!result.canceled) {
+        setExportNotice({
+          tone: "err",
+          text: result.error || "导出矢量 PDF 失败，请重试",
+        });
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const totals = useMemo(() => computePdfTotals(data), [data]);
+  const isWeekly = data.preset === "weekly_report";
+
+  const fieldLabelClass = "block mb-1 text-[11px] font-medium";
+  const inputClass =
+    "tp-input w-full text-[12.5px] h-[30px] px-2.5";
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+      {/* Top Studio Bar: 1-click Template Switcher + Orientation + Export Vector PDF */}
+      <div
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2"
+        style={{
+          background: "var(--bg-canvas)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {/* 4 Built-in Templates */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            role="tablist"
+            aria-label="PDF 模板切换"
+            className="inline-flex items-center rounded-full p-0.5"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {PDF_PRESET_META.map((preset) => {
+              const active = data.preset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={readOnly}
+                  onClick={() => handleSwitchPreset(preset.id)}
+                  className="rounded-full px-2.5 py-1 text-[12px] transition-all cursor-pointer disabled:cursor-default"
+                  style={{
+                    background: active ? "var(--bg-elevated)" : "transparent",
+                    color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
+                    fontWeight: active ? 600 : 450,
+                    boxShadow: active ? "var(--shadow-xs)" : "none",
+                  }}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Portrait / Landscape Switch */}
+          <div
+            className="inline-flex items-center rounded-full p-0.5"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              title="纵向 A4 (210 × 297mm)"
+              disabled={readOnly}
+              onClick={() => commitData((p) => ({ ...p, landscape: false }))}
+              className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] transition-all cursor-pointer"
+              style={{
+                background: !data.landscape ? "var(--bg-elevated)" : "transparent",
+                color: !data.landscape ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                fontWeight: !data.landscape ? 550 : 450,
+              }}
+            >
+              <RectangleVertical size={12} />
+              <span>纵向 A4</span>
+            </button>
+            <button
+              type="button"
+              title="横向 A4 (297 × 210mm)"
+              disabled={readOnly}
+              onClick={() => commitData((p) => ({ ...p, landscape: true }))}
+              className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11.5px] transition-all cursor-pointer"
+              style={{
+                background: data.landscape ? "var(--bg-elevated)" : "transparent",
+                color: data.landscape ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                fontWeight: data.landscape ? 550 : 450,
+              }}
+            >
+              <RectangleHorizontal size={12} />
+              <span>横向 A4</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Save state + Export Vector PDF */}
+        <div className="flex shrink-0 items-center gap-2">
+          {exportNotice ? (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: exportNotice.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+              }}
+            >
+              {exportNotice.tone === "ok" ? <Check size={12} style={{ color: "var(--status-online)" }} /> : null}
+              <span>{exportNotice.text}</span>
+              {exportNotice.savedPath && window.threePace?.revealInFinder ? (
+                <button
+                  type="button"
+                  onClick={() => void window.threePace?.revealInFinder(exportNotice.savedPath!)}
+                  className="ml-1 inline-flex items-center gap-0.5 font-medium underline cursor-pointer border-0 bg-transparent p-0"
+                  style={{ color: "var(--ink-primary)", fontSize: 11 }}
+                >
+                  <FolderOpen size={11} /> 显示文件
+                </button>
+              ) : null}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+              <span
+                className={cn("inline-block h-1.5 w-1.5 rounded-full", saveState === "saving" && "animate-pulse")}
+                style={{ background: saveState === "saved" ? "var(--status-online)" : "#1A73E8" }}
+              />
+              {saveState === "saved" ? "已自动保存" : "保存中…"}
+            </span>
+          )}
+
+          <Button size="sm" variant="primary" disabled={exporting} onClick={() => void handleExportPdf()}>
+            {exporting ? <Loader2 size={13.5} className="animate-spin" /> : <Download size={13.5} />}
+            <span>{exporting ? "导出中…" : "导出矢量 PDF"}</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* Split-Pane Studio: Left Structured Form | Right A4 Vector Live Preview */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Left Pane: Clean Structured Form */}
+        <aside
+          className="flex w-[420px] shrink-0 flex-col overflow-y-auto px-5 py-4"
+          style={{
+            background: "var(--bg-panel)",
+            borderRight: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex flex-col gap-5 pb-8">
+            {/* Document Meta */}
+            <section className="flex flex-col gap-2.5">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                <FileText size={13} />
+                <span>基础信息</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="col-span-2">
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>文档标题</span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.docTitle}
+                    onChange={(e) => commitData((p) => ({ ...p, docTitle: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>英文副标</span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.docSubtitle}
+                    onChange={(e) => commitData((p) => ({ ...p, docSubtitle: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>单据编号</span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.docNo}
+                    onChange={(e) => commitData((p) => ({ ...p, docNo: e.target.value }))}
+                    className={cn(inputClass, "font-mono-code")}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>签发日期</span>
+                  <input
+                    type="date"
+                    disabled={readOnly}
+                    value={data.issueDate}
+                    onChange={(e) => commitData((p) => ({ ...p, issueDate: e.target.value }))}
+                    className={cn(inputClass, "tp-tabular")}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>
+                    {isWeekly ? "下周节点" : "截止 / 有效期"}
+                  </span>
+                  <input
+                    type="date"
+                    disabled={readOnly}
+                    value={data.dueDate}
+                    onChange={(e) => commitData((p) => ({ ...p, dueDate: e.target.value }))}
+                    className={cn(inputClass, "tp-tabular")}
+                  />
+                </label>
+                {!isWeekly ? (
+                  <>
+                    <label>
+                      <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>结算币种</span>
+                      <select
+                        disabled={readOnly}
+                        value={data.currency}
+                        onChange={(e) => commitData((p) => ({ ...p, currency: e.target.value as PdfCurrency }))}
+                        className={inputClass}
+                      >
+                        <option value="CNY">¥ 人民币 (CNY)</option>
+                        <option value="USD">$ 美元 (USD)</option>
+                        <option value="EUR">€ 欧元 (EUR)</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>税率 (%)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.5}
+                        disabled={readOnly}
+                        value={data.taxRate}
+                        onChange={(e) =>
+                          commitData((p) => ({ ...p, taxRate: Math.max(0, Number(e.target.value) || 0) }))
+                        }
+                        className={cn(inputClass, "tp-tabular")}
+                      />
+                    </label>
+                  </>
+                ) : null}
+              </div>
+            </section>
+
+            {/* Parties */}
+            <section
+              className="flex flex-col gap-2.5 pt-4"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="text-[11.5px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                {isWeekly ? "汇报与抄送方" : "双方信息"}
+              </div>
+              <div className="flex flex-col gap-2">
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>
+                    {isWeekly ? "汇报团队 / 发起方" : "开票 / 甲方名称"}
+                  </span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.issuerName}
+                    onChange={(e) => commitData((p) => ({ ...p, issuerName: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>地址 / 联系方式</span>
+                  <textarea
+                    rows={2}
+                    disabled={readOnly}
+                    value={data.issuerMeta}
+                    onChange={(e) => commitData((p) => ({ ...p, issuerMeta: e.target.value }))}
+                    className="tp-input w-full resize-none px-2.5 py-1.5 text-[12px]"
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>
+                    {isWeekly ? "抄送 / 审阅方" : "客户 / 乙方名称"}
+                  </span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.recipientName}
+                    onChange={(e) => commitData((p) => ({ ...p, recipientName: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>接收方信息</span>
+                  <textarea
+                    rows={2}
+                    disabled={readOnly}
+                    value={data.recipientMeta}
+                    onChange={(e) => commitData((p) => ({ ...p, recipientMeta: e.target.value }))}
+                    className="tp-input w-full resize-none px-2.5 py-1.5 text-[12px]"
+                  />
+                </label>
+              </div>
+            </section>
+
+            {/* Optional Summary / Contract Clauses */}
+            <section
+              className="flex flex-col gap-2 pt-4"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <label>
+                <span className={fieldLabelClass} style={{ color: "var(--ink-secondary)" }}>
+                  {data.preset === "contract" ? "核心条款摘要" : data.preset === "weekly_report" ? "本周亮点与下周计划" : "补充摘要（选填）"}
+                </span>
+                <textarea
+                  rows={3}
+                  disabled={readOnly}
+                  value={data.summaryText}
+                  onChange={(e) => commitData((p) => ({ ...p, summaryText: e.target.value }))}
+                  placeholder="可选：在明细表上方展示一段高亮说明或核心条款…"
+                  className="tp-input w-full resize-y px-2.5 py-1.5 text-[12px] leading-relaxed"
+                />
+              </label>
+            </section>
+
+            {/* Dynamic Line Items Table */}
+            <section
+              className="flex flex-col gap-2.5 pt-4"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11.5px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                  {isWeekly ? "交付进度明细" : "费用 / 交付明细"} ({data.items.length})
+                </span>
+                {!readOnly ? (
+                  <button
+                    type="button"
+                    onClick={handleAddItem}
+                    className="tp-press inline-flex items-center gap-1 rounded-[7px] px-2 py-1 text-[11.5px] font-medium cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    <Plus size={12} /> 添加一项
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {data.items.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-col gap-2 rounded-[10px] p-2.5"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="tp-tabular text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
+                        #{idx + 1}
+                      </span>
+                      {!readOnly && data.items.length > 1 ? (
+                        <button
+                          type="button"
+                          title="移除此项"
+                          onClick={() => handleRemoveItem(item.id)}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 cursor-pointer border-0 bg-transparent p-0"
+                          style={{ color: "var(--ink-tertiary)" }}
+                        >
+                          <Trash2 size={11.5} />
+                        </button>
+                      ) : null}
+                    </div>
+                    <input
+                      type="text"
+                      disabled={readOnly}
+                      value={item.name}
+                      onChange={(e) => handleUpdateItem(item.id, { name: e.target.value })}
+                      placeholder="项目名称"
+                      className={inputClass}
+                    />
+                    <input
+                      type="text"
+                      disabled={readOnly}
+                      value={item.spec}
+                      onChange={(e) => handleUpdateItem(item.id, { spec: e.target.value })}
+                      placeholder="规格 / 交付说明"
+                      className={inputClass}
+                    />
+                    {isWeekly ? (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px]" style={{ color: "var(--ink-tertiary)" }}>完成进度 (%)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          disabled={readOnly}
+                          value={item.qty}
+                          onChange={(e) => handleUpdateItem(item.id, { qty: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })}
+                          className="tp-input tp-tabular h-7 w-20 px-2 text-right text-[12px]"
+                        />
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-3 gap-2 items-end">
+                        <label>
+                          <span className="block mb-0.5 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>数量</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            disabled={readOnly}
+                            value={item.qty}
+                            onChange={(e) => handleUpdateItem(item.id, { qty: Number(e.target.value) || 0 })}
+                            className="tp-input tp-tabular h-7 w-full px-2 text-right text-[12px]"
+                          />
+                        </label>
+                        <label>
+                          <span className="block mb-0.5 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>单价</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            disabled={readOnly}
+                            value={item.unitPrice}
+                            onChange={(e) => handleUpdateItem(item.id, { unitPrice: Number(e.target.value) || 0 })}
+                            className="tp-input tp-tabular h-7 w-full px-2 text-right text-[12px]"
+                          />
+                        </label>
+                        <div className="pb-1 text-right">
+                          <div className="text-[10px]" style={{ color: "var(--ink-muted)" }}>小计</div>
+                          <div className="tp-tabular text-[12px] font-semibold" style={{ color: "var(--ink-primary)" }}>
+                            {formatMoney((Number(item.qty) || 0) * (Number(item.unitPrice) || 0), data.currency)}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {!isWeekly ? (
+                <div
+                  className="flex flex-col gap-1 rounded-[10px] px-3 py-2.5 text-[12px]"
+                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex justify-between" style={{ color: "var(--ink-secondary)" }}>
+                    <span>小计</span>
+                    <span className="tp-tabular">{formatMoney(totals.subtotal, data.currency)}</span>
+                  </div>
+                  {data.taxRate > 0 ? (
+                    <div className="flex justify-between" style={{ color: "var(--ink-secondary)" }}>
+                      <span>税费 ({data.taxRate}%)</span>
+                      <span className="tp-tabular">{formatMoney(totals.taxAmount, data.currency)}</span>
+                    </div>
+                  ) : null}
+                  <div
+                    className="mt-1 flex justify-between pt-1.5 text-[13px] font-semibold"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)", color: "var(--ink-primary)" }}
+                  >
+                    <span>合计总额</span>
+                    <span className="tp-tabular">{formatMoney(totals.grandTotal, data.currency)}</span>
+                  </div>
+                </div>
+              ) : null}
+            </section>
+
+            {/* Notes & Signatures */}
+            <section
+              className="flex flex-col gap-2.5 pt-4"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <label>
+                <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>备注 / 付款说明</span>
+                <textarea
+                  rows={3}
+                  disabled={readOnly}
+                  value={data.notes}
+                  onChange={(e) => commitData((p) => ({ ...p, notes: e.target.value }))}
+                  className="tp-input w-full resize-y px-2.5 py-1.5 text-[12px] leading-relaxed"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>左侧签章栏</span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.signatureLeftLabel}
+                    onChange={(e) => commitData((p) => ({ ...p, signatureLeftLabel: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+                <label>
+                  <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>右侧签章栏</span>
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={data.signatureRightLabel}
+                    onChange={(e) => commitData((p) => ({ ...p, signatureRightLabel: e.target.value }))}
+                    className={inputClass}
+                  />
+                </label>
+              </div>
+            </section>
+          </div>
+        </aside>
+
+        {/* Right Pane: Crisp Fixed-Layout A4 Vector Preview */}
+        <div
+          className="flex flex-1 min-w-0 flex-col items-center overflow-auto px-8 py-8"
+          style={{
+            background: isDark ? "#0E0F12" : "#ECEEF2",
+          }}
+        >
+          <div className="mb-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
+            <span className="tp-tabular">
+              {data.landscape ? "A4 横向 · 297mm × 210mm" : "A4 纵向 · 210mm × 297mm"}
+            </span>
+            <span>·</span>
+            <span>矢量实时预览（所见即所得）</span>
+          </div>
+
+          {/* True A4 Aspect-Ratio Vector Sheet */}
+          <div
+            className="flex shrink-0 flex-col justify-between rounded-[3px] bg-white text-[#111827]"
+            style={{
+              width: data.landscape ? "min(100%, 840px)" : "min(100%, 640px)",
+              aspectRatio: data.landscape ? "297 / 210" : "210 / 297",
+              padding: "44px 46px 36px",
+              boxShadow: isDark
+                ? "0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.08)"
+                : "0 14px 36px rgba(15,23,42,0.12), 0 0 0 0.5px rgba(15,23,42,0.08)",
+              fontFamily: '"PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
+            }}
+          >
+            <div>
+              {/* Sheet Header */}
+              <div
+                className="flex items-start justify-between gap-4 pb-3.5"
+                style={{ borderBottom: "1.5px solid #111827" }}
+              >
+                <div className="min-w-0">
+                  <div
+                    className="uppercase tracking-[0.14em]"
+                    style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280" }}
+                  >
+                    {data.docSubtitle || "DOCUMENT"}
+                  </div>
+                  <h2
+                    className="mt-1 m-0"
+                    style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", color: "#111827" }}
+                  >
+                    {data.docTitle || "未命名模板"}
+                  </h2>
+                </div>
+                <div className="tp-tabular shrink-0 text-right" style={{ fontSize: 10.5, lineHeight: 1.65, color: "#374151" }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 650, color: "#111827" }}>{data.docNo}</div>
+                  <div>签发日期：{data.issueDate}</div>
+                  {data.dueDate ? (
+                    <div>
+                      {isWeekly ? "下周节点" : "截止 / 有效期"}：{data.dueDate}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Parties Card */}
+              <div
+                className="mt-4 grid grid-cols-2 gap-5 rounded-[7px] px-3.5 py-2.5"
+                style={{ background: "#F9FAFB", border: "0.5px solid #E5E7EB" }}
+              >
+                <div className="min-w-0">
+                  <div style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280", letterSpacing: "0.04em" }}>
+                    {isWeekly ? "汇报团队 / 发起方" : "开票 / 发起方 FROM"}
+                  </div>
+                  <div className="mt-1" style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>
+                    {data.issuerName || "—"}
+                  </div>
+                  <div className="mt-0.5 whitespace-pre-wrap" style={{ fontSize: 10, color: "#4B5563", lineHeight: 1.5 }}>
+                    {data.issuerMeta}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280", letterSpacing: "0.04em" }}>
+                    {isWeekly ? "抄送 / 审阅方" : "客户 / 接收方 TO"}
+                  </div>
+                  <div className="mt-1" style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>
+                    {data.recipientName || "—"}
+                  </div>
+                  <div className="mt-0.5 whitespace-pre-wrap" style={{ fontSize: 10, color: "#4B5563", lineHeight: 1.5 }}>
+                    {data.recipientMeta}
+                  </div>
+                </div>
+              </div>
+
+              {/* Optional Summary / Contract Clauses */}
+              {data.summaryText.trim() ? (
+                <div
+                  className="mt-3.5 whitespace-pre-wrap px-3.5 py-2.5"
+                  style={{
+                    borderLeft: "2.5px solid #111827",
+                    background: "#FAFAFA",
+                    fontSize: 10.5,
+                    lineHeight: 1.65,
+                    color: "#374151",
+                  }}
+                >
+                  {data.summaryText.trim()}
+                </div>
+              ) : null}
+
+              {/* Items Table */}
+              <table className="mt-4 w-full border-collapse" style={{ fontSize: 10.5 }}>
+                <thead>
+                  <tr
+                    style={{
+                      background: "#F3F4F6",
+                      borderTop: "0.75px solid #D1D5DB",
+                      borderBottom: "0.75px solid #D1D5DB",
+                    }}
+                  >
+                    <th className="w-7 px-2 py-1.5 text-left font-semibold text-[#374151]">#</th>
+                    <th className="px-2 py-1.5 text-left font-semibold text-[#374151]">
+                      {isWeekly ? "重点事项 / 交付模块" : "项目名称与规格描述"}
+                    </th>
+                    {isWeekly ? (
+                      <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">完成进度</th>
+                    ) : (
+                      <>
+                        <th className="w-14 px-2 py-1.5 text-right font-semibold text-[#374151]">数量</th>
+                        <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">单价</th>
+                        <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">小计</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.items.map((item, idx) => {
+                    const lineTotal = (Number(item.qty) || 0) * (Number(item.unitPrice) || 0);
+                    return (
+                      <tr key={item.id} style={{ borderBottom: "0.5px solid #E5E7EB" }}>
+                        <td className="tp-tabular px-2 py-2 align-top text-[#9CA3AF]">{idx + 1}</td>
+                        <td className="px-2 py-2 align-top">
+                          <div style={{ fontWeight: 550, color: "#111827" }}>{item.name || "—"}</div>
+                          {item.spec ? (
+                            <div className="mt-0.5" style={{ fontSize: 9.5, color: "#6B7280", lineHeight: 1.4 }}>
+                              {item.spec}
+                            </div>
+                          ) : null}
+                        </td>
+                        {isWeekly ? (
+                          <td className="tp-tabular px-2 py-2 text-right align-top font-semibold text-[#111827]">
+                            {Math.max(0, Math.min(100, Math.round(Number(item.qty) || 0)))}%
+                          </td>
+                        ) : (
+                          <>
+                            <td className="tp-tabular px-2 py-2 text-right align-top text-[#374151]">{item.qty}</td>
+                            <td className="tp-tabular px-2 py-2 text-right align-top text-[#374151]">
+                              {formatMoney(item.unitPrice, data.currency)}
+                            </td>
+                            <td className="tp-tabular px-2 py-2 text-right align-top font-semibold text-[#111827]">
+                              {formatMoney(lineTotal, data.currency)}
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+
+              {/* Totals Block */}
+              {!isWeekly ? (
+                <div className="mt-3 flex justify-end">
+                  <div className="w-[210px]" style={{ fontSize: 10.5 }}>
+                    <div className="flex justify-between py-1 text-[#4B5563]">
+                      <span>小计 Subtotal</span>
+                      <span className="tp-tabular">{formatMoney(totals.subtotal, data.currency)}</span>
+                    </div>
+                    {data.taxRate > 0 ? (
+                      <div className="flex justify-between py-1 text-[#4B5563]">
+                        <span>税费 Tax ({data.taxRate}%)</span>
+                        <span className="tp-tabular">{formatMoney(totals.taxAmount, data.currency)}</span>
+                      </div>
+                    ) : null}
+                    <div
+                      className="mt-1 flex justify-between pt-1.5 font-bold text-[#111827]"
+                      style={{ borderTop: "1.25px solid #111827", fontSize: 13 }}
+                    >
+                      <span>总计 Total</span>
+                      <span className="tp-tabular">{formatMoney(totals.grandTotal, data.currency)}</span>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Notes */}
+              {data.notes.trim() ? (
+                <div className="mt-5 pt-2.5" style={{ borderTop: "0.5px solid #E5E7EB", fontSize: 9.5, color: "#6B7280", lineHeight: 1.6 }}>
+                  <div className="mb-0.5 font-semibold text-[#374151]">备注说明</div>
+                  <div className="whitespace-pre-wrap">{data.notes.trim()}</div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* Bottom Signatures & Footer */}
+            <div>
+              <div className="mt-6 grid grid-cols-2 gap-10">
+                <div
+                  className="flex justify-between pb-1 pt-7"
+                  style={{ borderBottom: "0.75px solid #9CA3AF", fontSize: 9.5, color: "#6B7280" }}
+                >
+                  <span>{data.signatureLeftLabel || "甲方签章"}</span>
+                  <span>日期：____ / __ / __</span>
+                </div>
+                <div
+                  className="flex justify-between pb-1 pt-7"
+                  style={{ borderBottom: "0.75px solid #9CA3AF", fontSize: 9.5, color: "#6B7280" }}
+                >
+                  <span>{data.signatureRightLabel || "乙方签章"}</span>
+                  <span>日期：____ / __ / __</span>
+                </div>
+              </div>
+              <div
+                className="mt-4 flex justify-between pt-2"
+                style={{ borderTop: "0.5px solid #F3F4F6", fontSize: 8.5, color: "#9CA3AF" }}
+              >
+                <span>Generated by 3pace Vector PDF Studio</span>
+                <span className="tp-tabular">{data.docNo}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -573,7 +573,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const createNewDoc = async (kind: DocItem["kind"], title: string, projectId?: string | null) => {
-    const created = await desktopApi.createDoc({ title, kind, projectId: projectId ?? null, visibility: "private" });
+    const { getDefaultDocCreatePayload } = await import("../views/docs/docTemplates.ts");
+    const payload = getDefaultDocCreatePayload(kind, title, projectId ?? null);
+    const created = await desktopApi.createDoc(payload);
     await refreshSnapshot();
     if (created?.id) {
       setActiveLocalFile(null);

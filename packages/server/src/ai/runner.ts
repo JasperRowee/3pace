@@ -73,6 +73,7 @@ import {
   resolveApiCredentials,
   resolveCliBinary,
   resolveGrokCliBinary,
+  resolveLocalEngineConfig,
   resolveOpenCodeBinary,
 } from "./engines.ts";
 import { generateImage, generateVideo } from "./media-gen.ts";
@@ -84,9 +85,13 @@ import {
   isApiOnlyHarnessEngine,
   isOpenAiCompatibleEngine,
   runCliEngine,
+  runLocalOpenAiStream,
+  runOllamaStream,
   runOpenAiStream,
   runOpenCodeHarness,
 } from "./stream-exec.ts";
+
+export { runLocalOpenAiStream, runOllamaStream };
 
 const execFileAsync = promisify(execFile);
 
@@ -2773,6 +2778,42 @@ export async function runSinglePrompt(
   const fullPrompt = opts.rawPromptMode
     ? opts.userPrompt
     : `${effectiveSystemContext}\n\n[User Request]\n${effectiveUserPrompt}`;
+
+  // 100% offline local models (Ollama & Local OpenAI-compatible MLX / LM Studio / vLLM)
+  if (opts.bot.engine === "ollama" || opts.bot.engine === "local_openai") {
+    const localEngine = opts.bot.engine;
+    const localCfg = resolveLocalEngineConfig(store.dataDir, localEngine);
+    const localAccCtx = resolveAccountExecutionContext(store.dataDir, localEngine, opts.bot.accountProfileId);
+    const baseUrl = (localAccCtx.profile.baseUrl || localCfg.baseUrl).trim().replace(/\/+$/, "");
+    const model = opts.bot.model?.trim() || localAccCtx.profile.defaultModel || localCfg.model;
+    const apiKey = localAccCtx.apiCreds?.apiKey ?? localCfg.apiKey;
+    try {
+      if (localEngine === "ollama") {
+        return await runOllamaStream(
+          { baseUrl, model },
+          effectiveSystemContext,
+          effectiveUserPrompt,
+          run.controller.signal,
+          onDelta,
+          opts.onActivity,
+        );
+      }
+      return await runLocalOpenAiStream(
+        { baseUrl, model, apiKey },
+        effectiveSystemContext,
+        effectiveUserPrompt,
+        run.controller.signal,
+        onDelta,
+        opts.onActivity,
+        {
+          onStatus: opts.onStatus,
+        },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `当前未能连接本地模型服务 ${localEngine} (${baseUrl})：${msg}。请确认本地服务（Ollama / LM Studio / MLX）已启动且模型「${model}」已加载。`;
+    }
+  }
 
   // Zero-connected-model guard: never fabricate an active fallback model when 0 engines are connected
   const connectedEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);

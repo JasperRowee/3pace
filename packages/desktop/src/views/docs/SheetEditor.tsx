@@ -1,6 +1,6 @@
 import type { CellAlign, DocItem, SheetTab } from "@3pace/shared";
 import { cn } from "@3pace/ui";
-import { Plus, X } from "lucide-react";
+import { GripVertical, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   colIndexToLetter,
@@ -13,7 +13,60 @@ import {
   SheetToolbar,
   resolveCellDisplayFormat,
   type RichSheetCell,
+  type SheetViewMode,
 } from "./SheetToolbar.tsx";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+const ROW_HEIGHT = 30;
+const VIRTUAL_OVERSCAN = 12;
+const MACOS_SHEET_FONT = '"PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+const KANBAN_COL_RE = /状态|阶段|分类|进度|优先级|看板|status|stage|category|lane|phase|state/i;
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function detectDefaultKanbanCol(rows: SheetTab["rows"], colCount: number): number {
+  const headerRow = rows[0] ?? [];
+  for (let c = 0; c < colCount; c += 1) {
+    const label = (headerRow[c]?.raw ?? "").trim();
+    if (label && KANBAN_COL_RE.test(label)) return c;
+  }
+  // Fallback: find a column with repeated categorical string values
+  const startRow = rows.length > 1 ? 1 : 0;
+  const sampleEnd = Math.min(rows.length, startRow + 80);
+  let bestCol = colCount > 1 ? 1 : 0;
+  let bestScore = -1;
+  for (let c = 0; c < colCount; c += 1) {
+    const unique = new Set<string>();
+    let nonEmpty = 0;
+    for (let r = startRow; r < sampleEnd; r += 1) {
+      const v = (rows[r]?.[c]?.raw ?? "").trim();
+      if (!v) continue;
+      nonEmpty += 1;
+      unique.add(v);
+    }
+    if (nonEmpty >= 2 && unique.size >= 1 && unique.size <= 12) {
+      const score = nonEmpty - unique.size;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCol = c;
+      }
+    }
+  }
+  return bestCol;
+}
 
 function parseCsvText(csvText: string): string[][] {
   const cleaned = csvText.replace(/^\uFEFF/, "");
@@ -145,7 +198,15 @@ interface ActiveCellEdit {
 }
 
 export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
-  const { snapshot, theme, updateDocOptimistic, setDocsSelectionLabel, resolveReview } = useAppState();
+  const {
+    snapshot,
+    theme,
+    updateDocOptimistic,
+    setDocsSelectionLabel,
+    resolveReview,
+    refreshSnapshot,
+    openDocInWorkspace,
+  } = useAppState();
   const isDark = theme === "dark";
 
   const sheets = useMemo(
@@ -165,6 +226,17 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   );
   const [activeTabId, setActiveTabId] = useState<string>(sheets[0]!.id);
   const activeTab = sheets.find((s) => s.id === activeTabId) ?? sheets[0]!;
+
+  const [viewMode, setViewMode] = useState<SheetViewMode>("table");
+  const [kanbanGroupCol, setKanbanGroupCol] = useState<number | null>(null);
+  const [draggingRowIdx, setDraggingRowIdx] = useState<number | null>(null);
+  const [dragOverLane, setDragOverLane] = useState<string | null>(null);
+  const [importingXlsx, setImportingXlsx] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
+  const [ioNotice, setIoNotice] = useState<string | null>(null);
+
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
 
   const [selStart, setSelStart] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [selEnd, setSelEnd] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
@@ -205,14 +277,58 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       setFormulaEdit(null);
       setSelStart({ r: 0, c: 0 });
       setSelEnd({ r: 0, c: 0 });
+      setKanbanGroupCol(null);
+      setIoNotice(null);
+      setScrollTop(0);
       setActiveTabId(sheets[0]!.id);
     } else if (!sheets.some((s) => s.id === activeTabId)) {
       setActiveTabId(sheets[0]!.id);
     }
   }, [doc.id, sheets, activeTabId]);
 
+  // Measure scroll viewport height for virtualized row rendering
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el || viewMode !== "table") return;
+    const updateHeight = () => {
+      const h = el.clientHeight;
+      if (h > 0) setViewportHeight(h);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [viewMode]);
+
   const rowCount = Math.max(1, activeTab.rows.length);
-  const colCount = Math.max(6, ...activeTab.rows.map((r) => r.length));
+  const colCount = useMemo(() => {
+    let maxCols = 6;
+    for (let i = 0; i < activeTab.rows.length; i += 1) {
+      const len = activeTab.rows[i]?.length ?? 0;
+      if (len > maxCols) maxCols = len;
+    }
+    return maxCols;
+  }, [activeTab.rows]);
+
+  // Keep active cell visible when navigating with keyboard in virtualized grid
+  useEffect(() => {
+    if (viewMode !== "table") return;
+    const el = gridRef.current;
+    if (!el) return;
+    const frozenCount = Math.max(0, Math.min(activeTab.frozenRows, rowCount));
+    if (selStart.r < frozenCount) return;
+    const dataRowIdx = selStart.r - frozenCount;
+    const rowTop = dataRowIdx * ROW_HEIGHT;
+    const rowBottom = rowTop + ROW_HEIGHT;
+    const stickyOffset = 26 + frozenCount * ROW_HEIGHT;
+    const visibleH = Math.max(ROW_HEIGHT, el.clientHeight - stickyOffset);
+    if (rowTop < el.scrollTop) {
+      el.scrollTop = rowTop;
+    } else if (rowBottom > el.scrollTop + visibleH) {
+      el.scrollTop = Math.max(0, rowBottom - visibleH);
+    }
+  }, [selStart.r, activeTab.frozenRows, rowCount, viewMode]);
 
   // Clamp selection when rows/cols shrink
   const safeStartR = Math.min(selStart.r, rowCount - 1);
@@ -553,6 +669,13 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     [commitSheets, sheets],
   );
 
+  const showTransientNotice = useCallback((msg: string) => {
+    setIoNotice(msg);
+    window.setTimeout(() => {
+      setIoNotice((curr) => (curr === msg ? null : curr));
+    }, 3200);
+  }, []);
+
   const handleExportCsv = () => {
     const csvWithBom = `\uFEFF${exportRichSheetCsv(activeTab)}`;
     const blob = new Blob([csvWithBom], { type: "text/csv;charset=utf-8;" });
@@ -564,35 +687,124 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     URL.revokeObjectURL(url);
   };
 
-  const handleImportCsvFile = async (file: File) => {
+  const handleExportXlsx = async () => {
+    if (exportingXlsx) return;
+    setExportingXlsx(true);
     try {
-      const text = await file.text();
-      const parsed = parseCsvText(text);
-      if (parsed.length === 0) return;
-      const maxCols = Math.max(6, ...parsed.map((r) => r.length));
-      const sheetRows: RichSheetCell[][] = parsed.map((row, rIdx) =>
-        Array.from({ length: maxCols }, (_, cIdx) => ({
-          raw: row[cIdx] ?? "",
-          bold: rIdx === 0,
-          align: "left" as const,
-        })),
+      const res = await fetch(
+        `${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}/export-xlsx?download=1`,
+        { method: "POST" },
       );
-      const baseTitle = file.name.replace(/\.csv$/i, "").trim() || `导入表${sheets.length + 1}`;
-      const nextId = `sheet-${Date.now()}`;
-      const newTab: SheetTab = {
-        id: nextId,
-        title: baseTitle,
-        frozenRows: 1,
-        frozenCols: 0,
-        colWidths: {},
-        rows: sheetRows,
-      };
-      commitSheets([...sheets, newTab]);
-      setActiveTabId(nextId);
-      setSelStart({ r: 0, c: 0 });
-      setSelEnd({ r: 0, c: 0 });
+      if (res.ok) {
+        const contentType = res.headers.get("content-type") ?? "";
+        if (contentType.includes("application/json")) {
+          const data = (await res.json()) as { ok?: boolean; filename?: string; url?: string };
+          if (data?.ok && data.url) {
+            const downloadUrl = data.url.startsWith("http") ? data.url : `${API_ORIGIN}${data.url}`;
+            const a = document.createElement("a");
+            a.href = downloadUrl;
+            a.download = data.filename || `${doc.title || "sheet"}.xlsx`;
+            a.click();
+            showTransientNotice("已导出 Excel (.xlsx)");
+            return;
+          }
+        } else {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${doc.title || "sheet"}.xlsx`;
+          a.click();
+          URL.revokeObjectURL(url);
+          showTransientNotice("已导出 Excel (.xlsx)");
+          return;
+        }
+      }
+      // Graceful fallback to CSV
+      handleExportCsv();
+      showTransientNotice("服务端 .xlsx 不可用，已自动回退导出 CSV");
     } catch {
-      // Ignore malformed file read errors
+      handleExportCsv();
+      showTransientNotice("服务端 .xlsx 不可用，已自动回退导出 CSV");
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
+  const handleImportCsvLocally = async (file: File) => {
+    const text = await file.text();
+    const parsed = parseCsvText(text);
+    if (parsed.length === 0) return;
+    let maxCols = 6;
+    for (let i = 0; i < parsed.length; i += 1) {
+      if (parsed[i]!.length > maxCols) maxCols = parsed[i]!.length;
+    }
+    const sheetRows: RichSheetCell[][] = parsed.map((row, rIdx) =>
+      Array.from({ length: maxCols }, (_, cIdx) => ({
+        raw: row[cIdx] ?? "",
+        bold: rIdx === 0,
+        align: "left" as const,
+      })),
+    );
+    const baseTitle = file.name.replace(/\.csv$/i, "").trim() || `导入表${sheets.length + 1}`;
+    const nextId = `sheet-${Date.now()}`;
+    const newTab: SheetTab = {
+      id: nextId,
+      title: baseTitle,
+      frozenRows: 1,
+      frozenCols: 0,
+      colWidths: {},
+      rows: sheetRows,
+    };
+    commitSheets([...sheets, newTab]);
+    setActiveTabId(nextId);
+    setSelStart({ r: 0, c: 0 });
+    setSelEnd({ r: 0, c: 0 });
+    showTransientNotice(`已导入 CSV 工作表「${baseTitle}」`);
+  };
+
+  const handleImportSpreadsheetFile = async (file: File) => {
+    if (importingXlsx) return;
+    setImportingXlsx(true);
+    try {
+      const base64 = await readFileAsBase64(file);
+      const baseTitle = file.name.replace(/\.(xlsx|xls|csv)$/i, "").trim() || "导入表格";
+      const res = await fetch(`${API_ORIGIN}/api/docs/import-xlsx`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: baseTitle,
+          projectId: doc.projectId ?? null,
+          base64,
+          filename: file.name,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; doc?: DocItem };
+        if (data?.ok && data.doc?.id) {
+          await refreshSnapshot();
+          openDocInWorkspace(data.doc.id);
+          showTransientNotice(`已导入并打开「${data.doc.title}」`);
+          return;
+        }
+      }
+      if (/\.csv$/i.test(file.name)) {
+        await handleImportCsvLocally(file);
+        return;
+      }
+      showTransientNotice("导入 .xlsx 失败，请检查文件格式或服务端状态");
+    } catch {
+      if (/\.csv$/i.test(file.name)) {
+        try {
+          await handleImportCsvLocally(file);
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      showTransientNotice("导入失败，无法连接本机服务");
+    } finally {
+      setImportingXlsx(false);
     }
   };
 
@@ -738,33 +950,152 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     }
   };
 
-  // Live selection summary stats (SUM / AVG / COUNT)
+  // Live selection summary stats (SUM / AVG / COUNT) — safe for 10,000+ rows without stack overflow
   const selectionStats = useMemo(() => {
     let count = 0;
-    const nums: number[] = [];
-    for (let r = minR; r <= maxR; r += 1) {
+    let numericCount = 0;
+    let sum = 0;
+    let minVal = Number.POSITIVE_INFINITY;
+    let maxVal = Number.NEGATIVE_INFINITY;
+    const MAX_SCAN_CELLS = 25000;
+    let scanned = 0;
+    outer: for (let r = minR; r <= maxR; r += 1) {
+      const row = activeTab.rows[r];
+      if (!row) continue;
       for (let c = minC; c <= maxC; c += 1) {
-        const cell = activeTab.rows[r]?.[c];
+        scanned += 1;
+        if (scanned > MAX_SCAN_CELLS) break outer;
+        const cell = row[c];
         const raw = cell?.raw ?? "";
         if (raw.trim() !== "") {
           count += 1;
           const evaluated = evaluateSheetCell(activeTab.rows, r, c);
           const n = tryExtractNumeric(evaluated, raw);
-          if (n !== null) nums.push(n);
+          if (n !== null) {
+            numericCount += 1;
+            sum += n;
+            if (n < minVal) minVal = n;
+            if (n > maxVal) maxVal = n;
+          }
         }
       }
     }
-    const sum = nums.reduce((acc, v) => acc + v, 0);
-    const avg = nums.length > 0 ? sum / nums.length : 0;
+    const avg = numericCount > 0 ? sum / numericCount : 0;
     return {
       count,
-      numericCount: nums.length,
+      numericCount,
       sum,
       avg,
-      min: nums.length > 0 ? Math.min(...nums) : 0,
-      max: nums.length > 0 ? Math.max(...nums) : 0,
+      min: numericCount > 0 ? minVal : 0,
+      max: numericCount > 0 ? maxVal : 0,
     };
   }, [activeTab.rows, minR, maxR, minC, maxC]);
+
+  // Kanban grouping column & lane derivation
+  const resolvedKanbanCol = useMemo(() => {
+    if (kanbanGroupCol !== null && kanbanGroupCol >= 0 && kanbanGroupCol < colCount) {
+      return kanbanGroupCol;
+    }
+    return detectDefaultKanbanCol(activeTab.rows, colCount);
+  }, [kanbanGroupCol, activeTab.rows, colCount]);
+
+  const columnHeaders = useMemo(() => {
+    const headerRow = activeTab.rows[0] ?? [];
+    return Array.from({ length: colCount }, (_, c) => {
+      const label = (headerRow[c]?.raw ?? "").trim();
+      return label || `列 ${colIndexToLetter(c)}`;
+    });
+  }, [activeTab.rows, colCount]);
+
+  const kanbanData = useMemo(() => {
+    const headerRowsCount = Math.max(1, activeTab.frozenRows);
+    const laneOrder: string[] = [];
+    const laneMap = new Map<string, Array<{ rowIdx: number; title: string; fields: Array<{ label: string; value: string }> }>>();
+
+    for (let r = headerRowsCount; r < activeTab.rows.length; r += 1) {
+      const row = activeTab.rows[r] ?? [];
+      const hasAnyValue = row.some((cell) => (cell?.raw ?? "").trim() !== "");
+      if (!hasAnyValue) continue;
+      const groupValRaw = evaluateSheetCell(activeTab.rows, r, resolvedKanbanCol);
+      const laneName = String(groupValRaw ?? "").trim() || "未分类";
+      if (!laneMap.has(laneName)) {
+        laneMap.set(laneName, []);
+        laneOrder.push(laneName);
+      }
+      const titleCol = resolvedKanbanCol === 0 ? (colCount > 1 ? 1 : 0) : 0;
+      const titleEval = evaluateSheetCell(activeTab.rows, r, titleCol);
+      const titleText = String(titleEval ?? "").trim() || `第 ${r + 1} 行`;
+      const fields: Array<{ label: string; value: string }> = [];
+      for (let c = 0; c < colCount; c += 1) {
+        if (c === resolvedKanbanCol || c === titleCol) continue;
+        const cell = (row[c] as RichSheetCell | undefined) ?? { raw: "" };
+        if (!cell.raw.trim()) continue;
+        const val = formatRichCellDisplay(evaluateSheetCell(activeTab.rows, r, c), cell);
+        if (val.trim()) {
+          fields.push({ label: columnHeaders[c] ?? colIndexToLetter(c), value: val });
+        }
+      }
+      laneMap.get(laneName)!.push({ rowIdx: r, title: titleText, fields });
+    }
+
+    if (laneOrder.length === 0) {
+      laneOrder.push("待处理", "进行中", "已完成");
+      for (const name of laneOrder) laneMap.set(name, []);
+    }
+
+    return {
+      lanes: laneOrder.map((name) => ({ name, cards: laneMap.get(name) ?? [] })),
+      allLaneNames: laneOrder,
+    };
+  }, [activeTab.rows, activeTab.frozenRows, resolvedKanbanCol, colCount, columnHeaders]);
+
+  const handleMoveKanbanCard = useCallback(
+    (rowIdx: number, targetLane: string) => {
+      if (readOnly) return;
+      const nextVal = targetLane === "未分类" ? "" : targetLane;
+      commitTabPatch((tab) => {
+        const nextRows = tab.rows.map((row, ri) => {
+          if (ri !== rowIdx) return row;
+          const neededCols = Math.max(row.length, colCount, resolvedKanbanCol + 1);
+          return Array.from({ length: neededCols }, (_, ci) =>
+            ci === resolvedKanbanCol ? { ...(row[ci] ?? { raw: "" }), raw: nextVal } : (row[ci] ?? { raw: "" }),
+          );
+        });
+        return { ...tab, rows: nextRows };
+      });
+    },
+    [colCount, commitTabPatch, readOnly, resolvedKanbanCol],
+  );
+
+  const handleAddKanbanCard = useCallback(
+    (laneName: string) => {
+      if (readOnly) return;
+      const titleCol = resolvedKanbanCol === 0 ? (colCount > 1 ? 1 : 0) : 0;
+      commitTabPatch((tab) => {
+        const newRow = Array.from({ length: colCount }, (_, ci) => {
+          if (ci === resolvedKanbanCol) return { raw: laneName === "未分类" ? "" : laneName };
+          if (ci === titleCol) return { raw: "新事项" };
+          return { raw: "" };
+        });
+        return { ...tab, rows: [...tab.rows, newRow] };
+      });
+    },
+    [colCount, commitTabPatch, readOnly, resolvedKanbanCol],
+  );
+
+  // Virtualized window math for scrollable data rows
+  const frozenRowCount = Math.max(0, Math.min(activeTab.frozenRows, activeTab.rows.length));
+  const dataRowCount = Math.max(0, activeTab.rows.length - frozenRowCount);
+  const virtualWindow = useMemo(() => {
+    const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const end = Math.min(
+      dataRowCount - 1,
+      Math.ceil((scrollTop + Math.max(viewportHeight, 300)) / ROW_HEIGHT) + VIRTUAL_OVERSCAN,
+    );
+    const topSpacer = start * ROW_HEIGHT;
+    const bottomSpacer = dataRowCount > 0 && end >= start ? Math.max(0, (dataRowCount - 1 - end) * ROW_HEIGHT) : 0;
+    return { start, end, topSpacer, bottomSpacer };
+  }, [scrollTop, viewportHeight, dataRowCount]);
 
   const formulaBarValue = formulaEdit
     ? formulaEdit.draft
@@ -790,10 +1121,16 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   return (
     <div
       className="flex flex-1 min-h-0 flex-col overflow-hidden"
-      style={{ background: isDark ? "#141517" : "#FFFFFF" }}
+      style={{ background: isDark ? "#141517" : "#FFFFFF", fontFamily: MACOS_SHEET_FONT }}
     >
       <SheetToolbar
         isDark={isDark}
+        viewMode={viewMode}
+        onChangeViewMode={(nextMode) => {
+          if (editingCell) commitActiveEdit(editingCell);
+          else if (formulaEditRef.current) commitActiveEdit(formulaEditRef.current);
+          setViewMode(nextMode);
+        }}
         coordLabel={coordLabel}
         primaryCell={primaryCell}
         formulaValue={formulaBarValue}
@@ -802,6 +1139,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         canRedo={redoStack.length > 0}
         canDeleteRow={activeTab.rows.length - (maxR - minR + 1) >= 1}
         canDeleteCol={colCount - (maxC - minC + 1) >= 1}
+        importing={importingXlsx}
+        exporting={exportingXlsx}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onFormulaFocus={() => {
@@ -845,9 +1184,31 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         onInsertCol={handleInsertCol}
         onDeleteSelectedRows={handleDeleteSelectedRows}
         onDeleteSelectedCols={handleDeleteSelectedCols}
-        onImportCsvFile={(file) => void handleImportCsvFile(file)}
+        onImportFile={(file) => void handleImportSpreadsheetFile(file)}
+        onExportXlsx={() => void handleExportXlsx()}
         onExportCsv={handleExportCsv}
       />
+
+      {ioNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between px-4 py-1.5 text-[12px]"
+          style={{
+            background: "var(--bg-subtle)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <span>{ioNotice}</span>
+          <button
+            type="button"
+            onClick={() => setIoNotice(null)}
+            className="border-0 bg-transparent p-0 cursor-pointer"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      ) : null}
 
       {/* Pending AI ReviewDiff Banner */}
       {pendingReview ? (
@@ -892,17 +1253,209 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         </div>
       ) : null}
 
-      {/* Focusable Google Sheets Grid */}
+      {/* Main View: Virtualized Table Grid OR Interactive Kanban Board */}
+      {viewMode === "kanban" ? (
+        <div
+          className="flex flex-1 min-h-0 flex-col overflow-hidden"
+          style={{ background: "var(--bg-canvas)" }}
+        >
+          {/* Kanban Grouping Bar */}
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-2"
+            style={{
+              background: "var(--bg-panel)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-center gap-2 text-[12px]">
+              <span style={{ color: "var(--ink-tertiary)", fontWeight: 500 }}>按列分组：</span>
+              <select
+                value={resolvedKanbanCol}
+                onChange={(e) => setKanbanGroupCol(Number(e.target.value))}
+                className="tp-input h-7 px-2.5 text-[12px]"
+                style={{ minWidth: 140 }}
+              >
+                {columnHeaders.map((label, cIdx) => (
+                  <option key={cIdx} value={cIdx}>
+                    {colIndexToLetter(cIdx)} · {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="tp-tabular text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+              {kanbanData.lanes.length} 个泳道 · 拖拽卡片或下拉切换分组，自动同步回电子表格
+            </div>
+          </div>
+
+          {/* Horizontal Kanban Lanes */}
+          <div className="flex flex-1 min-h-0 gap-3.5 overflow-x-auto overflow-y-hidden p-4">
+            {kanbanData.lanes.map((lane) => {
+              const isDropTarget = dragOverLane === lane.name;
+              return (
+                <div
+                  key={lane.name}
+                  onDragOver={(e) => {
+                    if (readOnly) return;
+                    e.preventDefault();
+                    setDragOverLane(lane.name);
+                  }}
+                  onDragLeave={() => {
+                    setDragOverLane((curr) => (curr === lane.name ? null : curr));
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverLane(null);
+                    const rawRow = e.dataTransfer.getData("text/plain");
+                    const rowIdx = draggingRowIdx ?? Number.parseInt(rawRow, 10);
+                    setDraggingRowIdx(null);
+                    if (Number.isInteger(rowIdx) && rowIdx >= 0) {
+                      handleMoveKanbanCard(rowIdx, lane.name);
+                    }
+                  }}
+                  className="flex h-full w-[284px] shrink-0 flex-col rounded-[14px] transition-colors"
+                  style={{
+                    background: isDropTarget ? "var(--bg-hover)" : "var(--bg-panel)",
+                    border: isDropTarget ? "1.5px solid #1A73E8" : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {/* Lane Header */}
+                  <div
+                    className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2.5"
+                    style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <span className="truncate text-[13px] font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {lane.name}
+                    </span>
+                    <span
+                      className="tp-tabular rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                    >
+                      {lane.cards.length}
+                    </span>
+                  </div>
+
+                  {/* Lane Cards */}
+                  <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-2.5">
+                    {lane.cards.map((card) => (
+                      <div
+                        key={card.rowIdx}
+                        draggable={!readOnly}
+                        onDragStart={(e) => {
+                          setDraggingRowIdx(card.rowIdx);
+                          e.dataTransfer.setData("text/plain", String(card.rowIdx));
+                          e.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragEnd={() => {
+                          setDraggingRowIdx(null);
+                          setDragOverLane(null);
+                        }}
+                        className="group flex flex-col gap-2 rounded-[11px] p-3 transition-shadow hover:shadow-[var(--shadow-xs)]"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          cursor: readOnly ? "default" : "grab",
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 text-[13px] font-medium leading-snug" style={{ color: "var(--ink-primary)" }}>
+                            {card.title}
+                          </div>
+                          {!readOnly ? (
+                            <GripVertical size={13} className="mt-0.5 shrink-0 opacity-40 group-hover:opacity-80" />
+                          ) : null}
+                        </div>
+
+                        {card.fields.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            {card.fields.slice(0, 4).map((f, fIdx) => (
+                              <div key={fIdx} className="flex items-baseline justify-between gap-2 text-[11.5px]">
+                                <span className="shrink-0 truncate" style={{ color: "var(--ink-muted)", maxWidth: 86 }}>
+                                  {f.label}
+                                </span>
+                                <span
+                                  className="tp-tabular min-w-0 truncate text-right"
+                                  style={{ color: "var(--ink-secondary)" }}
+                                >
+                                  {f.value}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        <div
+                          className="flex items-center justify-between gap-2 pt-2"
+                          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelStart({ r: card.rowIdx, c: 0 });
+                              setSelEnd({ r: card.rowIdx, c: colCount - 1 });
+                              setViewMode("table");
+                            }}
+                            className="tp-tabular border-0 bg-transparent p-0 text-[10.5px] hover:underline cursor-pointer"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            第 {card.rowIdx + 1} 行
+                          </button>
+
+                          {!readOnly && kanbanData.allLaneNames.length > 1 ? (
+                            <select
+                              aria-label="移动到泳道"
+                              value={lane.name}
+                              onChange={(e) => handleMoveKanbanCard(card.rowIdx, e.target.value)}
+                              className="rounded-[6px] px-1.5 py-0.5 text-[11px] outline-none cursor-pointer"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              {kanbanData.allLaneNames.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  → {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Quick Add Card */}
+                  {!readOnly ? (
+                    <div className="shrink-0 p-2" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                      <button
+                        type="button"
+                        onClick={() => handleAddKanbanCard(lane.name)}
+                        className="flex w-full items-center justify-center gap-1 rounded-[8px] py-1.5 text-[12px] font-medium transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer border-0 bg-transparent"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        <Plus size={12.5} />
+                        <span>新建卡片</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+      /* Focusable Virtualized Google Sheets Grid (supports 10,000+ rows at 60fps) */
       <div
         ref={gridRef}
         tabIndex={0}
         onKeyDown={handleGridKeyDown}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         className="flex-1 overflow-auto outline-none"
         style={{ background: isDark ? "#141517" : "#FFFFFF" }}
       >
         <table
           className="border-collapse select-none"
-          style={{ minWidth: "100%", tableLayout: "fixed" }}
+          style={{ minWidth: "100%", tableLayout: "fixed", fontFamily: MACOS_SHEET_FONT }}
         >
           <thead>
             <tr>
@@ -920,7 +1473,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   top: 0,
                   left: 0,
                   zIndex: 6,
-                  width: 44,
+                  width: 48,
                   height: 26,
                   background: headerBg,
                   borderRight: `1px solid ${gridLineColor}`,
@@ -997,229 +1550,269 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           </thead>
 
           <tbody>
-            {activeTab.rows.map((row, r) => {
-              const isFrozenRow = r < activeTab.frozenRows;
-              const isLastFrozenRow = activeTab.frozenRows > 0 && r === activeTab.frozenRows - 1;
-              const rowSelected = r >= minR && r <= maxR;
-              return (
-                <tr key={r}>
-                  {/* Row Number Header */}
-                  <td
-                    onClick={(e) => {
-                      if (editingCell) commitActiveEdit(editingCell);
-                      if (e.shiftKey) {
-                        setSelEnd({ r, c: colCount - 1 });
-                      } else {
-                        setSelStart({ r, c: 0 });
-                        setSelEnd({ r, c: colCount - 1 });
-                      }
-                      gridRef.current?.focus({ preventScroll: true });
-                    }}
-                    className="tp-tabular text-center"
-                    style={{
-                      position: "sticky",
-                      left: 0,
-                      top: isFrozenRow ? 26 + r * 30 : undefined,
-                      zIndex: isFrozenRow ? 5 : 2,
-                      height: 30,
-                      background: rowSelected ? headerActiveBg : headerBg,
-                      borderRight: `1px solid ${gridLineColor}`,
-                      borderBottom: isLastFrozenRow
-                        ? isDark
-                          ? "2px solid rgba(255,255,255,0.22)"
-                          : "2px solid #BCC0C5"
-                        : `1px solid ${gridLineColor}`,
-                      fontSize: 11,
-                      fontWeight: rowSelected ? 650 : 450,
-                      color: rowSelected ? headerActiveInk : isDark ? "#9CA3AF" : "#5F6368",
-                      cursor: "pointer",
-                    }}
-                  >
-                    {r + 1}
-                  </td>
+            {(() => {
+              const renderSheetRow = (r: number) => {
+                const row = activeTab.rows[r] ?? [];
+                const isFrozenRow = r < frozenRowCount;
+                const isLastFrozenRow = frozenRowCount > 0 && r === frozenRowCount - 1;
+                const rowSelected = r >= minR && r <= maxR;
+                return (
+                  <tr key={r} style={{ height: ROW_HEIGHT }}>
+                    {/* Row Number Header */}
+                    <td
+                      onClick={(e) => {
+                        if (editingCell) commitActiveEdit(editingCell);
+                        if (e.shiftKey) {
+                          setSelEnd({ r, c: colCount - 1 });
+                        } else {
+                          setSelStart({ r, c: 0 });
+                          setSelEnd({ r, c: colCount - 1 });
+                        }
+                        gridRef.current?.focus({ preventScroll: true });
+                      }}
+                      className="tp-tabular text-center"
+                      style={{
+                        position: "sticky",
+                        left: 0,
+                        top: isFrozenRow ? 26 + r * ROW_HEIGHT : undefined,
+                        zIndex: isFrozenRow ? 5 : 2,
+                        height: ROW_HEIGHT,
+                        background: rowSelected ? headerActiveBg : headerBg,
+                        borderRight: `1px solid ${gridLineColor}`,
+                        borderBottom: isLastFrozenRow
+                          ? isDark
+                            ? "2px solid rgba(255,255,255,0.22)"
+                            : "2px solid #BCC0C5"
+                          : `1px solid ${gridLineColor}`,
+                        fontSize: 11,
+                        fontWeight: rowSelected ? 650 : 450,
+                        color: rowSelected ? headerActiveInk : isDark ? "#9CA3AF" : "#5F6368",
+                        cursor: "pointer",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {r + 1}
+                    </td>
 
-                  {Array.from({ length: colCount }, (_, c) => {
-                    const cell = (row[c] as RichSheetCell | undefined) ?? { raw: "" };
-                    const inSel = r >= minR && r <= maxR && c >= minC && c <= maxC;
-                    const isPrimary = safeStartR === r && safeStartC === c;
-                    const isEditing = editingCell?.r === r && editingCell.c === c;
-                    const isFormulaLive = formulaEdit?.r === r && formulaEdit.c === c;
-                    const evaluated = evaluateSheetCell(activeTab.rows, r, c);
-                    const display = isFormulaLive
-                      ? formulaEdit.draft
-                      : formatRichCellDisplay(evaluated, cell);
-                    const align: CellAlign = cell.align ?? "left";
+                    {Array.from({ length: colCount }, (_, c) => {
+                      const cell = (row[c] as RichSheetCell | undefined) ?? { raw: "" };
+                      const inSel = r >= minR && r <= maxR && c >= minC && c <= maxC;
+                      const isPrimary = safeStartR === r && safeStartC === c;
+                      const isEditing = editingCell?.r === r && editingCell.c === c;
+                      const isFormulaLive = formulaEdit?.r === r && formulaEdit.c === c;
+                      const evaluated = evaluateSheetCell(activeTab.rows, r, c);
+                      const display = isFormulaLive
+                        ? formulaEdit.draft
+                        : formatRichCellDisplay(evaluated, cell);
+                      const isNumericCell = tryExtractNumeric(evaluated, cell.raw) !== null;
+                      const align: CellAlign = cell.align ?? (isNumericCell && !isFrozenRow ? "right" : "left");
 
-                    const isTopEdge = inSel && r === minR;
-                    const isBottomEdge = inSel && r === maxR;
-                    const isLeftEdge = inSel && c === minC;
-                    const isRightEdge = inSel && c === maxC;
-                    const isBottomRightCorner = inSel && r === maxR && c === maxC;
+                      const isTopEdge = inSel && r === minR;
+                      const isBottomEdge = inSel && r === maxR;
+                      const isLeftEdge = inSel && c === minC;
+                      const isRightEdge = inSel && c === maxC;
+                      const isBottomRightCorner = inSel && r === maxR && c === maxC;
 
-                    const baseBg =
-                      cell.bgColor ??
-                      (isFrozenRow
-                        ? isDark
-                          ? "#1E2025"
-                          : "#F8F9FA"
-                        : isDark
-                          ? "#141517"
-                          : "#FFFFFF");
-
-                    const baseInk =
-                      cell.textColor ??
-                      (evaluated === "#ERR" || evaluated === "#REF!"
-                        ? "#D93025"
-                        : cell.bgColor && isDark
-                          ? "#111827"
+                      const baseBg =
+                        cell.bgColor ??
+                        (isFrozenRow
+                          ? isDark
+                            ? "#1E2025"
+                            : "#F8F9FA"
                           : isDark
-                            ? "#F3F4F6"
-                            : "#1F1F1F");
+                            ? "#141517"
+                            : "#FFFFFF");
 
-                    return (
-                      <td
-                        key={c}
-                        onMouseDown={(e) => {
-                          if (e.button !== 0) return;
-                          if (isEditing) return;
-                          if (editingCell) {
-                            commitActiveEdit(editingCell);
-                          }
-                          if (formulaEdit) {
-                            commitActiveEdit(formulaEdit);
-                          }
-                          if (e.shiftKey) {
-                            setSelEnd({ r, c });
-                          } else {
+                      const baseInk =
+                        cell.textColor ??
+                        (evaluated === "#ERR" || evaluated === "#REF!"
+                          ? "#D93025"
+                          : cell.bgColor && isDark
+                            ? "#111827"
+                            : isDark
+                              ? "#F3F4F6"
+                              : "#1F1F1F");
+
+                      return (
+                        <td
+                          key={c}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            if (isEditing) return;
+                            if (editingCell) {
+                              commitActiveEdit(editingCell);
+                            }
+                            if (formulaEdit) {
+                              commitActiveEdit(formulaEdit);
+                            }
+                            if (e.shiftKey) {
+                              setSelEnd({ r, c });
+                            } else {
+                              setSelStart({ r, c });
+                              setSelEnd({ r, c });
+                              isDraggingSelRef.current = true;
+                            }
+                            gridRef.current?.focus({ preventScroll: true });
+                          }}
+                          onMouseEnter={() => {
+                            if (isDraggingSelRef.current) {
+                              setSelEnd({ r, c });
+                            }
+                          }}
+                          onDoubleClick={() => {
                             setSelStart({ r, c });
                             setSelEnd({ r, c });
-                            isDraggingSelRef.current = true;
-                          }
-                          gridRef.current?.focus({ preventScroll: true });
-                        }}
-                        onMouseEnter={() => {
-                          if (isDraggingSelRef.current) {
-                            setSelEnd({ r, c });
-                          }
-                        }}
-                        onDoubleClick={() => {
-                          setSelStart({ r, c });
-                          setSelEnd({ r, c });
-                          startCellEditing(r, c);
-                        }}
-                        style={{
-                          position: isFrozenRow ? "sticky" : "relative",
-                          top: isFrozenRow ? 26 + r * 30 : undefined,
-                          zIndex: isEditing ? 4 : isFrozenRow ? 3 : 1,
-                          height: 30,
-                          padding: "0 8px",
-                          background: baseBg,
-                          borderRight: `1px solid ${gridLineColor}`,
-                          borderBottom: isLastFrozenRow
-                            ? isDark
-                              ? "2px solid rgba(255,255,255,0.22)"
-                              : "2px solid #BCC0C5"
-                            : `1px solid ${gridLineColor}`,
-                          textAlign: align,
-                          fontWeight: cell.bold || isFrozenRow ? 600 : 400,
-                          fontStyle: cell.italic ? "italic" : "normal",
-                          fontSize: 12.5,
-                          color: baseInk,
-                          whiteSpace: "nowrap",
-                          overflow: isBottomRightCorner && !isEditing ? "visible" : "hidden",
-                          textOverflow: "ellipsis",
-                          cursor: isEditing ? "text" : "cell",
-                        }}
-                      >
-                        {/* Google Sheets Selection Fill & Crisp #1A73E8 Perimeter Overlay */}
-                        {inSel && !isEditing ? (
-                          <div
-                            className="pointer-events-none absolute inset-0"
-                            style={{
-                              background:
-                                minR !== maxR || minC !== maxC
-                                  ? "rgba(26, 115, 232, 0.08)"
-                                  : isPrimary
-                                    ? "rgba(26, 115, 232, 0.04)"
-                                    : "rgba(26, 115, 232, 0.08)",
-                              borderTop: isTopEdge ? "1.5px solid #1A73E8" : undefined,
-                              borderBottom: isBottomEdge ? "1.5px solid #1A73E8" : undefined,
-                              borderLeft: isLeftEdge ? "1.5px solid #1A73E8" : undefined,
-                              borderRight: isRightEdge ? "1.5px solid #1A73E8" : undefined,
-                              boxShadow:
-                                isPrimary && (minR !== maxR || minC !== maxC)
-                                  ? "inset 0 0 0 1.5px #1A73E8"
-                                  : undefined,
-                            }}
-                          >
-                            {isBottomRightCorner ? (
-                              <span
-                                className="absolute -right-[3.5px] -bottom-[3.5px] h-[7px] w-[7px] rounded-[1px]"
-                                style={{
-                                  background: "#1A73E8",
-                                  border: "1px solid #FFFFFF",
-                                  zIndex: 6,
-                                }}
-                              />
-                            ) : null}
-                          </div>
-                        ) : null}
+                            startCellEditing(r, c);
+                          }}
+                          style={{
+                            position: isFrozenRow ? "sticky" : "relative",
+                            top: isFrozenRow ? 26 + r * ROW_HEIGHT : undefined,
+                            zIndex: isEditing ? 4 : isFrozenRow ? 3 : 1,
+                            height: ROW_HEIGHT,
+                            padding: "0 8px",
+                            background: baseBg,
+                            borderRight: `1px solid ${gridLineColor}`,
+                            borderBottom: isLastFrozenRow
+                              ? isDark
+                                ? "2px solid rgba(255,255,255,0.22)"
+                                : "2px solid #BCC0C5"
+                              : `1px solid ${gridLineColor}`,
+                            textAlign: align,
+                            fontWeight: cell.bold || isFrozenRow ? 600 : 400,
+                            fontStyle: cell.italic ? "italic" : "normal",
+                            fontSize: 12.5,
+                            fontVariantNumeric: isNumericCell ? "tabular-nums" : undefined,
+                            color: baseInk,
+                            whiteSpace: "nowrap",
+                            overflow: isBottomRightCorner && !isEditing ? "visible" : "hidden",
+                            textOverflow: "ellipsis",
+                            cursor: isEditing ? "text" : "cell",
+                          }}
+                        >
+                          {/* Selection Fill & Crisp #1A73E8 Perimeter Overlay */}
+                          {inSel && !isEditing ? (
+                            <div
+                              className="pointer-events-none absolute inset-0"
+                              style={{
+                                background:
+                                  minR !== maxR || minC !== maxC
+                                    ? "rgba(26, 115, 232, 0.08)"
+                                    : isPrimary
+                                      ? "rgba(26, 115, 232, 0.04)"
+                                      : "rgba(26, 115, 232, 0.08)",
+                                borderTop: isTopEdge ? "1.5px solid #1A73E8" : undefined,
+                                borderBottom: isBottomEdge ? "1.5px solid #1A73E8" : undefined,
+                                borderLeft: isLeftEdge ? "1.5px solid #1A73E8" : undefined,
+                                borderRight: isRightEdge ? "1.5px solid #1A73E8" : undefined,
+                                boxShadow:
+                                  isPrimary && (minR !== maxR || minC !== maxC)
+                                    ? "inset 0 0 0 1.5px #1A73E8"
+                                    : undefined,
+                              }}
+                            >
+                              {isBottomRightCorner ? (
+                                <span
+                                  className="absolute -right-[3.5px] -bottom-[3.5px] h-[7px] w-[7px] rounded-[1px]"
+                                  style={{
+                                    background: "#1A73E8",
+                                    border: "1px solid #FFFFFF",
+                                    zIndex: 6,
+                                  }}
+                                />
+                              ) : null}
+                            </div>
+                          ) : null}
 
-                        {isEditing ? (
-                          <input
-                            ref={cellInputRef}
-                            type="text"
-                            value={editingCell.draft}
-                            onChange={(e) =>
-                              setEditingCell((prev) => (prev ? { ...prev, draft: e.target.value } : null))
-                            }
-                            onBlur={() => {
-                              if (editHandledRef.current) {
-                                editHandledRef.current = false;
-                                return;
+                          {isEditing ? (
+                            <input
+                              ref={cellInputRef}
+                              type="text"
+                              value={editingCell.draft}
+                              onChange={(e) =>
+                                setEditingCell((prev) => (prev ? { ...prev, draft: e.target.value } : null))
                               }
-                              commitActiveEdit(editingCell);
-                            }}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                                e.preventDefault();
-                                editHandledRef.current = true;
-                                commitActiveEdit(editingCell, "down");
-                              } else if (e.key === "Tab") {
-                                e.preventDefault();
-                                editHandledRef.current = true;
-                                commitActiveEdit(editingCell, e.shiftKey ? "left" : "right");
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                editHandledRef.current = true;
-                                setEditingCell(null);
-                                window.requestAnimationFrame(() => gridRef.current?.focus({ preventScroll: true }));
-                              }
-                            }}
-                            className="font-mono-code absolute inset-0 h-full w-full px-2 outline-none"
-                            style={{
-                              fontSize: 12.5,
-                              textAlign: align,
-                              background: isDark ? "#1E2025" : "#FFFFFF",
-                              color: isDark ? "#F9FAFB" : "#1F1F1F",
-                              boxShadow: "inset 0 0 0 2px #1A73E8",
-                              fontWeight: cell.bold ? 600 : 400,
-                              fontStyle: cell.italic ? "italic" : "normal",
-                            }}
-                          />
-                        ) : (
-                          <span className="tp-tabular relative z-[1] block truncate">{display}</span>
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
+                              onBlur={() => {
+                                if (editHandledRef.current) {
+                                  editHandledRef.current = false;
+                                  return;
+                                }
+                                commitActiveEdit(editingCell);
+                              }}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  editHandledRef.current = true;
+                                  commitActiveEdit(editingCell, "down");
+                                } else if (e.key === "Tab") {
+                                  e.preventDefault();
+                                  editHandledRef.current = true;
+                                  commitActiveEdit(editingCell, e.shiftKey ? "left" : "right");
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  editHandledRef.current = true;
+                                  setEditingCell(null);
+                                  window.requestAnimationFrame(() => gridRef.current?.focus({ preventScroll: true }));
+                                }
+                              }}
+                              className="font-mono-code absolute inset-0 h-full w-full px-2 outline-none"
+                              style={{
+                                fontSize: 12.5,
+                                textAlign: align,
+                                background: isDark ? "#1E2025" : "#FFFFFF",
+                                color: isDark ? "#F9FAFB" : "#1F1F1F",
+                                boxShadow: "inset 0 0 0 2px #1A73E8",
+                                fontWeight: cell.bold ? 600 : 400,
+                                fontStyle: cell.italic ? "italic" : "normal",
+                              }}
+                            />
+                          ) : (
+                            <span
+                              className={cn("relative z-[1] block truncate", isNumericCell && "tp-tabular")}
+                            >
+                              {display}
+                            </span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              };
+
+              const renderedRows = [];
+              // 1. Always render frozen header rows at top
+              for (let r = 0; r < frozenRowCount; r += 1) {
+                renderedRows.push(renderSheetRow(r));
+              }
+              // 2. Top virtualization spacer
+              if (virtualWindow.topSpacer > 0) {
+                renderedRows.push(
+                  <tr key="virt-top" aria-hidden="true" style={{ height: virtualWindow.topSpacer }}>
+                    <td colSpan={colCount + 1} style={{ padding: 0, border: 0, height: virtualWindow.topSpacer }} />
+                  </tr>,
+                );
+              }
+              // 3. Visible data rows + overscan
+              if (dataRowCount > 0 && virtualWindow.end >= virtualWindow.start) {
+                for (let offset = virtualWindow.start; offset <= virtualWindow.end; offset += 1) {
+                  renderedRows.push(renderSheetRow(frozenRowCount + offset));
+                }
+              }
+              // 4. Bottom virtualization spacer
+              if (virtualWindow.bottomSpacer > 0) {
+                renderedRows.push(
+                  <tr key="virt-bottom" aria-hidden="true" style={{ height: virtualWindow.bottomSpacer }}>
+                    <td colSpan={colCount + 1} style={{ padding: 0, border: 0, height: virtualWindow.bottomSpacer }} />
+                  </tr>,
+                );
+              }
+              return renderedRows;
+            })()}
           </tbody>
         </table>
       </div>
+      )}
 
       {/* Bottom Sheet Tabs + Live Selection Summary Status Bar (SUM / AVG / COUNT) */}
       <div

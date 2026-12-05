@@ -1,13 +1,15 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
-import { ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
+import { detectLocalModels, ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
 import { type ModelLabArenaInput, runModelLabArena } from "./ai/runner.ts";
-import { saveUploadedAttachment, serveAttachmentFile } from "./attachments.ts";
+import { saveUploadedAttachment, serveAttachmentFile, serveDirectAttachmentFile } from "./attachments.ts";
 import {
   clearOrCompactThread,
   deleteThreadMessage,
@@ -48,7 +50,14 @@ import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } fro
 import { loadAssistantHeartbeatConfig } from "./runtime/assistant-heartbeat.ts";
 import { getI18nState } from "./runtime/i18n-packs.ts";
 import { listImPlugins } from "./runtime/im-plugins.ts";
+import { exportDocToPdf } from "./runtime/pdf-export.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
+import {
+  buildSheetTabFromParsed,
+  encodeXlsx,
+  extractSheetDataFromDoc,
+  parseXlsxOrCsvPayload,
+} from "./runtime/xlsx-codec.ts";
 import {
   listMobilePushDevices,
   notifyPairedMobiles,
@@ -504,6 +513,80 @@ export function createRequestHandler(
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:attId/:filename"))) {
         const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res);
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        return;
+      }
+      if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:filename"))) {
+        const served = serveDirectAttachmentFile(store, params.filename!, req, res);
+        if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/ai/local-models") {
+        const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+        const detected = await detectLocalModels({ force });
+        sendJson(res, 200, { ok: true, ...detected });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/mcp/public-config") {
+        const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "mcp", "public-mcp-server.mjs");
+        const apiUrl = `http://127.0.0.1:${getPort()}`;
+        const env: Record<string, string> = {
+          THREE_PACE_API_URL: apiUrl,
+        };
+        const serverConfig = {
+          command: "node",
+          args: [scriptPath],
+          env,
+        };
+        const mcpServersObj = {
+          mcpServers: {
+            "3pace": serverConfig,
+          },
+        };
+        const mcpJson = JSON.stringify(mcpServersObj, null, 2);
+        sendJson(res, 200, {
+          ok: true,
+          scriptPath,
+          command: "node",
+          args: [scriptPath],
+          env,
+          snippets: {
+            cursor: {
+              path: "~/.cursor/mcp.json",
+              config: mcpServersObj,
+              json: mcpJson,
+            },
+            claudeDesktop: {
+              path: "~/Library/Application Support/Claude/claude_desktop_config.json",
+              config: mcpServersObj,
+              json: mcpJson,
+            },
+            antigravity: {
+              path: "~/.gemini/antigravity/mcp_config.json",
+              config: mcpServersObj,
+              json: mcpJson,
+            },
+          },
+        });
+        return;
+      }
+
+      if (method === "GET" && (params = matchPath(pathname, "/api/threads/:threadId/messages"))) {
+        const snap = store.getSnapshot();
+        const threadId = params.threadId!;
+        const hasThread =
+          snap.threads.some((t) => t.id === threadId) || Object.prototype.hasOwnProperty.call(snap.messagesByThread, threadId);
+        if (!hasThread) {
+          sendJson(res, 404, { ok: false, error: `Thread not found: ${threadId}` });
+          return;
+        }
+        const allMessages = snap.messagesByThread[threadId] ?? [];
+        const limitRaw = url.searchParams.get("limit");
+        const limit = limitRaw !== null ? Number(limitRaw) : Number.NaN;
+        const messages =
+          Number.isFinite(limit) && limit > 0 ? allMessages.slice(-Math.min(500, Math.round(limit))) : allMessages;
+        sendJson(res, 200, { ok: true, threadId, count: messages.length, messages });
         return;
       }
 
@@ -1202,6 +1285,122 @@ export function createRequestHandler(
           void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
         }
         return sendJson(res, 200, created);
+      }
+      if (method === "POST" && pathname === "/api/docs/import-xlsx") {
+        const base64 = typeof body.base64 === "string" ? body.base64 : "";
+        if (!base64.trim()) {
+          return sendJson(res, 400, { ok: false, error: "base64 payload is required" });
+        }
+        try {
+          const filename = typeof body.filename === "string" ? body.filename.trim() : undefined;
+          const parsed = parseXlsxOrCsvPayload({ base64, filename });
+          const sheetTab = buildSheetTabFromParsed(parsed.sheetName, parsed.columns, parsed.rows);
+          const inferredTitle =
+            (typeof body.title === "string" && body.title.trim()) ||
+            (filename ? filename.replace(/\.(xlsx|csv)$/i, "").trim() : "") ||
+            parsed.sheetName ||
+            "导入表格";
+          const created = crud.createDoc({
+            title: inferredTitle,
+            kind: "sheet",
+            projectId: typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null,
+            groupId: typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null,
+            visibility: "private",
+            sheets: [sheetTab],
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            doc: created.doc,
+            format: parsed.format,
+            sheetName: parsed.sheetName,
+            columnCount: parsed.columns.length,
+            rowCount: parsed.rows.length,
+          });
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/export-pdf"))) {
+        const doc = store.getSnapshot().docs.find((d) => d.id === params!.docId);
+        if (!doc) {
+          return sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
+        }
+        const exported = await exportDocToPdf(store.dataDir, doc, {
+          html: typeof body.html === "string" ? body.html : undefined,
+          landscape: typeof body.landscape === "boolean" ? body.landscape : undefined,
+          filename: typeof body.filename === "string" ? body.filename : undefined,
+        });
+        if (url.searchParams.get("download") === "1") {
+          const asciiFallback = exported.filename.replace(/[^\x20-\x7e]/g, "_") || "export.pdf";
+          if (exported.pdfBuffer) {
+            res.writeHead(200, {
+              "Content-Type": "application/pdf",
+              "Content-Length": String(exported.pdfBuffer.length),
+              "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+            });
+            res.end(exported.pdfBuffer);
+          } else {
+            const htmlBuf = Buffer.from(exported.html, "utf8");
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Length": String(htmlBuf.length),
+            });
+            res.end(htmlBuf);
+          }
+          return;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          filename: exported.filename,
+          url: exported.url,
+          ...(exported.htmlFallback ? { htmlFallback: exported.htmlFallback } : {}),
+          engine: exported.engine,
+        });
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/export-xlsx"))) {
+        const doc = store.getSnapshot().docs.find((d) => d.id === params!.docId);
+        if (!doc) {
+          return sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
+        }
+        const sheetIdx =
+          typeof body.sheetIndex === "number" && Number.isFinite(body.sheetIndex) ? Math.floor(body.sheetIndex) : 0;
+        const extracted = extractSheetDataFromDoc(doc, sheetIdx);
+        const xlsxBuffer = encodeXlsx(extracted.sheetName, extracted.columns, extracted.rows);
+
+        const rawName =
+          typeof body.filename === "string" && body.filename.trim()
+            ? body.filename.trim()
+            : `${doc.title || doc.id}-${crypto.randomBytes(3).toString("hex")}`;
+        const cleanedStem =
+          path
+            .basename(rawName.replace(/\.xlsx$/i, ""))
+            .replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .slice(0, 72) || "sheet";
+        const filename = `${cleanedStem}.xlsx`;
+
+        const attDir = path.join(store.dataDir, "attachments");
+        fs.mkdirSync(attDir, { recursive: true });
+        fs.writeFileSync(path.join(attDir, filename), xlsxBuffer);
+
+        if (url.searchParams.get("download") === "1") {
+          const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_") || "sheet.xlsx";
+          res.writeHead(200, {
+            "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "Content-Length": String(xlsxBuffer.length),
+            "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          });
+          res.end(xlsxBuffer);
+          return;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          filename,
+          url: `/api/attachments/${encodeURIComponent(filename)}`,
+        });
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/share"))) {
         const shared = crud.shareDoc(params.docId!, body);

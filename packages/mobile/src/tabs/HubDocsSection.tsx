@@ -1,10 +1,69 @@
 import React, { useState } from "react";
-import type { AppBootstrapSnapshot, DocItem, LocalFileNode } from "@3pace/shared";
+import type { AppBootstrapSnapshot, DocItem, DocKind, LocalFileNode } from "@3pace/shared";
 import { Badge, SegmentedControl } from "@3pace/ui";
-import { ChevronRight, FileCode2, FileSpreadsheet, FileText, FolderGit2, Layers, Share2 } from "lucide-react";
+import {
+  ChevronRight,
+  Clapperboard,
+  FileCheck2,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  FolderGit2,
+  Layers,
+  PenTool,
+  Share2,
+} from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
+
+const MOBILE_DOC_KIND_LABEL: Record<DocKind, string> = {
+  doc: "文档",
+  sheet: "表格 Sheet",
+  pdf_template: "PDF 模板",
+  board: "UI 画布",
+  slide: "幻灯片",
+  design: "UI 画布",
+  code: "代码",
+  media: "媒体导演",
+};
+
+function getDocPreviewSummary(doc: DocItem): string | null {
+  if (!doc.content) return null;
+  if (doc.kind === "pdf_template") {
+    try {
+      const parsed = JSON.parse(doc.content) as {
+        docNo?: string;
+        recipientName?: string;
+        items?: Array<{ qty?: number; unitPrice?: number }>;
+      };
+      const parts: string[] = [];
+      if (parsed.docNo) parts.push(parsed.docNo);
+      if (parsed.recipientName) parts.push(parsed.recipientName);
+      if (Array.isArray(parsed.items)) parts.push(`${parsed.items.length} 项明细`);
+      return parts.length > 0 ? parts.join(" · ") : "A4 矢量模板";
+    } catch {
+      return "A4 矢量模板";
+    }
+  }
+  if (doc.kind === "media") {
+    try {
+      const parsed = JSON.parse(doc.content) as {
+        aspectRatio?: string;
+        scenes?: Array<{ durationSec?: number }>;
+      };
+      const count = Array.isArray(parsed.scenes) ? parsed.scenes.length : 0;
+      const totalSec = Array.isArray(parsed.scenes)
+        ? parsed.scenes.reduce((s, sc) => s + (Number(sc?.durationSec) || 0), 0)
+        : 0;
+      const ratio = parsed.aspectRatio || "16:9";
+      return count > 0 ? `${ratio} · ${count} 个分镜 · ${totalSec}s` : `${ratio} 分镜脚本`;
+    } catch {
+      return "分镜脚本";
+    }
+  }
+  return null;
+}
 
 export interface HubDocsSectionProps {
   snapshot: AppBootstrapSnapshot;
@@ -65,8 +124,11 @@ export function HubDocsSection({
 
   const renderDocIcon = (doc: DocItem) => {
     if (doc.kind === "sheet") return <FileSpreadsheet size={18} strokeWidth={1.75} />;
+    if (doc.kind === "pdf_template") return <FileCheck2 size={18} strokeWidth={1.75} />;
+    if (doc.kind === "media") return <Clapperboard size={18} strokeWidth={1.75} />;
+    if (doc.kind === "design" || doc.kind === "board") return <PenTool size={18} strokeWidth={1.75} />;
     if (doc.kind === "code") return <FileCode2 size={18} strokeWidth={1.75} />;
-    if (doc.kind === "board" || doc.kind === "slide") return <Layers size={18} strokeWidth={1.75} />;
+    if (doc.kind === "slide") return <Layers size={18} strokeWidth={1.75} />;
     return <FileText size={18} strokeWidth={1.75} />;
   };
 
@@ -130,9 +192,17 @@ export function HubDocsSection({
                     <span style={{ fontSize: 14, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {doc.title}
                     </span>
-                    <Badge>{doc.kind === "sheet" ? "表格 Sheet" : doc.kind.toUpperCase()}</Badge>
+                    <Badge>{MOBILE_DOC_KIND_LABEL[doc.kind] ?? doc.kind.toUpperCase()}</Badge>
                     {projName && <Badge>{projName}</Badge>}
                   </div>
+                  {(() => {
+                    const summary = getDocPreviewSummary(doc);
+                    return summary ? (
+                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {summary}
+                      </div>
+                    ) : null;
+                  })()}
                   <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 3 }}>
                     {doc.visibility === "shared" ? "已授权共享" : "默认私密"} · {formatShortTime(doc.updatedAt)}
                   </div>

@@ -70,6 +70,194 @@ export const ENGINE_META: EngineMeta[] = [
   { engine: "doubao", label: "豆包 Doubao", vendor: "ByteDance", cliName: null, defaultModel: "doubao-seed-2.0-pro", defaultBaseUrl: "https://ark.cn-beijing.volces.com/api/v3", supportsMultiLocalOAuth: false },
 ];
 
+export interface LocalModelEntry {
+  id: string;
+  name: string;
+  engine: "ollama" | "local_openai";
+  sizeBytes?: number | null;
+  modifiedAt?: string | null;
+}
+
+export interface LocalProviderProbeResult {
+  reachable: boolean;
+  baseUrl: string;
+  models: LocalModelEntry[];
+}
+
+export interface LocalModelsDetectionResult {
+  ollama: LocalProviderProbeResult;
+  localOpenAi: LocalProviderProbeResult;
+  checkedAt: number;
+}
+
+const LOCAL_PROBE_CACHE_TTL_MS = 5_000;
+const LOCAL_PROBE_TIMEOUT_MS = 800;
+
+let localModelsCache: { key: string; expiresAt: number; result: LocalModelsDetectionResult } | null = null;
+
+export function clearLocalModelsCache(): void {
+  localModelsCache = null;
+}
+
+export function getCachedLocalModels(): LocalModelsDetectionResult | null {
+  return localModelsCache?.result ?? null;
+}
+
+function normalizeHttpBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeOllamaServer(baseUrl: string, timeoutMs: number): Promise<LocalProviderProbeResult> {
+  const normalized = normalizeHttpBaseUrl(baseUrl);
+  try {
+    const payload = (await fetchJsonWithTimeout(`${normalized}/api/tags`, timeoutMs)) as {
+      models?: Array<{ name?: string; model?: string; size?: number; modified_at?: string }>;
+    };
+    const rawModels = Array.isArray(payload?.models) ? payload.models : [];
+    const seen = new Set<string>();
+    const models: LocalModelEntry[] = [];
+    for (const item of rawModels) {
+      const id = String(item?.name ?? item?.model ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      models.push({
+        id,
+        name: id,
+        engine: "ollama",
+        sizeBytes: typeof item?.size === "number" ? item.size : null,
+        modifiedAt: typeof item?.modified_at === "string" ? item.modified_at : null,
+      });
+    }
+    return { reachable: true, baseUrl: normalized, models };
+  } catch {
+    return { reachable: false, baseUrl: normalized, models: [] };
+  }
+}
+
+async function probeLocalOpenAiServer(candidates: string[], timeoutMs: number): Promise<LocalProviderProbeResult> {
+  const firstNormalized = normalizeHttpBaseUrl(candidates[0] ?? "http://127.0.0.1:1234");
+  for (const rawCandidate of candidates) {
+    const normalized = normalizeHttpBaseUrl(rawCandidate);
+    const modelsEndpoint = /\/v1$/i.test(normalized) ? `${normalized}/models` : `${normalized}/v1/models`;
+    try {
+      const payload = (await fetchJsonWithTimeout(modelsEndpoint, timeoutMs)) as {
+        data?: Array<{ id?: string; name?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const rawList = Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.models)
+          ? payload.models
+          : [];
+      const seen = new Set<string>();
+      const models: LocalModelEntry[] = [];
+      for (const item of rawList) {
+        const id = String(item?.id ?? item?.name ?? "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        models.push({ id, name: id, engine: "local_openai" });
+      }
+      return { reachable: true, baseUrl: normalized, models };
+    } catch {
+      // try next candidate
+    }
+  }
+  return { reachable: false, baseUrl: firstNormalized, models: [] };
+}
+
+export async function detectLocalModels(opts?: {
+  force?: boolean;
+  timeoutMs?: number;
+}): Promise<LocalModelsDetectionResult> {
+  const ollamaHost = normalizeHttpBaseUrl(process.env.OLLAMA_HOST || "http://127.0.0.1:11434");
+  const envLocalOpenAi = process.env.LOCAL_OPENAI_URL?.trim();
+  const localOpenAiCandidates = envLocalOpenAi
+    ? [normalizeHttpBaseUrl(envLocalOpenAi)]
+    : ["http://127.0.0.1:1234", "http://127.0.0.1:8080"];
+  const cacheKey = `${ollamaHost}|${localOpenAiCandidates.join(",")}`;
+  const now = Date.now();
+
+  if (!opts?.force && localModelsCache && localModelsCache.key === cacheKey && localModelsCache.expiresAt > now) {
+    return localModelsCache.result;
+  }
+
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.min(opts.timeoutMs, LOCAL_PROBE_TIMEOUT_MS)
+      : LOCAL_PROBE_TIMEOUT_MS;
+
+  const [ollama, localOpenAi] = await Promise.all([
+    probeOllamaServer(ollamaHost, timeoutMs),
+    probeLocalOpenAiServer(localOpenAiCandidates, timeoutMs),
+  ]);
+
+  const result: LocalModelsDetectionResult = {
+    ollama,
+    localOpenAi,
+    checkedAt: Date.now(),
+  };
+  localModelsCache = {
+    key: cacheKey,
+    expiresAt: Date.now() + LOCAL_PROBE_CACHE_TTL_MS,
+    result,
+  };
+  return result;
+}
+
+export function resolveLocalEngineConfig(
+  dataDir: string,
+  engine: "ollama" | "local_openai",
+): { baseUrl: string; model: string; apiKey?: string } {
+  const stored = loadStoredEngines(dataDir);
+  const saved = stored.engines[engine];
+  const cached = localModelsCache?.result;
+
+  if (engine === "ollama") {
+    const baseUrl = normalizeHttpBaseUrl(
+      saved?.baseUrl ||
+        process.env.OLLAMA_HOST ||
+        (cached?.ollama.reachable ? cached.ollama.baseUrl : "") ||
+        "http://127.0.0.1:11434",
+    );
+    const model =
+      saved?.defaultModel ||
+      cached?.ollama.models[0]?.id ||
+      "qwen2.5:latest";
+    return { baseUrl, model, ...(saved?.apiKey ? { apiKey: saved.apiKey } : {}) };
+  }
+
+  const baseUrl = normalizeHttpBaseUrl(
+    saved?.baseUrl ||
+      process.env.LOCAL_OPENAI_URL ||
+      (cached?.localOpenAi.reachable ? cached.localOpenAi.baseUrl : "") ||
+      "http://127.0.0.1:1234",
+  );
+  const model =
+    saved?.defaultModel ||
+    cached?.localOpenAi.models[0]?.id ||
+    "local-model";
+  return { baseUrl, model, ...(saved?.apiKey ? { apiKey: saved.apiKey } : {}) };
+}
+
 export const OPENAI_COMPAT_ENGINES = new Set<AiEngineId>([
   "openai",
   "grok",
@@ -299,6 +487,23 @@ export function discoverModelsForEngine(engine: AiEngineId): EngineModelOption[]
       { id: "doubao-seed-2.0-pro", label: "Doubao Seed 2.0 Pro" },
       { id: "doubao-seed-2.0-lite", label: "Doubao Seed 2.0 Lite" },
     ];
+  }
+  if (engine === "ollama") {
+    const cached = localModelsCache?.result.ollama.models ?? [];
+    if (cached.length > 0) {
+      return cached.map((m) => ({ id: m.id, label: m.name }));
+    }
+    return [
+      { id: "qwen2.5:latest", label: "Qwen 2.5 (Local)" },
+      { id: "llama3.2:latest", label: "Llama 3.2 (Local)" },
+    ];
+  }
+  if (engine === "local_openai") {
+    const cached = localModelsCache?.result.localOpenAi.models ?? [];
+    if (cached.length > 0) {
+      return cached.map((m) => ({ id: m.id, label: m.name }));
+    }
+    return [{ id: "local-model", label: "Local Model (MLX / LM Studio)" }];
   }
   return [
     { id: "gemini-4-neon", label: "Gemini 4 Neon" },

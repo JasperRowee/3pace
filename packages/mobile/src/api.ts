@@ -328,6 +328,14 @@ export interface MobileApiClient {
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
   ) => Promise<boolean>;
+  exportDocPdf: (
+    docId: string,
+    payload?: { html?: string; landscape?: boolean; filename?: string },
+  ) => Promise<{ ok: boolean; filename?: string; url?: string; engine?: string; error?: string }>;
+  exportSheetXlsx: (
+    docId: string,
+    fallbackTitle?: string,
+  ) => Promise<{ ok: boolean; filename?: string; url?: string; blob?: Blob; error?: string }>;
   shareDoc: (
     docId: string,
     payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
@@ -1508,6 +1516,59 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async exportDocPdf(docId, payload = {}) {
+      const res = await requestJson<{
+        ok?: boolean;
+        filename?: string;
+        url?: string;
+        engine?: string;
+        error?: string;
+      }>(`${base}/api/docs/${encodeURIComponent(docId)}/export-pdf`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok || !res.data?.ok) {
+        return { ok: false, error: res.data?.error ?? "导出 PDF 失败" };
+      }
+      const rawUrl = res.data.url ?? "";
+      const fullUrl = rawUrl
+        ? rawUrl.startsWith("http")
+          ? rawUrl
+          : appendAuthTokenToUrl(`${base}${rawUrl}`)
+        : undefined;
+      return {
+        ok: true,
+        filename: res.data.filename,
+        url: fullUrl,
+        engine: res.data.engine,
+      };
+    },
+
+    async exportSheetXlsx(docId, fallbackTitle = "sheet") {
+      try {
+        const res = await fetch(`${base}/api/docs/${encodeURIComponent(docId)}/export-xlsx?download=1`, {
+          method: "POST",
+          headers: getAuthHeaders(),
+        });
+        if (!res.ok) {
+          return { ok: false, error: `导出 .xlsx 失败 (HTTP ${res.status})` };
+        }
+        const ct = res.headers.get("content-type") ?? "";
+        if (ct.includes("application/json")) {
+          const data = (await res.json()) as { ok?: boolean; filename?: string; url?: string; error?: string };
+          if (!data?.ok || !data.url) {
+            return { ok: false, error: data?.error ?? "导出 .xlsx 失败" };
+          }
+          const fullUrl = data.url.startsWith("http") ? data.url : appendAuthTokenToUrl(`${base}${data.url}`);
+          return { ok: true, filename: data.filename || `${fallbackTitle}.xlsx`, url: fullUrl };
+        }
+        const blob = await res.blob();
+        return { ok: true, filename: `${fallbackTitle}.xlsx`, blob };
+      } catch {
+        return { ok: false, error: "导出 .xlsx 失败，无法连接本机服务" };
+      }
     },
 
     async shareDoc(docId, payload) {

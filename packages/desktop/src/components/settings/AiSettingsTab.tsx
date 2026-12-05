@@ -420,6 +420,44 @@ export function AiSettingsTab({
   const [detailTarget, setDetailTarget] = useState<{ engineId: AiEngineId; accountId: string } | null>(null);
 
   const [environments, setEnvironments] = useState<RuntimeEnvironmentStatus[]>([]);
+  const [localModels, setLocalModels] = useState<{
+    ollama: { reachable: boolean; baseUrl: string; models: string[] };
+    localOpenAi: { reachable: boolean; baseUrl: string; models: string[] };
+  } | null>(null);
+  const [localModelsLoading, setLocalModelsLoading] = useState(false);
+
+  const loadLocalModels = useCallback(async () => {
+    setLocalModelsLoading(true);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/ai/local-models`);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ollama?: { reachable?: boolean; baseUrl?: string; models?: string[] };
+          localOpenAi?: { reachable?: boolean; baseUrl?: string; models?: string[] };
+        };
+        setLocalModels({
+          ollama: {
+            reachable: Boolean(data?.ollama?.reachable),
+            baseUrl: data?.ollama?.baseUrl || "http://127.0.0.1:11434",
+            models: Array.isArray(data?.ollama?.models) ? data.ollama.models : [],
+          },
+          localOpenAi: {
+            reachable: Boolean(data?.localOpenAi?.reachable),
+            baseUrl: data?.localOpenAi?.baseUrl || "http://127.0.0.1:1234/v1",
+            models: Array.isArray(data?.localOpenAi?.models) ? data.localOpenAi.models : [],
+          },
+        });
+      }
+    } catch {
+      // Leave previous or default disconnected state
+    } finally {
+      setLocalModelsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLocalModels();
+  }, [loadLocalModels]);
 
   useEffect(() => {
     setConcurrencyDraft(String(settings.ai.maxConcurrency));
@@ -2389,6 +2427,90 @@ export function AiSettingsTab({
           ) : null}
         </div>
       </div>
+
+      <SettingsGroup
+        title="本地模型引擎（Ollama / MLX / LM Studio）"
+        hint={
+          <button
+            type="button"
+            disabled={localModelsLoading}
+            onClick={() => void loadLocalModels()}
+            className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <RefreshCw size={11.5} className={localModelsLoading ? "animate-spin" : undefined} />
+            <span>{localModelsLoading ? "探测中…" : "刷新"}</span>
+          </button>
+        }
+      >
+        {(
+          [
+            {
+              key: "ollama" as const,
+              name: "Ollama",
+              fallbackUrl: "http://127.0.0.1:11434",
+              idleHint: "未检测到运行中的 Ollama，可在终端执行 ollama serve 启动",
+            },
+            {
+              key: "localOpenAi" as const,
+              name: "MLX / LM Studio（本地 OpenAI 兼容）",
+              fallbackUrl: "http://127.0.0.1:1234/v1",
+              idleHint: "未检测到本地 OpenAI 兼容端点（LM Studio / mlx_lm.server）",
+            },
+          ] as const
+        ).map((item) => {
+          const st = localModels?.[item.key];
+          const reachable = Boolean(st?.reachable);
+          const url = st?.baseUrl || item.fallbackUrl;
+          const discovered = st?.models ?? [];
+          return (
+            <div key={item.key} className="flex flex-col gap-2 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      {item.name}
+                    </span>
+                    <code
+                      className="font-mono-code truncate rounded-[6px] px-1.5 py-0.5"
+                      style={{
+                        fontSize: 10.5,
+                        background: "var(--bg-subtle)",
+                        color: "var(--ink-tertiary)",
+                      }}
+                    >
+                      {url}
+                    </code>
+                  </div>
+                </div>
+                <Badge tone={reachable ? "online" : "neutral"}>{reachable ? "已连接" : "未启动"}</Badge>
+              </div>
+              {discovered.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {discovered.map((m) => (
+                    <span
+                      key={m}
+                      className="font-mono-code rounded-full px-2.5 py-0.5"
+                      style={{
+                        fontSize: 11,
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {m}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  {reachable ? "服务已连接，暂未发现已拉取的本地模型" : item.idleHint}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </SettingsGroup>
 
       <SettingsGroup
         title="运行环境与后台沙盒"

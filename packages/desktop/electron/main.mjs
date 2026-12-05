@@ -1545,6 +1545,63 @@ function registerIpcHandlers() {
     });
     return { ...promptRes, permissions };
   });
+
+  ipcMain.handle("threePace:printToPdf", async (event, payload = {}) => {
+    const html = typeof payload?.html === "string" ? payload.html : "";
+    const landscape = Boolean(payload?.landscape);
+    const rawFilename = typeof payload?.filename === "string" ? payload.filename.trim() : "";
+    const baseName = (rawFilename || "document").replace(/[/\\?%*:|"<>]/g, "_").replace(/\.pdf$/i, "");
+    const safeFilename = `${baseName || "document"}.pdf`;
+    if (!html.trim()) {
+      return { ok: false, error: "HTML content is required" };
+    }
+    let hiddenWin = null;
+    try {
+      hiddenWin = new BrowserWindow({
+        show: false,
+        width: landscape ? 1123 : 794,
+        height: landscape ? 794 : 1123,
+        webPreferences: {
+          sandbox: true,
+        },
+      });
+      await hiddenWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      await new Promise((r) => setTimeout(r, 120));
+      const pdfBuffer = await hiddenWin.webContents.printToPDF({
+        printBackground: true,
+        landscape,
+        pageSize: "A4",
+        preferCSSPageSize: true,
+      });
+
+      const parentWin =
+        BrowserWindow.fromWebContents(event.sender) ??
+        BrowserWindow.getFocusedWindow() ??
+        BrowserWindow.getAllWindows().find((w) => w !== hiddenWin && !w.isDestroyed());
+
+      const defaultPath = path.join(app.getPath("downloads"), safeFilename);
+      const saveOpts = {
+        title: "导出矢量 PDF",
+        defaultPath,
+        filters: [{ name: "PDF 文档", extensions: ["pdf"] }],
+      };
+      const saveResult = parentWin
+        ? await dialog.showSaveDialog(parentWin, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: false, canceled: true };
+      }
+      await fs.promises.writeFile(saveResult.filePath, pdfBuffer);
+      return { ok: true, savedPath: saveResult.filePath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (hiddenWin && !hiddenWin.isDestroyed()) {
+        hiddenWin.destroy();
+      }
+    }
+  });
 }
 
 const ALLOWED_LOCAL_ORIGINS = new Set([

@@ -10,6 +10,7 @@ import {
   createInitialComposioStatus,
 } from "../../lib/composio-api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { PublicMcpServerCard } from "../../components/settings/PublicMcpServerCard.tsx";
 import { BrandLogo } from "./BrandLogo.tsx";
 
 const API_ORIGIN =
@@ -1112,6 +1113,9 @@ export function ConnectAppsPanel() {
           </div>
         </section>
       ) : null}
+
+      {/* External 3pace Public MCP Server Config */}
+      <PublicMcpServerCard compact />
 
       <Modal
         open={customOpen}

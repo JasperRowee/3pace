@@ -24,6 +24,7 @@ import {
   desktopApi,
 } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { PublicMcpServerCard } from "./PublicMcpServerCard.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 function formatLastSeen(ts: number): string {
@@ -622,6 +623,8 @@ export function ConnectSettingsTab({
           }
         />
       </SettingsGroup>
+
+      <PublicMcpServerCard />
 
     </div>
   );

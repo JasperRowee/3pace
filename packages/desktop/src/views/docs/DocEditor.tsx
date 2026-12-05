@@ -16,9 +16,10 @@ import {
   List,
   ListOrdered,
   ListTree,
+  Loader2,
   Minus,
   Pilcrow,
-  Printer,
+  FileDown,
   Quote,
   Redo2,
   Strikethrough,
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { buildMarkdownPrintHtml, exportHtmlAsVectorPdf } from "./docTemplates.ts";
 
 type DocMode = "edit" | "split" | "preview";
 type BlockStyle = "p" | "h1" | "h2" | "h3";
@@ -537,12 +539,14 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const { snapshot, theme, updateDocOptimistic, setDocsSelectionLabel, resolveReview } = useAppState();
   const isDark = theme === "dark";
 
-  const [mode, setMode] = useState<DocMode>(readOnly ? "preview" : "edit");
+  const [mode, setMode] = useState<DocMode>(readOnly ? "preview" : "split");
   const [text, setText] = useState(doc.content);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [blockMenuOpen, setBlockMenuOpen] = useState(false);
   const [currentBlockStyle, setCurrentBlockStyle] = useState<BlockStyle>("p");
   const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
   const [past, setPast] = useState<HistoryEntry[]>([]);
   const [future, setFuture] = useState<HistoryEntry[]>([]);
   const pastRef = useRef<HistoryEntry[]>(past);
@@ -1148,8 +1152,29 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     URL.revokeObjectURL(url);
   };
 
-  const handlePrintPdf = () => {
-    window.print();
+  const handleExportPdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    setPdfNotice(null);
+    try {
+      const html = buildMarkdownPrintHtml(doc.title || "文档", textRef.current);
+      const res = await exportHtmlAsVectorPdf({
+        docId: doc.id,
+        html,
+        landscape: false,
+        filename: `${(doc.title || "document").trim()}.pdf`,
+      });
+      if (res.ok) {
+        const msg = res.savedPath ? "已导出 PDF" : "PDF 已开始下载";
+        setPdfNotice(msg);
+        window.setTimeout(() => setPdfNotice((c) => (c === msg ? null : c)), 2600);
+      } else if (!res.canceled) {
+        // Fallback to native browser print dialog when offline
+        window.print();
+      }
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const pendingReview = useMemo(
@@ -1298,6 +1323,37 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
 
           {divider}
 
+          {/* Quick H1 / H2 / H3 Heading Buttons */}
+          <button
+            type="button"
+            title="一级标题 (H1)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => applyBlockStyle(currentBlockStyle === "h1" ? "p" : "h1")}
+            className={cn(toolBtnClass, currentBlockStyle === "h1" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+          >
+            <Heading1 size={14} />
+          </button>
+          <button
+            type="button"
+            title="二级标题 (H2)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => applyBlockStyle(currentBlockStyle === "h2" ? "p" : "h2")}
+            className={cn(toolBtnClass, currentBlockStyle === "h2" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+          >
+            <Heading2 size={14} />
+          </button>
+          <button
+            type="button"
+            title="三级标题 (H3)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => applyBlockStyle(currentBlockStyle === "h3" ? "p" : "h3")}
+            className={cn(toolBtnClass, currentBlockStyle === "h3" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+          >
+            <Heading3 size={14} />
+          </button>
+
+          {divider}
+
           {/* Inline Formatting */}
           <button
             type="button"
@@ -1432,9 +1488,10 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             ) : null}
           </button>
 
-          {/* Mode Switch: 编辑 / 分屏预览 / 阅读 */}
+          {/* Mode Switch: 富文本预览 / 分屏双栏 / Markdown 源码 */}
           <div
             role="tablist"
+            aria-label="文档视图模式"
             className="inline-flex items-center rounded-full p-0.5"
             style={{
               background: isDark ? "var(--bg-subtle)" : "#F1F3F4",
@@ -1443,9 +1500,9 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           >
             {(
               [
-                { value: "edit", label: "编辑" },
-                { value: "split", label: "分屏预览" },
-                { value: "preview", label: "阅读" },
+                { value: "preview", label: "富文本预览" },
+                { value: "split", label: "分屏双栏" },
+                { value: "edit", label: "Markdown 源码" },
               ] as const
             ).map((opt) => {
               const active = mode === opt.value;
@@ -1456,7 +1513,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                   role="tab"
                   aria-selected={active}
                   onClick={() => setMode(opt.value)}
-                  className="rounded-full px-2.5 py-1 text-[11.5px] transition-all cursor-pointer"
+                  className="rounded-full px-2.5 py-1 text-[11.5px] transition-all cursor-pointer whitespace-nowrap"
                   style={{
                     background: active ? (isDark ? "var(--bg-elevated)" : "#FFFFFF") : "transparent",
                     color: active ? (isDark ? "#F9FAFB" : "#1F1F1F") : isDark ? "#9CA3AF" : "#5F6368",
@@ -1487,16 +1544,18 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
 
           <button
             type="button"
-            title="打印 / 导出 PDF"
-            onClick={handlePrintPdf}
+            title="导出矢量 PDF"
+            disabled={exportingPdf}
+            onClick={() => void handleExportPdf()}
             className={cn(
-              "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer",
+              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50",
               isDark
-                ? "border border-white/10 bg-white/5 text-[#D1D5DB] hover:bg-white/10"
-                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
+                ? "border border-white/12 bg-white/10 text-[#F9FAFB] hover:bg-white/15"
+                : "border border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#111111]",
             )}
           >
-            <Printer size={12.5} />
+            {exportingPdf ? <Loader2 size={12} className="animate-spin" /> : <FileDown size={12} />}
+            <span>{pdfNotice ?? (exportingPdf ? "导出中…" : "导出 PDF")}</span>
           </button>
         </div>
       </div>

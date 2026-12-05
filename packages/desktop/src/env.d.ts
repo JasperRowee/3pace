@@ -1,6 +1,19 @@
 /// <reference types="vite/client" />
 declare module "*.css";
 
+export interface PrintToPdfPayload {
+  html: string;
+  landscape?: boolean;
+  filename?: string;
+}
+
+export interface PrintToPdfResult {
+  ok: boolean;
+  savedPath?: string;
+  canceled?: boolean;
+  error?: string;
+}
+
 export interface ThreePaceElectronBridge {
   isElectron: true;
   pickFolder: () => Promise<string | null>;
@@ -9,6 +22,14 @@ export interface ThreePaceElectronBridge {
   revealInFinder: (absPath: string) => Promise<boolean>;
   copyFileToClipboard?: (absPath: string) => Promise<boolean>;
   getPathForFile?: (file: File) => string;
+  printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;
+}
+
+export interface ThreePaceDesktopBridge {
+  isElectron: true;
+  printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;
+  getMacPermissions?: () => Promise<Record<string, unknown>>;
+  promptMacPermission?: (permissionId: string) => Promise<Record<string, unknown>>;
 }
 
 export interface ElectronWebviewElement extends HTMLElement {
@@ -29,5 +50,6 @@ export interface ElectronWebviewElement extends HTMLElement {
 declare global {
   interface Window {
     threePace?: ThreePaceElectronBridge;
+    threePaceDesktop?: ThreePaceDesktopBridge;
   }
 }

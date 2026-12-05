@@ -1003,9 +1003,13 @@ async function executeSingleOpenAiTurn(
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
 ): Promise<{ text: string; toolCalls: ChatCompletionToolCall[]; status: number }> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey && apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
   const res = await fetch(endpointUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    headers,
     body: JSON.stringify(requestBody),
     signal,
   });
@@ -1273,4 +1277,116 @@ export async function runOpenAiCompatEngineStream(
     ...options,
     engine,
   });
+}
+
+export async function runOllamaStream(
+  creds: { baseUrl: string; model: string },
+  systemContext: string,
+  userPrompt: string,
+  signal: AbortSignal,
+  onDelta: (chunk: string) => void,
+  onActivity?: () => void,
+): Promise<string> {
+  const normalizedBaseUrl = creds.baseUrl.trim().replace(/\/+$/, "");
+  const endpointUrl = `${normalizedBaseUrl}/api/chat`;
+  const messages: Array<{ role: "system" | "user"; content: string }> = [];
+  if (systemContext.trim()) {
+    messages.push({ role: "system", content: systemContext });
+  }
+  messages.push({ role: "user", content: userPrompt });
+
+  const res = await fetch(endpointUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: creds.model,
+      stream: true,
+      messages,
+    }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const err = new Error(`Ollama HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let accumulated = "";
+
+  const processNdjsonLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const json = JSON.parse(trimmed) as {
+        message?: { content?: string };
+        response?: string;
+        error?: string;
+        done?: boolean;
+      };
+      if (typeof json.error === "string" && json.error.trim()) {
+        throw new Error(`Ollama error: ${json.error.trim()}`);
+      }
+      const delta =
+        typeof json.message?.content === "string"
+          ? json.message.content
+          : typeof json.response === "string"
+            ? json.response
+            : "";
+      if (delta) {
+        accumulated += delta;
+        onDelta(delta);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Ollama error:")) {
+        throw err;
+      }
+      // skip malformed NDJSON fragment
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onActivity?.();
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      processNdjsonLine(line);
+    }
+  }
+  if (buf.trim()) {
+    processNdjsonLine(buf);
+  }
+
+  return accumulated.trim();
+}
+
+export async function runLocalOpenAiStream(
+  creds: { baseUrl: string; model: string; apiKey?: string },
+  systemContext: string,
+  userPrompt: string,
+  signal: AbortSignal,
+  onDelta: (chunk: string) => void,
+  onActivity?: () => void,
+  options?: Omit<RunOpenAiStreamOptions, "engine">,
+): Promise<string> {
+  const cleaned = creds.baseUrl.trim().replace(/\/+$/, "");
+  const v1BaseUrl = /\/v1$/i.test(cleaned) ? cleaned : `${cleaned}/v1`;
+  return runOpenAiStream(
+    {
+      apiKey: creds.apiKey ?? "",
+      baseUrl: v1BaseUrl,
+      model: creds.model,
+    },
+    systemContext,
+    userPrompt,
+    signal,
+    onDelta,
+    onActivity,
+    options,
+  );
 }

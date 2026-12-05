@@ -12,11 +12,14 @@ import {
   Columns3,
   Download,
   Italic,
+  Kanban,
+  Loader2,
   PaintBucket,
   Plus,
   Redo2,
   Rows3,
   Snowflake,
+  Table2,
   Trash2,
   Undo2,
   Upload,
@@ -71,8 +74,12 @@ const NUMBER_FORMAT_OPTIONS: Array<{
   { value: "decimal", label: "0.00 小数", shortLabel: "0.00", example: "1,234.56", baseFormat: "number" },
 ];
 
+export type SheetViewMode = "table" | "kanban";
+
 export interface SheetToolbarProps {
   isDark?: boolean;
+  viewMode: SheetViewMode;
+  onChangeViewMode: (mode: SheetViewMode) => void;
   coordLabel: string;
   primaryCell: RichSheetCell;
   formulaValue: string;
@@ -81,6 +88,8 @@ export interface SheetToolbarProps {
   canRedo: boolean;
   canDeleteRow: boolean;
   canDeleteCol: boolean;
+  importing?: boolean;
+  exporting?: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onFormulaFocus: () => void;
@@ -94,7 +103,8 @@ export interface SheetToolbarProps {
   onInsertCol: () => void;
   onDeleteSelectedRows: () => void;
   onDeleteSelectedCols: () => void;
-  onImportCsvFile: (file: File) => void;
+  onImportFile: (file: File) => void;
+  onExportXlsx: () => void;
   onExportCsv: () => void;
 }
 
@@ -108,6 +118,8 @@ export function resolveCellDisplayFormat(cell: RichSheetCell): SheetDisplayForma
 
 export function SheetToolbar({
   isDark = false,
+  viewMode,
+  onChangeViewMode,
   coordLabel,
   primaryCell,
   formulaValue,
@@ -116,6 +128,8 @@ export function SheetToolbar({
   canRedo,
   canDeleteRow,
   canDeleteCol,
+  importing = false,
+  exporting = false,
   onUndo,
   onRedo,
   onFormulaFocus,
@@ -129,7 +143,8 @@ export function SheetToolbar({
   onInsertCol,
   onDeleteSelectedRows,
   onDeleteSelectedCols,
-  onImportCsvFile,
+  onImportFile,
+  onExportXlsx,
   onExportCsv,
 }: SheetToolbarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -196,6 +211,50 @@ export function SheetToolbar({
         }}
       >
         <div className="flex flex-wrap items-center gap-0.5">
+          {/* Table <-> Kanban Multi-View Segmented Toggle */}
+          <div
+            role="tablist"
+            aria-label="表格视图切换"
+            className="mr-1.5 inline-flex items-center rounded-full p-0.5"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "table"}
+              onClick={() => onChangeViewMode("table")}
+              className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11.5px] transition-all cursor-pointer"
+              style={{
+                background: viewMode === "table" ? "var(--bg-elevated)" : "transparent",
+                color: viewMode === "table" ? "var(--ink-primary)" : "var(--ink-secondary)",
+                fontWeight: viewMode === "table" ? 600 : 450,
+                boxShadow: viewMode === "table" ? "var(--shadow-xs)" : "none",
+              }}
+            >
+              <Table2 size={12} />
+              <span>表格视图</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "kanban"}
+              onClick={() => onChangeViewMode("kanban")}
+              className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11.5px] transition-all cursor-pointer"
+              style={{
+                background: viewMode === "kanban" ? "var(--bg-elevated)" : "transparent",
+                color: viewMode === "kanban" ? "var(--ink-primary)" : "var(--ink-secondary)",
+                fontWeight: viewMode === "kanban" ? 600 : 450,
+                boxShadow: viewMode === "kanban" ? "var(--shadow-xs)" : "none",
+              }}
+            >
+              <Kanban size={12} />
+              <span>看板视图</span>
+            </button>
+          </div>
+
           {/* Undo / Redo */}
           <button
             type="button"
@@ -493,39 +552,52 @@ export function SheetToolbar({
           </button>
         </div>
 
-        {/* Right CSV Actions */}
+        {/* Right .xlsx / .csv Import & Export Actions */}
         <div className="flex shrink-0 items-center gap-0.5">
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
+            accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (file) onImportCsvFile(file);
+              if (file) onImportFile(file);
               e.target.value = "";
             }}
           />
           <button
             type="button"
+            disabled={importing}
+            title="导入 .xlsx 或 .csv 文件"
             onClick={() => fileInputRef.current?.click()}
             className={actionChipClass()}
           >
-            <Upload size={12.5} strokeWidth={1.65} />
-            <span>导入 CSV</span>
+            {importing ? <Loader2 size={12.5} className="animate-spin" /> : <Upload size={12.5} strokeWidth={1.65} />}
+            <span>{importing ? "导入中…" : "导入 .xlsx"}</span>
           </button>
           <button
             type="button"
+            disabled={exporting}
+            title="导出 Excel (.xlsx)"
+            onClick={onExportXlsx}
+            className={actionChipClass()}
+          >
+            {exporting ? <Loader2 size={12.5} className="animate-spin" /> : <Download size={12.5} strokeWidth={1.65} />}
+            <span>{exporting ? "导出中…" : "导出 .xlsx"}</span>
+          </button>
+          <button
+            type="button"
+            title="导出 CSV"
             onClick={onExportCsv}
             className={actionChipClass()}
           >
-            <Download size={12.5} strokeWidth={1.65} />
-            <span>导出 CSV</span>
+            <span>CSV</span>
           </button>
         </div>
       </div>
 
-      {/* Crisp Swiss fx Formula Bar */}
+      {/* Crisp Swiss fx Formula Bar (shown in table mode) */}
+      {viewMode === "table" ? (
       <div
         className="flex h-8 items-center"
         style={{
@@ -599,6 +671,7 @@ export function SheetToolbar({
           }}
         />
       </div>
+      ) : null}
     </div>
   );
 }

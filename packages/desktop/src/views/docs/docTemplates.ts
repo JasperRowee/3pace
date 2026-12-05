@@ -1,0 +1,1016 @@
+import type { DocItem, DocKind } from "@3pace/shared";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+export type PdfTemplatePresetId = "invoice" | "quotation" | "contract" | "weekly_report";
+export type PdfCurrency = "CNY" | "USD" | "EUR";
+
+export interface PdfLineItem {
+  id: string;
+  name: string;
+  spec: string;
+  qty: number;
+  unitPrice: number;
+}
+
+export interface PdfTemplateData {
+  version: 1;
+  preset: PdfTemplatePresetId;
+  landscape: boolean;
+  currency: PdfCurrency;
+  taxRate: number;
+  docTitle: string;
+  docSubtitle: string;
+  docNo: string;
+  issueDate: string;
+  dueDate: string;
+  issuerName: string;
+  issuerMeta: string;
+  recipientName: string;
+  recipientMeta: string;
+  items: PdfLineItem[];
+  summaryText: string;
+  notes: string;
+  signatureLeftLabel: string;
+  signatureRightLabel: string;
+}
+
+export interface MediaStoryboardScene {
+  id: string;
+  title: string;
+  durationSec: number;
+  shotType: string;
+  visualPrompt: string;
+  narration: string;
+  assetUrl?: string | null;
+}
+
+export interface MediaStoryboardData {
+  version: 1;
+  title: string;
+  aspectRatio: "16:9" | "9:16" | "1:1" | "2.39:1";
+  stylePreset: string;
+  fps: number;
+  scenes: MediaStoryboardScene[];
+}
+
+export const DOC_KIND_LABEL: Record<DocKind, string> = {
+  doc: "文档",
+  sheet: "表格",
+  pdf_template: "PDF 模板",
+  board: "UI 画布",
+  slide: "演示文稿",
+  design: "UI 画布",
+  code: "代码",
+  media: "媒体导演",
+};
+
+export const PDF_PRESET_META: ReadonlyArray<{
+  id: PdfTemplatePresetId;
+  label: string;
+  enLabel: string;
+}> = [
+  { id: "invoice", label: "商业发票", enLabel: "Invoice" },
+  { id: "quotation", label: "项目报价单", enLabel: "Quotation" },
+  { id: "contract", label: "合作协议", enLabel: "Contract" },
+  { id: "weekly_report", label: "项目周报", enLabel: "Weekly Report" },
+];
+
+function todayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function addDaysIso(days: number): string {
+  const d = new Date(Date.now() + days * 86_400_000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export function createPdfTemplatePreset(preset: PdfTemplatePresetId = "invoice"): PdfTemplateData {
+  const today = todayIso();
+  const due = addDaysIso(14);
+  const yearTag = today.slice(0, 4);
+
+  if (preset === "quotation") {
+    return {
+      version: 1,
+      preset: "quotation",
+      landscape: false,
+      currency: "CNY",
+      taxRate: 6,
+      docTitle: "项目报价单",
+      docSubtitle: "PROJECT QUOTATION",
+      docNo: `QT-${yearTag}-001`,
+      issueDate: today,
+      dueDate: addDaysIso(30),
+      issuerName: "3pace Studio 创意与工程工作室",
+      issuerMeta: "上海市静安区 · hello@3pace.studio · +86 21 5550 1930",
+      recipientName: "星辰科技有限公司",
+      recipientMeta: "产品与研发部 · 联系人：林先生 · product@example.com",
+      items: [
+        { id: "it-1", name: "产品交互与设计系统", spec: "全端 Figma 组件库 + 响应式规范", qty: 1, unitPrice: 28000 },
+        { id: "it-2", name: "前端工程与动效交付", spec: "Desktop + Mobile 双端适配", qty: 1, unitPrice: 42000 },
+        { id: "it-3", name: "AI 工作流与接口联调", spec: "含本地模型与云端多模型路由", qty: 1, unitPrice: 18000 },
+      ],
+      summaryText: "本报价含 30 天上线保障与 2 轮视觉精修，不包含第三方云服务资源采购费用。",
+      notes: "1. 报价有效期为签发日起 30 天。\n2. 付款节点：签约支付 50%，验收交付后 7 个工作日内支付尾款 50%。",
+      signatureLeftLabel: "报价方代表（签章）",
+      signatureRightLabel: "客户确认（签章）",
+    };
+  }
+
+  if (preset === "contract") {
+    return {
+      version: 1,
+      preset: "contract",
+      landscape: false,
+      currency: "CNY",
+      taxRate: 0,
+      docTitle: "技术开发与设计合作协议",
+      docSubtitle: "SERVICE AGREEMENT",
+      docNo: `CTR-${yearTag}-008`,
+      issueDate: today,
+      dueDate: addDaysIso(60),
+      issuerName: "甲方（委托方）：星辰科技有限公司",
+      issuerMeta: "统一社会信用代码：91310000MA1XXXXXXX · 地址：上海市浦东新区",
+      recipientName: "乙方（受托方）：3pace Studio",
+      recipientMeta: "联系人：项目总监 · 邮箱：legal@3pace.studio",
+      items: [
+        { id: "it-1", name: "阶段一：架构设计与原型评审", spec: "交付 PRD + 交互原型 + 技术方案", qty: 1, unitPrice: 30000 },
+        { id: "it-2", name: "阶段二：核心功能研发与测试", spec: "交付源码仓库 + 自动化测试报告", qty: 1, unitPrice: 50000 },
+        { id: "it-3", name: "阶段三：正式部署与交付培训", spec: "上线验收 + 运维手册", qty: 1, unitPrice: 20000 },
+      ],
+      summaryText:
+        "一、合作范围：乙方按本协议约定里程碑完成设计、开发与上线交付。\n二、知识产权：全部费用结清后，项目定制成果知识产权归甲方所有。\n三、保密义务：双方对合作期间接触到的商业与技术信息负有严格保密义务。",
+      notes: "本协议一式两份，甲乙双方各执一份，自双方授权代表签字盖章之日起生效。",
+      signatureLeftLabel: "甲方授权代表（签章）",
+      signatureRightLabel: "乙方授权代表（签章）",
+    };
+  }
+
+  if (preset === "weekly_report") {
+    return {
+      version: 1,
+      preset: "weekly_report",
+      landscape: false,
+      currency: "CNY",
+      taxRate: 0,
+      docTitle: "项目进展周报",
+      docSubtitle: "WEEKLY PROJECT REPORT",
+      docNo: `WK-${yearTag}-W18`,
+      issueDate: today,
+      dueDate: addDaysIso(7),
+      issuerName: "汇报人 / 团队：核心产品研发组",
+      issuerMeta: "周期：本周一至周五 · 项目代号：3pace v0.3",
+      recipientName: "抄送：产品委员会 & 全体项目成员",
+      recipientMeta: "总体状态：正常推进（绿灯）",
+      items: [
+        { id: "it-1", name: "桌面端办公套件升级", spec: "完成虚拟化表格、看板视图与 PDF 模板引擎", qty: 100, unitPrice: 1 },
+        { id: "it-2", name: "本地模型与 MCP 开放", spec: "Ollama / MLX 自动探测与外部客户端配置", qty: 90, unitPrice: 1 },
+        { id: "it-3", name: "移动端体验对齐", spec: "支持 PDF / XLSX 一键导出与新文档预览", qty: 85, unitPrice: 1 },
+      ],
+      summaryText:
+        "【本周亮点】\n• 表格引擎完成虚拟滚动升级，万行数据稳定 60fps。\n• 矢量 A4 PDF 模板工作室上线，支持 Electron 原生无损导出。\n\n【下周计划】\n• 完成媒体导演时间轴联调与端到端回归验证。",
+      notes: "风险提示：暂无阻塞项；如需调整下周优先级，请于周一例会前同步。",
+      signatureLeftLabel: "项目负责人确认",
+      signatureRightLabel: "审阅人批注",
+    };
+  }
+
+  // Default: Commercial Invoice
+  return {
+    version: 1,
+    preset: "invoice",
+    landscape: false,
+    currency: "CNY",
+    taxRate: 6,
+    docTitle: "商业发票 / 账单",
+    docSubtitle: "COMMERCIAL INVOICE",
+    docNo: `INV-${yearTag}-001`,
+    issueDate: today,
+    dueDate: due,
+    issuerName: "3pace Studio",
+    issuerMeta: "上海市静安区南京西路 1266 号 · billing@3pace.studio",
+    recipientName: "Acme Technology Co., Ltd.",
+    recipientMeta: "财务部收 · finance@acme.example",
+    items: [
+      { id: "it-1", name: "企业版工作区年度订阅", spec: "10 席位 · 含多端 P2P 加密同步", qty: 10, unitPrice: 1200 },
+      { id: "it-2", name: "专属 AI 工作流定制服务", spec: "自动化审批与报表生成", qty: 1, unitPrice: 8500 },
+      { id: "it-3", name: "私有化部署技术支持", spec: "含环境巡检与安全加固", qty: 2, unitPrice: 2400 },
+    ],
+    summaryText: "",
+    notes: "收款账户：招商银行上海分行 · 账号 6214 **** **** 8890\n请在汇款备注中填写发票编号，收到款项后 1 个工作日内开具电子票据。",
+    signatureLeftLabel: "开票方经办（签章）",
+    signatureRightLabel: "付款方确认",
+  };
+}
+
+export function createDefaultPdfTemplateJson(preset: PdfTemplatePresetId = "invoice"): string {
+  return JSON.stringify(createPdfTemplatePreset(preset), null, 2);
+}
+
+export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string): PdfTemplateData {
+  const base = createPdfTemplatePreset("invoice");
+  if (!rawContent || !rawContent.trim()) {
+    return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
+  }
+  try {
+    const parsed = JSON.parse(rawContent) as Partial<PdfTemplateData>;
+    if (!parsed || typeof parsed !== "object") {
+      return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
+    }
+    const preset: PdfTemplatePresetId =
+      parsed.preset === "invoice" ||
+      parsed.preset === "quotation" ||
+      parsed.preset === "contract" ||
+      parsed.preset === "weekly_report"
+        ? parsed.preset
+        : "invoice";
+    const presetDefaults = createPdfTemplatePreset(preset);
+    const items: PdfLineItem[] = Array.isArray(parsed.items)
+      ? parsed.items.map((item, idx) => ({
+          id: typeof item?.id === "string" && item.id ? item.id : `it-${idx + 1}`,
+          name: typeof item?.name === "string" ? item.name : "",
+          spec: typeof item?.spec === "string" ? item.spec : "",
+          qty: typeof item?.qty === "number" && Number.isFinite(item.qty) ? item.qty : Number(item?.qty) || 0,
+          unitPrice:
+            typeof item?.unitPrice === "number" && Number.isFinite(item.unitPrice)
+              ? item.unitPrice
+              : Number(item?.unitPrice) || 0,
+        }))
+      : presetDefaults.items;
+
+    return {
+      version: 1,
+      preset,
+      landscape: Boolean(parsed.landscape),
+      currency: parsed.currency === "USD" || parsed.currency === "EUR" ? parsed.currency : "CNY",
+      taxRate: typeof parsed.taxRate === "number" && Number.isFinite(parsed.taxRate) ? parsed.taxRate : presetDefaults.taxRate,
+      docTitle: typeof parsed.docTitle === "string" ? parsed.docTitle : fallbackTitle || presetDefaults.docTitle,
+      docSubtitle: typeof parsed.docSubtitle === "string" ? parsed.docSubtitle : presetDefaults.docSubtitle,
+      docNo: typeof parsed.docNo === "string" ? parsed.docNo : presetDefaults.docNo,
+      issueDate: typeof parsed.issueDate === "string" ? parsed.issueDate : presetDefaults.issueDate,
+      dueDate: typeof parsed.dueDate === "string" ? parsed.dueDate : presetDefaults.dueDate,
+      issuerName: typeof parsed.issuerName === "string" ? parsed.issuerName : presetDefaults.issuerName,
+      issuerMeta: typeof parsed.issuerMeta === "string" ? parsed.issuerMeta : presetDefaults.issuerMeta,
+      recipientName: typeof parsed.recipientName === "string" ? parsed.recipientName : presetDefaults.recipientName,
+      recipientMeta: typeof parsed.recipientMeta === "string" ? parsed.recipientMeta : presetDefaults.recipientMeta,
+      items,
+      summaryText: typeof parsed.summaryText === "string" ? parsed.summaryText : presetDefaults.summaryText,
+      notes: typeof parsed.notes === "string" ? parsed.notes : presetDefaults.notes,
+      signatureLeftLabel:
+        typeof parsed.signatureLeftLabel === "string" ? parsed.signatureLeftLabel : presetDefaults.signatureLeftLabel,
+      signatureRightLabel:
+        typeof parsed.signatureRightLabel === "string" ? parsed.signatureRightLabel : presetDefaults.signatureRightLabel,
+    };
+  } catch {
+    return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
+  }
+}
+
+export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): MediaStoryboardData {
+  return {
+    version: 1,
+    title,
+    aspectRatio: "16:9",
+    stylePreset: "Apple Keynote Clean",
+    fps: 24,
+    scenes: [
+      {
+        id: "scene-1",
+        title: "开场镜头 · 产品亮相",
+        durationSec: 4,
+        shotType: "Wide Establishing",
+        visualPrompt: "Minimalist studio lighting on anodized aluminum desk, soft daylight shadows, ultra crisp 4K",
+        narration: "欢迎来到新一代多智能体协作空间。",
+        assetUrl: null,
+      },
+      {
+        id: "scene-2",
+        title: "核心演示 · 实时协同",
+        durationSec: 6,
+        shotType: "Close-up UI Motion",
+        visualPrompt: "Smooth macOS glass window transitions, real-time document editing and AI assistant response",
+        narration: "文档、表格、画布与媒体导演，在一处无缝流转。",
+        assetUrl: null,
+      },
+      {
+        id: "scene-3",
+        title: "尾声定格 · 品牌落版",
+        durationSec: 3,
+        shotType: "Centered Logo Reveal",
+        visualPrompt: "Clean monochrome wordmark fade-in on warm off-white backdrop, subtle studio rim light",
+        narration: "3pace — 让团队与 AI 同步前行。",
+        assetUrl: null,
+      },
+    ],
+  };
+}
+
+export function createDefaultMediaStoryboardJson(title = "未命名媒体分镜"): string {
+  return JSON.stringify(createDefaultMediaStoryboard(title), null, 2);
+}
+
+export function parseMediaStoryboard(rawContent: string, fallbackTitle?: string): MediaStoryboardData {
+  const base = createDefaultMediaStoryboard(fallbackTitle || "未命名媒体分镜");
+  if (!rawContent || !rawContent.trim()) return base;
+  try {
+    const parsed = JSON.parse(rawContent) as Partial<MediaStoryboardData>;
+    if (!parsed || typeof parsed !== "object") return base;
+    const aspectRatio =
+      parsed.aspectRatio === "9:16" || parsed.aspectRatio === "1:1" || parsed.aspectRatio === "2.39:1"
+        ? parsed.aspectRatio
+        : "16:9";
+    const scenes: MediaStoryboardScene[] = Array.isArray(parsed.scenes)
+      ? parsed.scenes.map((sc, idx) => ({
+          id: typeof sc?.id === "string" && sc.id ? sc.id : `scene-${idx + 1}`,
+          title: typeof sc?.title === "string" ? sc.title : `分镜 ${idx + 1}`,
+          durationSec: typeof sc?.durationSec === "number" && Number.isFinite(sc.durationSec) ? sc.durationSec : 4,
+          shotType: typeof sc?.shotType === "string" ? sc.shotType : "Medium Shot",
+          visualPrompt: typeof sc?.visualPrompt === "string" ? sc.visualPrompt : "",
+          narration: typeof sc?.narration === "string" ? sc.narration : "",
+          assetUrl: typeof sc?.assetUrl === "string" ? sc.assetUrl : null,
+        }))
+      : base.scenes;
+    return {
+      version: 1,
+      title: typeof parsed.title === "string" && parsed.title ? parsed.title : fallbackTitle || base.title,
+      aspectRatio,
+      stylePreset: typeof parsed.stylePreset === "string" ? parsed.stylePreset : base.stylePreset,
+      fps: typeof parsed.fps === "number" && Number.isFinite(parsed.fps) ? parsed.fps : 24,
+      scenes,
+    };
+  } catch {
+    return base;
+  }
+}
+
+export function getDefaultDocCreatePayload(
+  kind: DocKind,
+  customTitle?: string,
+  projectId?: string | null,
+): Partial<DocItem> & { title: string; kind: DocKind } {
+  const defaultTitle =
+    customTitle ??
+    (kind === "pdf_template"
+      ? "商业发票 / 报价单"
+      : kind === "media"
+        ? "未命名媒体分镜"
+        : `未命名${DOC_KIND_LABEL[kind] ?? "文档"}`);
+
+  if (kind === "pdf_template") {
+    return {
+      title: defaultTitle,
+      kind: "pdf_template",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: createDefaultPdfTemplateJson("invoice"),
+    };
+  }
+  if (kind === "media") {
+    return {
+      title: defaultTitle,
+      kind: "media",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: createDefaultMediaStoryboardJson(defaultTitle),
+    };
+  }
+  if (kind === "code") {
+    return {
+      title: customTitle ?? "未命名代码片段",
+      kind: "code",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: "// 在此编写代码或算法笔记\nexport function hello(name: string): string {\n  return `Hello, ${name}`;\n}\n",
+    };
+  }
+  return {
+    title: defaultTitle,
+    kind,
+    projectId: projectId ?? null,
+    visibility: "private",
+  };
+}
+
+export function currencySymbol(currency: PdfCurrency): string {
+  if (currency === "USD") return "$";
+  if (currency === "EUR") return "€";
+  return "¥";
+}
+
+export function formatMoney(amount: number, currency: PdfCurrency): string {
+  const sym = currencySymbol(currency);
+  return `${sym}${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function computePdfTotals(data: PdfTemplateData): {
+  subtotal: number;
+  taxAmount: number;
+  grandTotal: number;
+} {
+  const subtotal = data.items.reduce((sum, item) => sum + (Number(item.qty) || 0) * (Number(item.unitPrice) || 0), 0);
+  const taxRate = Math.max(0, Number(data.taxRate) || 0);
+  const taxAmount = (subtotal * taxRate) / 100;
+  return { subtotal, taxAmount, grandTotal: subtotal + taxAmount };
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function nl2br(raw: string): string {
+  return escapeHtml(raw).replace(/\r?\n/g, "<br/>");
+}
+
+export function buildPdfTemplateHtml(data: PdfTemplateData): string {
+  const isWeekly = data.preset === "weekly_report";
+  const { subtotal, taxAmount, grandTotal } = computePdfTotals(data);
+  const pageOrient = data.landscape ? "landscape" : "portrait";
+
+  const rowsHtml = data.items
+    .map((item, idx) => {
+      const lineTotal = (Number(item.qty) || 0) * (Number(item.unitPrice) || 0);
+      if (isWeekly) {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(item.qty) || 0)));
+        return `
+          <tr>
+            <td class="num col-idx">${idx + 1}</td>
+            <td>
+              <div class="item-name">${escapeHtml(item.name || "—")}</div>
+              ${item.spec ? `<div class="item-spec">${escapeHtml(item.spec)}</div>` : ""}
+            </td>
+            <td class="num" style="width:120px;text-align:right;font-weight:600;">${pct}%</td>
+          </tr>`;
+      }
+      return `
+        <tr>
+          <td class="num col-idx">${idx + 1}</td>
+          <td>
+            <div class="item-name">${escapeHtml(item.name || "—")}</div>
+            ${item.spec ? `<div class="item-spec">${escapeHtml(item.spec)}</div>` : ""}
+          </td>
+          <td class="num right">${item.qty}</td>
+          <td class="num right">${escapeHtml(formatMoney(item.unitPrice, data.currency))}</td>
+          <td class="num right strong">${escapeHtml(formatMoney(lineTotal, data.currency))}</td>
+        </tr>`;
+    })
+    .join("");
+
+  const totalsHtml = isWeekly
+    ? ""
+    : `
+      <div class="totals-wrap">
+        <div class="totals-box">
+          <div class="totals-row">
+            <span>小计 Subtotal</span>
+            <span class="num">${escapeHtml(formatMoney(subtotal, data.currency))}</span>
+          </div>
+          ${
+            data.taxRate > 0
+              ? `<div class="totals-row">
+                  <span>税费 Tax (${data.taxRate}%)</span>
+                  <span class="num">${escapeHtml(formatMoney(taxAmount, data.currency))}</span>
+                </div>`
+              : ""
+          }
+          <div class="totals-row grand">
+            <span>总计 Total</span>
+            <span class="num">${escapeHtml(formatMoney(grandTotal, data.currency))}</span>
+          </div>
+        </div>
+      </div>`;
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(data.docTitle || "3pace PDF")}</title>
+<style>
+  @page {
+    size: A4 ${pageOrient};
+    margin: 0;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #111827;
+    font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .page {
+    width: ${data.landscape ? "297mm" : "210mm"};
+    min-height: ${data.landscape ? "210mm" : "297mm"};
+    padding: 18mm 18mm 16mm 18mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    padding-bottom: 14px;
+    border-bottom: 1.5px solid #111827;
+  }
+  .subtitle {
+    font-size: 9.5px;
+    letter-spacing: 0.14em;
+    font-weight: 600;
+    color: #6B7280;
+    text-transform: uppercase;
+  }
+  .title {
+    margin: 4px 0 0 0;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #111827;
+  }
+  .meta {
+    text-align: right;
+    font-size: 11px;
+    line-height: 1.65;
+    color: #374151;
+    font-variant-numeric: tabular-nums;
+  }
+  .meta-no {
+    font-size: 13px;
+    font-weight: 650;
+    color: #111827;
+  }
+  .parties {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+    margin-top: 18px;
+    padding: 12px 14px;
+    background: #F9FAFB;
+    border: 0.5px solid #E5E7EB;
+    border-radius: 8px;
+  }
+  .party-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: #6B7280;
+    letter-spacing: 0.04em;
+    margin-bottom: 4px;
+  }
+  .party-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #111827;
+    margin-bottom: 3px;
+  }
+  .party-meta {
+    font-size: 11px;
+    color: #4B5563;
+    line-height: 1.5;
+  }
+  .summary-box {
+    margin-top: 16px;
+    padding: 12px 14px;
+    border-left: 2.5px solid #111827;
+    background: #FAFAFA;
+    font-size: 11.5px;
+    line-height: 1.7;
+    color: #374151;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 18px;
+    font-size: 11.5px;
+  }
+  thead th {
+    text-align: left;
+    padding: 8px 10px;
+    background: #F3F4F6;
+    border-top: 0.75px solid #D1D5DB;
+    border-bottom: 0.75px solid #D1D5DB;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #374151;
+  }
+  tbody td {
+    padding: 9px 10px;
+    border-bottom: 0.5px solid #E5E7EB;
+    vertical-align: top;
+    color: #1F2937;
+  }
+  .col-idx { width: 32px; color: #9CA3AF; }
+  .item-name { font-weight: 550; color: #111827; }
+  .item-spec { font-size: 10.5px; color: #6B7280; margin-top: 2px; line-height: 1.45; }
+  .num { font-variant-numeric: tabular-nums; }
+  .right { text-align: right; }
+  .strong { font-weight: 600; color: #111827; }
+  .totals-wrap {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 14px;
+  }
+  .totals-box {
+    width: 240px;
+    font-size: 11.5px;
+  }
+  .totals-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 0;
+    color: #4B5563;
+  }
+  .totals-row.grand {
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1.25px solid #111827;
+    font-size: 14px;
+    font-weight: 700;
+    color: #111827;
+  }
+  .notes {
+    margin-top: 20px;
+    padding-top: 12px;
+    border-top: 0.5px solid #E5E7EB;
+    font-size: 10.5px;
+    line-height: 1.65;
+    color: #6B7280;
+  }
+  .notes-title {
+    font-weight: 600;
+    color: #374151;
+    margin-bottom: 4px;
+  }
+  .signatures {
+    margin-top: 28px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 48px;
+  }
+  .sig-col {
+    padding-top: 34px;
+    border-bottom: 0.75px solid #9CA3AF;
+    font-size: 10.5px;
+    color: #6B7280;
+    display: flex;
+    justify-content: space-between;
+    padding-bottom: 4px;
+  }
+  .footer-bar {
+    margin-top: 20px;
+    padding-top: 8px;
+    border-top: 0.5px solid #F3F4F6;
+    display: flex;
+    justify-content: space-between;
+    font-size: 9.5px;
+    color: #9CA3AF;
+  }
+</style>
+</head>
+<body>
+  <div class="page">
+    <div>
+      <div class="header">
+        <div>
+          <div class="subtitle">${escapeHtml(data.docSubtitle || "DOCUMENT")}</div>
+          <h1 class="title">${escapeHtml(data.docTitle || "未命名模板")}</h1>
+        </div>
+        <div class="meta">
+          <div class="meta-no">${escapeHtml(data.docNo || "")}</div>
+          <div>签发日期：${escapeHtml(data.issueDate || "")}</div>
+          ${data.dueDate ? `<div>${isWeekly ? "下周节点" : "截止 / 有效期"}：${escapeHtml(data.dueDate)}</div>` : ""}
+        </div>
+      </div>
+
+      <div class="parties">
+        <div>
+          <div class="party-label">${isWeekly ? "汇报团队 / 发起方" : "开票 / 发起方 FROM"}</div>
+          <div class="party-name">${escapeHtml(data.issuerName || "—")}</div>
+          <div class="party-meta">${nl2br(data.issuerMeta || "")}</div>
+        </div>
+        <div>
+          <div class="party-label">${isWeekly ? "抄送 / 审阅方" : "客户 / 接收方 TO"}</div>
+          <div class="party-name">${escapeHtml(data.recipientName || "—")}</div>
+          <div class="party-meta">${nl2br(data.recipientMeta || "")}</div>
+        </div>
+      </div>
+
+      ${data.summaryText.trim() ? `<div class="summary-box">${nl2br(data.summaryText.trim())}</div>` : ""}
+
+      <table>
+        <thead>
+          <tr>
+            <th class="col-idx">#</th>
+            <th>${isWeekly ? "重点事项 / 交付模块" : "项目名称与规格描述"}</th>
+            ${
+              isWeekly
+                ? `<th class="right" style="width:120px;">完成进度</th>`
+                : `<th class="right" style="width:68px;">数量</th>
+                   <th class="right" style="width:108px;">单价</th>
+                   <th class="right" style="width:116px;">小计</th>`
+            }
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+
+      ${totalsHtml}
+
+      ${
+        data.notes.trim()
+          ? `<div class="notes">
+              <div class="notes-title">备注说明</div>
+              <div>${nl2br(data.notes.trim())}</div>
+            </div>`
+          : ""
+      }
+    </div>
+
+    <div>
+      <div class="signatures">
+        <div class="sig-col">
+          <span>${escapeHtml(data.signatureLeftLabel || "甲方签章")}</span>
+          <span>日期：____ / __ / __</span>
+        </div>
+        <div class="sig-col">
+          <span>${escapeHtml(data.signatureRightLabel || "乙方签章")}</span>
+          <span>日期：____ / __ / __</span>
+        </div>
+      </div>
+      <div class="footer-bar">
+        <span>Generated by 3pace Vector PDF Studio</span>
+        <span class="num">${escapeHtml(data.docNo)}</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+export function buildMarkdownPrintHtml(title: string, markdown: string): string {
+  // Clean vector HTML rendering of Markdown for Electron printToPDF & server export-pdf
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const htmlBlocks: string[] = [];
+
+  const renderInline = (raw: string): string => {
+    let s = escapeHtml(raw);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    s = s.replace(/\*([^*\s][^*]*)\*/g, "<em>$1</em>");
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
+    return s;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const fence = /^\s*```([\w+-]*)\s*$/.exec(line);
+    if (fence) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```/.test(lines[i] ?? "")) {
+        codeLines.push(lines[i] ?? "");
+        i += 1;
+      }
+      htmlBlocks.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && /^[\s|:-]+$/.test(lines[i + 1] ?? "") && (lines[i + 1] ?? "").includes("-")) {
+      const splitRow = (r: string) =>
+        r
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim() !== "") {
+        bodyRows.push(splitRow(lines[i] ?? ""));
+        i += 1;
+      }
+      i -= 1;
+      htmlBlocks.push(
+        `<table><thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead><tbody>${bodyRows
+          .map((r) => `<tr>${headers.map((_, ci) => `<td>${renderInline(r[ci] ?? "")}</td>`).join("")}</tr>`)
+          .join("")}</tbody></table>`,
+      );
+      continue;
+    }
+
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (h?.[1]) {
+      const lvl = h[1].length;
+      htmlBlocks.push(`<h${lvl}>${renderInline(h[2] ?? "")}</h${lvl}>`);
+      continue;
+    }
+
+    if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,})$/.test(line)) {
+      htmlBlocks.push("<hr/>");
+      continue;
+    }
+
+    const bq = /^\s*>\s?(.*)$/.exec(line);
+    if (bq) {
+      const qLines = [bq[1] ?? ""];
+      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1] ?? "")) {
+        i += 1;
+        qLines.push((lines[i] ?? "").replace(/^\s*>\s?/, ""));
+      }
+      htmlBlocks.push(`<blockquote>${qLines.map(renderInline).join("<br/>")}</blockquote>`);
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(lines[i] ?? "");
+        if (!m) break;
+        const checked = m[1]?.toLowerCase() === "x";
+        items.push(`<div class="chk">${checked ? "☑" : "☐"} <span>${renderInline(m[2] ?? "")}</span></div>`);
+        i += 1;
+      }
+      i -= 1;
+      htmlBlocks.push(`<div class="chk-list">${items.join("")}</div>`);
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = /^\s*[-*+]\s+(.*)$/.exec(lines[i] ?? "");
+        if (!m || /^\[[ xX]\]\s+/.test(m[1] ?? "")) break;
+        items.push(`<li>${renderInline(m[1] ?? "")}</li>`);
+        i += 1;
+      }
+      i -= 1;
+      htmlBlocks.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = /^\s*\d+[.)]\s+(.*)$/.exec(lines[i] ?? "");
+        if (!m) break;
+        items.push(`<li>${renderInline(m[1] ?? "")}</li>`);
+        i += 1;
+      }
+      i -= 1;
+      htmlBlocks.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    if (!line.trim()) continue;
+    htmlBlocks.push(`<p>${renderInline(line)}</p>`);
+  }
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(title || "文档")}</title>
+<style>
+  @page { size: A4 portrait; margin: 18mm 18mm 18mm 18mm; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: #111827;
+    background: #ffffff;
+    font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 13.5px;
+    line-height: 1.78;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .doc-header {
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid #E5E7EB;
+  }
+  .doc-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  h1 { font-size: 20px; font-weight: 700; margin: 20px 0 8px; }
+  h2 { font-size: 16.5px; font-weight: 650; margin: 16px 0 6px; }
+  h3 { font-size: 14.5px; font-weight: 600; margin: 14px 0 4px; }
+  h4 { font-size: 13.5px; font-weight: 600; margin: 12px 0 4px; }
+  p { margin: 6px 0; color: #1F2937; }
+  ul, ol { margin: 8px 0; padding-left: 22px; }
+  li { margin: 3px 0; }
+  blockquote {
+    margin: 10px 0;
+    padding: 8px 14px;
+    border-left: 3px solid #1A73E8;
+    background: #F8F9FA;
+    color: #4B5563;
+  }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.88em;
+    background: #F1F3F4;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  pre {
+    margin: 10px 0;
+    padding: 12px 14px;
+    background: #F8F9FA;
+    border: 1px solid #E5E7EB;
+    border-radius: 6px;
+    overflow-x: auto;
+  }
+  pre code { background: transparent; padding: 0; font-size: 12px; line-height: 1.55; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12.5px; }
+  th, td { border: 1px solid #E5E7EB; padding: 7px 10px; text-align: left; }
+  th { background: #F8F9FA; font-weight: 600; }
+  hr { border: 0; border-top: 1px solid #E5E7EB; margin: 16px 0; }
+  .chk-list { margin: 8px 0; }
+  .chk { margin: 3px 0; }
+</style>
+</head>
+<body>
+  <div class="doc-header">
+    <h1 class="doc-title">${escapeHtml(title || "未命名文档")}</h1>
+  </div>
+  ${htmlBlocks.join("\n")}
+</body>
+</html>`;
+}
+
+export async function exportHtmlAsVectorPdf(options: {
+  docId: string;
+  html: string;
+  landscape?: boolean;
+  filename: string;
+}): Promise<{
+  ok: boolean;
+  savedPath?: string;
+  url?: string;
+  engine?: string;
+  canceled?: boolean;
+  error?: string;
+}> {
+  const safeName = `${(options.filename || "document").trim().replace(/\.pdf$/i, "")}.pdf`;
+  const printBridge = window.threePaceDesktop?.printToPdf ?? window.threePace?.printToPdf;
+
+  if (typeof printBridge === "function") {
+    try {
+      const res = await printBridge({
+        html: options.html,
+        landscape: Boolean(options.landscape),
+        filename: safeName,
+      });
+      if (res?.ok) {
+        return { ok: true, savedPath: res.savedPath, engine: "electron-printToPDF" };
+      }
+      if (res?.canceled) {
+        return { ok: false, canceled: true };
+      }
+    } catch {
+      // Fall through to server export-pdf API
+    }
+  }
+
+  try {
+    const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(options.docId)}/export-pdf`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        html: options.html,
+        landscape: Boolean(options.landscape),
+        filename: safeName,
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ok?: boolean; filename?: string; url?: string; engine?: string; error?: string };
+      if (data?.ok && data.url) {
+        const downloadUrl = data.url.startsWith("http") ? data.url : `${API_ORIGIN}${data.url}`;
+        const a = document.createElement("a");
+        a.href = downloadUrl;
+        a.download = data.filename || safeName;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.click();
+        return { ok: true, url: downloadUrl, engine: data.engine || "server" };
+      }
+      return { ok: false, error: data?.error || "服务端 PDF 导出失败" };
+    }
+    return { ok: false, error: `服务端返回 HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "无法连接本机导出服务" };
+  }
+}

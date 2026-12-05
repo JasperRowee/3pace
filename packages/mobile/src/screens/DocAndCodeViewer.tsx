@@ -1,11 +1,69 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { DocItem, Friend, Project, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
-import { ArrowLeft, Check, Lock, RotateCcw, Share2 } from "lucide-react";
+import type { DocItem, DocKind, Friend, Project, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
+import { ArrowLeft, Check, Clapperboard, FileCheck2, FileDown, Loader2, Lock, RotateCcw, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
+
+const KIND_BADGE_LABELS: Record<DocKind, string> = {
+  doc: "文档",
+  sheet: "表格",
+  pdf_template: "PDF 模板",
+  board: "UI 画布",
+  slide: "幻灯片",
+  design: "UI 画布",
+  code: "代码",
+  media: "媒体导演",
+};
+
+interface MobilePdfTemplateParsed {
+  preset?: string;
+  currency?: string;
+  taxRate?: number;
+  docTitle?: string;
+  docSubtitle?: string;
+  docNo?: string;
+  issueDate?: string;
+  dueDate?: string;
+  issuerName?: string;
+  issuerMeta?: string;
+  recipientName?: string;
+  recipientMeta?: string;
+  summaryText?: string;
+  notes?: string;
+  items?: Array<{ id?: string; name?: string; spec?: string; qty?: number; unitPrice?: number }>;
+}
+
+interface MobileMediaStoryboardParsed {
+  title?: string;
+  aspectRatio?: string;
+  stylePreset?: string;
+  fps?: number;
+  scenes?: Array<{
+    id?: string;
+    title?: string;
+    durationSec?: number;
+    shotType?: string;
+    visualPrompt?: string;
+    narration?: string;
+  }>;
+}
+
+function tryParseJson<T>(raw: string): T | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function fmtMobileMoney(amount: number, currency?: string): string {
+  const sym = currency === "USD" ? "$" : currency === "EUR" ? "€" : "¥";
+  return `${sym}${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
 
 export interface DocAndCodeViewerProps {
   doc?: DocItem;
@@ -46,6 +104,8 @@ export function DocAndCodeViewer({
   const [remoteCode, setRemoteCode] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
 
   const lastDocIdRef = useRef<string | undefined>(doc?.id);
   const lastSyncedRef = useRef<string>(initialText);
@@ -116,6 +176,33 @@ export function DocAndCodeViewer({
     await api.revertReviewDiff(matchingDiff.id, decision);
   };
 
+  const handleExportPdf = async () => {
+    if (!doc || exportingPdf) return;
+    setExportingPdf(true);
+    setPdfFeedback(null);
+    try {
+      const res = await api.exportDocPdf(doc.id, {
+        filename: `${(doc.title || "document").trim()}.pdf`,
+      });
+      if (res.ok && res.url) {
+        const a = document.createElement("a");
+        a.href = res.url;
+        a.download = res.filename || `${doc.title || "document"}.pdf`;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.click();
+        setPdfFeedback("已导出");
+      } else {
+        setPdfFeedback(res.error || "导出失败");
+      }
+      setTimeout(() => setPdfFeedback(null), 2400);
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const canExportPdf = Boolean(doc && (doc.kind === "pdf_template" || doc.kind === "doc"));
+
   const title = doc?.title ?? localFile?.title ?? "文件预览";
   const effectiveCodeText =
     remoteCode ?? matchingDiff?.afterText ?? `// ${localFile?.filePath ?? ""}\n// 已通过本地挂载代码库读取`;
@@ -164,11 +251,37 @@ export function DocAndCodeViewer({
               {title}
             </div>
             <div style={{ fontSize: 11, color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {localFile ? localFile.filePath : `${doc?.visibility === "shared" ? "已共享" : "私密"} · ${doc?.kind.toUpperCase()}`}
+              {localFile
+                ? localFile.filePath
+                : `${doc?.visibility === "shared" ? "已共享" : "私密"} · ${doc ? (KIND_BADGE_LABELS[doc.kind] ?? doc.kind.toUpperCase()) : ""}`}
             </div>
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {canExportPdf && (
+              <button
+                type="button"
+                disabled={exportingPdf}
+                onClick={() => void handleExportPdf()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  gap: 4,
+                  opacity: exportingPdf ? 0.6 : 1,
+                }}
+              >
+                {exportingPdf ? <Loader2 size={12.5} className="animate-spin" /> : <FileDown size={12.5} />}
+                <span>{pdfFeedback ?? (exportingPdf ? "导出中" : "PDF")}</span>
+              </button>
+            )}
             {doc && !doc.isRemoteShared && (
               <button
                 type="button"
@@ -420,6 +533,153 @@ export function DocAndCodeViewer({
               </div>
             ))}
           </pre>
+        ) : doc?.kind === "pdf_template" ? (
+          (() => {
+            const parsed = tryParseJson<MobilePdfTemplateParsed>(draft);
+            if (!parsed) {
+              return (
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.65, color: "var(--m-ink)" }}>
+                  {draft}
+                </div>
+              );
+            }
+            const items = Array.isArray(parsed.items) ? parsed.items : [];
+            const subtotal = items.reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0);
+            const taxRate = Number(parsed.taxRate) || 0;
+            const total = subtotal + (subtotal * taxRate) / 100;
+            const isWeekly = parsed.preset === "weekly_report";
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12, userSelect: "text" }}>
+                <div className="tp-light-card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, paddingBottom: 10, borderBottom: "1px solid var(--m-border)" }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", letterSpacing: "0.08em" }}>
+                        <FileCheck2 size={12} />
+                        <span>{parsed.docSubtitle || "A4 VECTOR PDF"}</span>
+                      </div>
+                      <div style={{ fontSize: 18, fontWeight: 700, marginTop: 3 }}>{parsed.docTitle || doc.title}</div>
+                    </div>
+                    <div style={{ textAlign: "right", fontSize: 11.5, color: "var(--m-ink-2)", fontVariantNumeric: "tabular-nums" }}>
+                      {parsed.docNo && <div style={{ fontWeight: 650, color: "var(--m-ink)" }}>{parsed.docNo}</div>}
+                      {parsed.issueDate && <div>{parsed.issueDate}</div>}
+                    </div>
+                  </div>
+
+                  {(parsed.issuerName || parsed.recipientName) && (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 12 }}>
+                      <div>
+                        <div style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>发起方</div>
+                        <div style={{ fontWeight: 600, marginTop: 2 }}>{parsed.issuerName || "—"}</div>
+                        {parsed.issuerMeta && <div style={{ fontSize: 11, color: "var(--m-ink-2)", marginTop: 2 }}>{parsed.issuerMeta}</div>}
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>接收方</div>
+                        <div style={{ fontWeight: 600, marginTop: 2 }}>{parsed.recipientName || "—"}</div>
+                        {parsed.recipientMeta && <div style={{ fontSize: 11, color: "var(--m-ink-2)", marginTop: 2 }}>{parsed.recipientMeta}</div>}
+                      </div>
+                    </div>
+                  )}
+
+                  {parsed.summaryText && (
+                    <div style={{ padding: "8px 10px", borderLeft: "2px solid var(--m-ink)", background: "var(--m-card-soft)", fontSize: 12.5, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>
+                      {parsed.summaryText}
+                    </div>
+                  )}
+
+                  {items.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {items.map((it, idx) => (
+                        <div
+                          key={it.id ?? idx}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            paddingBottom: 8,
+                            borderBottom: "0.5px solid var(--m-border)",
+                            fontSize: 13,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 600 }}>{it.name || `项目 ${idx + 1}`}</div>
+                            {it.spec && <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>{it.spec}</div>}
+                          </div>
+                          <div style={{ textAlign: "right", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+                            {isWeekly ? (
+                              <span style={{ fontWeight: 650 }}>{Math.round(Number(it.qty) || 0)}%</span>
+                            ) : (
+                              <>
+                                <div style={{ fontWeight: 650 }}>
+                                  {fmtMobileMoney((Number(it.qty) || 0) * (Number(it.unitPrice) || 0), parsed.currency)}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                                  {it.qty ?? 0} × {fmtMobileMoney(Number(it.unitPrice) || 0, parsed.currency)}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!isWeekly && (
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", paddingTop: 4, fontVariantNumeric: "tabular-nums" }}>
+                      <span style={{ fontSize: 12.5, color: "var(--m-ink-2)" }}>
+                        总计 {taxRate > 0 ? `(含税 ${taxRate}%)` : ""}
+                      </span>
+                      <span style={{ fontSize: 17, fontWeight: 700 }}>{fmtMobileMoney(total, parsed.currency)}</span>
+                    </div>
+                  )}
+
+                  {parsed.notes && (
+                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", lineHeight: 1.55, whiteSpace: "pre-wrap", paddingTop: 6, borderTop: "0.5px solid var(--m-border)" }}>
+                      {parsed.notes}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()
+        ) : doc?.kind === "media" ? (
+          (() => {
+            const sb = tryParseJson<MobileMediaStoryboardParsed>(draft);
+            const scenes = Array.isArray(sb?.scenes) ? sb!.scenes : [];
+            const totalSec = scenes.reduce((acc, s) => acc + (Number(s.durationSec) || 0), 0);
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, userSelect: "text" }}>
+                <div className="tp-light-card" style={{ padding: 14, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Clapperboard size={16} />
+                    <span style={{ fontSize: 14, fontWeight: 650 }}>{sb?.title || doc.title}</span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontVariantNumeric: "tabular-nums" }}>
+                    {sb?.aspectRatio || "16:9"} · {scenes.length} 镜头 · {totalSec}s
+                  </span>
+                </div>
+                {scenes.map((sc, idx) => (
+                  <div key={sc.id ?? idx} className="tp-light-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontSize: 14, fontWeight: 650 }}>
+                        {String(idx + 1).padStart(2, "0")}. {sc.title || `分镜 ${idx + 1}`}
+                      </span>
+                      <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", fontVariantNumeric: "tabular-nums" }}>
+                        {sc.durationSec ?? 4}s · {sc.shotType || "Shot"}
+                      </span>
+                    </div>
+                    {sc.visualPrompt && (
+                      <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.55 }}>{sc.visualPrompt}</div>
+                    )}
+                    {sc.narration && (
+                      <div style={{ fontSize: 12.5, color: "var(--m-ink)", paddingTop: 4, borderTop: "0.5px solid var(--m-border)" }}>
+                        “{sc.narration}”
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            );
+          })()
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 14, userSelect: "text" }}>
             {doc?.slides && doc.slides.length > 0 && (

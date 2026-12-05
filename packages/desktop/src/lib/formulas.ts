@@ -149,8 +149,8 @@ export function evaluateSheetCell(
   );
   if (propagatedError) return propagatedError;
 
-  // Replace standalone cell references like D2, F2, B10
-  body = body.replace(/\b([A-Za-z]{1,3}\d{1,4})\b/g, (refToken) => {
+  // Replace standalone cell references like D2, F2, B10000
+  body = body.replace(/\b([A-Za-z]{1,3}\d{1,6})\b/g, (refToken) => {
     const ref = parseCellRef(refToken);
     if (!ref) return "0";
     const val = evaluateSheetCell(rows, ref.row, ref.col, nextVisited);

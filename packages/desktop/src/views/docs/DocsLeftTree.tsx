@@ -1,4 +1,4 @@
-import type { DocItem, MountedFolder, Project } from "@3pace/shared";
+import type { DocItem, DocKind, MountedFolder, Project } from "@3pace/shared";
 import { Button, ContextMenu, Modal, cn } from "@3pace/ui";
 import {
   FolderGit2,
@@ -13,6 +13,7 @@ import { useState } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { getDefaultDocCreatePayload } from "./docTemplates.ts";
 
 export type DocsNavFilter =
   | { kind: "all" }
@@ -180,19 +181,15 @@ export function DocsLeftTree({
     await refreshSnapshot();
   };
 
-  const handleCreateDoc = async (kind: "doc" | "sheet" | "board" | "slide", title: string) => {
-    const created = await desktopApi.createDoc({
-      title,
-      kind,
-      projectId: activeProjectId,
-      visibility: "private",
-    });
+  const handleCreateDoc = async (kind: DocKind, title?: string) => {
+    const payload = getDefaultDocCreatePayload(kind, title, activeProjectId);
+    const created = await desktopApi.createDoc(payload);
     await refreshSnapshot();
     if (created?.id) {
       if (onDocCreated) {
         onDocCreated(created.id);
       } else {
-        await createNewDoc(kind, title, activeProjectId);
+        await createNewDoc(kind, payload.title, activeProjectId);
       }
     }
   };
@@ -425,8 +422,11 @@ export function DocsLeftTree({
         items={[
           { id: "doc", label: "文档", onSelect: () => void handleCreateDoc("doc", "未命名文档") },
           { id: "sheet", label: "表格", onSelect: () => void handleCreateDoc("sheet", "未命名表格") },
-          { id: "board", label: "白板", onSelect: () => void handleCreateDoc("board", "未命名白板") },
-          { id: "slide", label: "幻灯片", onSelect: () => void handleCreateDoc("slide", "未命名幻灯片") },
+          { id: "pdf_template", label: "PDF 模板（发票 / 报价单）", onSelect: () => void handleCreateDoc("pdf_template", "商业发票 / 报价单") },
+          { id: "slide", label: "演示文稿（幻灯片）", onSelect: () => void handleCreateDoc("slide", "未命名演示文稿") },
+          { id: "code", label: "代码片段", onSelect: () => void handleCreateDoc("code", "未命名代码片段") },
+          { id: "design", label: "UI 画布", onSelect: () => void handleCreateDoc("design", "未命名 UI 画布") },
+          { id: "media", label: "媒体导演（分镜脚本）", onSelect: () => void handleCreateDoc("media", "未命名媒体分镜") },
         ]}
       />
 

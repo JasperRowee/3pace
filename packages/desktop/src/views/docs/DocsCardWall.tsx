@@ -1,37 +1,83 @@
 import type { DocItem, DocKind, MountedFolder } from "@3pace/shared";
 import { Button, Modal, cn } from "@3pace/ui";
-import { FileCode2, FileText, FolderGit2, Globe, Lock, PenTool, Plus, Presentation, Search, Table2, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import {
+  ChevronDown,
+  Clapperboard,
+  FileCheck2,
+  FileCode2,
+  FileText,
+  FolderGit2,
+  Globe,
+  Lock,
+  PenTool,
+  Plus,
+  Presentation,
+  Search,
+  Table2,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isDocSharedWithMe, type DocsNavFilter } from "./DocsLeftTree.tsx";
+import {
+  DOC_KIND_LABEL,
+  computePdfTotals,
+  formatMoney,
+  getDefaultDocCreatePayload,
+  parseMediaStoryboard,
+  parsePdfTemplateData,
+} from "./docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
+type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf_template" | "code_slide" | "design" | "media";
+
+const PILLAR_TABS: ReadonlyArray<{
+  id: OfficePillarFilter;
+  label: string;
+  Icon: typeof FileText;
+}> = [
+  { id: "all", label: "全部", Icon: FileText },
+  { id: "doc", label: "文档", Icon: FileText },
+  { id: "sheet", label: "表格", Icon: Table2 },
+  { id: "pdf_template", label: "PDF 模板", Icon: FileCheck2 },
+  { id: "code_slide", label: "代码与演示", Icon: FileCode2 },
+  { id: "design", label: "UI 画布", Icon: PenTool },
+  { id: "media", label: "媒体导演", Icon: Clapperboard },
+];
+
+const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
+  kind: DocKind;
+  label: string;
+  desc: string;
+  Icon: typeof FileText;
+}> = [
+  { kind: "doc", label: "文档", desc: "Markdown / 富文本双视图文档", Icon: FileText },
+  { kind: "sheet", label: "表格", desc: "万行虚拟化电子表格 + 看板视图", Icon: Table2 },
+  { kind: "pdf_template", label: "PDF 模板", desc: "A4 矢量发票 / 报价单 / 协议 / 周报", Icon: FileCheck2 },
+  { kind: "code", label: "代码片段", desc: "结构化代码与技术笔记", Icon: FileCode2 },
+  { kind: "slide", label: "演示文稿", desc: "多页幻灯片与讲稿", Icon: Presentation },
+  { kind: "design", label: "UI 画布", desc: "交互流程与界面白板", Icon: PenTool },
+  { kind: "media", label: "媒体导演", desc: "多镜头分镜脚本与视频导演台", Icon: Clapperboard },
+];
+
 const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
   sheet: Table2,
-  pdf_template: FileText,
+  pdf_template: FileCheck2,
   board: PenTool,
   slide: Presentation,
   design: PenTool,
   code: FileCode2,
-  media: Presentation,
+  media: Clapperboard,
 };
 
-const KIND_LABEL: Record<DocKind, string> = {
-  doc: "文档",
-  sheet: "表格",
-  pdf_template: "PDF 模板",
-  board: "白板",
-  slide: "幻灯片",
-  design: "设计",
-  code: "代码",
-  media: "媒体",
-};
+const KIND_LABEL: Record<DocKind, string> = DOC_KIND_LABEL;
 
 function fmtTime(ts: number): string {
   const m = Math.round((Date.now() - ts) / 60000);
@@ -237,6 +283,87 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
     );
   }
 
+  if (doc.kind === "pdf_template") {
+    const tpl = parsePdfTemplateData(doc.content, doc.title);
+    const { grandTotal } = computePdfTotals(tpl);
+    return (
+      <div className="flex h-full w-full items-center justify-center px-6 pt-3 pb-2">
+        <div
+          className="flex h-full w-full max-w-[110px] flex-col justify-between rounded-[6px] bg-white px-2.5 py-2 text-[#111827]"
+          style={{
+            border: "0.5px solid rgba(15,23,42,0.12)",
+            boxShadow: "0 4px 12px rgba(15,23,42,0.08)",
+          }}
+        >
+          <div>
+            <div className="flex items-center justify-between gap-1 pb-1" style={{ borderBottom: "1px solid #111827" }}>
+              <span className="truncate" style={{ fontSize: 8.5, fontWeight: 700 }}>
+                {tpl.docTitle}
+              </span>
+              <span className="tp-tabular shrink-0" style={{ fontSize: 6.5, color: "#6B7280" }}>
+                A4
+              </span>
+            </div>
+            <div className="tp-tabular mt-1 truncate" style={{ fontSize: 7, color: "#6B7280" }}>
+              {tpl.docNo}
+            </div>
+            <div className="mt-1.5 flex flex-col gap-1">
+              {tpl.items.slice(0, 2).map((it) => (
+                <div key={it.id} className="flex items-center justify-between gap-1" style={{ fontSize: 7.5 }}>
+                  <span className="truncate text-[#374151]">{it.name}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          {tpl.preset !== "weekly_report" ? (
+            <div
+              className="tp-tabular flex items-center justify-between pt-1"
+              style={{ borderTop: "0.5px solid #E5E7EB", fontSize: 7.5, fontWeight: 700 }}
+            >
+              <span style={{ color: "#6B7280", fontWeight: 500 }}>合计</span>
+              <span>{formatMoney(grandTotal, tpl.currency)}</span>
+            </div>
+          ) : (
+            <div className="h-[2px] w-8 rounded-full" style={{ background: "#D1D5DB" }} />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (doc.kind === "media") {
+    const sb = parseMediaStoryboard(doc.content, doc.title);
+    const totalSec = sb.scenes.reduce((acc, s) => acc + (Number(s.durationSec) || 0), 0);
+    return (
+      <div className="flex h-full w-full flex-col justify-between p-3">
+        <div className="grid flex-1 grid-cols-3 gap-1.5">
+          {sb.scenes.slice(0, 3).map((sc, idx) => (
+            <div
+              key={sc.id}
+              className="flex flex-col justify-between rounded-[7px] p-1.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              <span className="tp-tabular" style={{ fontSize: 8.5, color: "var(--ink-muted)" }}>
+                0{idx + 1}
+              </span>
+              <span className="line-clamp-2" style={{ fontSize: 8.5, fontWeight: 500, color: "var(--ink-secondary)", lineHeight: 1.25 }}>
+                {sc.title}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-2 flex items-center justify-between text-[9.5px]" style={{ color: "var(--ink-tertiary)" }}>
+          <span className="tp-tabular">{sb.aspectRatio} · {sb.scenes.length} 镜头</span>
+          <span className="tp-tabular">{totalSec}s</span>
+        </div>
+      </div>
+    );
+  }
+
   if (doc.kind === "code") {
     const codeLines = parseCodePreviewLines(doc.content, 6);
     return (
@@ -384,6 +511,9 @@ export function DocsCardWall({
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [query, setQuery] = useState("");
+  const [pillarFilter, setPillarFilter] = useState<OfficePillarFilter>("all");
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [mountModal, setMountModal] = useState(false);
   const [mountName, setMountName] = useState("");
   const [mountPath, setMountPath] = useState("");
@@ -393,10 +523,34 @@ export function DocsCardWall({
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
 
+  useEffect(() => {
+    if (!createMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (createMenuRef.current?.contains(e.target as Node | null)) return;
+      setCreateMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCreateMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [createMenuOpen]);
+
   const activeProject =
     navFilter.kind === "project"
       ? snapshot.projects.find((p) => p.id === navFilter.projectId) ?? null
       : null;
+
+  const matchesPillar = (kind: DocKind): boolean => {
+    if (pillarFilter === "all") return true;
+    if (pillarFilter === "code_slide") return kind === "code" || kind === "slide";
+    if (pillarFilter === "design") return kind === "design" || kind === "board";
+    return kind === pillarFilter;
+  };
 
   const q = query.trim().toLowerCase();
   const docs = snapshot.docs
@@ -404,12 +558,15 @@ export function DocsCardWall({
       if (navFilter.kind === "private" && d.visibility !== "private") return false;
       if (navFilter.kind === "shared" && d.visibility !== "shared") return false;
       if (navFilter.kind === "project" && d.projectId !== navFilter.projectId) return false;
+      if (!matchesPillar(d.kind)) return false;
       return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
     })
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
-  const folders =
-    navFilter.kind === "all"
+  const showFolders = pillarFilter === "all" || pillarFilter === "code_slide";
+  const folders = !showFolders
+    ? []
+    : navFilter.kind === "all"
       ? snapshot.mountedFolders.filter((f) => !q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q))
       : navFilter.kind === "project"
         ? snapshot.mountedFolders.filter(
@@ -474,13 +631,13 @@ export function DocsCardWall({
   };
 
   const handleQuickCreate = async (kind: DocKind) => {
-    const label = KIND_LABEL[kind];
-    const created = await desktopApi.createDoc({
-      title: `未命名${label}`,
+    setCreateMenuOpen(false);
+    const payload = getDefaultDocCreatePayload(
       kind,
-      projectId: navFilter.kind === "project" ? navFilter.projectId : null,
-      visibility: "private",
-    });
+      undefined,
+      navFilter.kind === "project" ? navFilter.projectId : null,
+    );
+    const created = await desktopApi.createDoc(payload);
     await refreshSnapshot();
     if (created) {
       onOpenDoc(created);
@@ -541,16 +698,71 @@ export function DocsCardWall({
                   style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
                 />
               </div>
-              <Button size="sm" variant="secondary" onClick={() => void handleQuickCreate("sheet")}>
-                <Table2 size={14} /> 新建表格
-              </Button>
               <Button size="sm" variant="secondary" onClick={() => void handleMountFolder()}>
                 <FolderGit2 size={14} /> 挂载代码
               </Button>
-              <Button size="sm" variant="primary" onClick={() => void handleQuickCreate("doc")}>
-                <Plus size={14} /> 新建文档
-              </Button>
+              <div ref={createMenuRef} className="relative">
+                <Button size="sm" variant="primary" onClick={() => setCreateMenuOpen((v) => !v)}>
+                  <Plus size={14} /> 新建
+                  <ChevronDown size={13} className="opacity-80" />
+                </Button>
+                {createMenuOpen ? (
+                  <div
+                    className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-[248px] p-1.5"
+                    style={{ borderRadius: 14 }}
+                  >
+                    {CREATE_DROPDOWN_ITEMS.map(({ kind, label, desc, Icon }) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => void handleQuickCreate(kind)}
+                        className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                      >
+                        <span
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px]"
+                          style={{ background: "var(--bg-subtle)", color: "var(--ink-primary)" }}
+                        >
+                          <Icon size={14} strokeWidth={1.7} />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[12.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                            {label}
+                          </span>
+                          <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                            {desc}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             </div>
+          </div>
+
+          {/* 6-Pillar Office & Creation Filter Tabs */}
+          <div className="app-no-drag flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {PILLAR_TABS.map(({ id, label, Icon }) => {
+              const active = pillarFilter === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setPillarFilter(id)}
+                  className="tp-press inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-full px-3 transition-all cursor-pointer"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? 600 : 450,
+                    background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                    border: active ? "0.5px solid transparent" : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <Icon size={12.5} strokeWidth={1.7} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       </header>

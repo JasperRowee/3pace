@@ -33,6 +33,7 @@ import {
   resolveSafeMountedFile,
   scanMountedFolderTree,
 } from "./fs-ops.ts";
+import { getPublicCloudSyncConfig } from "./p2p/cloud-sync.ts";
 import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
@@ -286,6 +287,7 @@ export function createRequestHandler(
             imPlugins: listImPlugins(store.dataDir),
             scriptRoutines: listScriptRoutines(store),
             eventTriggers: listEventTriggers(store),
+            cloudSync: getPublicCloudSyncConfig(store),
           },
           req,
         );

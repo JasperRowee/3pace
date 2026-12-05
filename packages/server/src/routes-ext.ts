@@ -56,6 +56,14 @@ import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
 import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
+import {
+  createCloudSyncShare,
+  getPublicCloudSyncConfig,
+  revokeCloudSyncShare,
+  runCloudSyncNow,
+  testCloudSyncConnection,
+  updateCloudSyncConfig,
+} from "./p2p/cloud-sync.ts";
 import type { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createActionCardAndNeedsYou, makeId } from "./permissions.ts";
 import {
@@ -850,6 +858,11 @@ export async function handleExtendedGetRoute(
   }
   if (cleanPath === "/api/event-triggers") {
     return { handled: true, status: 200, payload: { ok: true, eventTriggers: listEventTriggers(store) } };
+  }
+
+  // v0.3.0 Optional Self-Hosted Cloud Sync GET routes
+  if (cleanPath === "/api/cloud-sync/config") {
+    return { handled: true, status: 200, payload: { ok: true, config: getPublicCloudSyncConfig(store) } };
   }
 
   return { handled: false };
@@ -2221,6 +2234,49 @@ export async function handleExtendedMutationRoute(
       status: 200,
       payload: { ok: true, skill: savedSkill, report },
     };
+  }
+
+  // v0.3.0 Optional Self-Hosted Cloud Sync mutation routes
+  if (method === "POST" && pathname === "/api/cloud-sync/config") {
+    const config = updateCloudSyncConfig(store, {
+      ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      ...(typeof body.cloudUrl === "string" ? { cloudUrl: body.cloudUrl } : {}),
+      ...("adminSecret" in body
+        ? { adminSecret: body.adminSecret === null ? null : typeof body.adminSecret === "string" ? body.adminSecret : undefined }
+        : {}),
+      ...(typeof body.syncMyAll === "boolean" ? { syncMyAll: body.syncMyAll } : {}),
+      ...(typeof body.syncAttachments === "boolean" ? { syncAttachments: body.syncAttachments } : {}),
+      ...(typeof body.maxAttachmentMb === "number" ? { maxAttachmentMb: body.maxAttachmentMb } : {}),
+      ...(typeof body.e2eeEnabled === "boolean" ? { e2eeEnabled: body.e2eeEnabled } : {}),
+    });
+    return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (method === "POST" && pathname === "/api/cloud-sync/test") {
+    const result = await testCloudSyncConnection(store, {
+      ...(typeof body.cloudUrl === "string" ? { cloudUrl: body.cloudUrl } : {}),
+      ...(typeof body.adminSecret === "string" ? { adminSecret: body.adminSecret } : {}),
+    });
+    return { handled: true, status: 200, payload: result };
+  }
+
+  if (method === "POST" && pathname === "/api/cloud-sync/share") {
+    const targetKind = String(body.targetKind ?? "").trim() as "friend" | "group" | "project";
+    const targetId = String(body.targetId ?? "").trim();
+    const targetName = typeof body.targetName === "string" ? body.targetName : targetId;
+    const result = await createCloudSyncShare(store, { targetKind, targetId, targetName });
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  }
+
+  const revokeCloudShareParams = method === "DELETE" ? matchPath(pathname, "/api/cloud-sync/share/:grantId") : null;
+  if (revokeCloudShareParams?.grantId) {
+    const result = await revokeCloudSyncShare(store, decodeURIComponent(revokeCloudShareParams.grantId));
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 404), payload: result };
+  }
+
+  if (method === "POST" && pathname === "/api/cloud-sync/sync-now") {
+    const result = await runCloudSyncNow(store);
+    return { handled: true, status: 200, payload: result };
   }
 
   return { handled: false };

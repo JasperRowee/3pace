@@ -1,0 +1,20 @@
+{
+  "name": "@3pace/cloud-sync",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone optional zero-dependency self-hosted cloud sync relay for 3pace (E2EE opaque envelopes & content-addressed blobs with hard cost guardrails)",
+  "main": "./src/server.mjs",
+  "exports": {
+    ".": {
+      "types": "./src/server.d.mts",
+      "import": "./src/server.mjs"
+    }
+  },
+  "scripts": {
+    "start": "node src/server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

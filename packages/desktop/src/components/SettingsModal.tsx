@@ -1,6 +1,6 @@
 import type { AiEngineId, EngineAccountStatus } from "@3pace/shared";
 import { Modal } from "@3pace/ui";
-import { Cpu, Database, Mic, Monitor, Shield, ShieldCheck, SlidersHorizontal, Smartphone } from "lucide-react";
+import { Cloud, Cpu, Database, Mic, Monitor, Shield, ShieldCheck, SlidersHorizontal, Smartphone } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   desktopApi,
@@ -18,6 +18,7 @@ import { applyTtsPrefs } from "../lib/tts.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 import { AiSettingsTab } from "./settings/AiSettingsTab.tsx";
+import { CloudSyncSettingsTab } from "./settings/CloudSyncSettingsTab.tsx";
 import { ConnectSettingsTab, RemoteControlSettingsTab } from "./settings/ConnectSettingsTab.tsx";
 import { DataSettingsTab } from "./settings/DataSettingsTab.tsx";
 import { GeneralSettingsTab } from "./settings/GeneralSettingsTab.tsx";
@@ -25,13 +26,14 @@ import { SecurityVaultTab } from "./settings/SecurityVaultTab.tsx";
 import { SystemPermissionsTab } from "./settings/SystemPermissionsTab.tsx";
 import { VoiceSettingsTab } from "./settings/VoiceSettingsTab.tsx";
 
-export type SettingsTab = "general" | "permissions" | "ai" | "connect" | "remote" | "voice" | "security" | "data";
+export type SettingsTab = "general" | "permissions" | "ai" | "connect" | "cloud" | "remote" | "voice" | "security" | "data";
 
 const TABS: Array<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: "general", label: "通用", Icon: SlidersHorizontal },
   { id: "permissions", label: "系统权限", Icon: ShieldCheck },
   { id: "ai", label: "模型与账号", Icon: Cpu },
   { id: "connect", label: "连接与手机", Icon: Smartphone },
+  { id: "cloud", label: "云端同步", Icon: Cloud },
   { id: "remote", label: "远程控制", Icon: Monitor },
   { id: "voice", label: "语音", Icon: Mic },
   { id: "security", label: "权限与密钥", Icon: Shield },
@@ -392,6 +394,8 @@ export function SettingsModal() {
               onPatchSettings={patchSettings}
             />
           ) : null}
+
+          {tab === "cloud" ? <CloudSyncSettingsTab /> : null}
 
           {tab === "remote" ? <RemoteControlSettingsTab /> : null}
 

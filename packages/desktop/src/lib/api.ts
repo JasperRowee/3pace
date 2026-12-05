@@ -13,6 +13,8 @@ import type {
   AssistantHeartbeatConfig,
   Bot,
   ChatAttachment,
+  CloudSyncConfig,
+  CloudSyncShareGrant,
   ComposioAccountSlot,
   CoreWorkflowRhythm,
   DiscussionChannelState,
@@ -2239,7 +2241,144 @@ export const desktopApi = {
     );
     return { ok: res.ok && res.data?.ok !== false, miniApp: res.data?.miniApp, error: res.data?.error };
   },
+
+  async getCloudSyncConfig(): Promise<{
+    ok: boolean;
+    config?: CloudSyncConfigClient;
+    error?: string;
+  }> {
+    const res = await reqJson<{ ok?: boolean; config?: CloudSyncConfigClient; error?: string }>(
+      "/api/cloud-sync/config",
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false && res.data?.config),
+      config: res.data?.config,
+      error: res.data?.error ?? (!res.ok ? `读取云端同步配置失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async saveCloudSyncConfig(
+    patch: Partial<CloudSyncConfig>,
+  ): Promise<{ ok: boolean; config?: CloudSyncConfigClient; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; config?: CloudSyncConfigClient; error?: string }>(
+      "/api/cloud-sync/config",
+      {
+        method: "POST",
+        body: JSON.stringify(patch),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      config: res.data?.config,
+      error: res.data?.error ?? (!res.ok ? `保存云端同步配置失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async testCloudSyncConnection(payload?: {
+    cloudUrl?: string;
+    adminSecret?: string;
+  }): Promise<CloudSyncTestResult> {
+    const res = await reqJson<CloudSyncTestResult>("/api/cloud-sync/test", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    });
+    if (res.data) {
+      return {
+        ...res.data,
+        ok: Boolean(res.ok && res.data.ok),
+        reachable: Boolean(res.data.reachable),
+      };
+    }
+    return {
+      ok: false,
+      reachable: false,
+      error: res.status ? `连接测试失败 (HTTP ${res.status})` : "无法连接本机服务",
+    };
+  },
+
+  async shareCloudSync(payload: {
+    targetKind: "friend" | "group" | "project";
+    targetId: string;
+    targetName: string;
+  }): Promise<CloudSyncShareResult> {
+    const res = await reqJson<CloudSyncShareResult>("/api/cloud-sync/share", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      grant: res.data?.grant,
+      config: res.data?.config,
+      error: res.data?.error ?? (!res.ok ? `颁发隔离 Token 失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async revokeCloudSyncShare(grantId: string): Promise<{
+    ok: boolean;
+    config?: CloudSyncConfigClient;
+    error?: string;
+  }> {
+    const res = await reqJson<{ ok?: boolean; config?: CloudSyncConfigClient; error?: string }>(
+      `/api/cloud-sync/share/${encodeURIComponent(grantId)}`,
+      { method: "DELETE" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      config: res.data?.config,
+      error: res.data?.error ?? (!res.ok ? `吊销授权失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async triggerCloudSyncNow(): Promise<CloudSyncSyncNowResult> {
+    const res = await reqJson<CloudSyncSyncNowResult>("/api/cloud-sync/sync-now", {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      pushedCount: res.data?.pushedCount ?? 0,
+      pulledCount: res.data?.pulledCount ?? 0,
+      lastSyncedAt: res.data?.lastSyncedAt ?? null,
+      error: res.data?.error ?? (!res.ok ? `同步失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 };
+
+export interface CloudSyncServerStatsClient {
+  usedBytes: number;
+  maxTotalStorageBytes: number;
+  maxBlobBytes: number;
+  activeTokens: number;
+  envelopeCount: number;
+  blobCount: number;
+}
+
+export type CloudSyncConfigClient = CloudSyncConfig & {
+  hasAdminSecret?: boolean;
+};
+
+export interface CloudSyncTestResult {
+  ok: boolean;
+  reachable: boolean;
+  latencyMs?: number;
+  stats?: CloudSyncServerStatsClient;
+  error?: string;
+}
+
+export interface CloudSyncShareResult {
+  ok: boolean;
+  grant?: CloudSyncShareGrant;
+  config?: CloudSyncConfigClient;
+  error?: string;
+}
+
+export interface CloudSyncSyncNowResult {
+  ok: boolean;
+  pushedCount?: number;
+  pulledCount?: number;
+  lastSyncedAt?: number | null;
+  error?: string;
+}
 
 export interface RuntimeActiveJobsResponse {
   activeLoops: Array<{

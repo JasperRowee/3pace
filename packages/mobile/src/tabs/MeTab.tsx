@@ -9,6 +9,7 @@ import type {
 import { PersonAvatar } from "@3pace/ui";
 import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
 import { getAuthHeaders, recordAlternateApiUrls, type MobileApiClient } from "../api.ts";
+import { MobileCloudSyncCard } from "../components/MobileCloudSyncCard.tsx";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
@@ -1728,6 +1729,9 @@ export function MeTab({
             </span>
           </button>
         </div>
+
+        {/* 4b. 自建云端同步（可选） */}
+        <MobileCloudSyncCard snapshot={snapshot} api={api} onRefresh={onRefresh} />
 
         {/* 5. 设置入口 */}
         <div

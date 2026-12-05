@@ -4,6 +4,7 @@ import type {
   Bot,
   BotCallPolicy,
   ChatAttachment,
+  CloudSyncConfig,
   DefaultResponderMode,
   DiscussionChannelState,
   DocItem,
@@ -59,6 +60,35 @@ export interface MobilePlanItem {
   createdAt: number;
   updatedAt: number;
   completedAt?: number | null;
+}
+
+export interface MobileCloudSyncServerStats {
+  usedBytes: number;
+  maxTotalStorageBytes: number;
+  maxBlobBytes: number;
+  activeTokens: number;
+  envelopeCount: number;
+  blobCount: number;
+}
+
+export type MobileCloudSyncConfig = CloudSyncConfig & {
+  hasAdminSecret?: boolean;
+};
+
+export interface MobileCloudSyncTestResult {
+  ok: boolean;
+  reachable: boolean;
+  latencyMs?: number;
+  stats?: MobileCloudSyncServerStats;
+  error?: string;
+}
+
+export interface MobileCloudSyncSyncNowResult {
+  ok: boolean;
+  pushedCount?: number;
+  pulledCount?: number;
+  lastSyncedAt?: number | null;
+  error?: string;
 }
 
 export interface ThreePaceNativeConfig {
@@ -354,6 +384,15 @@ export interface MobileApiClient {
   stopMiniApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
   fetchMountedTree: (folderId: string) => Promise<LocalFileNode[]>;
   fetchLocalFileContent: (filePath: string, folderId?: string) => Promise<string | null>;
+  getCloudSyncConfig: () => Promise<{ ok: boolean; config?: MobileCloudSyncConfig; error?: string }>;
+  saveCloudSyncConfig: (
+    patch: Partial<CloudSyncConfig>,
+  ) => Promise<{ ok: boolean; config?: MobileCloudSyncConfig; error?: string }>;
+  testCloudSyncConnection: (payload?: {
+    cloudUrl?: string;
+    adminSecret?: string;
+  }) => Promise<MobileCloudSyncTestResult>;
+  triggerCloudSyncNow: () => Promise<MobileCloudSyncSyncNowResult>;
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
@@ -1745,6 +1784,101 @@ export function createMobileApi(
       }
 
       return null;
+    },
+
+    async getCloudSyncConfig() {
+      try {
+        const res = await fetch(`${base}/api/cloud-sync/config`, {
+          method: "GET",
+          headers: { ...getAuthHeaders() },
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          config?: MobileCloudSyncConfig;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok !== false && data?.config) {
+          return { ok: true, config: data.config };
+        }
+        return { ok: false, error: data?.error ?? "读取云端同步配置失败" };
+      } catch {
+        return { ok: false, error: "网络异常，无法读取云端同步配置" };
+      }
+    },
+
+    async saveCloudSyncConfig(patch) {
+      try {
+        const res = await fetch(`${base}/api/cloud-sync/config`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          config?: MobileCloudSyncConfig;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, config: data?.config };
+        }
+        return { ok: false, error: data?.error ?? "保存云端同步配置失败" };
+      } catch {
+        return { ok: false, error: "网络异常，保存失败" };
+      }
+    },
+
+    async testCloudSyncConnection(payload) {
+      try {
+        const res = await fetch(`${base}/api/cloud-sync/test`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify(payload ?? {}),
+        });
+        const data = (await res.json().catch(() => null)) as MobileCloudSyncTestResult | null;
+        if (data) {
+          return {
+            ...data,
+            ok: Boolean(res.ok && data.ok),
+            reachable: Boolean(data.reachable),
+          };
+        }
+        return { ok: false, reachable: false, error: `连接测试失败 (HTTP ${res.status})` };
+      } catch {
+        return { ok: false, reachable: false, error: "网络异常，无法连接服务端" };
+      }
+    },
+
+    async triggerCloudSyncNow() {
+      try {
+        const res = await fetch(`${base}/api/cloud-sync/sync-now`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: "{}",
+        });
+        const data = (await res.json().catch(() => null)) as MobileCloudSyncSyncNowResult | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return {
+            ok: true,
+            pushedCount: data?.pushedCount ?? 0,
+            pulledCount: data?.pulledCount ?? 0,
+            lastSyncedAt: data?.lastSyncedAt ?? null,
+          };
+        }
+        return { ok: false, error: data?.error ?? "同步失败" };
+      } catch {
+        return { ok: false, error: "网络异常，同步失败" };
+      }
     },
   };
 }

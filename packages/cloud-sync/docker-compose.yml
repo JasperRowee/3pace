@@ -1,0 +1,34 @@
+services:
+  cloud-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: 3pace-cloud-sync
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATA_DIR: "/data"
+      # Strongly recommended: override with a 32+ char random secret before exposing publicly
+      CLOUD_ADMIN_SECRET: "${CLOUD_ADMIN_SECRET:-change-me-to-a-strong-random-secret}"
+      # Hard cost-protection guardrails
+      MAX_BLOB_BYTES: "${MAX_BLOB_BYTES:-20971520}"
+      MAX_TOTAL_STORAGE_BYTES: "${MAX_TOTAL_STORAGE_BYTES:-2147483648}"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-120}"
+      BLOB_TTL_DAYS: "${BLOB_TTL_DAYS:-30}"
+    volumes:
+      - cloud_sync_data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  cloud_sync_data:

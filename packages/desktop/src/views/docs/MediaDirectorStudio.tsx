@@ -7,13 +7,17 @@ import {
   Cpu,
   Download,
   Film,
+  ImageOff,
   Loader2,
   Pause,
   Play,
   Plus,
+  Redo2,
   RotateCcw,
   Sparkles,
   Trash2,
+  Undo2,
+  Upload,
   UserPlus,
   Users,
   Video,
@@ -63,6 +67,23 @@ interface RenderVideoResponse {
 
 const THEME_SWATCHES = ["#0F172A", "#1E3A8A", "#312E81", "#134E4A", "#4C1D95", "#7C2D12", "#3F1D2B", "#27272A"];
 const CHAR_SWATCHES = ["#2563EB", "#7C3AED", "#059669", "#D97706", "#E11D48", "#0891B2"];
+
+const SHOT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "Close-Up", label: "特写" },
+  { value: "Medium Shot", label: "中景" },
+  { value: "Wide Shot", label: "全景" },
+  { value: "Aerial Shot", label: "航拍" },
+];
+
+const STYLE_PRESET_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "cinematic", label: "电影感" },
+  { value: "anime", label: "动漫" },
+  { value: "minimal", label: "极简" },
+  { value: "cyberpunk", label: "赛博朋克" },
+  { value: "documentary", label: "纪录片" },
+];
+
+const FPS_OPTIONS = [24, 30] as const;
 
 function resolveMediaUrl(rawUrl: string): string {
   if (!rawUrl) return "";
@@ -120,7 +141,14 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
   const [renderingVideo, setRenderingVideo] = useState(false);
   const [studioNotice, setStudioNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [showVideoCard, setShowVideoCard] = useState(true);
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving">("saved");
+  const [durationDrafts, setDurationDrafts] = useState<Record<string, string>>({});
+  const [historyState, setHistoryState] = useState<{
+    past: MediaStoryboardData[];
+    future: MediaStoryboardData[];
+  }>({ past: [], future: [] });
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const docIdRef = useRef(doc.id);
   const lastCommittedRef = useRef(doc.content);
   const boardRef = useRef(board);
@@ -169,6 +197,9 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
       setPlayheadSec(0);
       setIsPlaying(false);
       setStudioNotice(null);
+      setDurationDrafts({});
+      setHistoryState({ past: [], future: [] });
+      setSaveStatus("saved");
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
@@ -192,10 +223,16 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
   }, [readOnly, updateDocOptimistic]);
 
   const commitBoard = useCallback(
-    (updater: (prev: MediaStoryboardData) => MediaStoryboardData, immediate = false) => {
+    (updater: (prev: MediaStoryboardData) => MediaStoryboardData, immediate = false, recordHistory = true) => {
       if (readOnly) return;
       setBoard((prev) => {
         const next = updater(prev);
+        if (recordHistory) {
+          setHistoryState((h) => ({
+            past: [...h.past.slice(-39), prev],
+            future: [],
+          }));
+        }
         boardRef.current = next;
         const serialized = JSON.stringify(next, null, 2);
         lastCommittedRef.current = serialized;
@@ -204,10 +241,13 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         if (immediate) {
           saveTimerRef.current = null;
           void updateDocOptimistic(targetDocId, { content: serialized });
+          setSaveStatus("saved");
         } else {
+          setSaveStatus("saving");
           saveTimerRef.current = window.setTimeout(() => {
             saveTimerRef.current = null;
             void updateDocOptimistic(targetDocId, { content: serialized });
+            setSaveStatus("saved");
           }, 240);
         }
         return next;
@@ -215,6 +255,48 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
     },
     [doc.id, readOnly, updateDocOptimistic],
   );
+
+  const handleUndo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.past.length === 0) return h;
+      const prev = h.past[h.past.length - 1]!;
+      const cur = boardRef.current;
+      commitBoard(() => prev, false, false);
+      setDurationDrafts({});
+      return { past: h.past.slice(0, -1), future: [cur, ...h.future.slice(0, 39)] };
+    });
+  }, [readOnly, commitBoard]);
+
+  const handleRedo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0]!;
+      const cur = boardRef.current;
+      commitBoard(() => next, false, false);
+      setDurationDrafts({});
+      return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
+    });
+  }, [readOnly, commitBoard]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (readOnly) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.key.toLowerCase() !== "z") return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (containerRef.current && target && !containerRef.current.contains(target) && target !== document.body) {
+        return;
+      }
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [readOnly, handleUndo, handleRedo]);
 
   // Build cumulative scene timeline windows
   const sceneTimeline = useMemo(() => {
@@ -396,10 +478,59 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
 
   const handleDeleteScene = (sceneId: string) => {
     if (readOnly || board.scenes.length <= 1) return;
+    const removedIdx = board.scenes.findIndex((s) => s.id === sceneId);
+    const remaining = board.scenes.filter((s) => s.id !== sceneId);
+    if (selectedSceneId === sceneId) {
+      const fallback = remaining[Math.min(removedIdx, remaining.length - 1)] ?? remaining[0];
+      setSelectedSceneId(fallback?.id ?? "");
+    }
+    setDurationDrafts((prev) => {
+      if (!(sceneId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[sceneId];
+      return copy;
+    });
     commitBoard((prev) => ({
       ...prev,
       scenes: prev.scenes.filter((s) => s.id !== sceneId),
     }), true);
+  };
+
+  const handleUploadSceneImage = (sceneId: string, file: File | null) => {
+    if (!file || readOnly) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) return;
+      commitBoard(
+        (prev) => ({
+          ...prev,
+          scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, assetUrl: dataUrl } : s)),
+        }),
+        true,
+      );
+      setSceneProviders((prev) => ({ ...prev, [sceneId]: "本地上传" }));
+      setStudioNotice({ tone: "ok", text: `已为分镜上传本地图片「${file.name}」` });
+      window.setTimeout(() => setStudioNotice(null), 2200);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleClearSceneImage = (sceneId: string) => {
+    if (readOnly) return;
+    commitBoard(
+      (prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, assetUrl: null } : s)),
+      }),
+      true,
+    );
+    setSceneProviders((prev) => {
+      if (!(sceneId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[sceneId];
+      return copy;
+    });
   };
 
   // Wave 4A API: POST /api/media/generate-frame
@@ -475,7 +606,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
             subtitle: s.narration,
             narration: s.narration,
             prompt: s.visualPrompt,
-            durationSec: Math.max(1, Number(s.durationSec) || 4),
+            durationSec: Math.max(0.5, Number(s.durationSec) || 4),
             bgColor: s.themeColor || "#0F172A",
             themeColor: s.themeColor || "#0F172A",
             ...(isDataUrl ? { imageBase64: asset } : asset ? { imageUrl: asset } : {}),
@@ -533,15 +664,16 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
   const aspectSpec = getAspectDimensions(board.aspectRatio);
   const renderedVideo = board.renderedVideo ?? null;
   const renderedVideoFullUrl = renderedVideo ? resolveMediaUrl(renderedVideo.url) : "";
+  const ffmpegMissing = Boolean(caps && !caps.ffmpegAvailable);
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div ref={containerRef} className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       {/* Top Director Studio Bar */}
       <div
-        className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-2"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 px-4 py-2"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2">
             <Clapperboard size={15} style={{ color: "var(--ink-primary)" }} />
             <span style={{ fontSize: 13, fontWeight: 650, color: "var(--ink-primary)" }}>
@@ -549,10 +681,44 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
             </span>
           </div>
 
+          {!readOnly ? (
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                title="撤销 (⌘Z)"
+                disabled={historyState.past.length === 0}
+                onClick={handleUndo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                title="重做 (⇧⌘Z)"
+                disabled={historyState.future.length === 0}
+                onClick={handleRedo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Redo2 size={13} />
+              </button>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
+                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
+                }}
+              >
+                {saveStatus === "saving" ? "保存中…" : "已保存"}
+              </span>
+            </div>
+          ) : null}
+
           {/* Live FFmpeg Encoder Badge */}
           <span
             className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-            title={caps?.ffmpegPath || undefined}
+            title={caps?.ffmpegPath || (ffmpegMissing ? "需安装 FFmpeg" : undefined)}
             style={{
               background: caps?.ffmpegAvailable ? "rgba(16,185,129,0.12)" : "var(--bg-subtle)",
               color: caps?.ffmpegAvailable ? "#059669" : "var(--ink-tertiary)",
@@ -577,12 +743,54 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Aspect Ratio Switcher */}
+          {/* Style Preset Selector */}
+          <select
+            aria-label="画面风格预设"
+            disabled={readOnly}
+            value={board.stylePreset || "cinematic"}
+            onChange={(e) => commitBoard((p) => ({ ...p, stylePreset: e.target.value }), true)}
+            className="tp-input h-7 rounded-[8px] px-2 text-[11.5px] cursor-pointer"
+            title="画面风格预设"
+          >
+            {STYLE_PRESET_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                风格: {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {/* FPS Switcher (24 / 30) */}
           <div
             className="inline-flex items-center rounded-[9px] p-0.5"
             style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
           >
-            {(["16:9", "9:16", "1:1"] as const).map((ratio) => {
+            {FPS_OPTIONS.map((fpsVal) => {
+              const active = (board.fps || 24) === fpsVal;
+              return (
+                <button
+                  key={fpsVal}
+                  type="button"
+                  disabled={readOnly}
+                  onClick={() => commitBoard((p) => ({ ...p, fps: fpsVal }), true)}
+                  className="tp-tabular h-7 rounded-[7px] px-2 text-[11px] cursor-pointer border-0 disabled:cursor-default"
+                  style={{
+                    background: active ? "var(--bg-elevated)" : "transparent",
+                    color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                    fontWeight: active ? 600 : 450,
+                  }}
+                >
+                  {fpsVal}fps
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Aspect Ratio Switcher (16:9 / 9:16 / 1:1 / 2.39:1) */}
+          <div
+            className="inline-flex items-center rounded-[9px] p-0.5"
+            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            {(["16:9", "9:16", "1:1", "2.39:1"] as const).map((ratio) => {
               const active = board.aspectRatio === ratio;
               return (
                 <button
@@ -590,7 +798,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                   type="button"
                   disabled={readOnly}
                   onClick={() => commitBoard((p) => ({ ...p, aspectRatio: ratio }), true)}
-                  className="tp-tabular h-7 rounded-[7px] px-2.5 text-[11.5px] cursor-pointer border-0 disabled:cursor-default"
+                  className="tp-tabular h-7 rounded-[7px] px-2 text-[11.5px] cursor-pointer border-0 disabled:cursor-default"
                   style={{
                     background: active ? "var(--bg-elevated)" : "transparent",
                     color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
@@ -604,15 +812,17 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
           </div>
 
           {/* Primary CTA: Render MP4 */}
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={renderingVideo || board.scenes.length === 0}
-            onClick={() => void handleRenderVideo()}
-          >
-            {renderingVideo ? <Loader2 size={13} className="animate-spin" /> : <Video size={13} />}
-            <span>{renderingVideo ? "渲染中…" : "渲染导出 MP4"}</span>
-          </Button>
+          <span title={ffmpegMissing ? "需安装 FFmpeg" : undefined}>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={renderingVideo || board.scenes.length === 0 || ffmpegMissing}
+              onClick={() => void handleRenderVideo()}
+            >
+              {renderingVideo ? <Loader2 size={13} className="animate-spin" /> : <Video size={13} />}
+              <span>{renderingVideo ? "渲染中…" : "渲染导出 MP4"}</span>
+            </Button>
+          </span>
         </div>
       </div>
 
@@ -1075,23 +1285,64 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                     </div>
 
                     {!readOnly ? (
-                      <button
-                        type="button"
-                        disabled={isGenerating}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleGenerateFrame(scene);
-                        }}
-                        className="tp-press inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[8px] text-[11.5px] font-medium cursor-pointer disabled:opacity-55"
-                        style={{
-                          background: "var(--bg-subtle)",
-                          border: "0.5px solid var(--edge-strong)",
-                          color: "var(--ink-primary)",
-                        }}
-                      >
-                        {isGenerating ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
-                        <span>{isGenerating ? "生成中…" : "AI 生成分镜图"}</span>
-                      </button>
+                      <div className="flex flex-col gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleGenerateFrame(scene);
+                          }}
+                          className="tp-press inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[8px] text-[11.5px] font-medium cursor-pointer disabled:opacity-55"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-strong)",
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          {isGenerating ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                          <span>{isGenerating ? "生成中…" : "AI 生成分镜图"}</span>
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <label
+                            className="tp-press inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-[7px] text-[11px] font-medium cursor-pointer"
+                            style={{
+                              background: "var(--bg-canvas)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            <Upload size={11} />
+                            <span>上传本地图</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0] ?? null;
+                                handleUploadSceneImage(scene.id, file);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+                          {scene.assetUrl ? (
+                            <button
+                              type="button"
+                              title="清除分镜图"
+                              onClick={() => handleClearSceneImage(scene.id)}
+                              className="inline-flex h-6 items-center gap-1 rounded-[7px] px-2 text-[11px] cursor-pointer"
+                              style={{
+                                background: "var(--bg-canvas)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-tertiary)",
+                              }}
+                            >
+                              <ImageOff size={11} />
+                              <span>清除</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
                     ) : null}
                   </div>
 
@@ -1115,25 +1366,77 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                           }))
                         }
                         placeholder="镜头标题"
-                        className="tp-input h-7 min-w-[140px] flex-1 px-2 text-[13px] font-medium"
+                        className="tp-input h-7 min-w-[120px] flex-1 px-2 text-[13px] font-medium"
                       />
+                      <select
+                        aria-label="景别"
+                        disabled={readOnly}
+                        value={
+                          SHOT_TYPE_OPTIONS.some((o) => o.value === scene.shotType)
+                            ? scene.shotType
+                            : "Medium Shot"
+                        }
+                        onChange={(e) =>
+                          commitBoard((p) => ({
+                            ...p,
+                            scenes: p.scenes.map((s) =>
+                              s.id === scene.id ? { ...s, shotType: e.target.value } : s,
+                            ),
+                          }), true)
+                        }
+                        className="tp-input h-7 rounded-[7px] px-2 text-[11.5px] cursor-pointer"
+                        title="镜头景别"
+                      >
+                        {SHOT_TYPE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                       <div className="flex items-center gap-1">
                         <input
                           type="number"
-                          min={1}
+                          min={0.5}
                           max={60}
+                          step={0.5}
                           disabled={readOnly}
-                          value={scene.durationSec}
-                          onChange={(e) =>
-                            commitBoard((p) => ({
-                              ...p,
-                              scenes: p.scenes.map((s) =>
-                                s.id === scene.id ? { ...s, durationSec: Math.max(1, Number(e.target.value) || 1) } : s,
-                              ),
-                            }))
-                          }
-                          className="tp-input tp-tabular h-7 w-14 px-2 text-right text-[12px]"
-                          title="时长（秒）"
+                          value={durationDrafts[scene.id] ?? String(scene.durationSec)}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setDurationDrafts((prev) => ({ ...prev, [scene.id]: raw }));
+                            const parsed = Number.parseFloat(raw);
+                            if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 60) {
+                              commitBoard((p) => ({
+                                ...p,
+                                scenes: p.scenes.map((s) =>
+                                  s.id === scene.id ? { ...s, durationSec: parsed } : s,
+                                ),
+                              }));
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = durationDrafts[scene.id];
+                            if (raw === undefined) return;
+                            const parsed = Number.parseFloat(raw);
+                            const clamped = Number.isFinite(parsed)
+                              ? Math.min(60, Math.max(0.5, Math.round(parsed * 2) / 2))
+                              : scene.durationSec;
+                            setDurationDrafts((prev) => {
+                              const copy = { ...prev };
+                              delete copy[scene.id];
+                              return copy;
+                            });
+                            if (clamped !== scene.durationSec) {
+                              commitBoard((p) => ({
+                                ...p,
+                                scenes: p.scenes.map((s) =>
+                                  s.id === scene.id ? { ...s, durationSec: clamped } : s,
+                                ),
+                              }), true);
+                            }
+                          }}
+                          className="tp-input tp-tabular h-7 w-16 px-2 text-right text-[12px]"
+                          title="时长（秒，支持 0.5s 步进）"
                         />
                         <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                           s

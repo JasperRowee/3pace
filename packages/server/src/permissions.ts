@@ -691,3 +691,78 @@ export function evaluateTeamActionPermission(
     eligibleApproverIds: [...new Set(defaultEligible)],
   };
 }
+
+export interface BotGuardrailEvalResult {
+  policy: "allow" | "confirm" | "deny";
+  ruleName?: string;
+  ruleId?: string;
+}
+
+const GUARDRAIL_DOMAIN_KEYWORDS: Array<{ ruleKeywords: string[]; actionKeywords: string[] }> = [
+  {
+    ruleKeywords: ["资金", "交易", "转账", "支付", "付款", "finance", "trade", "payment", "transfer", "wallet", "order"],
+    actionKeywords: ["资金", "交易", "转账", "支付", "付款", "trade", "wallet", "payment", "transfer", "order", "pay", "withdraw"],
+  },
+  {
+    ruleKeywords: ["删除", "销毁", "清空", "rm", "drop", "delete", "remove"],
+    actionKeywords: ["删除", "销毁", "清空", "delete", "drop", "remove", "rm ", "rmdir", "unlink", "truncate"],
+  },
+  {
+    ruleKeywords: ["外发", "邮件", "发送消息", "email", "mail", "comms", "send"],
+    actionKeywords: ["外发", "邮件", "gmail", "email", "lark_send", "feishu_send", "send_message", "webhook"],
+  },
+  {
+    ruleKeywords: ["终端", "命令", "shell", "terminal", "exec", "system", "系统", "脚本"],
+    actionKeywords: ["shell", "terminal", "exec", "process_", "computer_use", "os_applescript", "os_open_app", "git_"],
+  },
+  {
+    ruleKeywords: ["密码", "密钥", "token", "secret", "credential", "权限"],
+    actionKeywords: ["secret", "token", "password", "credential", "keychain", "permission"],
+  },
+];
+
+export function evaluateBotCustomGuardrails(
+  bot: Pick<Bot, "callPolicy"> | null | undefined,
+  toolName: string,
+  actionSummary = "",
+): BotGuardrailEvalResult {
+  const rules = bot?.callPolicy?.customGuardrails;
+  if (!Array.isArray(rules) || rules.length === 0) {
+    return { policy: "allow" };
+  }
+  const haystack = `${toolName} ${actionSummary}`.toLowerCase().trim();
+  if (!haystack) return { policy: "allow" };
+
+  let matchedConfirm: BotGuardrailEvalResult | null = null;
+
+  for (const rule of rules) {
+    if (!rule || typeof rule.name !== "string" || !rule.name.trim()) continue;
+    const ruleName = rule.name.trim();
+    const ruleText = `${ruleName} ${rule.description ?? ""}`.toLowerCase();
+    const ruleTokens = ruleText
+      .split(/[\s,，、/|;:：()（）【】[\]]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+
+    const directMatch =
+      haystack.includes(ruleName.toLowerCase()) ||
+      ruleTokens.some((tok) => haystack.includes(tok));
+
+    const domainMatch = GUARDRAIL_DOMAIN_KEYWORDS.some(
+      (group) =>
+        group.ruleKeywords.some((rk) => ruleText.includes(rk)) &&
+        group.actionKeywords.some((ak) => haystack.includes(ak)),
+    );
+
+    if (!directMatch && !domainMatch) continue;
+
+    if (rule.policy === "deny") {
+      return { policy: "deny", ruleName, ruleId: rule.id };
+    }
+    if (rule.policy === "confirm" && !matchedConfirm) {
+      matchedConfirm = { policy: "confirm", ruleName, ruleId: rule.id };
+    }
+  }
+
+  return matchedConfirm ?? { policy: "allow" };
+}

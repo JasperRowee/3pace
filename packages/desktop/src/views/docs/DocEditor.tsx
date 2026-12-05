@@ -5,6 +5,7 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronUp,
   Code,
   Code2,
   Copy,
@@ -12,6 +13,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  ImagePlus,
   Italic,
   List,
   ListOrdered,
@@ -22,14 +24,44 @@ import {
   FileDown,
   Quote,
   Redo2,
+  Replace,
+  Search,
   Strikethrough,
   Table,
   Undo2,
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { buildMarkdownPrintHtml, exportHtmlAsVectorPdf } from "./docTemplates.ts";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+function resolveSafeImageSrc(rawUrl: string): string | null {
+  const url = rawUrl.trim();
+  if (!url) return null;
+  if (/^https?:\/\/[^\s]+$/i.test(url)) return url;
+  if (/^\/api\/[^\s]+$/i.test(url)) return `${API_ORIGIN}${url}`;
+  if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(url)) {
+    return url;
+  }
+  return null;
+}
+
+function readImageFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
 
 type DocMode = "edit" | "split" | "preview";
 type BlockStyle = "p" | "h1" | "h2" | "h3";
@@ -164,7 +196,7 @@ function DocCodeBlock({ lang, code, isDark }: { lang: string; code: string; isDa
 function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): ReactNode[] {
   const out: ReactNode[] = [];
   const re =
-    /(`[^`]+`)|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*[^*\s][^*]*\*)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)\s]+)\))|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*(?!\s|\*)((?:\*\*[^*\n]+\*\*|`[^`\n]+`|[^*\n])+?)(?<!\s)\*)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
   let last = 0;
   let idx = 0;
   let m: RegExpExecArray | null;
@@ -186,22 +218,47 @@ function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): R
           {tok.slice(1, -1)}
         </code>,
       );
-    } else if (m[2]) {
+    } else if (m[2] && m[4]) {
+      const safeSrc = resolveSafeImageSrc(m[4]);
+      const alt = m[3] || "图片";
+      if (safeSrc) {
+        out.push(
+          <img
+            key={key}
+            src={safeSrc}
+            alt={alt}
+            loading="lazy"
+            className="my-2 block max-w-full rounded-[6px]"
+            style={{
+              maxHeight: 460,
+              objectFit: "contain",
+              border: isDark ? "1px solid rgba(255,255,255,0.1)" : "1px solid #E5E7EB",
+            }}
+          />,
+        );
+      } else {
+        out.push(tok);
+      }
+    } else if (m[5]) {
       out.push(
         <strong key={key} style={{ fontWeight: 550 }}>
           {renderInlineMarkdown(tok.slice(2, -2), key, isDark)}
         </strong>,
       );
-    } else if (m[3]) {
+    } else if (m[6]) {
       out.push(
         <del key={key} style={{ opacity: 0.6 }}>
           {renderInlineMarkdown(tok.slice(2, -2), key, isDark)}
         </del>,
       );
-    } else if (m[4]) {
-      out.push(<em key={key}>{tok.slice(1, -1)}</em>);
-    } else if (m[5] && m[6] && m[7]) {
-      const href = m[7];
+    } else if (m[7] && m[8] !== undefined) {
+      out.push(
+        <em key={key}>
+          {renderInlineMarkdown(m[8], key, isDark)}
+        </em>,
+      );
+    } else if (m[9] && m[10] && m[11]) {
+      const href = m[11];
       out.push(
         <a
           key={key}
@@ -210,7 +267,7 @@ function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): R
           rel="noopener noreferrer"
           style={{ color: isDark ? "#60A5FA" : "#1A73E8", textDecoration: "underline", textUnderlineOffset: 3 }}
         >
-          {m[6]}
+          {m[10]}
         </a>,
       );
     }
@@ -218,6 +275,67 @@ function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): R
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
+}
+
+interface NestedListItem {
+  text: string;
+  indent: number;
+  children: NestedListItem[];
+}
+
+function buildNestedListTree(rawItems: Array<{ indent: number; text: string }>): NestedListItem[] {
+  const roots: NestedListItem[] = [];
+  const stack: NestedListItem[] = [];
+  for (const raw of rawItems) {
+    const node: NestedListItem = { text: raw.text, indent: raw.indent, children: [] };
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= node.indent) {
+      stack.pop();
+    }
+    if (stack.length === 0) {
+      roots.push(node);
+    } else {
+      stack[stack.length - 1]!.children.push(node);
+    }
+    stack.push(node);
+  }
+  return roots;
+}
+
+function renderNestedList(
+  nodes: NestedListItem[],
+  ordered: boolean,
+  keyBase: string,
+  isDark: boolean,
+  depth = 0,
+): ReactNode {
+  const Tag = ordered ? "ol" : "ul";
+  const listStyle = ordered
+    ? depth === 0
+      ? "list-decimal"
+      : depth === 1
+        ? "list-[lower-alpha]"
+        : "list-[lower-roman]"
+    : depth === 0
+      ? "list-disc"
+      : depth === 1
+        ? "list-[circle]"
+        : "list-[square]";
+  return (
+    <Tag
+      key={`${keyBase}-d${depth}`}
+      className={cn(depth === 0 ? "my-2 ml-6 space-y-1" : "mt-1 ml-5 space-y-1", listStyle)}
+      style={{ fontSize: 14.5, lineHeight: 1.75 }}
+    >
+      {nodes.map((item, idx) => (
+        <li key={`${keyBase}-${idx}`} style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
+          {renderInlineMarkdown(item.text, `${keyBase}-${idx}`, isDark)}
+          {item.children.length > 0
+            ? renderNestedList(item.children, ordered, `${keyBase}-${idx}-sub`, isDark, depth + 1)
+            : null}
+        </li>
+      ))}
+    </Tag>
+  );
 }
 
 function splitMdTableRow(row: string): string[] {
@@ -451,8 +569,12 @@ function RichDocMarkdown({
               <input
                 type="checkbox"
                 checked={item.checked}
+                disabled={!onToggleChecklistLine}
                 onChange={() => onToggleChecklistLine?.(item.lineIdx)}
-                className="mt-1.5 h-3.5 w-3.5 shrink-0 accent-[#1A73E8] cursor-pointer"
+                className={cn(
+                  "mt-1.5 h-3.5 w-3.5 shrink-0 accent-[#1A73E8]",
+                  onToggleChecklistLine ? "cursor-pointer" : "cursor-default",
+                )}
               />
               <span style={{ textDecoration: item.checked ? "line-through" : undefined, opacity: item.checked ? 0.55 : 1 }}>
                 {renderInlineMarkdown(item.text, `${clKey}-${item.lineIdx}`, isDark)}
@@ -464,51 +586,37 @@ function RichDocMarkdown({
       continue;
     }
 
-    // Bullet list
+    // Bullet list (supports nested indentation)
     if (/^\s*[-*+]\s+/.test(line)) {
-      const items: string[] = [];
+      const items: Array<{ indent: number; text: string }> = [];
       let j = i;
       while (j < lines.length) {
-        const bm = /^\s*[-*+]\s+(.*)$/.exec(lines[j] ?? "");
-        if (!bm || /^\[[ xX]\]\s+/.test(bm[1] ?? "")) break;
-        items.push(bm[1] ?? "");
+        const bm = /^(\s*)[-*+]\s+(.*)$/.exec(lines[j] ?? "");
+        if (!bm || /^\[[ xX]\]\s+/.test(bm[2] ?? "")) break;
+        const indent = (bm[1] ?? "").replace(/\t/g, "  ").length;
+        items.push({ indent, text: bm[2] ?? "" });
         j += 1;
       }
       i = j - 1;
       const ulKey = `ul-${k++}`;
-      blocks.push(
-        <ul key={ulKey} className="my-2 ml-6 list-disc space-y-1" style={{ fontSize: 14.5, lineHeight: 1.75 }}>
-          {items.map((it, idx) => (
-            <li key={idx} style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
-              {renderInlineMarkdown(it, `${ulKey}-${idx}`, isDark)}
-            </li>
-          ))}
-        </ul>,
-      );
+      blocks.push(renderNestedList(buildNestedListTree(items), false, ulKey, isDark));
       continue;
     }
 
-    // Numbered list
+    // Numbered list (supports nested indentation)
     if (/^\s*\d+[.)]\s+/.test(line)) {
-      const items: string[] = [];
+      const items: Array<{ indent: number; text: string }> = [];
       let j = i;
       while (j < lines.length) {
-        const om = /^\s*\d+[.)]\s+(.*)$/.exec(lines[j] ?? "");
+        const om = /^(\s*)\d+[.)]\s+(.*)$/.exec(lines[j] ?? "");
         if (!om) break;
-        items.push(om[1] ?? "");
+        const indent = (om[1] ?? "").replace(/\t/g, "  ").length;
+        items.push({ indent, text: om[2] ?? "" });
         j += 1;
       }
       i = j - 1;
       const olKey = `ol-${k++}`;
-      blocks.push(
-        <ol key={olKey} className="my-2 ml-6 list-decimal space-y-1" style={{ fontSize: 14.5, lineHeight: 1.75 }}>
-          {items.map((it, idx) => (
-            <li key={idx} style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
-              {renderInlineMarkdown(it, `${olKey}-${idx}`, isDark)}
-            </li>
-          ))}
-        </ol>,
-      );
+      blocks.push(renderNestedList(buildNestedListTree(items), true, olKey, isDark));
       continue;
     }
 
@@ -546,7 +654,13 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const [currentBlockStyle, setCurrentBlockStyle] = useState<BlockStyle>("p");
   const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [uploadingImg, setUploadingImg] = useState(false);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [replaceQuery, setReplaceQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [past, setPast] = useState<HistoryEntry[]>([]);
   const [future, setFuture] = useState<HistoryEntry[]>([]);
   const pastRef = useRef<HistoryEntry[]>(past);
@@ -555,6 +669,9 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   futureRef.current = future;
 
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const editScrollRef = useRef<HTMLDivElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const blockMenuRef = useRef<HTMLDivElement | null>(null);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const textRef = useRef(text);
@@ -629,13 +746,34 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     };
   }, [updateDocOptimistic]);
 
-  // Auto-resize textarea in single-sheet Google Docs edit mode
+  // Auto-resize textarea in single-sheet Google Docs edit mode without scroll jump
   useEffect(() => {
     const el = taRef.current;
     if (!el || mode !== "edit") return;
-    el.style.height = "auto";
+    const scroller = editScrollRef.current;
+    const prevScrollTop = scroller ? scroller.scrollTop : 0;
+    el.style.height = "0px";
     el.style.height = `${Math.max(620, el.scrollHeight)}px`;
+    if (scroller) {
+      scroller.scrollTop = prevScrollTop;
+    }
   }, [text, mode]);
+
+  // Global Cmd/Ctrl+F inside DocEditor
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setFindOpen(true);
+        window.requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
 
   // Close block style dropdown on outside pointerdown
   useEffect(() => {
@@ -698,10 +836,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
       scheduleSave(nextText);
       restoreSelection(nextStart, nextEnd);
     },
-    [restoreSelection, scheduleSave],
+    [readOnly, restoreSelection, scheduleSave],
   );
 
   const handleUndo = useCallback(() => {
+    if (readOnly) return;
     const prevPast = pastRef.current;
     if (prevPast.length === 0) return;
     const last = prevPast[prevPast.length - 1]!;
@@ -719,9 +858,10 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     setText(last.text);
     scheduleSave(last.text);
     restoreSelection(last.selStart, last.selEnd);
-  }, [restoreSelection, scheduleSave]);
+  }, [readOnly, restoreSelection, scheduleSave]);
 
   const handleRedo = useCallback(() => {
+    if (readOnly) return;
     const prevFuture = futureRef.current;
     if (prevFuture.length === 0) return;
     const next = prevFuture[0]!;
@@ -739,7 +879,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     setText(next.text);
     scheduleSave(next.text);
     restoreSelection(next.selStart, next.selEnd);
-  }, [restoreSelection, scheduleSave]);
+  }, [readOnly, restoreSelection, scheduleSave]);
 
   const getSelectionRange = (): { start: number; end: number } => {
     const el = taRef.current;
@@ -754,8 +894,9 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   };
 
   const ensureEditableMode = useCallback(() => {
+    if (readOnly) return;
     if (mode === "preview") setMode("edit");
-  }, [mode]);
+  }, [mode, readOnly]);
 
   const toggleInlineWrap = useCallback(
     (marker: string, placeholder: string) => {
@@ -941,8 +1082,56 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     applyEdit(nextText, caret, caret);
   }, [applyEdit, ensureEditableMode]);
 
+  const handleUploadImage = useCallback(
+    async (file: File) => {
+      if (readOnly || uploadingImg) return;
+      ensureEditableMode();
+      setUploadingImg(true);
+      try {
+        const dataBase64 = await readImageFileAsBase64(file);
+        const mimeType = file.type || "image/png";
+        let imgUrl: string | null = null;
+        try {
+          const uploaded = await desktopApi.uploadAttachment({
+            name: file.name || "image.png",
+            mimeType,
+            sizeBytes: file.size,
+            dataBase64,
+          });
+          if (uploaded?.url) {
+            imgUrl = uploaded.url;
+          } else if (uploaded?.id) {
+            imgUrl = `/api/attachments/${encodeURIComponent(uploaded.id)}/${encodeURIComponent(uploaded.name || file.name || "image.png")}`;
+          }
+        } catch {
+          // Fall back to inline data URL below for small images
+        }
+        if (!imgUrl && file.size <= 2 * 1024 * 1024) {
+          imgUrl = `data:${mimeType};base64,${dataBase64}`;
+        }
+        if (!imgUrl) {
+          setPdfNotice("图片上传失败，请重试");
+          window.setTimeout(() => setPdfNotice((c) => (c === "图片上传失败，请重试" ? null : c)), 2600);
+          return;
+        }
+        const alt = (file.name || "image").replace(/\.[^.]+$/, "").replace(/[[\]]/g, "");
+        const src = textRef.current;
+        const { start, end } = getSelectionRange();
+        const needLeadingNl = start > 0 && src[start - 1] !== "\n";
+        const snippet = `${needLeadingNl ? "\n" : ""}![${alt}](${imgUrl})\n`;
+        const nextText = `${src.slice(0, start)}${snippet}${src.slice(end)}`;
+        const caret = start + snippet.length;
+        applyEdit(nextText, caret, caret);
+      } finally {
+        setUploadingImg(false);
+      }
+    },
+    [applyEdit, ensureEditableMode, readOnly, uploadingImg],
+  );
+
   const handleToggleChecklistLine = useCallback(
     (lineIndex: number) => {
+      if (readOnly) return;
       const lines = textRef.current.replace(/\r\n/g, "\n").split("\n");
       const line = lines[lineIndex];
       if (!line) return;
@@ -954,7 +1143,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
       const next = lines.join("\n");
       applyEdit(next, selectionRef.current.start, selectionRef.current.end);
     },
-    [applyEdit],
+    [applyEdit, readOnly],
   );
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -985,6 +1174,18 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
+
+    if (mod && key === "f") {
+      e.preventDefault();
+      setFindOpen(true);
+      window.requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+      return;
+    }
+
+    if (readOnly) return;
 
     if (mod && key === "z") {
       e.preventDefault();
@@ -1119,22 +1320,86 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const headings = useMemo(() => extractHeadings(text), [text]);
   const stats = useMemo(() => countWordsAndChars(text), [text]);
 
+  // Find & Replace matches
+  const findMatches = useMemo<Array<{ start: number; end: number }>>(() => {
+    if (!findOpen || !findQuery) return [];
+    const haystack = findCaseSensitive ? text : text.toLowerCase();
+    const needle = findCaseSensitive ? findQuery : findQuery.toLowerCase();
+    if (!needle) return [];
+    const results: Array<{ start: number; end: number }> = [];
+    let pos = 0;
+    while (pos <= haystack.length - needle.length && results.length < 5000) {
+      const found = haystack.indexOf(needle, pos);
+      if (found === -1) break;
+      results.push({ start: found, end: found + needle.length });
+      pos = found + Math.max(1, needle.length);
+    }
+    return results;
+  }, [findOpen, findQuery, findCaseSensitive, text]);
+
+  const scrollTextareaToOffset = useCallback(
+    (charOffset: number, selectEnd = charOffset) => {
+      const el = taRef.current;
+      if (!el) return;
+      const src = textRef.current;
+      const totalLines = Math.max(1, src.split("\n").length);
+      const lineIdx = src.slice(0, charOffset).split("\n").length - 1;
+      selectionRef.current = { start: charOffset, end: selectEnd };
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(charOffset, selectEnd);
+      if (mode === "split") {
+        const approxY = Math.max(0, (lineIdx / totalLines) * el.scrollHeight - el.clientHeight * 0.3);
+        el.scrollTo({ top: approxY, behavior: "smooth" });
+      } else if (mode === "edit" && editScrollRef.current) {
+        const approxY = Math.max(0, (lineIdx / totalLines) * el.scrollHeight - 80);
+        editScrollRef.current.scrollTo({ top: approxY, behavior: "smooth" });
+      }
+    },
+    [mode],
+  );
+
+  const navigateMatch = useCallback(
+    (delta: number) => {
+      if (findMatches.length === 0) return;
+      const nextIdx = (activeMatchIdx + delta + findMatches.length) % findMatches.length;
+      setActiveMatchIdx(nextIdx);
+      const match = findMatches[nextIdx]!;
+      if (mode === "preview" && !readOnly) {
+        setMode("split");
+      }
+      window.requestAnimationFrame(() => scrollTextareaToOffset(match.start, match.end));
+    },
+    [activeMatchIdx, findMatches, mode, readOnly, scrollTextareaToOffset],
+  );
+
+  const handleReplaceCurrent = useCallback(() => {
+    if (readOnly || findMatches.length === 0) return;
+    const idx = Math.min(activeMatchIdx, findMatches.length - 1);
+    const match = findMatches[idx]!;
+    const src = textRef.current;
+    const nextText = `${src.slice(0, match.start)}${replaceQuery}${src.slice(match.end)}`;
+    applyEdit(nextText, match.start, match.start + replaceQuery.length);
+  }, [activeMatchIdx, applyEdit, findMatches, readOnly, replaceQuery]);
+
+  const handleReplaceAll = useCallback(() => {
+    if (readOnly || findMatches.length === 0) return;
+    const src = textRef.current;
+    let out = "";
+    let cursor = 0;
+    for (const m of findMatches) {
+      out += src.slice(cursor, m.start) + replaceQuery;
+      cursor = m.end;
+    }
+    out += src.slice(cursor);
+    setActiveMatchIdx(0);
+    applyEdit(out, 0, 0);
+  }, [applyEdit, findMatches, readOnly, replaceQuery]);
+
   const jumpToHeading = (h: OutlineHeading) => {
     if (mode !== "preview") {
-      const el = taRef.current;
-      if (el) {
-        const lineEndRaw = textRef.current.indexOf("\n", h.charOffset);
-        const lineEnd = lineEndRaw === -1 ? textRef.current.length : lineEndRaw;
-        selectionRef.current = { start: h.charOffset, end: lineEnd };
-        el.focus();
-        el.setSelectionRange(h.charOffset, lineEnd);
-        const approxY = Math.max(0, h.lineIndex * 26 - 80);
-        if (mode === "split") {
-          el.scrollTop = approxY;
-        } else {
-          el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-      }
+      const lineEndRaw = textRef.current.indexOf("\n", h.charOffset);
+      const lineEnd = lineEndRaw === -1 ? textRef.current.length : lineEndRaw;
+      scrollTextareaToOffset(h.charOffset, lineEnd);
     }
     if (mode !== "edit") {
       const targetEl = document.getElementById(`doc-h-${h.lineIndex}`);
@@ -1233,7 +1498,18 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
         }}
       >
-        {/* Google Docs Pill Bar */}
+        {/* Google Docs Pill Bar (hidden when readOnly) */}
+        {readOnly ? (
+          <div
+            className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium"
+            style={{
+              background: isDark ? "var(--bg-subtle)" : "#F1F3F4",
+              color: "var(--ink-tertiary)",
+            }}
+          >
+            <span>只读文档 · 仅支持阅读与导出</span>
+          </div>
+        ) : (
         <div
           className="flex flex-wrap items-center gap-0.5 rounded-full px-2 py-1"
           style={{
@@ -1453,6 +1729,27 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           >
             <Table size={14} />
           </button>
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleUploadImage(file);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            title="插入图片"
+            disabled={uploadingImg}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => imageInputRef.current?.click()}
+            className={toolBtnClass}
+          >
+            {uploadingImg ? <Loader2 size={14} className="animate-spin" /> : <ImagePlus size={14} />}
+          </button>
           <button
             type="button"
             title="插入分割线"
@@ -1463,9 +1760,35 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             <Minus size={14} />
           </button>
         </div>
+        )}
 
-        {/* Right Controls: Outline, Mode Switch, Export & Print */}
+        {/* Right Controls: Find, Outline, Mode Switch, Export & Print */}
         <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            title="查找与替换 (⌘F)"
+            onClick={() => {
+              setFindOpen((v) => {
+                const next = !v;
+                if (next) {
+                  window.requestAnimationFrame(() => findInputRef.current?.focus());
+                }
+                return next;
+              });
+            }}
+            className={cn(
+              "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer",
+              findOpen
+                ? isDark
+                  ? "bg-white/12 text-white"
+                  : "bg-[#D3E3FD] text-[#041E49]"
+                : isDark
+                  ? "text-[#9CA3AF] hover:bg-white/8 hover:text-white"
+                  : "text-[#444746] hover:bg-[#F1F3F4]",
+            )}
+          >
+            <Search size={13.5} />
+          </button>
           <button
             type="button"
             title="文档大纲"
@@ -1559,6 +1882,154 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           </button>
         </div>
       </div>
+
+      {/* Inline Find & Replace Bar (⌘F) */}
+      {findOpen ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-1.5"
+          style={{
+            background: isDark ? "var(--bg-subtle)" : "#F8FAFC",
+            borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+            fontSize: 12,
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className="flex h-7 items-center gap-1.5 rounded-[7px] px-2"
+              style={{
+                background: isDark ? "var(--bg-panel)" : "#FFFFFF",
+                border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid #D1D5DB",
+              }}
+            >
+              <Search size={12.5} style={{ color: "var(--ink-tertiary)" }} />
+              <input
+                ref={findInputRef}
+                type="text"
+                value={findQuery}
+                onChange={(e) => {
+                  setFindQuery(e.target.value);
+                  setActiveMatchIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    navigateMatch(e.shiftKey ? -1 : 1);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setFindOpen(false);
+                  }
+                }}
+                placeholder="查找内容…"
+                className="w-[168px] border-0 bg-transparent text-[12px] outline-none"
+                style={{ color: "var(--ink-primary)" }}
+              />
+              <span className="tp-tabular shrink-0 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                {findQuery ? `${findMatches.length > 0 ? Math.min(activeMatchIdx + 1, findMatches.length) : 0}/${findMatches.length}` : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              title="区分大小写"
+              onClick={() => setFindCaseSensitive((v) => !v)}
+              className={cn(
+                "inline-flex h-7 items-center justify-center rounded-[7px] px-2 font-mono-code text-[11px] font-semibold cursor-pointer border-0",
+                findCaseSensitive
+                  ? "bg-[#1A73E8] text-white"
+                  : isDark
+                    ? "bg-white/5 text-[#9CA3AF] hover:bg-white/10"
+                    : "bg-white text-[#4B5563] hover:bg-black/5",
+              )}
+            >
+              Aa
+            </button>
+            <button
+              type="button"
+              title="上一个匹配"
+              disabled={findMatches.length === 0}
+              onClick={() => navigateMatch(-1)}
+              className={toolBtnClass}
+            >
+              <ChevronUp size={14} />
+            </button>
+            <button
+              type="button"
+              title="下一个匹配"
+              disabled={findMatches.length === 0}
+              onClick={() => navigateMatch(1)}
+              className={toolBtnClass}
+            >
+              <ChevronDown size={14} />
+            </button>
+
+            {!readOnly ? (
+              <>
+                <span className="mx-1 h-4 w-[1px]" style={{ background: isDark ? "rgba(255,255,255,0.12)" : "#D1D5DB" }} />
+                <div
+                  className="flex h-7 items-center gap-1.5 rounded-[7px] px-2"
+                  style={{
+                    background: isDark ? "var(--bg-panel)" : "#FFFFFF",
+                    border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid #D1D5DB",
+                  }}
+                >
+                  <Replace size={12.5} style={{ color: "var(--ink-tertiary)" }} />
+                  <input
+                    type="text"
+                    value={replaceQuery}
+                    onChange={(e) => setReplaceQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleReplaceCurrent();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setFindOpen(false);
+                      }
+                    }}
+                    placeholder="替换为…"
+                    className="w-[148px] border-0 bg-transparent text-[12px] outline-none"
+                    style={{ color: "var(--ink-primary)" }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={handleReplaceCurrent}
+                  className="inline-flex h-7 items-center rounded-[7px] px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40"
+                  style={{
+                    background: isDark ? "var(--bg-elevated)" : "#FFFFFF",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  替换
+                </button>
+                <button
+                  type="button"
+                  disabled={findMatches.length === 0}
+                  onClick={handleReplaceAll}
+                  className="inline-flex h-7 items-center rounded-[7px] px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40"
+                  style={{
+                    background: isDark ? "var(--bg-elevated)" : "#FFFFFF",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  全部替换
+                </button>
+              </>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            aria-label="关闭查找栏"
+            onClick={() => setFindOpen(false)}
+            className={toolBtnClass}
+          >
+            <X size={13.5} />
+          </button>
+        </div>
+      ) : null}
 
       {/* Pending AI ReviewDiff Banner (if any) */}
       {pendingReview ? (
@@ -1664,6 +2135,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         {/* Edit / Split / Preview Canvas */}
         {mode === "edit" ? (
           <div
+            ref={editScrollRef}
             className="flex-1 overflow-y-auto px-6 py-7"
             style={{ background: isDark ? "#131416" : "#F8F9FA" }}
             onClick={(e) => {
@@ -1767,7 +2239,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                   <div style={{ fontSize: 22, fontWeight: 700 }}>{doc.title}</div>
                 </div>
                 {text.trim() ? (
-                  <RichDocMarkdown md={text} isDark={isDark} onToggleChecklistLine={handleToggleChecklistLine} />
+                  <RichDocMarkdown
+                    md={text}
+                    isDark={isDark}
+                    onToggleChecklistLine={readOnly ? undefined : handleToggleChecklistLine}
+                  />
                 ) : (
                   <div className="py-12 text-center text-[13.5px]" style={{ color: "var(--ink-muted)" }}>
                     在左侧输入内容，这里将实时渲染为排版文档…

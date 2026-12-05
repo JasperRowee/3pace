@@ -21,6 +21,7 @@ import {
   checkFileAccess,
   checkProjectContentPolicy,
   createActionCardAndNeedsYou,
+  evaluateBotCustomGuardrails,
   getUserProjectIds,
   makeId,
 } from "./permissions.ts";
@@ -296,6 +297,44 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         approvedCard.consumedAt = Date.now();
       }
     };
+
+    const guardrailActionSummary = `${input.tool} ${typeof args.summary === "string" ? args.summary : ""} ${typeof args.command === "string" ? args.command : ""} ${typeof args.script === "string" ? args.script : ""} ${targetDoc?.title ?? ""}`.trim();
+    const guardrail = evaluateBotCustomGuardrails(bot, input.tool, guardrailActionSummary);
+    if (guardrail.policy === "deny") {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "BOT_CUSTOM_GUARDRAIL_DENIED",
+        reason: `Bot「${bot.name}」的自定义护栏规则「${guardrail.ruleName}」禁止执行此操作（${input.tool}）。`,
+      };
+    }
+    if (guardrail.policy === "confirm" && !approvedCard) {
+      const reason = `Bot「${bot.name}」触发自定义护栏规则「${guardrail.ruleName}」，需人工确认后才能执行（${input.tool}）。`;
+      const guardrailDecision: PermissionDecision = {
+        allowed: false,
+        requiresConfirmation: true,
+        code: "BOT_CALL_POLICY",
+        surface:
+          descriptor.surface === "shell"
+            ? "shell"
+            : descriptor.surface === "os_control"
+              ? "os_control"
+              : descriptor.surface === "doc_write" || descriptor.surface === "sheet_write"
+                ? "file_share"
+                : "mini_app",
+        reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: descriptor.surface,
+          summary: reason,
+        },
+      };
+      return recordCardResult(guardrailDecision, targetDoc?.title ?? bot.name);
+    }
 
     const isMiniAppDomTool = input.tool.startsWith("mini_app.");
     if (!approvedCard && input.tool !== "mini_app_write_with_card" && !isMiniAppDomTool) {

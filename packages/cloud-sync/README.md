@@ -28,13 +28,25 @@ docker compose up -d --build
 curl http://127.0.0.1:8080/health
 ```
 
-### 3. Google Cloud Run ($0 Idle Cost)
+### 3. Google Cloud Run ($0 Idle Cost + Optional GCS Persistent Volume)
 
 ```bash
+# Ephemeral /tmp storage (zero setup, resets on cold start)
 PROJECT_ID=my-gcp-project REGION=asia-east1 ./deploy-gcp-cloud-run.sh
+
+# Recommended: Persistent Cloud Storage FUSE volume (survives cold restarts)
+PROJECT_ID=my-gcp-project REGION=asia-east1 GCS_BUCKET=my-3pace-sync-bucket ./deploy-gcp-cloud-run.sh
 ```
 
-Deploys with `--min-instances=0 --max-instances=2 --memory=256Mi --cpu=1`, keeping idle cost at **$0/month** within Cloud Run's free tier.
+Deploys with `--min-instances=0 --max-instances=2 --memory=256Mi --cpu=1`, keeping idle cost at **$0/month** within Cloud Run's free tier. Passing `GCS_BUCKET` automatically attaches a Cloud Storage FUSE volume at `/data` (`DATA_DIR=/data`) so envelopes and encrypted blobs persist across cold starts.
+
+### 4. Google Compute Engine Always-Free `e2-micro` VM (Persistent Disk + Docker Compose)
+
+```bash
+PROJECT_ID=my-gcp-project ZONE=us-west1-b ./deploy-gcp-gce-free.sh
+```
+
+Provisions a GCP Always-Free `e2-micro` VM (`us-west1`, `us-central1`, or `us-east1`) with a 30 GB persistent standard disk, uploads `@3pace/cloud-sync`, and launches it via Docker Compose. Ideal when you want always-on local disk persistence at **$0/month** (pair with Caddy or Cloudflare Tunnel for HTTPS).
 
 ---
 

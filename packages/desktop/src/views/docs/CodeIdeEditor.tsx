@@ -13,14 +13,19 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  GitBranch,
   GitCompare,
+  MessageSquarePlus,
   PanelLeft,
   Pencil,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
+  Send,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   X,
@@ -28,6 +33,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState, type SelectedLocalFile } from "../../state/AppStateContext.tsx";
+import { WorktreeArenaPanel } from "./WorktreeArenaPanel.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -36,19 +42,6 @@ interface FolderFilePayload {
   path?: string;
   content?: string;
   gitDiff?: string | null;
-}
-
-interface ExecProcessResponse {
-  ok?: boolean;
-  output?: string;
-  error?: string;
-  process?: {
-    id: string;
-    command: string;
-    cwd: string;
-    status: "running" | "stopped" | "failed";
-    logs: string[];
-  };
 }
 
 interface OpenCodeTab {
@@ -62,14 +55,123 @@ interface OpenCodeTab {
   loading: boolean;
 }
 
-interface TerminalEntry {
-  id: string;
-  processId?: string;
-  command: string;
-  cwd: string;
-  output: string;
-  status: "running" | "done" | "failed";
-  at: number;
+interface DiffLineComment {
+  key: string;
+  filePath: string;
+  lineLabel: string;
+  lineText: string;
+  comment: string;
+}
+
+interface InlineConfirmAction {
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void | Promise<void>;
+}
+
+const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+const ANSI_OTHER_RE = /\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+
+function sanitizePtyChunk(raw: string): string {
+  return raw
+    .replace(/\r\n/g, "\n")
+    .replace(ANSI_OTHER_RE, "")
+    .replace(/\r/g, "");
+}
+
+function renderAnsiLine(text: string, isDark: boolean): ReactNode[] {
+  const parts: ReactNode[] = [];
+  let color: string | undefined;
+  let bold = false;
+  let lastIndex = 0;
+  let key = 0;
+  const colorMap: Record<number, string> = isDark
+    ? {
+        30: "#6B7280",
+        31: "#F87171",
+        32: "#4ADE80",
+        33: "#FACC15",
+        34: "#60A5FA",
+        35: "#C084FC",
+        36: "#22D3EE",
+        37: "#E5E7EB",
+        90: "#9CA3AF",
+        91: "#FCA5A5",
+        92: "#86EFAC",
+        93: "#FDE047",
+        94: "#93C5FD",
+        95: "#D8B4FE",
+        96: "#67E8F9",
+        97: "#FFFFFF",
+      }
+    : {
+        30: "#111827",
+        31: "#DC2626",
+        32: "#16A34A",
+        33: "#CA8A04",
+        34: "#2563EB",
+        35: "#9333EA",
+        36: "#0891B2",
+        37: "#4B5563",
+        90: "#6B7280",
+        91: "#EF4444",
+        92: "#22C55E",
+        93: "#EAB308",
+        94: "#3B82F6",
+        95: "#A855F7",
+        96: "#06B6D4",
+        97: "#1F2937",
+      };
+
+  const re = new RegExp(ANSI_SGR_RE.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (m.index > lastIndex) {
+      const seg = text.slice(lastIndex, m.index);
+      parts.push(
+        color || bold ? (
+          <span key={key++} style={{ color, fontWeight: bold ? 600 : undefined }}>
+            {seg}
+          </span>
+        ) : (
+          seg
+        ),
+      );
+    }
+    const codes = m[0]
+      .slice(2, -1)
+      .split(";")
+      .map((s) => (s === "" ? 0 : Number.parseInt(s, 10)));
+    for (const c of codes) {
+      if (c === 0) {
+        color = undefined;
+        bold = false;
+      } else if (c === 1) {
+        bold = true;
+      } else if (c === 22) {
+        bold = false;
+      } else if (c === 39) {
+        color = undefined;
+      } else if (colorMap[c]) {
+        color = colorMap[c];
+      }
+    }
+    lastIndex = m.index + m[0].length;
+  }
+  if (lastIndex < text.length) {
+    const seg = text.slice(lastIndex);
+    parts.push(
+      color || bold ? (
+        <span key={key++} style={{ color, fontWeight: bold ? 600 : undefined }}>
+          {seg}
+        </span>
+      ) : (
+        seg
+      ),
+    );
+  }
+  return parts;
 }
 
 export interface CodeIdeEditorProps {
@@ -109,25 +211,6 @@ async function fetchFolderFileWithDiff(
   }
   const fallback = await desktopApi.fetchFolderFile(folderId, relativePath);
   return { content: fallback, gitDiff: "" };
-}
-
-async function execTerminalCommand(payload: {
-  command: string;
-  cwd?: string;
-  title?: string;
-}): Promise<ExecProcessResponse> {
-  try {
-    const res = await fetch(`${API_ORIGIN}/api/processes/exec`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const text = await res.text();
-    if (!text) return { ok: res.ok, output: "" };
-    return JSON.parse(text) as ExecProcessResponse;
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "命令执行失败" };
-  }
 }
 
 function getFileExt(name: string): string {
@@ -336,7 +419,21 @@ function countDiffStats(diffText: string): { additions: number; deletions: numbe
   return { additions, deletions };
 }
 
-function renderUnifiedDiffLines(diffText: string, isDark: boolean) {
+function renderUnifiedDiffLines(
+  diffText: string,
+  isDark: boolean,
+  options?: {
+    filePath: string;
+    comments: Record<string, DiffLineComment>;
+    editingKey: string | null;
+    editingDraft: string;
+    onStartComment: (key: string, lineLabel: string, lineText: string, existingComment?: string) => void;
+    onChangeDraft: (val: string) => void;
+    onSaveComment: (key: string, filePath: string, lineLabel: string, lineText: string) => void;
+    onCancelComment: () => void;
+    onDeleteComment: (key: string) => void;
+  },
+) {
   const diffLines = diffText.replace(/\r\n/g, "\n").split("\n");
   let oldLine = 0;
   let newLine = 0;
@@ -390,36 +487,156 @@ function renderUnifiedDiffLines(diffText: string, isDark: boolean) {
       gutterBg = isDark ? "rgba(220, 38, 38, 0.24)" : "#FECACA";
     }
 
+    const canAnnotate = Boolean(options && (isAdd || isDel));
+    const lineLabel = isAdd ? `+L${rightNum || idx + 1}` : `-L${leftNum || idx + 1}`;
+    const commentKey = options ? `${options.filePath}:${lineLabel}` : "";
+    const existing = options ? options.comments[commentKey] : undefined;
+    const isEditing = Boolean(options && options.editingKey === commentKey);
+
     return (
-      <div
-        key={idx}
-        className="flex whitespace-pre"
-        style={{
-          color,
-          background,
-          lineHeight: "20px",
-          minHeight: 20,
-          fontSize: 12,
-        }}
-      >
-        <span
-          className="tp-tabular w-10 shrink-0 select-none px-1.5 text-right"
-          style={{ background: gutterBg, color: "var(--ink-muted)", fontSize: 11 }}
-        >
-          {leftNum}
-        </span>
-        <span
-          className="tp-tabular w-10 shrink-0 select-none px-1.5 text-right"
+      <div key={idx}>
+        <div
+          onClick={() => {
+            if (!canAnnotate || !options) return;
+            options.onStartComment(commentKey, lineLabel, line, existing?.comment);
+          }}
+          title={canAnnotate ? "点击此行添加行级批注给 AI" : undefined}
+          className={cn("group flex whitespace-pre", canAnnotate && "cursor-pointer hover:brightness-95")}
           style={{
-            background: gutterBg,
-            color: "var(--ink-muted)",
-            fontSize: 11,
-            borderRight: isDark ? "1px solid rgba(255,255,255,0.06)" : "1px solid #E5E7EB",
+            color,
+            background,
+            lineHeight: "20px",
+            minHeight: 20,
+            fontSize: 12,
           }}
         >
-          {rightNum}
-        </span>
-        <span className="flex-1 px-3">{line || " "}</span>
+          <span
+            className="tp-tabular w-10 shrink-0 select-none px-1.5 text-right"
+            style={{ background: gutterBg, color: "var(--ink-muted)", fontSize: 11 }}
+          >
+            {leftNum}
+          </span>
+          <span
+            className="tp-tabular w-10 shrink-0 select-none px-1.5 text-right"
+            style={{
+              background: gutterBg,
+              color: "var(--ink-muted)",
+              fontSize: 11,
+              borderRight: isDark ? "1px solid rgba(255,255,255,0.06)" : "1px solid #E5E7EB",
+            }}
+          >
+            {rightNum}
+          </span>
+          <span className="flex-1 px-3">{line || " "}</span>
+          {canAnnotate ? (
+            <span
+              className={cn(
+                "shrink-0 items-center gap-1 px-2 text-[10px]",
+                existing ? "inline-flex opacity-100" : "hidden group-hover:inline-flex opacity-75",
+              )}
+              style={{ color: "#2563EB" }}
+            >
+              <MessageSquarePlus size={11} />
+              <span>{existing ? "已批注" : "批注"}</span>
+            </span>
+          ) : null}
+        </div>
+
+        {isEditing && options ? (
+          <div
+            className="flex flex-wrap items-center gap-2 px-3 py-2"
+            style={{
+              background: isDark ? "#171923" : "#EFF6FF",
+              borderTop: isDark ? "1px solid rgba(59,130,246,0.28)" : "1px solid #BFDBFE",
+              borderBottom: isDark ? "1px solid rgba(59,130,246,0.28)" : "1px solid #BFDBFE",
+            }}
+          >
+            <span
+              className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+              style={{ background: "rgba(37,99,235,0.16)", color: isDark ? "#93C5FD" : "#1D4ED8" }}
+            >
+              {lineLabel}
+            </span>
+            <input
+              autoFocus
+              type="text"
+              value={options.editingDraft}
+              onChange={(e) => options.onChangeDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  options.onSaveComment(commentKey, options.filePath, lineLabel, line);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  options.onCancelComment();
+                }
+              }}
+              placeholder="输入对这一行的修改意见（回车保存，稍后可一键发给 AI）…"
+              className="min-w-[200px] flex-1 rounded-[6px] px-2.5 py-1 text-[12px] outline-none"
+              style={{
+                background: isDark ? "#0F1117" : "#FFFFFF",
+                border: "1px solid #2563EB",
+                color: "var(--ink-primary)",
+                fontFamily: "var(--font-sans, -apple-system, sans-serif)",
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => options.onSaveComment(commentKey, options.filePath, lineLabel, line)}
+              className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2.5 text-[11.5px] font-medium text-white cursor-pointer border-0"
+              style={{ background: "#2563EB" }}
+            >
+              <Check size={11.5} /> 保存批注
+            </button>
+            <button
+              type="button"
+              onClick={options.onCancelComment}
+              className="inline-flex h-7 items-center rounded-[6px] px-2 text-[11.5px] cursor-pointer border-0 bg-transparent"
+              style={{ color: "var(--ink-tertiary)" }}
+            >
+              取消
+            </button>
+          </div>
+        ) : existing && options ? (
+          <div
+            className="flex items-center justify-between gap-2 px-4 py-1.5"
+            style={{
+              background: isDark ? "rgba(37,99,235,0.14)" : "#EFF6FF",
+              borderBottom: isDark ? "1px solid rgba(59,130,246,0.22)" : "1px solid #DBEAFE",
+              fontFamily: "var(--font-sans, -apple-system, sans-serif)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-[12px]">
+              <span
+                className="font-mono-code shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                style={{ background: "rgba(37,99,235,0.18)", color: isDark ? "#93C5FD" : "#1D4ED8" }}
+              >
+                批注 {existing.lineLabel}
+              </span>
+              <span className="truncate" style={{ color: "var(--ink-primary)" }}>
+                {existing.comment}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => options.onStartComment(commentKey, lineLabel, line, existing.comment)}
+                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 cursor-pointer border-0 bg-transparent"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => options.onDeleteComment(commentKey)}
+                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 cursor-pointer border-0 bg-transparent"
+                style={{ color: "var(--status-danger)" }}
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
     );
   });
@@ -472,10 +689,12 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   // Multi-tab editor state
   const [tabs, setTabs] = useState<OpenCodeTab[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"code" | "diff">("code");
+  const [viewMode, setViewMode] = useState<"code" | "diff" | "worktrees">("code");
   const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [treeError, setTreeError] = useState<string | null>(null);
+  const [ideToast, setIdeToast] = useState<string | null>(null);
+  const [inlineConfirm, setInlineConfirm] = useState<InlineConfirmAction | null>(null);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [cursorPos, setCursorPos] = useState<{ line: number; col: number; selChars: number; selLines: number }>({
@@ -490,20 +709,42 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiSending, setAiSending] = useState(false);
 
-  // Integrated Terminal Drawer
+  // Line-Level Diff Annotations -> AI
+  const [diffComments, setDiffComments] = useState<Record<string, DiffLineComment>>({});
+  const [editingDiffCommentKey, setEditingDiffCommentKey] = useState<string | null>(null);
+  const [diffCommentDraft, setDiffCommentDraft] = useState("");
+  const [sendingDiffComments, setSendingDiffComments] = useState(false);
+
+  // Integrated Stateful PTY Terminal Drawer
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [termCmd, setTermCmd] = useState("");
-  const [termRunning, setTermRunning] = useState(false);
-  const [termEntries, setTermEntries] = useState<TerminalEntry[]>([]);
+  const [ptySessionId, setPtySessionId] = useState<string | null>(null);
+  const [ptyAlive, setPtyAlive] = useState(false);
+  const [ptyExitCode, setPtyExitCode] = useState<number | null>(null);
+  const [ptyConnecting, setPtyConnecting] = useState(false);
+  const [ptyError, setPtyError] = useState<string | null>(null);
+  const [ptyOutputLines, setPtyOutputLines] = useState<string[]>([]);
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const ptySeqRef = useRef(0);
+  const ptySessionIdRef = useRef<string | null>(null);
+  ptySessionIdRef.current = ptySessionId;
+  const ptyCwdRef = useRef<string>("");
 
+  const ideContainerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
   const aiInputRef = useRef<HTMLInputElement | null>(null);
   const termInputRef = useRef<HTMLInputElement | null>(null);
   const termOutputEndRef = useRef<HTMLDivElement | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setIdeToast(msg);
+    window.setTimeout(() => {
+      setIdeToast((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.key === activeTabKey) ?? tabs[0] ?? null,
@@ -590,18 +831,12 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     openFileTab(selected, false);
   }, [selected?.folderId, selected?.node.relativePath, openFileTab]);
 
-  // Close a tab (warns on unsaved edits, keeps side effects outside setTabs updater)
-  const closeTab = useCallback(
+  // Close a tab (warns on unsaved edits via inline confirm, keeps side effects outside setTabs updater)
+  const performCloseTab = useCallback(
     (key: string) => {
       const currentTabs = tabsRef.current;
       const idx = currentTabs.findIndex((t) => t.key === key);
       if (idx === -1) return;
-      const target = currentTabs[idx]!;
-      if (target.content !== target.originalContent) {
-        if (!window.confirm(`文件「${target.node.name}」有未保存的改动，确定关闭并放弃修改吗？`)) {
-          return;
-        }
-      }
       const next = currentTabs.filter((t) => t.key !== key);
       setTabs(next);
       if (activeTabKey === key) {
@@ -619,6 +854,27 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
       }
     },
     [activeTabKey, onSelectFile, openLocalFileInWorkspace],
+  );
+
+  const closeTab = useCallback(
+    (key: string) => {
+      const target = tabsRef.current.find((t) => t.key === key);
+      if (!target) return;
+      if (target.content !== target.originalContent) {
+        setInlineConfirm({
+          message: `文件「${target.node.name}」有未保存的改动，确定关闭并放弃修改吗？`,
+          confirmLabel: "放弃并关闭",
+          danger: true,
+          onConfirm: () => {
+            setInlineConfirm(null);
+            performCloseTab(key);
+          },
+        });
+        return;
+      }
+      performCloseTab(key);
+    },
+    [performCloseTab],
   );
 
   const updateActiveTabContent = useCallback((nextContent: string) => {
@@ -722,10 +978,9 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     [activeFolder, activeTabKey, onSelectFile, openLocalFileInWorkspace, refreshTree, renameDraft],
   );
 
-  const handleDeleteFile = useCallback(
+  const performDeleteFile = useCallback(
     async (node: LocalFileNode) => {
       if (!activeFolder) return;
-      if (!window.confirm(`确定删除文件「${node.relativePath}」吗？此操作将直接从磁盘移除该文件。`)) return;
       setTreeError(null);
       try {
         const qs = new URLSearchParams({ path: node.relativePath });
@@ -758,6 +1013,22 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     [activeFolder, activeTabKey, onSelectFile, openLocalFileInWorkspace, refreshTree],
   );
 
+  const handleDeleteFile = useCallback(
+    (node: LocalFileNode) => {
+      if (!activeFolder) return;
+      setInlineConfirm({
+        message: `确定删除文件「${node.relativePath}」吗？此操作将直接从磁盘移除该文件。`,
+        confirmLabel: "确认删除",
+        danger: true,
+        onConfirm: async () => {
+          setInlineConfirm(null);
+          await performDeleteFile(node);
+        },
+      });
+    },
+    [activeFolder, performDeleteFile],
+  );
+
   const handleRefreshDiff = useCallback(async () => {
     const tab = activeTabRef.current;
     if (!tab) return;
@@ -767,12 +1038,31 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     );
   }, []);
 
-  // Capture-phase IDE keyboard shortcuts: ⌘S, ⌘K, ⌘P, ⌘`
+  // Scoped IDE keyboard shortcuts: ⌘S, ⌘K, ⌘P, ⌘`
+  // NEVER hijack when focus is inside another input/textarea/select/contentEditable or modal outside the IDE container
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const lower = e.key.toLowerCase();
+      const isIdeShortcut =
+        lower === "s" || lower === "k" || lower === "p" || e.key === "`" || e.code === "Backquote";
+      if (!isIdeShortcut) return;
+
+      const container = ideContainerRef.current;
+      const targetEl = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null;
+      const insideIde = Boolean(container && targetEl && container.contains(targetEl));
+
+      if (!insideIde && targetEl) {
+        const tag = targetEl.tagName;
+        const isEditableOutside =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          targetEl.isContentEditable ||
+          Boolean(targetEl.closest("[contenteditable='true'], [role='dialog'], [aria-modal='true'], .tp-modal"));
+        if (isEditableOutside) return;
+      }
 
       if (lower === "s") {
         e.preventDefault();
@@ -815,24 +1105,8 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   }, [handleSave]);
 
   // Create new file inline
-  const handleCreateFile = async () => {
+  const performCreateFile = async (cleaned: string) => {
     if (!activeFolder) return;
-    const cleaned = newFilePath.trim().replace(/^\/+/, "");
-    if (!cleaned) {
-      setCreatingFile(false);
-      setCreateError("");
-      return;
-    }
-    if (cleaned.includes("..")) {
-      setCreateError("路径不能包含 ..");
-      return;
-    }
-    const existingFiles = flattenFileNodes(treeNodes);
-    if (existingFiles.some((f) => f.relativePath === cleaned)) {
-      if (!window.confirm(`文件「${cleaned}」已存在，确定清空并覆盖原内容吗？`)) {
-        return;
-      }
-    }
     setCreateError("");
     const ok = await desktopApi.saveFolderFile(activeFolder.id, cleaned, "");
     if (!ok) {
@@ -866,6 +1140,34 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     openFileTab({ folderId: activeFolder.id, folderName: activeFolder.name, node: createdNode });
   };
 
+  const handleCreateFile = async () => {
+    if (!activeFolder) return;
+    const cleaned = newFilePath.trim().replace(/^\/+/, "");
+    if (!cleaned) {
+      setCreatingFile(false);
+      setCreateError("");
+      return;
+    }
+    if (cleaned.includes("..")) {
+      setCreateError("路径不能包含 ..");
+      return;
+    }
+    const existingFiles = flattenFileNodes(treeNodes);
+    if (existingFiles.some((f) => f.relativePath === cleaned)) {
+      setInlineConfirm({
+        message: `文件「${cleaned}」已存在，确定清空并覆盖原内容吗？`,
+        confirmLabel: "覆盖创建",
+        danger: true,
+        onConfirm: async () => {
+          setInlineConfirm(null);
+          await performCreateFile(cleaned);
+        },
+      });
+      return;
+    }
+    await performCreateFile(cleaned);
+  };
+
   // Update cursor position & selection label for AI context capsule
   const syncEditorCursor = (el: HTMLTextAreaElement) => {
     const val = el.value;
@@ -887,7 +1189,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     }
   };
 
-  // Tab 2-space indent & Shift+Tab unindent in code editor
+  // Tab 2-space indent & Shift+Tab unindent preserving native browser undo stack via execCommand
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Tab") {
       e.preventDefault();
@@ -897,6 +1199,17 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
       const val = el.value;
 
       if (start === end && !e.shiftKey) {
+        let usedExec = false;
+        try {
+          usedExec = document.execCommand("insertText", false, "  ");
+        } catch {
+          usedExec = false;
+        }
+        if (usedExec) {
+          updateActiveTabContent(el.value);
+          syncEditorCursor(el);
+          return;
+        }
         const next = `${val.slice(0, start)}  ${val.slice(end)}`;
         updateActiveTabContent(next);
         window.requestAnimationFrame(() => {
@@ -917,9 +1230,24 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
         return nl;
       });
       const rep = transformed.join("\n");
-      const next = `${val.slice(0, lineStart)}${rep}${val.slice(lineEnd)}`;
       const nextStart = Math.max(lineStart, start + firstDelta);
       const nextEnd = lineStart + rep.length;
+
+      let usedExec = false;
+      try {
+        el.setSelectionRange(lineStart, lineEnd);
+        usedExec = document.execCommand("insertText", false, rep);
+      } catch {
+        usedExec = false;
+      }
+      if (usedExec) {
+        updateActiveTabContent(el.value);
+        el.setSelectionRange(nextStart, nextEnd);
+        syncEditorCursor(el);
+        return;
+      }
+
+      const next = `${val.slice(0, lineStart)}${rep}${val.slice(lineEnd)}`;
       updateActiveTabContent(next);
       window.requestAnimationFrame(() => {
         el.setSelectionRange(nextStart, nextEnd);
@@ -979,80 +1307,209 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     }
   };
 
-  // Run real shell command in active mounted folder cwd via /api/processes/exec
-  const handleRunTerminalCmd = async (overrideCmd?: string) => {
+  // --- Real Stateful PTY Terminal (/api/ide/terminal/sessions) ---
+  const appendPtyText = useCallback((rawText: string) => {
+    const cleaned = sanitizePtyChunk(rawText);
+    if (!cleaned) return;
+    setPtyOutputLines((prev) => {
+      const next = [...prev];
+      const pieces = cleaned.split("\n");
+      if (next.length === 0) {
+        next.push(...pieces);
+      } else {
+        next[next.length - 1] = `${next[next.length - 1] ?? ""}${pieces[0] ?? ""}`;
+        for (let i = 1; i < pieces.length; i += 1) {
+          next.push(pieces[i] ?? "");
+        }
+      }
+      return next.length > 600 ? next.slice(-600) : next;
+    });
+    window.requestAnimationFrame(() => {
+      termOutputEndRef.current?.scrollIntoView({ behavior: "auto" });
+    });
+  }, []);
+
+  const startPtySession = useCallback(
+    async (cwdOverride?: string) => {
+      const targetCwd = cwdOverride ?? activeFolder?.rootPath ?? "";
+      setPtyConnecting(true);
+      setPtyError(null);
+      setPtyExitCode(null);
+      if (ptySessionIdRef.current) {
+        const oldId = ptySessionIdRef.current;
+        setPtySessionId(null);
+        void desktopApi.closeIdeTerminalSession(oldId);
+      }
+      ptySeqRef.current = 0;
+      ptyCwdRef.current = targetCwd;
+
+      const res = await desktopApi.createIdeTerminalSession(targetCwd || undefined);
+      setPtyConnecting(false);
+      if (res.ok && res.session) {
+        setPtySessionId(res.session.id);
+        setPtyAlive(res.session.alive);
+        setPtyOutputLines([
+          `$ 终端已连接 (PTY ${res.session.id.slice(0, 8)}) · ${res.session.cwd || targetCwd || "workspace"}`,
+          "",
+        ]);
+      } else {
+        setPtyAlive(false);
+        setPtyError(res.error || "无法启动本机 PTY 终端会话");
+      }
+    },
+    [activeFolder?.rootPath],
+  );
+
+  // Auto-create PTY session when terminal drawer opens or active folder changes while open
+  useEffect(() => {
+    if (!terminalOpen) return;
+    const desiredCwd = activeFolder?.rootPath ?? "";
+    if (!ptySessionIdRef.current || (desiredCwd && ptyCwdRef.current && ptyCwdRef.current !== desiredCwd)) {
+      void startPtySession(desiredCwd);
+    }
+  }, [terminalOpen, activeFolder?.rootPath, startPtySession]);
+
+  // Poll PTY output every 350ms while terminal is open and session is active
+  useEffect(() => {
+    if (!terminalOpen || !ptySessionId) return;
+    let cancelled = false;
+    const poll = async () => {
+      if (cancelled) return;
+      const res = await desktopApi.pollIdeTerminalOutput(ptySessionId, ptySeqRef.current);
+      if (cancelled) return;
+      if (res.ok) {
+        if (res.chunks.length > 0) {
+          const combined = res.chunks.map((c) => c.data).join("");
+          appendPtyText(combined);
+        }
+        if (res.latestSeq > ptySeqRef.current) {
+          ptySeqRef.current = res.latestSeq;
+        }
+        setPtyAlive(res.alive);
+        setPtyExitCode(res.exitCode);
+      } else if (res.error) {
+        setPtyAlive(false);
+        setPtyError(res.error);
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 350);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [terminalOpen, ptySessionId, appendPtyText]);
+
+  // Clean up PTY session on unmount
+  useEffect(() => {
+    return () => {
+      if (ptySessionIdRef.current) {
+        void desktopApi.closeIdeTerminalSession(ptySessionIdRef.current);
+      }
+    };
+  }, []);
+
+  const handleSendPtyCommand = async (overrideCmd?: string) => {
     const raw = (overrideCmd ?? termCmd).trim();
-    if (!raw || termRunning) return;
+    if (!raw) return;
     setTermCmd("");
     setCmdHistory((prev) => [raw, ...prev.filter((c) => c !== raw)].slice(0, 40));
     setHistoryIdx(-1);
 
-    const cwd = activeFolder?.rootPath ?? "";
-    const entryId = `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setTermEntries((prev) => [
-      ...prev,
-      { id: entryId, command: raw, cwd, output: "", status: "running", at: Date.now() },
-    ]);
-    setTermRunning(true);
-
-    try {
-      const res = await execTerminalCommand({
-        command: raw,
-        cwd: cwd || undefined,
-        title: `IDE: ${raw}`,
-      });
-      const proc = res.process;
-      const outText =
-        (typeof res.output === "string" && res.output.trim()) ||
-        (proc?.logs && proc.logs.length > 0 ? proc.logs.join("\n") : "") ||
-        (res.error ? `Error: ${res.error}` : "(no output)");
-
-      setTermEntries((prev) =>
-        prev.map((ent) =>
-          ent.id === entryId
-            ? {
-                ...ent,
-                processId: proc?.id,
-                cwd: proc?.cwd || ent.cwd,
-                output: outText,
-                status: res.ok && proc?.status !== "failed" ? "done" : "failed",
-              }
-            : ent,
-        ),
-      );
-      void refreshSnapshot();
-    } finally {
-      setTermRunning(false);
-      window.requestAnimationFrame(() => {
-        termOutputEndRef.current?.scrollIntoView({ behavior: "smooth" });
-      });
+    let sid = ptySessionIdRef.current;
+    if (!sid || !ptyAlive) {
+      await startPtySession();
+      sid = ptySessionIdRef.current;
+    }
+    if (!sid) return;
+    const res = await desktopApi.writeIdeTerminal(sid, `${raw}\n`);
+    if (!res.ok) {
+      setPtyError(res.error || "发送命令失败");
     }
   };
 
-  // Sync streaming process logs into terminal entries if a long command streams updates
-  useEffect(() => {
-    if (termEntries.length === 0) return;
-    const procMap = new Map(snapshot.processes.map((p) => [p.id, p]));
-    setTermEntries((prev) => {
-      let changed = false;
-      const next = prev.map((ent) => {
-        if (!ent.processId) return ent;
-        const live = procMap.get(ent.processId);
-        if (!live) return ent;
-        const liveLogs = live.logs.join("\n");
-        if (liveLogs && liveLogs.length > ent.output.length) {
-          changed = true;
-          return {
-            ...ent,
-            output: liveLogs,
-            status: live.status === "failed" ? ("failed" as const) : live.status === "running" ? ("running" as const) : ("done" as const),
-          };
+  const handlePtyInterrupt = async () => {
+    const sid = ptySessionIdRef.current;
+    if (!sid) return;
+    const res = await desktopApi.signalIdeTerminal(sid, "SIGINT");
+    if (res.ok) {
+      appendPtyText("^C\n");
+    } else if (res.error) {
+      setPtyError(res.error);
+    }
+  };
+
+  // --- Send All Line-Level Diff Comments to AI ---
+  const diffCommentList = useMemo(() => Object.values(diffComments), [diffComments]);
+
+  const handleSendDiffCommentsToAi = async () => {
+    if (diffCommentList.length === 0 || sendingDiffComments) return;
+    setSendingDiffComments(true);
+    try {
+      const grouped = new Map<string, DiffLineComment[]>();
+      for (const item of diffCommentList) {
+        const arr = grouped.get(item.filePath) ?? [];
+        arr.push(item);
+        grouped.set(item.filePath, arr);
+      }
+
+      const sections: string[] = [
+        `请根据以下 ${diffCommentList.length} 条行级 Diff 审查批注修改代码：`,
+      ];
+      for (const [filePath, items] of grouped.entries()) {
+        sections.push(`\n### 文件：\`${filePath}\``);
+        for (const it of items) {
+          sections.push(`- **${it.lineLabel}**：${it.comment}\n  \`\`\`diff\n  ${it.lineText}\n  \`\`\``);
         }
-        return ent;
-      });
-      return changed ? next : prev;
-    });
-  }, [snapshot.processes]);
+      }
+      const formattedPrompt = sections.join("\n");
+      const tab = activeTabRef.current;
+      const selLabel = `Diff 批注 (${diffCommentList.length} 处)`;
+
+      if (onSummonAi) {
+        onSummonAi(formattedPrompt, selLabel);
+        setDiffComments({});
+        setEditingDiffCommentKey(null);
+        showToast(`已发送 ${diffCommentList.length} 条批注给 AI`);
+        return;
+      }
+
+      const targetThreadId =
+        docsAiThreadId ||
+        snapshot.groups[0]?.threadId ||
+        snapshot.bots[0]?.dmThreadId ||
+        snapshot.threads[0]?.id ||
+        "";
+
+      if (targetThreadId) {
+        setDocsSelectionLabel(selLabel);
+        setCapsuleDetached(false);
+        setDocsAiPanelOpen(true);
+        await sendMessage(targetThreadId, formattedPrompt, tab
+          ? {
+              contextCapsule: {
+                targetKind: "local_file",
+                targetId: tab.node.absolutePath,
+                title: tab.node.name,
+                selectionLabel: selLabel,
+              },
+            }
+          : undefined);
+        setDiffComments({});
+        setEditingDiffCommentKey(null);
+        showToast(`已发送 ${diffCommentList.length} 条批注给 AI`);
+      } else {
+        try {
+          await navigator.clipboard.writeText(formattedPrompt);
+          showToast("未找到活跃 AI 对话，已将批注复制到剪贴板");
+        } catch {
+          showToast("未找到活跃 AI 对话，请先打开侧边 AI 面板");
+        }
+      }
+    } finally {
+      setSendingDiffComments(false);
+    }
+  };
 
   const filteredTree = useMemo(() => filterTreeNodes(treeNodes, fileFilter), [treeNodes, fileFilter]);
   const flatFilteredFiles = useMemo(() => flattenFileNodes(filteredTree), [filteredTree]);
@@ -1071,15 +1528,21 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
     [activeContent, activeExt, isDark, activeTab],
   );
 
-  // Unified diff: prefer real Git diff; fallback to computed line-by-line local diff
-  const effectiveDiff = useMemo(() => {
+  // Unsaved local diff + Git diff (ALWAYS show unsaved edits even when gitDiff exists)
+  const unsavedDiff = useMemo(() => {
     if (!activeTab) return "";
-    if (activeTab.gitDiff.trim()) return activeTab.gitDiff;
     if (activeTab.content !== activeTab.originalContent) {
       return buildLocalLineDiff(activeTab.originalContent, activeTab.content);
     }
     return "";
   }, [activeTab]);
+
+  const effectiveDiff = useMemo(() => {
+    if (!activeTab) return "";
+    if (unsavedDiff) return unsavedDiff;
+    if (activeTab.gitDiff.trim()) return activeTab.gitDiff;
+    return "";
+  }, [activeTab, unsavedDiff]);
 
   const diffStats = useMemo(() => (effectiveDiff ? countDiffStats(effectiveDiff) : null), [effectiveDiff]);
 
@@ -1262,7 +1725,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
   const editorBg = isDark ? "#101114" : "#FFFFFF";
 
   return (
-    <div className="flex flex-1 min-h-0 overflow-hidden" style={{ background: editorBg }}>
+    <div ref={ideContainerRef} className="flex flex-1 min-h-0 overflow-hidden" style={{ background: editorBg }}>
       {/* 1. Left Cursor-Style File Explorer */}
       {explorerOpen ? (
         <aside
@@ -1654,6 +2117,24 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               ) : null}
             </button>
 
+            {/* Worktree Arena Toggle */}
+            <button
+              type="button"
+              title="切换 Git Worktree 隔离分支竞技场"
+              onClick={() => setViewMode((v) => (v === "worktrees" ? "code" : "worktrees"))}
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
+                viewMode === "worktrees"
+                  ? "bg-[#2563EB] text-white border-0"
+                  : isDark
+                    ? "border border-white/12 bg-white/5 text-[#D1D5DB] hover:bg-white/10"
+                    : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6]",
+              )}
+            >
+              <GitBranch size={12} />
+              <span>Worktrees</span>
+            </button>
+
             {/* Terminal Toggle (⌘`) */}
             <button
               type="button"
@@ -1680,7 +2161,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               <span>终端</span>
             </button>
 
-            {/* Save Error Inline Toast */}
+            {/* Save Error / Toast Inline Notice */}
             {saveError ? (
               <span
                 className="max-w-[200px] truncate rounded px-2 py-0.5 text-[11px]"
@@ -1688,6 +2169,14 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                 title={saveError}
               >
                 {saveError}
+              </span>
+            ) : ideToast ? (
+              <span
+                className="max-w-[220px] truncate rounded px-2 py-0.5 text-[11px] font-medium"
+                style={{ background: "rgba(37,99,235,0.14)", color: "#2563EB" }}
+                title={ideToast}
+              >
+                {ideToast}
               </span>
             ) : null}
 
@@ -1852,8 +2341,56 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
           </div>
         ) : null}
 
-        {/* Main Code Editor or Unified Diff View */}
-        {!activeTab ? (
+        {/* Inline Confirmation Banner (replaces window.confirm) */}
+        {inlineConfirm ? (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
+            style={{
+              background: inlineConfirm.danger
+                ? isDark
+                  ? "rgba(220,38,38,0.14)"
+                  : "#FEF2F2"
+                : isDark
+                  ? "rgba(37,99,235,0.14)"
+                  : "#EFF6FF",
+              borderBottom: borderHairline,
+            }}
+          >
+            <span style={{ color: "var(--ink-primary)" }}>{inlineConfirm.message}</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void inlineConfirm.onConfirm()}
+                className="rounded-md px-2.5 py-1 text-[11.5px] font-medium text-white cursor-pointer border-0"
+                style={{ background: inlineConfirm.danger ? "#DC2626" : "#2563EB" }}
+              >
+                {inlineConfirm.confirmLabel}
+              </button>
+              <button
+                type="button"
+                onClick={() => setInlineConfirm(null)}
+                className="rounded-md px-2 py-1 text-[11.5px] cursor-pointer border-0 bg-transparent"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Main Code Editor, Unified Diff View, or Worktree Arena */}
+        {viewMode === "worktrees" ? (
+          <WorktreeArenaPanel
+            repoPath={activeFolder?.rootPath ?? ""}
+            isDark={isDark}
+            onClose={() => setViewMode("code")}
+            onMerged={() => {
+              void refreshTree();
+              void handleRefreshDiff();
+              showToast("已刷新工作区文件与 Diff");
+            }}
+          />
+        ) : !activeTab ? (
           <div
             className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center"
             style={{ background: editorBg, color: "var(--ink-tertiary)" }}
@@ -1999,67 +2536,213 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
             </div>
           </div>
         ) : (
-          /* Unified Git Diff View */
-          <div className="font-mono-code flex-1 overflow-auto p-4 space-y-3" style={{ background: editorBg, fontSize: 12 }}>
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-primary)" }}>
-                  Git Diff · {activeTab.node.relativePath}
-                </span>
-                {diffStats ? (
-                  <span className="text-[11px]">
-                    <span style={{ color: "#16A34A", fontWeight: 600 }}>+{diffStats.additions}</span>{" "}
-                    <span style={{ color: "#DC2626", fontWeight: 600 }}>-{diffStats.deletions}</span>
+          /* Unified Git Diff View + Line-Level Annotations -> AI */
+          <div className="relative flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: editorBg }}>
+            <div className="font-mono-code flex-1 overflow-auto p-4 pb-20 space-y-3" style={{ fontSize: 12 }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-primary)" }}>
+                    Git Diff · {activeTab.node.relativePath}
                   </span>
-                ) : null}
+                  {unsavedDiff ? (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                      style={{
+                        background: "rgba(37,99,235,0.14)",
+                        color: isDark ? "#93C5FD" : "#1D4ED8",
+                      }}
+                    >
+                      含未保存本地改动
+                    </span>
+                  ) : null}
+                  {diffStats ? (
+                    <span className="text-[11px]">
+                      <span style={{ color: "#16A34A", fontWeight: 600 }}>+{diffStats.additions}</span>{" "}
+                      <span style={{ color: "#DC2626", fontWeight: 600 }}>-{diffStats.deletions}</span>
+                    </span>
+                  ) : null}
+                  <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    点击任意 +/- 行添加行级批注
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshDiff()}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] hover:bg-black/5 cursor-pointer"
+                  style={{ border: borderHairline, color: "var(--ink-secondary)" }}
+                >
+                  <RefreshCw size={11.5} />
+                  <span>刷新 Diff</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleRefreshDiff()}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] hover:bg-black/5 cursor-pointer"
-                style={{ border: borderHairline, color: "var(--ink-secondary)" }}
-              >
-                <RefreshCw size={11.5} />
-                <span>刷新 Diff</span>
-              </button>
+
+              {unsavedDiff ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold" style={{ color: isDark ? "#93C5FD" : "#1D4ED8" }}>
+                    未保存本地改动（尚未写入磁盘）
+                  </div>
+                  <div
+                    className="overflow-x-auto rounded-[8px] py-1"
+                    style={{ background: panelBg, border: borderHairline }}
+                  >
+                    {renderUnifiedDiffLines(unsavedDiff, isDark, {
+                      filePath: activeTab.node.relativePath,
+                      comments: diffComments,
+                      editingKey: editingDiffCommentKey,
+                      editingDraft: diffCommentDraft,
+                      onStartComment: (key, _lineLabel, _lineText, existingComment) => {
+                        setEditingDiffCommentKey(key);
+                        setDiffCommentDraft(existingComment ?? "");
+                      },
+                      onChangeDraft: setDiffCommentDraft,
+                      onSaveComment: (key, filePath, lineLabel, lineText) => {
+                        const trimmed = diffCommentDraft.trim();
+                        if (!trimmed) {
+                          setEditingDiffCommentKey(null);
+                          return;
+                        }
+                        setDiffComments((prev) => ({
+                          ...prev,
+                          [key]: { key, filePath, lineLabel, lineText, comment: trimmed },
+                        }));
+                        setEditingDiffCommentKey(null);
+                        setDiffCommentDraft("");
+                      },
+                      onCancelComment: () => {
+                        setEditingDiffCommentKey(null);
+                        setDiffCommentDraft("");
+                      },
+                      onDeleteComment: (key) => {
+                        setDiffComments((prev) => {
+                          const next = { ...prev };
+                          delete next[key];
+                          return next;
+                        });
+                      },
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {activeTab.gitDiff.trim() ? (
+                <div className="space-y-1.5">
+                  {unsavedDiff ? (
+                    <div className="text-[11px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Git HEAD 磁盘差异
+                    </div>
+                  ) : null}
+                  <div
+                    className="overflow-x-auto rounded-[8px] py-1"
+                    style={{ background: panelBg, border: borderHairline }}
+                  >
+                    {renderUnifiedDiffLines(activeTab.gitDiff, isDark, {
+                      filePath: activeTab.node.relativePath,
+                      comments: diffComments,
+                      editingKey: editingDiffCommentKey,
+                      editingDraft: diffCommentDraft,
+                      onStartComment: (key, _lineLabel, _lineText, existingComment) => {
+                        setEditingDiffCommentKey(key);
+                        setDiffCommentDraft(existingComment ?? "");
+                      },
+                      onChangeDraft: setDiffCommentDraft,
+                      onSaveComment: (key, filePath, lineLabel, lineText) => {
+                        const trimmed = diffCommentDraft.trim();
+                        if (!trimmed) {
+                          setEditingDiffCommentKey(null);
+                          return;
+                        }
+                        setDiffComments((prev) => ({
+                          ...prev,
+                          [key]: { key, filePath, lineLabel, lineText, comment: trimmed },
+                        }));
+                        setEditingDiffCommentKey(null);
+                        setDiffCommentDraft("");
+                      },
+                      onCancelComment: () => {
+                        setEditingDiffCommentKey(null);
+                        setDiffCommentDraft("");
+                      },
+                      onDeleteComment: (key) => {
+                        setDiffComments((prev) => {
+                          const next = { ...prev };
+                          delete next[key];
+                          return next;
+                        });
+                      },
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {!unsavedDiff && !activeTab.gitDiff.trim() ? (
+                relatedReviewDiff ? (
+                  <div className="rounded-[8px] p-3" style={{ background: panelBg, border: borderHairline }}>
+                    <div className="mb-2 flex items-center justify-between">
+                      <span style={{ fontWeight: 600 }}>{relatedReviewDiff.summary}</span>
+                      <span>
+                        <span style={{ color: "#16A34A" }}>+{relatedReviewDiff.additions}</span>{" "}
+                        <span style={{ color: "#DC2626" }}>-{relatedReviewDiff.deletions}</span>
+                      </span>
+                    </div>
+                    <div className="rounded p-2" style={{ background: isDark ? "#101114" : "#FFFFFF" }}>
+                      <div style={{ color: "#DC2626" }}>- {relatedReviewDiff.beforeText}</div>
+                      <div className="mt-1" style={{ color: "#16A34A" }}>+ {relatedReviewDiff.afterText}</div>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="rounded-[8px] px-4 py-6 text-center text-[12.5px]"
+                    style={{ background: panelBg, border: borderHairline, color: "var(--ink-tertiary)" }}
+                  >
+                    当前文件与 Git HEAD 及磁盘内容一致，暂无行级差异。编辑并修改后可在此查看红/绿行级 Diff。
+                  </div>
+                )
+              ) : null}
             </div>
 
-            {effectiveDiff ? (
+            {/* Floating Bar: 已批注 N 处 · 一键发给 AI 修改 */}
+            {diffCommentList.length > 0 ? (
               <div
-                className="overflow-x-auto rounded-[8px] py-1"
-                style={{ background: panelBg, border: borderHairline }}
+                className="absolute right-5 bottom-4 z-20 flex items-center gap-2 rounded-full px-3.5 py-2 shadow-lg"
+                style={{
+                  background: isDark ? "#1E293B" : "#111827",
+                  color: "#FFFFFF",
+                  border: "1px solid rgba(255,255,255,0.14)",
+                }}
               >
-                {renderUnifiedDiffLines(effectiveDiff, isDark)}
+                <span className="text-[12px] font-medium">
+                  已批注 <strong className="tp-tabular">{diffCommentList.length}</strong> 处
+                </span>
+                <button
+                  type="button"
+                  disabled={sendingDiffComments}
+                  onClick={() => void handleSendDiffCommentsToAi()}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold text-white cursor-pointer border-0 disabled:opacity-50"
+                  style={{ background: "#2563EB" }}
+                >
+                  <Send size={11.5} />
+                  <span>{sendingDiffComments ? "发送中…" : "一键发给 AI 修改"}</span>
+                </button>
+                <button
+                  type="button"
+                  title="清空全部批注"
+                  onClick={() => {
+                    setDiffComments({});
+                    setEditingDiffCommentKey(null);
+                  }}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-white/70 hover:bg-white/10 hover:text-white cursor-pointer"
+                >
+                  <X size={12} />
+                </button>
               </div>
-            ) : relatedReviewDiff ? (
-              <div className="rounded-[8px] p-3" style={{ background: panelBg, border: borderHairline }}>
-                <div className="mb-2 flex items-center justify-between">
-                  <span style={{ fontWeight: 600 }}>{relatedReviewDiff.summary}</span>
-                  <span>
-                    <span style={{ color: "#16A34A" }}>+{relatedReviewDiff.additions}</span>{" "}
-                    <span style={{ color: "#DC2626" }}>-{relatedReviewDiff.deletions}</span>
-                  </span>
-                </div>
-                <div className="rounded p-2" style={{ background: isDark ? "#101114" : "#FFFFFF" }}>
-                  <div style={{ color: "#DC2626" }}>- {relatedReviewDiff.beforeText}</div>
-                  <div className="mt-1" style={{ color: "#16A34A" }}>+ {relatedReviewDiff.afterText}</div>
-                </div>
-              </div>
-            ) : (
-              <div
-                className="rounded-[8px] px-4 py-6 text-center text-[12.5px]"
-                style={{ background: panelBg, border: borderHairline, color: "var(--ink-tertiary)" }}
-              >
-                当前文件与 Git HEAD 及磁盘内容一致，暂无行级差异。编辑并修改后可在此查看红/绿行级 Diff。
-              </div>
-            )}
+            ) : null}
           </div>
         )}
 
-        {/* 3. Bottom Collapsible Integrated Terminal (⌘`) */}
+        {/* 3. Bottom Collapsible Real Stateful PTY Terminal (⌘`) */}
         {terminalOpen ? (
           <div
-            className="flex h-[210px] shrink-0 flex-col overflow-hidden"
+            className="flex h-[226px] shrink-0 flex-col overflow-hidden"
             style={{
               background: isDark ? "#0D0E11" : "#FAFAFA",
               borderTop: isDark ? "1px solid rgba(255,255,255,0.12)" : "1px solid #D1D5DB",
@@ -2073,8 +2756,15 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               <div className="flex min-w-0 items-center gap-2">
                 <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: "var(--ink-primary)" }}>
                   <Terminal size={12.5} />
-                  <span>终端</span>
+                  <span>PTY 终端</span>
                 </span>
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{
+                    background: ptyConnecting ? "#F59E0B" : ptyAlive ? "#10B981" : "#DC2626",
+                  }}
+                  title={ptyAlive ? "终端会话运行中" : "终端已退出"}
+                />
                 {activeFolder ? (
                   <span
                     className="font-mono-code truncate rounded px-1.5 py-0.5 text-[10.5px]"
@@ -2086,9 +2776,13 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                     {activeFolder.rootPath}
                   </span>
                 ) : null}
-                {termRunning ? (
+                {ptyConnecting ? (
                   <span className="text-[11px] animate-pulse" style={{ color: "#2563EB" }}>
-                    执行中…
+                    连接中…
+                  </span>
+                ) : !ptyAlive && ptyExitCode !== null ? (
+                  <span className="text-[11px]" style={{ color: "var(--status-danger)" }}>
+                    已退出 (code {ptyExitCode})
                   </span>
                 ) : null}
               </div>
@@ -2096,9 +2790,34 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  title="清空终端输出"
-                  onClick={() => setTermEntries([])}
-                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] hover:bg-black/5 cursor-pointer"
+                  disabled={!ptySessionId || !ptyAlive}
+                  title="发送 SIGINT (Ctrl+C) 停止当前命令"
+                  onClick={() => void handlePtyInterrupt()}
+                  className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium cursor-pointer disabled:opacity-40 border-0"
+                  style={{
+                    background: isDark ? "rgba(239,68,68,0.18)" : "#FEE2E2",
+                    color: isDark ? "#FCA5A5" : "#B91C1C",
+                  }}
+                >
+                  <Square size={9.5} />
+                  <span>Ctrl+C 停止</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={ptyConnecting}
+                  title="重启终端会话"
+                  onClick={() => void startPtySession()}
+                  className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] hover:bg-black/5 cursor-pointer disabled:opacity-45 border-0 bg-transparent"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  <RotateCcw size={11} />
+                  <span>重启终端</span>
+                </button>
+                <button
+                  type="button"
+                  title="清空终端显示"
+                  onClick={() => setPtyOutputLines([])}
+                  className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] hover:bg-black/5 cursor-pointer border-0 bg-transparent"
                   style={{ color: "var(--ink-tertiary)" }}
                 >
                   <Trash2 size={11} />
@@ -2108,7 +2827,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   type="button"
                   title="收起终端 (⌘`)"
                   onClick={() => setTerminalOpen(false)}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-black/5 cursor-pointer"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-black/5 cursor-pointer border-0 bg-transparent"
                   style={{ color: "var(--ink-tertiary)" }}
                 >
                   <X size={12.5} />
@@ -2118,20 +2837,37 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
 
             {/* Terminal Output Stream */}
             <div
-              className="font-mono-code flex-1 overflow-y-auto px-3 py-2 space-y-2.5"
+              className="font-mono-code flex-1 overflow-y-auto px-3 py-2"
               style={{ fontSize: 11.5, lineHeight: 1.55 }}
             >
-              {termEntries.length === 0 ? (
+              {ptyError ? (
+                <div
+                  className="mb-2 flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[11.5px]"
+                  style={{ background: "rgba(220,38,38,0.12)", color: "var(--status-danger)" }}
+                >
+                  <span>{ptyError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void startPtySession()}
+                    className="rounded px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer border-0"
+                    style={{ background: "#DC2626" }}
+                  >
+                    重试连接
+                  </button>
+                </div>
+              ) : null}
+
+              {ptyOutputLines.length === 0 ? (
                 <div className="flex flex-col gap-2 py-1" style={{ color: "var(--ink-muted)" }}>
                   <div>
-                    $ ready in <span style={{ color: "var(--ink-secondary)" }}>{activeFolder?.rootPath ?? "workspace"}</span>
+                    $ stateful PTY ready in <span style={{ color: "var(--ink-secondary)" }}>{activeFolder?.rootPath ?? "workspace"}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {["git status -s", "ls -la", "pwd"].map((preset) => (
                       <button
                         key={preset}
                         type="button"
-                        onClick={() => void handleRunTerminalCmd(preset)}
+                        onClick={() => void handleSendPtyCommand(preset)}
                         className="rounded px-2 py-0.5 text-[11px] hover:bg-black/5 cursor-pointer"
                         style={{
                           border: borderHairline,
@@ -2145,38 +2881,13 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   </div>
                 </div>
               ) : (
-                termEntries.map((ent) => (
-                  <div key={ent.id} className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span style={{ color: "#16A34A", fontWeight: 600 }}>$</span>
-                      <span style={{ color: "var(--ink-primary)", fontWeight: 600 }}>{ent.command}</span>
-                      <span
-                        className="rounded px-1 text-[10px]"
-                        style={{
-                          color:
-                            ent.status === "failed"
-                              ? "#DC2626"
-                              : ent.status === "running"
-                                ? "#2563EB"
-                                : "var(--ink-muted)",
-                        }}
-                      >
-                        [{ent.status === "running" ? "running" : ent.status === "failed" ? "failed" : "ok"}]
-                      </span>
+                <div className="whitespace-pre-wrap break-words" style={{ color: isDark ? "#E5E7EB" : "#1F2937" }}>
+                  {ptyOutputLines.map((line, idx) => (
+                    <div key={idx} style={{ minHeight: "1.35em" }}>
+                      {renderAnsiLine(line, isDark)}
                     </div>
-                    {ent.output ? (
-                      <pre
-                        className="m-0 whitespace-pre-wrap break-words pl-3.5"
-                        style={{
-                          color: ent.status === "failed" ? "#DC2626" : "var(--ink-secondary)",
-                          fontSize: 11.5,
-                        }}
-                      >
-                        {ent.output}
-                      </pre>
-                    ) : null}
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
               <div ref={termOutputEndRef} />
             </div>
@@ -2200,7 +2911,10 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    void handleRunTerminalCmd();
+                    void handleSendPtyCommand();
+                  } else if (e.ctrlKey && e.key.toLowerCase() === "c" && !termCmd) {
+                    e.preventDefault();
+                    void handlePtyInterrupt();
                   } else if (e.key === "ArrowUp" && cmdHistory.length > 0) {
                     e.preventDefault();
                     const nextIdx = Math.min(cmdHistory.length - 1, historyIdx + 1);
@@ -2218,15 +2932,15 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                     }
                   }
                 }}
-                placeholder="输入 Shell 命令回车执行（支持 ↑↓ 历史，⌘` 收起）…"
+                placeholder="输入 Shell 命令回车执行（有状态 PTY：支持 cd、环境变量、↑↓ 历史、Ctrl+C）…"
                 className="font-mono-code min-w-0 flex-1 border-0 bg-transparent text-[12px] outline-none"
                 style={{ color: "var(--ink-primary)" }}
               />
               <button
                 type="button"
-                disabled={!termCmd.trim() || termRunning}
-                onClick={() => void handleRunTerminalCmd()}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                disabled={!termCmd.trim() || ptyConnecting}
+                onClick={() => void handleSendPtyCommand()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium cursor-pointer disabled:opacity-40 border-0"
                 style={{
                   background: isDark ? "rgba(255,255,255,0.1)" : "#111827",
                   color: "#FFFFFF",

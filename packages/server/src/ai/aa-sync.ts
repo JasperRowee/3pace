@@ -26,6 +26,7 @@ import {
   loadStoredEngines,
   saveAaApiKey,
 } from "./engines.ts";
+import { getModelScopedLeftPct } from "./quota-live.ts";
 
 export const AA_INDEX_VERSION = "v5.0.2";
 
@@ -2356,6 +2357,13 @@ export function resolveModelForTier(
       skippedReasons.push(`${slot.label} 7d配额不足 (${quota.sevenDayLeftPct}% < ${sevenDayMin}%)`);
       continue;
     }
+    const scopedQuota = getModelScopedLeftPct(quota, slot.model);
+    if (scopedQuota && (scopedQuota.leftPct <= 0 || scopedQuota.leftPct < sevenDayMin)) {
+      skippedReasons.push(
+        `${slot.label} ${scopedQuota.matchedName}配额不足 (${scopedQuota.leftPct}% < ${sevenDayMin}%)`,
+      );
+      continue;
+    }
 
     return {
       slot,
@@ -2397,17 +2405,7 @@ export function resolveTopModelsForTier(
     if (defSlots?.length) rawCandidates.push(...defSlots);
   }
 
-  // Deduplicate by stem preserving priority order
-  const deduped: ModelTierSlot[] = [];
-  const seenStems = new Set<string>();
-  for (const slot of rawCandidates) {
-    const stem = normalizeModelStem(slot.model);
-    if (!stem || seenStems.has(stem)) continue;
-    seenStems.add(stem);
-    deduped.push(slot);
-  }
-
-  if (deduped.length === 0) return [];
+  if (rawCandidates.length === 0) return [];
 
   const getStatusForSlot = (slot: ModelTierSlot) =>
     statuses.find((s) => s.engine === slot.engine) ??
@@ -2427,18 +2425,33 @@ export function resolveTopModelsForTier(
     if (quota?.sevenDayAvailable && typeof quota.sevenDayLeftPct === "number" && quota.sevenDayLeftPct < sevenDayMin) {
       return false;
     }
+    const scopedQuota = getModelScopedLeftPct(quota, slot.model);
+    if (scopedQuota && (scopedQuota.leftPct <= 0 || scopedQuota.leftPct < sevenDayMin)) {
+      return false;
+    }
     return true;
   };
 
   const isSlotConnected = (slot: ModelTierSlot): boolean => Boolean(getStatusForSlot(slot)?.available);
 
-  // Rank candidates into connected+healthy, healthy, connected, rest — preserving priority order inside each bucket
-  const ranked: ModelTierSlot[] = [
-    ...deduped.filter((s) => isSlotConnected(s) && isSlotHealthy(s)),
-    ...deduped.filter((s) => !isSlotConnected(s) && isSlotHealthy(s)),
-    ...deduped.filter((s) => isSlotConnected(s) && !isSlotHealthy(s)),
-    ...deduped.filter((s) => !isSlotConnected(s) && !isSlotHealthy(s)),
+  // Rank candidates BEFORE deduplicating by model stem so a healthy backup account for the same model
+  // always beats an exhausted primary account instead of getting deduplicated away.
+  const rankedRaw: ModelTierSlot[] = [
+    ...rawCandidates.filter((s) => isSlotConnected(s) && isSlotHealthy(s)),
+    ...rawCandidates.filter((s) => !isSlotConnected(s) && isSlotHealthy(s)),
+    ...rawCandidates.filter((s) => isSlotConnected(s) && !isSlotHealthy(s)),
+    ...rawCandidates.filter((s) => !isSlotConnected(s) && !isSlotHealthy(s)),
   ];
+
+  // Deduplicate by stem preserving ranked priority order
+  const ranked: ModelTierSlot[] = [];
+  const seenStems = new Set<string>();
+  for (const slot of rankedRaw) {
+    const stem = normalizeModelStem(slot.model);
+    if (!stem || seenStems.has(stem)) continue;
+    seenStems.add(stem);
+    ranked.push(slot);
+  }
 
   const chosen: ModelTierSlot[] = [];
   const chosenStems = new Set<string>();

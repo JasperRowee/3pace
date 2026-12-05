@@ -19,11 +19,12 @@ import {
   clearLiveQuotaCache,
   extractCodexJwtSubscriptionMeta,
   getCachedLiveQuota,
+  getModelScopedLeftPct,
   hydrateLiveQuotaCache,
   refreshLiveEngineQuotas,
 } from "./quota-live.ts";
 
-export { clearLiveQuotaCache, refreshLiveEngineQuotas };
+export { clearLiveQuotaCache, getModelScopedLeftPct, refreshLiveEngineQuotas };
 
 export interface StoredEngineEntry {
   apiKey?: string;
@@ -2452,22 +2453,25 @@ export function isRateLimitOrQuotaError(err: unknown): boolean {
   return RATE_LIMIT_ERROR_RE.test(text);
 }
 
-function scoreAccountRemainingQuota(acc: EngineAccountProfile): number {
+function scoreAccountRemainingQuota(acc: EngineAccountProfile, modelId?: string | null): number {
   const q = acc.quota;
   if (!q) return 100;
+  let base = 100;
   if (q.fiveHourAvailable && typeof q.fiveHourLeftPct === "number") {
-    return q.fiveHourLeftPct;
+    base = Math.min(base, q.fiveHourLeftPct);
+  } else if (q.fiveHourAvailable) {
+    base = Math.min(base, Math.max(0, 100 - (q.fiveHourUsedPct ?? 0)));
   }
   if (q.sevenDayAvailable && typeof q.sevenDayLeftPct === "number") {
-    return q.sevenDayLeftPct;
+    base = Math.min(base, q.sevenDayLeftPct);
+  } else if (q.sevenDayAvailable) {
+    base = Math.min(base, Math.max(0, 100 - (q.weeklyUsedPct ?? 0)));
   }
-  if (q.fiveHourAvailable) {
-    return Math.max(0, 100 - (q.fiveHourUsedPct ?? 0));
+  const scoped = getModelScopedLeftPct(q, modelId);
+  if (scoped) {
+    base = Math.min(base, scoped.leftPct);
   }
-  if (q.sevenDayAvailable) {
-    return Math.max(0, 100 - (q.weeklyUsedPct ?? 0));
-  }
-  return 100;
+  return base;
 }
 
 export function findNextAvailableSameEngineAccount(
@@ -2475,6 +2479,7 @@ export function findNextAvailableSameEngineAccount(
   engine: AiEngineId,
   excludeAccountId: string | Iterable<string>,
   store?: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot },
+  modelId?: string | null,
 ): EngineAccountProfile | null {
   const excluded =
     typeof excludeAccountId === "string"
@@ -2490,12 +2495,144 @@ export function findNextAvailableSameEngineAccount(
     if (!acc.authenticated || acc.pending) return false;
     if (isAccountRateLimited(engine, acc.id, now)) return false;
     const guard = evaluateAccountQuotaGuard(dataDir, engine, acc.id, store);
-    return guard.allowed;
+    if (!guard.allowed) return false;
+    const scoped = getModelScopedLeftPct(acc.quota, modelId);
+    if (scoped && scoped.leftPct <= 0) return false;
+    return true;
   });
 
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => scoreAccountRemainingQuota(b) - scoreAccountRemainingQuota(a));
+  candidates.sort((a, b) => scoreAccountRemainingQuota(b, modelId) - scoreAccountRemainingQuota(a, modelId));
   return candidates[0] ?? null;
+}
+
+export interface ModelAccountResolution {
+  accountId: string | null;
+  accountLabel?: string;
+  switchedFrom: string | null;
+  reason?: string;
+}
+
+/**
+ * Resolves the best available account for `(engine, modelId)` starting from `preferredAccountId`.
+ * Checks both overall 5h/7d windows, per-account quota guard, rate-limit cooldowns,
+ * AND model-scoped quotas (e.g. Claude Fable 7d/5h).
+ * If `preferredAccountId` is exhausted/blocked and another connected account for the same engine
+ * is healthy for `modelId` (> 0% remaining), automatically fails over to that account.
+ */
+export function resolveBestAvailableAccountForModel(
+  dataDir: string,
+  store: { getSnapshot: () => import("@3pace/shared").AppBootstrapSnapshot } | undefined,
+  engine: AiEngineId,
+  preferredAccountId?: string | null,
+  modelId?: string | null,
+  opts?: { engineStatuses?: EngineAccountStatus[]; excludeAccountIds?: Iterable<string> },
+): ModelAccountResolution {
+  const statuses = opts?.engineStatuses ?? getEngineStatuses(dataDir, store);
+  const engineStatus = statuses.find((s) => s.engine === engine);
+  const accounts = engineStatus?.accounts ?? [];
+  const excluded = new Set<string>(opts?.excludeAccountIds ?? []);
+
+  const targetId =
+    (preferredAccountId && preferredAccountId.trim()) ||
+    engineStatus?.activeAccountId ||
+    accounts.find((a) => a.active)?.id ||
+    accounts[0]?.id ||
+    null;
+
+  if (accounts.length === 0) {
+    return { accountId: targetId, switchedFrom: null };
+  }
+
+  const now = Date.now();
+  const checkAccountHealth = (acc: EngineAccountProfile): { healthy: boolean; reason?: string } => {
+    if (!acc.authenticated || acc.pending) {
+      return { healthy: false, reason: "账号未认证" };
+    }
+    if (isAccountRateLimited(engine, acc.id, now)) {
+      return { healthy: false, reason: "账号处于限流冷却期" };
+    }
+    if (!opts?.engineStatuses) {
+      const guard = evaluateAccountQuotaGuard(dataDir, engine, acc.id, store);
+      if (!guard.allowed) {
+        return { healthy: false, reason: guard.reason ?? "触发配额护栏" };
+      }
+    }
+    const q = acc.quota;
+    if (q?.fiveHourAvailable) {
+      const fiveLeft =
+        typeof q.fiveHourLeftPct === "number"
+          ? q.fiveHourLeftPct
+          : Math.max(0, 100 - (q.fiveHourUsedPct ?? 0));
+      if (fiveLeft <= 0) {
+        return { healthy: false, reason: "5h配额已耗尽 (0%)" };
+      }
+    }
+    if (q?.sevenDayAvailable) {
+      const sevenLeft =
+        typeof q.sevenDayLeftPct === "number"
+          ? q.sevenDayLeftPct
+          : Math.max(0, 100 - (q.weeklyUsedPct ?? 0));
+      if (sevenLeft <= 0) {
+        return { healthy: false, reason: "7天配额已耗尽 (0%)" };
+      }
+    }
+    const scoped = getModelScopedLeftPct(q, modelId);
+    if (scoped && scoped.leftPct <= 0) {
+      return { healthy: false, reason: `${scoped.matchedName}配额已耗尽 (${scoped.leftPct}%)` };
+    }
+    return { healthy: true };
+  };
+
+  const preferredAcc = accounts.find((a) => a.id === targetId) ?? null;
+  if (preferredAcc && !excluded.has(preferredAcc.id)) {
+    const check = checkAccountHealth(preferredAcc);
+    if (check.healthy) {
+      return {
+        accountId: preferredAcc.id,
+        accountLabel: preferredAcc.label,
+        switchedFrom: null,
+      };
+    }
+
+    const alternatives = accounts.filter(
+      (a) => a.id !== preferredAcc.id && !excluded.has(a.id) && checkAccountHealth(a).healthy,
+    );
+    if (alternatives.length > 0) {
+      alternatives.sort((a, b) => scoreAccountRemainingQuota(b, modelId) - scoreAccountRemainingQuota(a, modelId));
+      const bestAlt = alternatives[0]!;
+      return {
+        accountId: bestAlt.id,
+        accountLabel: bestAlt.label,
+        switchedFrom: preferredAcc.id,
+        reason: `账号「${preferredAcc.label}」${check.reason ?? "配额不足"}，已自动切换至「${bestAlt.label}」`,
+      };
+    }
+
+    return {
+      accountId: preferredAcc.id,
+      accountLabel: preferredAcc.label,
+      switchedFrom: null,
+      reason: check.reason,
+    };
+  }
+
+  const healthyFallback = accounts
+    .filter((a) => !excluded.has(a.id) && checkAccountHealth(a).healthy)
+    .sort((a, b) => scoreAccountRemainingQuota(b, modelId) - scoreAccountRemainingQuota(a, modelId))[0];
+
+  if (healthyFallback) {
+    return {
+      accountId: healthyFallback.id,
+      accountLabel: healthyFallback.label,
+      switchedFrom: targetId && targetId !== healthyFallback.id ? targetId : null,
+      ...(targetId && targetId !== healthyFallback.id
+        ? { reason: `原账号不可用，已自动切换至「${healthyFallback.label}」` }
+        : {}),
+    };
+  }
+
+  return { accountId: targetId, switchedFrom: null };
 }
 
 export function resolveApiCredentials(dataDir: string, engine: AiEngineId): { apiKey: string; baseUrl: string; model: string } | null {

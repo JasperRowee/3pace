@@ -103,8 +103,75 @@ export function getCachedLiveQuota(engine: AiEngineId, profileDir: string): Live
   return entry?.snapshot ?? null;
 }
 
+export function setCachedLiveQuota(
+  engine: AiEngineId,
+  profileDir: string,
+  snapshot: LiveProviderQuotaSnapshot | null,
+  ttlMs = QUOTA_CACHE_TTL_MS,
+): void {
+  const family = canonicalQuotaFamily(engine);
+  liveQuotaCache.set(makeCacheKey(family, profileDir), {
+    expiresAt: Date.now() + ttlMs,
+    snapshot,
+  });
+}
+
 export function clearLiveQuotaCache(): void {
   liveQuotaCache.clear();
+}
+
+function normalizeClaudeModelFamilyToken(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  const claudeMatch = lower.match(/\b(?:claude[-_\s]*)?(fable|opus|sonnet|haiku)\b/i);
+  if (claudeMatch?.[1]) return claudeMatch[1].toLowerCase();
+  if (lower.includes("fable")) return "fable";
+  if (lower.includes("opus")) return "opus";
+  if (lower.includes("sonnet")) return "sonnet";
+  if (lower.includes("haiku")) return "haiku";
+  return null;
+}
+
+/**
+ * Matches a model ID (e.g. `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`)
+ * against `quota.modelQuotas` entries. When multiple windows match (e.g. 5h and 7d),
+ * returns the most constrained (lowest `leftPct`) entry.
+ */
+export function getModelScopedLeftPct(
+  quota: { modelQuotas?: Array<{ name: string; leftPct: number; resetsAt?: string | null }> } | null | undefined,
+  modelId?: string | null,
+): { matchedName: string; leftPct: number; resetsAt?: string | null } | null {
+  if (!quota?.modelQuotas || quota.modelQuotas.length === 0) return null;
+  const rawModel = (modelId ?? "").trim().toLowerCase();
+  if (!rawModel) return null;
+
+  const claudeFamily = normalizeClaudeModelFamilyToken(rawModel);
+  const normalizedModelWords = rawModel.replace(/[-_]+/g, " ").trim();
+
+  let bestMatch: { matchedName: string; leftPct: number; resetsAt?: string | null } | null = null;
+  for (const entry of quota.modelQuotas) {
+    if (!entry || typeof entry.name !== "string" || typeof entry.leftPct !== "number") continue;
+    const entryLower = entry.name.toLowerCase();
+    let matched = false;
+    if (claudeFamily) {
+      const entryFamily = normalizeClaudeModelFamilyToken(entryLower);
+      matched = entryFamily === claudeFamily || entryLower.includes(claudeFamily);
+    } else {
+      const entryClean = entryLower.replace(/\([^)]*\)/g, "").replace(/[-_]+/g, " ").trim();
+      if (entryClean && (normalizedModelWords.includes(entryClean) || entryClean.includes(normalizedModelWords))) {
+        matched = true;
+      }
+    }
+    if (!matched) continue;
+    if (!bestMatch || entry.leftPct < bestMatch.leftPct) {
+      bestMatch = {
+        matchedName: entry.name,
+        leftPct: entry.leftPct,
+        ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+      };
+    }
+  }
+  return bestMatch;
 }
 
 function clampPct(n: number): number {
@@ -230,11 +297,12 @@ export function parseClaudeOauthUsage(payload: unknown): LiveProviderQuotaSnapsh
     obj.five_hour && typeof obj.five_hour === "object" ? (obj.five_hour as Record<string, unknown>) : null;
   const sevenDayObj =
     obj.seven_day && typeof obj.seven_day === "object" ? (obj.seven_day as Record<string, unknown>) : null;
+  const limits = Array.isArray(obj.limits)
+    ? obj.limits.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    : [];
 
   const raw5h = typeof fiveHourObj?.utilization === "number" ? fiveHourObj.utilization : null;
   const raw7d = typeof sevenDayObj?.utilization === "number" ? sevenDayObj.utilization : null;
-
-  if (raw5h === null && raw7d === null) return null;
 
   const presentVals = [raw5h, raw7d].filter((v): v is number => v !== null && Number.isFinite(v));
   const isUnitFractionScale =
@@ -243,28 +311,64 @@ export function parseClaudeOauthUsage(payload: unknown): LiveProviderQuotaSnapsh
     presentVals.some((v) => v > 0 && v < 1 && !Number.isInteger(v));
 
   const toPct = (v: number): number => clampPct(isUnitFractionScale ? v * 100 : v);
+  const extractLimitPercent = (item: Record<string, unknown>): number | null => {
+    if (typeof item.percent_precise === "number" && Number.isFinite(item.percent_precise)) {
+      return clampPct(item.percent_precise);
+    }
+    if (typeof item.percent === "number" && Number.isFinite(item.percent)) {
+      return clampPct(item.percent);
+    }
+    if (typeof item.utilization === "number" && Number.isFinite(item.utilization)) {
+      return toPct(item.utilization);
+    }
+    return null;
+  };
 
-  const fiveHourAvailable = raw5h !== null && Number.isFinite(raw5h);
-  const fiveHourUsedPct = fiveHourAvailable ? toPct(raw5h!) : 0;
-  const fiveHourLeftPct = fiveHourAvailable ? clampPct(100 - fiveHourUsedPct) : null;
-  const fiveHourResetsAt = fiveHourAvailable ? normalizeResetTimestamp(fiveHourObj?.resets_at) : null;
+  let fiveHourAvailable = raw5h !== null && Number.isFinite(raw5h);
+  let fiveHourUsedPct = fiveHourAvailable ? toPct(raw5h!) : 0;
+  let fiveHourLeftPct = fiveHourAvailable ? clampPct(100 - fiveHourUsedPct) : null;
+  let fiveHourResetsAt = fiveHourAvailable ? normalizeResetTimestamp(fiveHourObj?.resets_at) : null;
 
-  const sevenDayAvailable = raw7d !== null && Number.isFinite(raw7d);
-  const weeklyUsedPct = sevenDayAvailable ? toPct(raw7d!) : 0;
-  const sevenDayLeftPct = sevenDayAvailable ? clampPct(100 - weeklyUsedPct) : null;
-  const sevenDayResetsAt = sevenDayAvailable ? normalizeResetTimestamp(sevenDayObj?.resets_at) : null;
+  if (!fiveHourAvailable) {
+    const fiveHourAll = limits.find((l) => l.kind === "five_hour_all");
+    const used = fiveHourAll ? extractLimitPercent(fiveHourAll) : null;
+    if (fiveHourAll && used !== null) {
+      fiveHourAvailable = true;
+      fiveHourUsedPct = used;
+      fiveHourLeftPct = clampPct(100 - used);
+      fiveHourResetsAt = normalizeResetTimestamp(fiveHourAll.resets_at);
+    }
+  }
 
-  const modelQuotas: Array<{ name: string; leftPct: number; resetsAt?: string | null }> = [];
-  for (const [key, label] of [
-    ["seven_day_opus", "Claude Opus (7天)"],
-    ["seven_day_sonnet", "Claude Sonnet (7天)"],
+  let sevenDayAvailable = raw7d !== null && Number.isFinite(raw7d);
+  let weeklyUsedPct = sevenDayAvailable ? toPct(raw7d!) : 0;
+  let sevenDayLeftPct = sevenDayAvailable ? clampPct(100 - weeklyUsedPct) : null;
+  let sevenDayResetsAt = sevenDayAvailable ? normalizeResetTimestamp(sevenDayObj?.resets_at) : null;
+
+  if (!sevenDayAvailable) {
+    const weeklyAll = limits.find((l) => l.kind === "weekly_all");
+    const used = weeklyAll ? extractLimitPercent(weeklyAll) : null;
+    if (weeklyAll && used !== null) {
+      sevenDayAvailable = true;
+      weeklyUsedPct = used;
+      sevenDayLeftPct = clampPct(100 - used);
+      sevenDayResetsAt = normalizeResetTimestamp(weeklyAll.resets_at);
+    }
+  }
+
+  const modelQuotasMap = new Map<string, { name: string; leftPct: number; resetsAt?: string | null }>();
+
+  // Legacy top-level seven_day_opus / seven_day_sonnet fields
+  for (const [key, familyKey, label] of [
+    ["seven_day_opus", "opus", "Claude Opus (7天)"],
+    ["seven_day_sonnet", "sonnet", "Claude Sonnet (7天)"],
   ] as const) {
     const sub = obj[key];
     if (sub && typeof sub === "object") {
       const subObj = sub as Record<string, unknown>;
       if (typeof subObj.utilization === "number" && Number.isFinite(subObj.utilization)) {
         const used = toPct(subObj.utilization);
-        modelQuotas.push({
+        modelQuotasMap.set(`${familyKey}::7天`, {
           name: label,
           leftPct: clampPct(100 - used),
           resetsAt: normalizeResetTimestamp(subObj.resets_at),
@@ -272,6 +376,42 @@ export function parseClaudeOauthUsage(payload: unknown): LiveProviderQuotaSnapsh
       }
     }
   }
+
+  // New Anthropic limits[] array (e.g. weekly_scoped / five_hour_scoped for Fable, Opus, Sonnet)
+  for (const item of limits) {
+    const kind = typeof item.kind === "string" ? item.kind : "";
+    const scopeObj = item.scope && typeof item.scope === "object" ? (item.scope as Record<string, unknown>) : null;
+    const modelObj =
+      scopeObj?.model && typeof scopeObj.model === "object" ? (scopeObj.model as Record<string, unknown>) : null;
+    const displayName = typeof modelObj?.display_name === "string" ? modelObj.display_name.trim() : "";
+    const scopeModelId = typeof modelObj?.id === "string" ? modelObj.id.trim() : "";
+    const modelName = displayName || scopeModelId;
+
+    const isScopedLimit =
+      kind === "weekly_scoped" ||
+      kind === "five_hour_scoped" ||
+      Boolean(modelName);
+    if (!isScopedLimit || !modelName) continue;
+
+    const used = extractLimitPercent(item);
+    if (used === null) continue;
+
+    const leftPct = clampPct(100 - used);
+    const resetsAt = normalizeResetTimestamp(item.resets_at);
+    const windowTag = item.group === "five_hour" || kind === "five_hour_scoped" ? "5小时" : "7天";
+    const prefixedName = modelName.toLowerCase().startsWith("claude ") ? modelName : `Claude ${modelName}`;
+    const familyKey = normalizeClaudeModelFamilyToken(modelName) ?? modelName.toLowerCase();
+
+    // Overwrite any legacy entry for the same normalized model family + window so limits[] never duplicates
+    modelQuotasMap.set(`${familyKey}::${windowTag}`, {
+      name: `${prefixedName} (${windowTag})`,
+      leftPct,
+      resetsAt,
+    });
+  }
+
+  const modelQuotas = [...modelQuotasMap.values()];
+  if (!fiveHourAvailable && !sevenDayAvailable && modelQuotas.length === 0) return null;
 
   return {
     fiveHourAvailable,

@@ -12,15 +12,15 @@ import {
   Loader2,
   Play,
   Plus,
+  Redo2,
   StickyNote,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { buildSlidesPrintHtml, exportHtmlAsVectorPdf } from "./docTemplates.ts";
-
-export { BoardEditor } from "./BoardEditor.tsx";
 
 const FALLBACK_SLIDES: SlidePage[] = [
   {
@@ -85,10 +85,14 @@ function parseSemanticHtmlToSlides(html: string): SlidePage[] | null {
 }
 
 export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
-  const { updateDocOptimistic, setDocsSelectionLabel } = useAppState();
+  const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
+  const isDark = theme === "dark";
   const initialSlides = doc.slides && doc.slides.length > 0 ? doc.slides : FALLBACK_SLIDES;
+  const initialCustomHtml =
+    typeof doc.content === "string" && /<section[\s>]/i.test(doc.content) ? doc.content : null;
 
   const [slides, setSlides] = useState<SlidePage[]>(initialSlides);
+  const [customHtml, setCustomHtml] = useState<string | null>(initialCustomHtml);
   const [idx, setIdx] = useState(0);
   const [editorMode, setEditorMode] = useState<SlideEditorMode>("visual");
   const [sourceFormat, setSourceFormat] = useState<SourceFormat>("json");
@@ -98,9 +102,16 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   const [showPresentNotes, setShowPresentNotes] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportNotice, setExportNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving">("saved");
+  const [historyState, setHistoryState] = useState<{ past: SlidePage[][]; future: SlidePage[][] }>({
+    past: [],
+    future: [],
+  });
 
   const slidesRef = useRef<SlidePage[]>(slides);
   slidesRef.current = slides;
+  const customHtmlRef = useRef<string | null>(customHtml);
+  customHtmlRef.current = customHtml;
   const docIdRef = useRef(doc.id);
   const prevReadOnlyRef = useRef(readOnly);
   const saveTimerRef = useRef<number | null>(null);
@@ -117,6 +128,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         targetDocId,
         customContent !== undefined ? { slides: payload, content: customContent } : { slides: payload },
       );
+      setSaveStatus("saved");
     },
     [updateDocOptimistic],
   );
@@ -134,13 +146,20 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       }
       docIdRef.current = doc.id;
       prevReadOnlyRef.current = readOnly;
+      const nextCustomHtml =
+        typeof doc.content === "string" && /<section[\s>]/i.test(doc.content) ? doc.content : null;
       setSlides(incoming);
+      setCustomHtml(nextCustomHtml);
       setIdx(0);
       setPresenting(false);
       setExportNotice(null);
       setSourceError(null);
+      setHistoryState({ past: [], future: [] });
+      setSaveStatus("saved");
       setSourceDraft(
-        sourceFormat === "json" ? JSON.stringify(incoming, null, 2) : slidesToSemanticHtml(incoming),
+        sourceFormat === "json"
+          ? JSON.stringify(incoming, null, 2)
+          : nextCustomHtml ?? slidesToSemanticHtml(incoming),
       );
       return;
     }
@@ -172,11 +191,15 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     setDocsSelectionLabel(`第 ${safeIdx + 1} / ${slides.length} 页`);
   }, [safeIdx, slides.length, setDocsSelectionLabel]);
 
-  // Keep sourceDraft refreshed when switching into source mode or changing format
+  // Keep sourceDraft refreshed when switching into source mode or changing format, preserving custom HTML
   useEffect(() => {
     if (editorMode === "source") {
       setSourceError(null);
-      setSourceDraft(sourceFormat === "json" ? JSON.stringify(slidesRef.current, null, 2) : slidesToSemanticHtml(slidesRef.current));
+      setSourceDraft(
+        sourceFormat === "json"
+          ? JSON.stringify(slidesRef.current, null, 2)
+          : customHtmlRef.current ?? slidesToSemanticHtml(slidesRef.current),
+      );
     }
   }, [editorMode, sourceFormat]);
 
@@ -200,8 +223,19 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   }, [presenting]);
 
   const scheduleSaveSlides = useCallback(
-    (nextSlides: SlidePage[], immediate = false, customContent?: string) => {
+    (nextSlides: SlidePage[], immediate = false, customContent?: string, recordHistory = true) => {
       if (readOnly) return;
+      if (recordHistory) {
+        const prevSnapshot = slidesRef.current;
+        setHistoryState((h) => ({
+          past: [...h.past.slice(-39), prevSnapshot],
+          future: [],
+        }));
+      }
+      if (customContent !== undefined) {
+        setCustomHtml(customContent);
+        customHtmlRef.current = customContent;
+      }
       setSlides(nextSlides);
       slidesRef.current = nextSlides;
       if (immediate) {
@@ -209,6 +243,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         return;
       }
       dirtyRef.current = true;
+      setSaveStatus("saving");
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       const targetDocId = doc.id;
       saveTimerRef.current = window.setTimeout(() => {
@@ -218,10 +253,33 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           targetDocId,
           customContent !== undefined ? { slides: slidesRef.current, content: customContent } : { slides: slidesRef.current },
         );
+        setSaveStatus("saved");
       }, 240);
     },
     [doc.id, flushSave, readOnly, updateDocOptimistic],
   );
+
+  const handleUndo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.past.length === 0) return h;
+      const prev = h.past[h.past.length - 1]!;
+      const cur = slidesRef.current;
+      scheduleSaveSlides(prev, false, undefined, false);
+      return { past: h.past.slice(0, -1), future: [cur, ...h.future.slice(0, 39)] };
+    });
+  }, [readOnly, scheduleSaveSlides]);
+
+  const handleRedo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0]!;
+      const cur = slidesRef.current;
+      scheduleSaveSlides(next, false, undefined, false);
+      return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
+    });
+  }, [readOnly, scheduleSaveSlides]);
 
   const patchSlide = (patch: Partial<SlidePage>) => {
     if (readOnly) return;
@@ -358,6 +416,39 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           <span className="tp-tabular text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
             共 {slides.length} 页 · 16:9
           </span>
+          {!readOnly ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="撤销"
+                disabled={historyState.past.length === 0}
+                onClick={handleUndo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                title="重做"
+                disabled={historyState.future.length === 0}
+                onClick={handleRedo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Redo2 size={13} />
+              </button>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
+                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
+                }}
+              >
+                {saveStatus === "saving" ? "保存中…" : "已保存"}
+              </span>
+            </div>
+          ) : null}
           {exportNotice ? (
             <span
               className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
@@ -584,7 +675,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         {editorMode === "visual" ? (
           <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-6" style={{ background: "var(--bg-subtle)" }}>
             <div
-              className="mx-auto flex w-full max-w-[780px] flex-col justify-between rounded-[16px] p-10"
+              className="mx-auto flex w-full max-w-[780px] flex-col justify-between overflow-hidden rounded-[16px] p-10"
               style={{
                 aspectRatio: "16 / 9",
                 background: "var(--bg-canvas)",
@@ -592,14 +683,14 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              <div className="flex flex-1 flex-col justify-center">
+              <div className="flex min-h-0 flex-1 flex-col">
                 <input
                   type="text"
                   value={current.title}
                   readOnly={readOnly}
                   onChange={(e) => patchSlide({ title: e.target.value })}
                   placeholder="输入幻灯片主标题…"
-                  className="w-full border-0 bg-transparent outline-none"
+                  className="w-full shrink-0 border-0 bg-transparent outline-none"
                   style={{ fontSize: 28, fontWeight: 700, letterSpacing: "-0.025em", color: "var(--ink-primary)" }}
                 />
                 <input
@@ -608,16 +699,15 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   readOnly={readOnly}
                   onChange={(e) => patchSlide({ subtitle: e.target.value })}
                   placeholder={readOnly ? "" : "添加副标题或核心摘要…"}
-                  className="mt-2 w-full border-0 bg-transparent outline-none"
+                  className="mt-2 w-full shrink-0 border-0 bg-transparent outline-none"
                   style={{ fontSize: 15, color: "var(--ink-tertiary)" }}
                 />
                 <textarea
-                  rows={5}
                   value={current.bullets.join("\n")}
                   readOnly={readOnly}
                   onChange={(e) => patchSlide({ bullets: e.target.value.split("\n") })}
                   placeholder={readOnly ? "" : "每行一条要点…"}
-                  className="mt-6 w-full resize-none border-0 bg-transparent outline-none"
+                  className="mt-5 min-h-[80px] w-full flex-1 resize-none overflow-y-auto border-0 bg-transparent outline-none"
                   style={{ fontSize: 15.5, lineHeight: 1.85, color: "var(--ink-secondary)" }}
                 />
               </div>
@@ -790,33 +880,45 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           {/* Center 16:9 Stage */}
           <div className="flex flex-1 min-h-0 flex-col items-center justify-center gap-4 py-4">
             <div
-              className="flex w-full max-w-[1120px] flex-col justify-between rounded-[20px] p-14"
+              className="flex w-full max-w-[1120px] flex-col justify-between overflow-hidden rounded-[20px] p-14"
               style={{
                 aspectRatio: "16 / 9",
                 maxHeight: "76vh",
-                background: "linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%)",
-                color: "#0F172A",
+                background: isDark
+                  ? "linear-gradient(180deg, #161822 0%, #10121A 100%)"
+                  : "linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%)",
+                color: isDark ? "#F8FAFC" : "#0F172A",
+                border: isDark ? "1px solid rgba(255,255,255,0.10)" : "none",
                 boxShadow: "0 30px 90px rgba(0,0,0,0.65)",
               }}
             >
-              <div className="flex items-center justify-between text-[12px] uppercase tracking-widest" style={{ color: "#64748B" }}>
+              <div
+                className="flex items-center justify-between text-[12px] uppercase tracking-widest"
+                style={{ color: isDark ? "#94A3B8" : "#64748B" }}
+              >
                 <span>{doc.title}</span>
                 <span className="tp-tabular font-semibold">
                   {String(safeIdx + 1).padStart(2, "0")} / {String(slides.length).padStart(2, "0")}
                 </span>
               </div>
 
-              <div className="my-auto py-4">
+              <div className="my-auto min-h-0 overflow-y-auto py-4">
                 <h1 className="m-0" style={{ fontSize: "clamp(28px, 3.6vw, 48px)", fontWeight: 700, letterSpacing: "-0.025em", lineHeight: 1.18 }}>
                   {current.title}
                 </h1>
                 {current.subtitle ? (
-                  <p className="mt-3 mb-0" style={{ fontSize: "clamp(16px, 1.7vw, 22px)", color: "#475569", lineHeight: 1.5 }}>
+                  <p
+                    className="mt-3 mb-0"
+                    style={{ fontSize: "clamp(16px, 1.7vw, 22px)", color: isDark ? "#94A3B8" : "#475569", lineHeight: 1.5 }}
+                  >
                     {current.subtitle}
                   </p>
                 ) : null}
                 {current.bullets.filter((b) => b.trim()).length > 0 ? (
-                  <ul className="mt-8 flex flex-col gap-3.5 pl-6" style={{ fontSize: "clamp(16px, 1.6vw, 21px)", color: "#1E293B", lineHeight: 1.6 }}>
+                  <ul
+                    className="mt-8 flex flex-col gap-3.5 pl-6"
+                    style={{ fontSize: "clamp(16px, 1.6vw, 21px)", color: isDark ? "#E2E8F0" : "#1E293B", lineHeight: 1.6 }}
+                  >
                     {current.bullets
                       .filter((b) => b.trim().length > 0)
                       .map((b, bi) => (
@@ -826,7 +928,13 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                 ) : null}
               </div>
 
-              <div className="flex items-center justify-between pt-3 text-[11.5px]" style={{ borderTop: "1px solid #E2E8F0", color: "#94A3B8" }}>
+              <div
+                className="flex items-center justify-between pt-3 text-[11.5px]"
+                style={{
+                  borderTop: isDark ? "1px solid rgba(255,255,255,0.12)" : "1px solid #E2E8F0",
+                  color: isDark ? "#64748B" : "#94A3B8",
+                }}
+              >
                 <span>3pace Keynote Mode</span>
                 <span>← / → 切换页面 · Esc 退出</span>
               </div>

@@ -1,4 +1,4 @@
-import type { LocalFileNode, MountedFolder } from "@3pace/shared";
+import type { DocKind, LocalFileNode, MountedFolder } from "@3pace/shared";
 import { Button, IconButton, SplitPane, cn } from "@3pace/ui";
 import {
   ArrowLeft,
@@ -9,13 +9,15 @@ import {
   MessageSquareShare,
   PanelLeft,
   Trash2,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
-import { BoardEditor, SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
+import { SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
+import { BoardEditor } from "./docs/BoardEditor.tsx";
 import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { CodeInteractiveEditor } from "./docs/CodeInteractiveEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
@@ -26,7 +28,7 @@ import { MediaDirectorStudio } from "./docs/MediaDirectorStudio.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
-import { DOC_KIND_LABEL } from "./docs/docTemplates.ts";
+import { DOC_KIND_LABEL, getDefaultDocCreatePayload } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -60,7 +62,6 @@ export function DocsWorkspaceView() {
     setCapsuleDetached,
     sendMessage,
     updateDocOptimistic,
-    createNewDoc,
     refreshSnapshot,
   } = useAppState();
 
@@ -72,8 +73,19 @@ export function DocsWorkspaceView() {
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState<{ tone: "err" | "info"; text: string } | null>(null);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
+  const titleTimerRef = useRef<number | null>(null);
+  const pendingTitleRef = useRef<{ docId: string; title: string } | null>(null);
+
+  const showWorkspaceNotice = useCallback((tone: "err" | "info", text: string) => {
+    setWorkspaceNotice({ tone, text });
+    window.setTimeout(() => {
+      setWorkspaceNotice((curr) => (curr?.text === text ? null : curr));
+    }, 3600);
+  }, []);
 
   // When a local file is opened from outside (e.g. RightDock or DocsLeftTree), leave card wall
   useEffect(() => {
@@ -92,6 +104,105 @@ export function DocsWorkspaceView() {
   }, [activeDocId, activeLocalFile]);
 
   const activeDoc = snapshot.docs.find((d) => d.id === activeDocId) ?? snapshot.docs[0];
+  const [titleDraft, setTitleDraft] = useState(activeDoc?.title ?? "");
+
+  const flushTitleEdit = useCallback(() => {
+    if (titleTimerRef.current !== null) {
+      window.clearTimeout(titleTimerRef.current);
+      titleTimerRef.current = null;
+    }
+    const pending = pendingTitleRef.current;
+    pendingTitleRef.current = null;
+    if (pending) {
+      void updateDocOptimistic(pending.docId, { title: pending.title });
+    }
+  }, [updateDocOptimistic]);
+
+  useEffect(() => {
+    flushTitleEdit();
+    setConfirmDeleteDoc(false);
+    setTitleDraft(activeDoc?.title ?? "");
+  }, [activeDoc?.id, flushTitleEdit]);
+
+  useEffect(() => {
+    if (!pendingTitleRef.current && activeDoc && activeDoc.title !== titleDraft) {
+      setTitleDraft(activeDoc.title);
+    }
+  }, [activeDoc?.title]);
+
+  useEffect(() => {
+    return () => {
+      if (titleTimerRef.current !== null) {
+        window.clearTimeout(titleTimerRef.current);
+        titleTimerRef.current = null;
+      }
+      const pending = pendingTitleRef.current;
+      pendingTitleRef.current = null;
+      if (pending) {
+        void updateDocOptimistic(pending.docId, { title: pending.title });
+      }
+    };
+  }, [updateDocOptimistic]);
+
+  const handleTitleChange = (nextTitle: string) => {
+    if (!activeDoc || activeDocReadOnly) return;
+    setTitleDraft(nextTitle);
+    pendingTitleRef.current = { docId: activeDoc.id, title: nextTitle };
+    if (titleTimerRef.current !== null) {
+      window.clearTimeout(titleTimerRef.current);
+    }
+    titleTimerRef.current = window.setTimeout(() => {
+      titleTimerRef.current = null;
+      const pending = pendingTitleRef.current;
+      pendingTitleRef.current = null;
+      if (pending) {
+        void updateDocOptimistic(pending.docId, { title: pending.title });
+      }
+    }, 350);
+  };
+
+  const handleOpenExternalLocalFile = useCallback(
+    async (absPath: string) => {
+      const desktopBridge = window.threePaceDesktop as
+        | (typeof window.threePaceDesktop & { openPath?: (p: string) => Promise<boolean> })
+        | undefined;
+      if (typeof desktopBridge?.openPath === "function") {
+        const ok = await desktopBridge.openPath(absPath).catch(() => false);
+        if (ok) return;
+      }
+      if (typeof window.threePace?.revealInFinder === "function") {
+        const ok = await window.threePace.revealInFinder(absPath).catch(() => false);
+        if (ok) return;
+      }
+      try {
+        const res = await fetch(`${API_ORIGIN}/api/fs/open-path`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: absPath }),
+        });
+        if (!res.ok) {
+          showWorkspaceNotice("err", "无法外部打开该文件，请在桌面客户端中操作");
+        }
+      } catch {
+        showWorkspaceNotice("err", "无法外部打开该文件，请检查本机服务连接");
+      }
+    },
+    [showWorkspaceNotice],
+  );
+
+  const handleCreateFromEmpty = useCallback(
+    async (kind: DocKind) => {
+      const payload = getDefaultDocCreatePayload(kind);
+      const created = await desktopApi.createDoc(payload);
+      await refreshSnapshot();
+      if (created?.id) {
+        setOpenedFolderId(null);
+        openDocInWorkspace(created.id);
+        setInWall(false);
+      }
+    },
+    [openDocInWorkspace, refreshSnapshot],
+  );
   const activeFolder = useMemo(
     () =>
       snapshot.mountedFolders.find((f) => f.id === (activeLocalFile?.folderId ?? openedFolderId)) ?? null,
@@ -184,7 +295,7 @@ export function DocsWorkspaceView() {
 
   const handleDeleteActiveDoc = async () => {
     if (!activeDoc || activeDocIsRemote || deletingDoc) return;
-    if (!window.confirm(`确定删除文档「${activeDoc.title}」吗？此操作无法撤销。`)) return;
+    setConfirmDeleteDoc(false);
     setDeletingDoc(true);
     try {
       const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(activeDoc.id)}`, {
@@ -194,8 +305,10 @@ export function DocsWorkspaceView() {
         await refreshSnapshot();
         setInWall(true);
       } else {
-        window.alert("删除文档失败，请稍后重试");
+        showWorkspaceNotice("err", "删除文档失败，请稍后重试");
       }
+    } catch {
+      showWorkspaceNotice("err", "删除文档失败，无法连接本机服务");
     } finally {
       setDeletingDoc(false);
     }
@@ -254,6 +367,27 @@ export function DocsWorkspaceView() {
                 />
               </div>
             </header>
+
+        {workspaceNotice ? (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
+            style={{
+              background: "var(--bg-subtle)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              color: workspaceNotice.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+            }}
+          >
+            <span>{workspaceNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setWorkspaceNotice(null)}
+              className="border-0 bg-transparent p-0 cursor-pointer"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <X size={12.5} />
+            </button>
+          </div>
+        ) : null}
 
             <div className="flex-1 overflow-y-auto px-8 py-6">
               <div className="mx-auto w-full max-w-[1040px]">
@@ -408,14 +542,17 @@ export function DocsWorkspaceView() {
                 <input
                   type="text"
                   aria-label="标题"
-                  value={activeDoc.title}
+                  value={titleDraft}
                   readOnly={activeDocReadOnly}
-                  onChange={(e) => {
-                    if (!activeDocReadOnly) {
-                      void updateDocOptimistic(activeDoc.id, { title: e.target.value });
+                  onChange={(e) => handleTitleChange(e.target.value)}
+                  onBlur={flushTitleEdit}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      flushTitleEdit();
+                      e.currentTarget.blur();
                     }
                   }}
-                  size={Math.max(4, Math.min(28, activeDoc.title.length + 2))}
+                  size={Math.max(4, Math.min(28, titleDraft.length + 2))}
                   className="min-w-0 shrink truncate rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-subtle)]"
                   style={{
                     fontSize: 14,
@@ -439,12 +576,7 @@ export function DocsWorkspaceView() {
                 type="button"
                 className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
                 style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
-                onClick={() =>
-                  void desktopApi.execProcess({
-                    command: `open "${activeLocalFile.node.absolutePath}"`,
-                    title: `打开 ${activeLocalFile.node.name}`,
-                  })
-                }
+                onClick={() => void handleOpenExternalLocalFile(activeLocalFile.node.absolutePath)}
               >
                 <ExternalLink size={13.5} strokeWidth={1.65} />
                 <span>外部打开</span>
@@ -484,17 +616,43 @@ export function DocsWorkspaceView() {
                   </button>
                 )}
                 {!activeDocIsRemote ? (
-                  <button
-                    type="button"
-                    disabled={deletingDoc}
-                    title="删除文档"
-                    className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)]"
-                    style={{ fontSize: 12, fontWeight: 450, color: "var(--ink-tertiary)" }}
-                    onClick={() => void handleDeleteActiveDoc()}
-                  >
-                    <Trash2 size={13} strokeWidth={1.65} />
-                    <span>删除</span>
-                  </button>
+                  confirmDeleteDoc ? (
+                    <div className="inline-flex h-7 items-center gap-1 rounded-[7px] px-1.5" style={{ background: "var(--bg-subtle)" }}>
+                      <span className="px-1 text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
+                        确认删除？
+                      </span>
+                      <button
+                        type="button"
+                        disabled={deletingDoc}
+                        onClick={() => void handleDeleteActiveDoc()}
+                        className="rounded px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer border-0"
+                        style={{ background: "var(--status-danger)" }}
+                      >
+                        {deletingDoc ? "删除中…" : "确认"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingDoc}
+                        onClick={() => setConfirmDeleteDoc(false)}
+                        className="rounded px-1.5 py-0.5 text-[11px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={deletingDoc}
+                      title="删除文档"
+                      className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)]"
+                      style={{ fontSize: 12, fontWeight: 450, color: "var(--ink-tertiary)" }}
+                      onClick={() => setConfirmDeleteDoc(true)}
+                    >
+                      <Trash2 size={13} strokeWidth={1.65} />
+                      <span>删除</span>
+                    </button>
+                  )
                 ) : null}
               </>
             ) : null}
@@ -518,6 +676,27 @@ export function DocsWorkspaceView() {
             ) : null}
           </div>
         </header>
+
+        {workspaceNotice ? (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
+            style={{
+              background: "var(--bg-subtle)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              color: workspaceNotice.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
+            }}
+          >
+            <span>{workspaceNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setWorkspaceNotice(null)}
+              className="border-0 bg-transparent p-0 cursor-pointer"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <X size={12.5} />
+            </button>
+          </div>
+        ) : null}
 
         {isCodeMode ? (
           <CodeIdeEditor
@@ -555,11 +734,11 @@ export function DocsWorkspaceView() {
               body="文档、表格、PDF 模板、代码与演示、UI 画布和媒体导演都放在这里，也可以挂载本地代码目录。"
               action={
                 <div className="flex flex-wrap justify-center gap-2">
-                  {(["doc", "sheet", "pdf_template", "slide", "design", "media"] as const).map((kind) => (
+                  {(["doc", "sheet", "pdf_template", "slide", "board", "design", "media"] as const).map((kind) => (
                     <Button
                       key={kind}
                       variant={kind === "doc" ? "primary" : "secondary"}
-                      onClick={() => void createNewDoc(kind, `未命名${KIND_LABEL[kind]}`)}
+                      onClick={() => void handleCreateFromEmpty(kind)}
                     >
                       新建{KIND_LABEL[kind]}
                     </Button>

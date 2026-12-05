@@ -7,12 +7,14 @@ import { SERVER_PORT } from "@3pace/shared";
 import { stopAllAiRuns } from "./ai/runner.ts";
 import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
+import { startCloudSyncLoop, stopCloudSyncLoop } from "./p2p/cloud-sync.ts";
 import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
 import { AssistantHeartbeatScheduler } from "./runtime/assistant-heartbeat.ts";
 import { ensureBundledToolingBackground } from "./runtime/im-plugins.ts";
 import { resumeInterruptedLoopsOnStartup, stopAllLoopTimers } from "./runtime/loop-engine.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
+import { closeAllTerminalSessions } from "./runtime/pty-sessions.ts";
 import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
 import { setUpdaterEventBroadcaster } from "./runtime/updater.ts";
@@ -127,6 +129,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   recoverInterruptedRunsOnStartup(store);
   resumeInterruptedLoopsOnStartup(store);
   hydrateWakeupWatchers(store);
+  startCloudSyncLoop(store);
   void p2p.start();
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
     ensureBundledToolingBackground(store.dataDir);
@@ -150,6 +153,8 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       stopAllAiRuns();
       stopAllLoopTimers();
       stopAllProcesses();
+      closeAllTerminalSessions();
+      stopCloudSyncLoop(store);
       stopAllWakeupWatchers();
       await p2p.close();
       await new Promise<void>((resolve) => {

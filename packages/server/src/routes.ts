@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -35,7 +36,7 @@ import {
 } from "./fs-ops.ts";
 import { getPublicCloudSyncConfig } from "./p2p/cloud-sync.ts";
 import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
-import type { P2pSyncCoordinator } from "./p2p/sync.ts";
+import { type P2pSyncCoordinator, resolveAuthorizedDocFriendIds } from "./p2p/sync.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
 import {
@@ -1416,9 +1417,20 @@ export function createRequestHandler(
         });
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/share"))) {
+        const preSnap = store.getSnapshot();
+        const prevDoc = preSnap.docs.find((d) => d.id === params!.docId);
+        const prevAuthorizedFriendIds = prevDoc ? resolveAuthorizedDocFriendIds(preSnap, prevDoc) : [];
         const shared = crud.shareDoc(params.docId!, body);
         if (shared.ok && shared.doc) {
+          const postSnap = store.getSnapshot();
+          const nextAuthorizedSet = new Set(resolveAuthorizedDocFriendIds(postSnap, shared.doc));
+          const revokedFriendIds = prevAuthorizedFriendIds.filter((fid) => !nextAuthorizedSet.has(fid));
           void p2pMiniApp.sync.pushDocUpdate(shared.doc).catch(() => {});
+          if (revokedFriendIds.length > 0) {
+            void p2pMiniApp.sync
+              .pushDocRevoke(shared.doc.id, revokedFriendIds, shared.doc.projectId ?? null)
+              .catch(() => {});
+          }
         }
         return sendJson(res, 200, shared);
       }
@@ -1455,6 +1467,27 @@ export function createRequestHandler(
         return sendJson(res, 200, deleted);
       }
 
+      if (method === "POST" && pathname === "/api/fs/open-path") {
+        const rawPath = typeof body.path === "string" ? body.path.trim() : "";
+        if (!rawPath) {
+          return sendJson(res, 400, { ok: false, error: "path is required" });
+        }
+        const expanded = rawPath.replace(/^~(?=\/|$)/, os.homedir());
+        const resolved = path.resolve(expanded);
+        assertNotProtectedAppBundle(resolved);
+        if (!fs.existsSync(resolved)) {
+          return sendJson(res, 404, { ok: false, error: `Path not found: ${resolved}` });
+        }
+        const openCmd =
+          process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
+        await new Promise<void>((resolve, reject) => {
+          execFile(openCmd, [resolved], { timeout: 10_000 }, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+        return sendJson(res, 200, { ok: true, path: resolved });
+      }
       if (method === "POST" && pathname === "/api/folders") return sendJson(res, 200, crud.createFolder(body));
       if (method === "PUT" && (params = matchPath(pathname, "/api/folders/:folderId/file"))) {
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);

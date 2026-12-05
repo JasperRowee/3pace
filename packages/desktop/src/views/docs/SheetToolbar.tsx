@@ -78,6 +78,7 @@ export type SheetViewMode = "table" | "kanban";
 
 export interface SheetToolbarProps {
   isDark?: boolean;
+  readOnly?: boolean;
   viewMode: SheetViewMode;
   onChangeViewMode: (mode: SheetViewMode) => void;
   coordLabel: string;
@@ -118,6 +119,7 @@ export function resolveCellDisplayFormat(cell: RichSheetCell): SheetDisplayForma
 
 export function SheetToolbar({
   isDark = false,
+  readOnly = false,
   viewMode,
   onChangeViewMode,
   coordLabel,
@@ -259,7 +261,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="撤销 (⌘Z)"
-            disabled={!canUndo}
+            disabled={readOnly || !canUndo}
             onClick={onUndo}
             className={iconBtnClass()}
           >
@@ -268,7 +270,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="重做 (⇧⌘Z)"
-            disabled={!canRedo}
+            disabled={readOnly || !canRedo}
             onClick={onRedo}
             className={iconBtnClass()}
           >
@@ -281,6 +283,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="加粗 (⌘B)"
+            disabled={readOnly}
             onClick={() => onApplyStyle({ bold: !primaryCell.bold })}
             className={iconBtnClass(Boolean(primaryCell.bold))}
           >
@@ -289,6 +292,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="斜体 (⌘I)"
+            disabled={readOnly}
             onClick={() => onApplyStyle({ italic: !primaryCell.italic })}
             className={iconBtnClass(Boolean(primaryCell.italic))}
           >
@@ -300,6 +304,7 @@ export function SheetToolbar({
             <button
               type="button"
               title="文字颜色"
+              disabled={readOnly}
               onClick={() => setOpenMenu((m) => (m === "textColor" ? null : "textColor"))}
               className={cn(iconBtnClass(openMenu === "textColor"), "flex-col gap-0")}
             >
@@ -358,6 +363,7 @@ export function SheetToolbar({
             <button
               type="button"
               title="填充颜色"
+              disabled={readOnly}
               onClick={() => setOpenMenu((m) => (m === "bgColor" ? null : "bgColor"))}
               className={cn(iconBtnClass(openMenu === "bgColor"), "flex-col gap-0")}
             >
@@ -423,6 +429,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="左对齐"
+            disabled={readOnly}
             onClick={() => onApplyStyle({ align: "left" })}
             className={iconBtnClass((primaryCell.align ?? "left") === "left")}
           >
@@ -431,6 +438,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="居中对齐"
+            disabled={readOnly}
             onClick={() => onApplyStyle({ align: "center" })}
             className={iconBtnClass(primaryCell.align === "center")}
           >
@@ -439,6 +447,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="右对齐"
+            disabled={readOnly}
             onClick={() => onApplyStyle({ align: "right" })}
             className={iconBtnClass(primaryCell.align === "right")}
           >
@@ -452,6 +461,7 @@ export function SheetToolbar({
             <button
               type="button"
               title="数字格式"
+              disabled={readOnly}
               onClick={() => setOpenMenu((m) => (m === "format" ? null : "format"))}
               className={actionChipClass(openMenu === "format")}
             >
@@ -492,6 +502,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="冻结/取消冻结首行"
+            disabled={readOnly}
             onClick={() => onToggleFreezeRow(!frozenFirstRow)}
             className={actionChipClass(frozenFirstRow)}
           >
@@ -503,6 +514,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="按当前列升序排序 (A→Z)"
+            disabled={readOnly}
             onClick={() => onSortCol("asc")}
             className={iconBtnClass()}
           >
@@ -511,6 +523,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="按当前列降序排序 (Z→A)"
+            disabled={readOnly}
             onClick={() => onSortCol("desc")}
             className={iconBtnClass()}
           >
@@ -520,12 +533,12 @@ export function SheetToolbar({
           {divider}
 
           {/* Row / Col Insert & Delete */}
-          <button type="button" title="在当前选区下方插入一行" onClick={onInsertRow} className={actionChipClass()}>
+          <button type="button" disabled={readOnly} title="在当前选区下方插入一行" onClick={onInsertRow} className={actionChipClass()}>
             <Plus size={11.5} />
             <Rows3 size={12} />
             <span>插入行</span>
           </button>
-          <button type="button" title="在当前选区右侧插入一列" onClick={onInsertCol} className={actionChipClass()}>
+          <button type="button" disabled={readOnly} title="在当前选区右侧插入一列" onClick={onInsertCol} className={actionChipClass()}>
             <Plus size={11.5} />
             <Columns3 size={12} />
             <span>插入列</span>
@@ -533,7 +546,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="删除选中行"
-            disabled={!canDeleteRow}
+            disabled={readOnly || !canDeleteRow}
             onClick={onDeleteSelectedRows}
             className={actionChipClass()}
           >
@@ -543,7 +556,7 @@ export function SheetToolbar({
           <button
             type="button"
             title="删除选中列"
-            disabled={!canDeleteCol}
+            disabled={readOnly || !canDeleteCol}
             onClick={onDeleteSelectedCols}
             className={actionChipClass()}
           >
@@ -567,7 +580,7 @@ export function SheetToolbar({
           />
           <button
             type="button"
-            disabled={importing}
+            disabled={readOnly || importing}
             title="导入 .xlsx 或 .csv 文件"
             onClick={() => fileInputRef.current?.click()}
             className={actionChipClass()}
@@ -637,13 +650,19 @@ export function SheetToolbar({
         <input
           ref={formulaInputRef}
           type="text"
+          readOnly={readOnly}
           value={formulaValue}
           onFocus={() => {
+            if (readOnly) return;
             formulaHandledRef.current = false;
             onFormulaFocus();
           }}
-          onChange={(e) => onFormulaChange(e.target.value)}
+          onChange={(e) => {
+            if (readOnly) return;
+            onFormulaChange(e.target.value);
+          }}
           onBlur={() => {
+            if (readOnly) return;
             if (formulaHandledRef.current) {
               formulaHandledRef.current = false;
               return;
@@ -651,6 +670,7 @@ export function SheetToolbar({
             onFormulaCommit(false);
           }}
           onKeyDown={(e) => {
+            if (readOnly) return;
             if (e.key === "Enter" && !e.nativeEvent.isComposing) {
               e.preventDefault();
               formulaHandledRef.current = true;

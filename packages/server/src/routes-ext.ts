@@ -83,6 +83,14 @@ import {
   getThreadTerminalActivities,
   recordTerminalActivity,
 } from "./runtime/process-runner.ts";
+import {
+  closeTerminalSession,
+  createTerminalSession,
+  listTerminalSessions,
+  readTerminalOutput,
+  signalTerminalSession,
+  writeTerminalSession,
+} from "./runtime/pty-sessions.ts";
 import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import {
@@ -870,6 +878,18 @@ export async function handleExtendedGetRoute(
   // v0.3.0 Optional Self-Hosted Cloud Sync GET routes
   if (cleanPath === "/api/cloud-sync/config") {
     return { handled: true, status: 200, payload: { ok: true, config: getPublicCloudSyncConfig(store) } };
+  }
+
+  // v0.3.1 Stateful PTY Interactive Terminal GET routes
+  if (cleanPath === "/api/ide/terminal/sessions") {
+    return { handled: true, status: 200, payload: listTerminalSessions() };
+  }
+  const ptyOutputMatch = cleanPath?.match(/^\/api\/ide\/terminal\/sessions\/([^/]+)\/output$/);
+  if (ptyOutputMatch?.[1]) {
+    const id = decodeURIComponent(ptyOutputMatch[1]);
+    const sinceSeq = Number(searchParams?.get("sinceSeq") ?? "0") || 0;
+    const res = readTerminalOutput(id, sinceSeq);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
   return { handled: false };
@@ -2319,6 +2339,36 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/cloud-sync/sync-now") {
     const result = await runCloudSyncNow(store);
     return { handled: true, status: 200, payload: result };
+  }
+
+  // v0.3.1 Stateful PTY Interactive Terminal mutation routes
+  if (method === "POST" && pathname === "/api/ide/terminal/sessions") {
+    const res = createTerminalSession({
+      ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+      ...(typeof body.cols === "number" ? { cols: body.cols } : {}),
+      ...(typeof body.rows === "number" ? { rows: body.rows } : {}),
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const ptyWriteParams = method === "POST" ? matchPath(pathname, "/api/ide/terminal/sessions/:id/write") : null;
+  if (ptyWriteParams?.id) {
+    const data = typeof body.data === "string" ? body.data : "";
+    const res = writeTerminalSession(decodeURIComponent(ptyWriteParams.id), data);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  const ptySignalParams = method === "POST" ? matchPath(pathname, "/api/ide/terminal/sessions/:id/signal") : null;
+  if (ptySignalParams?.id) {
+    const signal = String(body.signal ?? "SIGINT").toUpperCase() as "SIGINT" | "SIGTERM";
+    const res = signalTerminalSession(decodeURIComponent(ptySignalParams.id), signal);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const ptyDeleteParams = method === "DELETE" ? matchPath(pathname, "/api/ide/terminal/sessions/:id") : null;
+  if (ptyDeleteParams?.id) {
+    const res = closeTerminalSession(decodeURIComponent(ptyDeleteParams.id));
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
   return { handled: false };

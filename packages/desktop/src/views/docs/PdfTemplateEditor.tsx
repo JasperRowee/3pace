@@ -9,7 +9,9 @@ import {
   Plus,
   RectangleHorizontal,
   RectangleVertical,
+  Redo2,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -26,21 +28,118 @@ import {
   type PdfTemplateData,
   type PdfTemplatePresetId,
 } from "./docTemplates.ts";
+import { useDocEditorHistory } from "./useDocEditorHistory.ts";
+
+function NumericDraftInput({
+  value,
+  min,
+  max,
+  disabled,
+  className,
+  onCommit,
+}: {
+  value: number;
+  min?: number;
+  max?: number;
+  disabled?: boolean;
+  className?: string;
+  onCommit: (next: number) => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => String(value));
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  const clamp = (n: number) => {
+    let out = n;
+    if (min !== undefined && out < min) out = min;
+    if (max !== undefined && out > max) out = max;
+    return out;
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      disabled={disabled}
+      value={focused ? draft : String(value)}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(String(value));
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        // Allow empty, minus (if min allows), digits, and single decimal point
+        if (!/^-?\d*\.?\d*$/.test(raw)) return;
+        setDraft(raw);
+        if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+        const parsed = Number.parseFloat(raw);
+        if (Number.isFinite(parsed)) {
+          onCommit(clamp(parsed));
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = Number.parseFloat(draft);
+        const finalVal = Number.isFinite(parsed) ? clamp(parsed) : clamp(0);
+        setDraft(String(finalVal));
+        if (finalVal !== value) {
+          onCommit(finalVal);
+        }
+      }}
+      className={className}
+    />
+  );
+}
 
 export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
   const isDark = theme === "dark";
 
-  const [data, setData] = useState<PdfTemplateData>(() => parsePdfTemplateData(doc.content, doc.title));
   const [exporting, setExporting] = useState(false);
   const [exportNotice, setExportNotice] = useState<{ tone: "ok" | "err"; text: string; savedPath?: string } | null>(null);
-  const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
+  const [pendingPreset, setPendingPreset] = useState<PdfTemplatePresetId | null>(null);
+  const [hasModifiedFields, setHasModifiedFields] = useState(false);
+  const [sheetSize, setSheetSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   const docIdRef = useRef(doc.id);
   const lastCommittedRef = useRef(doc.content);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+
+  const handlePersist = useCallback(
+    (nextData: PdfTemplateData) => {
+      const serialized = JSON.stringify(nextData, null, 2);
+      lastCommittedRef.current = serialized;
+      return updateDocOptimistic(docIdRef.current, { content: serialized });
+    },
+    [updateDocOptimistic],
+  );
+
+  const initialParsed = useMemo(() => parsePdfTemplateData(doc.content, doc.title), []);
+  const {
+    value: data,
+    setValue: setHistoryData,
+    undo,
+    redo,
+    canUndo,
+    canRedo,
+    saveStatus,
+    reset: resetHistory,
+    flush: flushHistory,
+    handleKeyDown: handleHistoryKeyDown,
+  } = useDocEditorHistory<PdfTemplateData>(initialParsed, {
+    maxSteps: 50,
+    debounceMs: 220,
+    readOnly,
+    onCommit: handlePersist,
+  });
+
   const dataRef = useRef(data);
   dataRef.current = data;
-  const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setDocsSelectionLabel("A4 PDF 模板");
@@ -49,70 +148,62 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   // Sync on doc switch or external update
   useEffect(() => {
     if (docIdRef.current !== doc.id) {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-        if (!readOnly) {
-          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(dataRef.current, null, 2) });
-        }
-      }
+      flushHistory();
       docIdRef.current = doc.id;
       lastCommittedRef.current = doc.content;
-      setData(parsePdfTemplateData(doc.content, doc.title));
+      resetHistory(parsePdfTemplateData(doc.content, doc.title), "saved");
       setExportNotice(null);
-      setSaveState("saved");
+      setPendingPreset(null);
+      setHasModifiedFields(false);
       return;
     }
-    if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
+    if (doc.content !== lastCommittedRef.current && saveStatus !== "saving") {
       lastCommittedRef.current = doc.content;
-      setData(parsePdfTemplateData(doc.content, doc.title));
+      resetHistory(parsePdfTemplateData(doc.content, doc.title), "saved");
+      setHasModifiedFields(false);
     }
-  }, [doc.id, doc.content, doc.title, readOnly, updateDocOptimistic]);
+  }, [doc.id, doc.content, doc.title, flushHistory, resetHistory, saveStatus]);
 
-  // Flush pending save on unmount
+  // Measure A4 preview sheet for dashed page-break guides
   useEffect(() => {
-    return () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-        if (!readOnly) {
-          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(dataRef.current, null, 2) });
-        }
-      }
+    const el = sheetRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      setSheetSize({ width: el.clientWidth, height: el.scrollHeight });
     };
-  }, [readOnly, updateDocOptimistic]);
+    updateSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [data.landscape, data.items.length, data.summaryText, data.notes]);
 
   const commitData = useCallback(
     (updater: (prev: PdfTemplateData) => PdfTemplateData) => {
       if (readOnly) return;
-      setData((prev) => {
-        const next = updater(prev);
-        const serialized = JSON.stringify(next, null, 2);
-        lastCommittedRef.current = serialized;
-        setSaveState("saving");
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-        }
-        const targetDocId = doc.id;
-        saveTimerRef.current = window.setTimeout(() => {
-          saveTimerRef.current = null;
-          void updateDocOptimistic(targetDocId, { content: serialized }).finally(() => {
-            if (saveTimerRef.current === null) setSaveState("saved");
-          });
-        }, 220);
-        return next;
-      });
+      setHasModifiedFields(true);
+      setHistoryData(updater);
     },
-    [doc.id, readOnly, updateDocOptimistic],
+    [readOnly, setHistoryData],
   );
 
-  const handleSwitchPreset = (preset: PdfTemplatePresetId) => {
-    if (readOnly || preset === data.preset) return;
+  const applyPresetSwitch = (preset: PdfTemplatePresetId) => {
     const fresh = createPdfTemplatePreset(preset);
-    commitData((prev) => ({
+    setPendingPreset(null);
+    setHasModifiedFields(false);
+    setHistoryData((prev) => ({
       ...fresh,
       landscape: prev.landscape,
     }));
+  };
+
+  const handleSwitchPreset = (preset: PdfTemplatePresetId) => {
+    if (readOnly || preset === data.preset) return;
+    if (hasModifiedFields) {
+      setPendingPreset(preset);
+      return;
+    }
+    applyPresetSwitch(preset);
   };
 
   const handleAddItem = () => {
@@ -173,12 +264,29 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const totals = useMemo(() => computePdfTotals(data), [data]);
   const isWeekly = data.preset === "weekly_report";
 
+  const singlePageHeightPx =
+    sheetSize.width > 0 ? sheetSize.width * (data.landscape ? 210 / 297 : 297 / 210) : 0;
+  const pageBreakOffsets = useMemo(() => {
+    if (singlePageHeightPx <= 0 || sheetSize.height <= singlePageHeightPx + 6) return [];
+    const offsets: number[] = [];
+    for (let y = singlePageHeightPx; y < sheetSize.height - 6; y += singlePageHeightPx) {
+      offsets.push(Math.round(y));
+    }
+    return offsets;
+  }, [singlePageHeightPx, sheetSize.height]);
+
   const fieldLabelClass = "block mb-1 text-[11px] font-medium";
   const inputClass =
     "tp-input w-full text-[12.5px] h-[30px] px-2.5";
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div
+      className="flex flex-1 min-h-0 flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+      onKeyDown={(e) => {
+        handleHistoryKeyDown(e);
+      }}
+    >
       {/* Top Studio Bar: 1-click Template Switcher + Orientation + Export Vector PDF */}
       <div
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2"
@@ -261,6 +369,31 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
               <span>横向 A4</span>
             </button>
           </div>
+          {/* Undo / Redo */}
+          {!readOnly ? (
+            <div className="ml-1 inline-flex items-center gap-0.5">
+              <button
+                type="button"
+                title="撤销 (⌘Z)"
+                disabled={!canUndo}
+                onClick={undo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Undo2 size={13.5} />
+              </button>
+              <button
+                type="button"
+                title="重做 (⇧⌘Z)"
+                disabled={!canRedo}
+                onClick={redo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Redo2 size={13.5} />
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {/* Right: Save state + Export Vector PDF */}
@@ -290,10 +423,10 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
           ) : (
             <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
               <span
-                className={cn("inline-block h-1.5 w-1.5 rounded-full", saveState === "saving" && "animate-pulse")}
-                style={{ background: saveState === "saved" ? "var(--status-online)" : "#1A73E8" }}
+                className={cn("inline-block h-1.5 w-1.5 rounded-full", saveStatus === "saving" && "animate-pulse")}
+                style={{ background: saveStatus === "saving" ? "#1A73E8" : "var(--status-online)" }}
               />
-              {saveState === "saved" ? "已自动保存" : "保存中…"}
+              {saveStatus === "saving" ? "保存中…" : "已保存"}
             </span>
           )}
 
@@ -304,14 +437,52 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         </div>
       </div>
 
+      {/* Inline Preset Switch Confirmation Bar */}
+      {pendingPreset ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-3 px-4 py-2 text-[12px]"
+          style={{
+            background: isDark ? "rgba(234, 179, 8, 0.14)" : "#FEFCE8",
+            borderBottom: isDark ? "1px solid rgba(234, 179, 8, 0.28)" : "1px solid #FDE68A",
+            color: isDark ? "#FDE047" : "#854D0E",
+          }}
+        >
+          <span>
+            当前表单已有修改，切换到「{PDF_PRESET_META.find((p) => p.id === pendingPreset)?.label ?? pendingPreset}」模板将替换现有字段（可随时 ⌘Z 撤销）。
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPendingPreset(null)}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer border-0"
+              style={{
+                background: isDark ? "rgba(255,255,255,0.08)" : "#FFFFFF",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPresetSwitch(pendingPreset)}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-white cursor-pointer border-0"
+              style={{ background: "#D97706" }}
+            >
+              确认切换
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Split-Pane Studio: Left Structured Form | Right A4 Vector Live Preview */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left Pane: Clean Structured Form */}
+      <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
+        {/* Left Pane: Responsive Structured Form */}
         <aside
-          className="flex w-[420px] shrink-0 flex-col overflow-y-auto px-5 py-4"
+          className="flex w-full max-h-[45vh] lg:max-h-none lg:w-[380px] xl:w-[420px] shrink-0 flex-col overflow-y-auto px-5 py-4"
           style={{
             background: "var(--bg-panel)",
             borderRight: "0.5px solid var(--edge-hairline)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
           }}
         >
           <div className="flex flex-col gap-5 pb-8">
@@ -391,16 +562,12 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                     </label>
                     <label>
                       <span className={fieldLabelClass} style={{ color: "var(--ink-tertiary)" }}>税率 (%)</span>
-                      <input
-                        type="number"
+                      <NumericDraftInput
                         min={0}
                         max={100}
-                        step={0.5}
                         disabled={readOnly}
                         value={data.taxRate}
-                        onChange={(e) =>
-                          commitData((p) => ({ ...p, taxRate: Math.max(0, Number(e.target.value) || 0) }))
-                        }
+                        onCommit={(val) => commitData((p) => ({ ...p, taxRate: val }))}
                         className={cn(inputClass, "tp-tabular")}
                       />
                     </label>
@@ -555,13 +722,12 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                     {isWeekly ? (
                       <div className="flex items-center gap-2">
                         <span className="text-[11px]" style={{ color: "var(--ink-tertiary)" }}>完成进度 (%)</span>
-                        <input
-                          type="number"
+                        <NumericDraftInput
                           min={0}
                           max={100}
                           disabled={readOnly}
                           value={item.qty}
-                          onChange={(e) => handleUpdateItem(item.id, { qty: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })}
+                          onCommit={(val) => handleUpdateItem(item.id, { qty: val })}
                           className="tp-input tp-tabular h-7 w-20 px-2 text-right text-[12px]"
                         />
                       </div>
@@ -569,25 +735,21 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                       <div className="grid grid-cols-3 gap-2 items-end">
                         <label>
                           <span className="block mb-0.5 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>数量</span>
-                          <input
-                            type="number"
+                          <NumericDraftInput
                             min={0}
-                            step="any"
                             disabled={readOnly}
                             value={item.qty}
-                            onChange={(e) => handleUpdateItem(item.id, { qty: Number(e.target.value) || 0 })}
+                            onCommit={(val) => handleUpdateItem(item.id, { qty: val })}
                             className="tp-input tp-tabular h-7 w-full px-2 text-right text-[12px]"
                           />
                         </label>
                         <label>
                           <span className="block mb-0.5 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>单价</span>
-                          <input
-                            type="number"
+                          <NumericDraftInput
                             min={0}
-                            step="any"
                             disabled={readOnly}
                             value={item.unitPrice}
-                            onChange={(e) => handleUpdateItem(item.id, { unitPrice: Number(e.target.value) || 0 })}
+                            onCommit={(val) => handleUpdateItem(item.id, { unitPrice: val })}
                             className="tp-input tp-tabular h-7 w-full px-2 text-right text-[12px]"
                           />
                         </label>
@@ -685,12 +847,13 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
             <span>矢量实时预览（所见即所得）</span>
           </div>
 
-          {/* True A4 Aspect-Ratio Vector Sheet */}
+          {/* True A4 Aspect-Ratio Vector Sheet with Dashed Page-Break Guides */}
           <div
-            className="flex shrink-0 flex-col justify-between rounded-[3px] bg-white text-[#111827]"
+            ref={sheetRef}
+            className="relative flex shrink-0 flex-col justify-between rounded-[3px] bg-white text-[#111827]"
             style={{
               width: data.landscape ? "min(100%, 840px)" : "min(100%, 640px)",
-              aspectRatio: data.landscape ? "297 / 210" : "210 / 297",
+              minHeight: singlePageHeightPx > 0 ? singlePageHeightPx : data.landscape ? 594 : 905,
               padding: "44px 46px 36px",
               boxShadow: isDark
                 ? "0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.08)"
@@ -698,6 +861,28 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
               fontFamily: '"PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
             }}
           >
+            {pageBreakOffsets.map((topPx, idx) => (
+              <div
+                key={`pb-${idx}`}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
+                style={{
+                  top: topPx,
+                  borderTop: "1.5px dashed rgba(26, 115, 232, 0.55)",
+                }}
+              >
+                <span
+                  className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
+                  style={{
+                    background: "#EFF6FF",
+                    color: "#1D4ED8",
+                    border: "0.5px solid rgba(29, 78, 216, 0.25)",
+                  }}
+                >
+                  A4 分页参考线 · 第 {idx + 1} / {idx + 2} 页
+                </span>
+              </div>
+            ))}
             <div>
               {/* Sheet Header */}
               <div

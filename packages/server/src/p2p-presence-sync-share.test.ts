@@ -400,7 +400,7 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
     });
     expect(privRes.status).toBe(200);
 
-    // 1. Create a project-scoped MiniApp on Peer A -> automatically pushes to Peer B
+    // 1. Create a shared project-scoped MiniApp on Peer A -> automatically pushes to Peer B
     const createRes = await jsonApi<{ ok: boolean; miniApp: MiniAppItem }>(srvA.baseUrl, "/api/mini-apps", {
       method: "POST",
       body: JSON.stringify({
@@ -410,6 +410,7 @@ describe("Two-peer P2P binary attachment sync, MiniApp sync, skill share loop, f
         kind: "url",
         url: "https://dash.example.com",
         projectId: sharedProjectId,
+        visibility: "shared",
       }),
     });
     expect(createRes.status).toBe(200);

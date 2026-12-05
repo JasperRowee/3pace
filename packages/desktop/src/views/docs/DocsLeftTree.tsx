@@ -13,7 +13,11 @@ import { useState } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { getDefaultDocCreatePayload } from "./docTemplates.ts";
+import {
+  getDefaultDocCreatePayload,
+  isDocVisibleInCategory,
+  isRemoteSharedDoc,
+} from "./docTemplates.ts";
 
 export type DocsNavFilter =
   | { kind: "all" }
@@ -21,28 +25,12 @@ export type DocsNavFilter =
   | { kind: "shared" }
   | { kind: "project"; projectId: string };
 
-type ExtendedDocItem = DocItem & {
-  sharedByFriendId?: string | null;
-  ownerNodeId?: string | null;
-  isRemoteShared?: boolean;
-};
-
 /**
  * Strictly returns true ONLY for documents explicitly shared by another peer/friend,
  * never for documents created locally by the current user.
  */
 export function isDocSharedWithMe(doc: DocItem, localNodeId?: string | null): boolean {
-  const d = doc as ExtendedDocItem;
-  if (d.isRemoteShared === true) return true;
-  if (typeof d.sharedByFriendId === "string" && d.sharedByFriendId.trim().length > 0) {
-    return true;
-  }
-  const normOwnerNode = normalizeNodeId(d.ownerNodeId);
-  const normLocalNode = normalizeNodeId(localNodeId);
-  if (normOwnerNode && (!normLocalNode || normOwnerNode !== normLocalNode)) {
-    return true;
-  }
-  return false;
+  return isRemoteSharedDoc(doc, localNodeId);
 }
 
 export function isDocReadOnlyForLocalUser(
@@ -125,7 +113,7 @@ export function DocsLeftTree({
   onOpenFolder,
   onDocCreated,
 }: DocsLeftTreeProps) {
-  const { snapshot, createNewDoc, refreshSnapshot } = useAppState();
+  const { snapshot, openDocInWorkspace, refreshSnapshot } = useAppState();
 
   const [newDocMenu, setNewDocMenu] = useState<{ x: number; y: number } | null>(null);
   const [mountModal, setMountModal] = useState(false);
@@ -134,16 +122,15 @@ export function DocsLeftTree({
   const [mountError, setMountError] = useState<string | null>(null);
   const [mounting, setMounting] = useState(false);
   const [folderActionError, setFolderActionError] = useState<string | null>(null);
+  const [confirmUnmountId, setConfirmUnmountId] = useState<string | null>(null);
 
   const activeProjectId = navFilter.kind === "project" ? navFilter.projectId : null;
 
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
   const totalCount = snapshot.docs.length;
-  const sharedCount = snapshot.docs.filter((d) => isDocSharedWithMe(d, localNodeId)).length;
-  const privateCount = snapshot.docs.filter(
-    (d) => !isDocSharedWithMe(d, localNodeId) && d.visibility === "private",
-  ).length;
+  const sharedCount = snapshot.docs.filter((d) => isDocVisibleInCategory(d, "shared", localNodeId)).length;
+  const privateCount = snapshot.docs.filter((d) => isDocVisibleInCategory(d, "private", localNodeId)).length;
 
   const handleMountFolderClick = async () => {
     setMountError(null);
@@ -171,7 +158,7 @@ export function DocsLeftTree({
   };
 
   const handleUnmountFolder = async (folder: MountedFolder) => {
-    if (!window.confirm(`确定取消挂载「${folder.name}」吗？（不会删除磁盘上的本地文件）`)) return;
+    setConfirmUnmountId(null);
     setFolderActionError(null);
     const res = await desktopApi.unmountFolder(folder.id);
     if (!res.ok) {
@@ -189,7 +176,7 @@ export function DocsLeftTree({
       if (onDocCreated) {
         onDocCreated(created.id);
       } else {
-        await createNewDoc(kind, payload.title, activeProjectId);
+        openDocInWorkspace(created.id);
       }
     }
   };
@@ -376,19 +363,40 @@ export function DocsLeftTree({
                         {folder.name}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      aria-label={`取消挂载 ${folder.name}`}
-                      title="取消挂载"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleUnmountFolder(folder);
-                      }}
-                      className="hidden h-5 w-5 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 group-hover:inline-flex cursor-pointer"
-                      style={{ color: "var(--ink-tertiary)" }}
-                    >
-                      <X size={11.5} />
-                    </button>
+                    {confirmUnmountId === folder.id ? (
+                      <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() => void handleUnmountFolder(folder)}
+                          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
+                          style={{ background: "var(--status-danger)" }}
+                        >
+                          移除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUnmountId(null)}
+                          className="rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/10"
+                          style={{ color: "var(--ink-tertiary)" }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`取消挂载 ${folder.name}`}
+                        title="取消挂载"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmUnmountId(folder.id);
+                        }}
+                        className="hidden h-5 w-5 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 group-hover:inline-flex cursor-pointer"
+                        style={{ color: "var(--ink-tertiary)" }}
+                      >
+                        <X size={11.5} />
+                      </button>
+                    )}
                   </div>
                 );
               })}
@@ -425,6 +433,7 @@ export function DocsLeftTree({
           { id: "pdf_template", label: "PDF 模板（发票 / 报价单）", onSelect: () => void handleCreateDoc("pdf_template", "商业发票 / 报价单") },
           { id: "slide", label: "演示文稿（幻灯片）", onSelect: () => void handleCreateDoc("slide", "未命名演示文稿") },
           { id: "code", label: "代码片段", onSelect: () => void handleCreateDoc("code", "未命名代码片段") },
+          { id: "board", label: "白板（流程图）", onSelect: () => void handleCreateDoc("board", "未命名白板") },
           { id: "design", label: "UI 画布", onSelect: () => void handleCreateDoc("design", "未命名 UI 画布") },
           { id: "media", label: "媒体导演（分镜脚本）", onSelect: () => void handleCreateDoc("media", "未命名媒体分镜") },
         ]}

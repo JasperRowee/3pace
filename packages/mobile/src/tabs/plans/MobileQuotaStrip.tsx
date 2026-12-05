@@ -3,6 +3,47 @@ import { ChevronDown, ChevronUp, Gauge, RefreshCw } from "lucide-react";
 import { BrandLogoIcon, engineToBrand } from "../../lib/brandModels.tsx";
 import { clampPct, formatResetDisplay, parseResetTimestamp, type QuotaResetCardRow } from "./types.ts";
 
+function getNamedModelQuotas(row: QuotaResetCardRow): Array<{ name: string; leftPct: number; resetsAt: string | null }> {
+  if (row.modelQuotas.length === 0) return [];
+  const geminiQuotas =
+    row.engineTag === "Gemini"
+      ? row.modelQuotas.filter((mq) => mq.name.toLowerCase().includes("gemini"))
+      : row.modelQuotas;
+  const pool = geminiQuotas.length > 0 ? geminiQuotas : row.modelQuotas;
+  return pool
+    .filter((mq) => mq.name && mq.name.trim().length > 0)
+    .map((mq) => ({
+      name: mq.name.trim(),
+      leftPct: clampPct(mq.leftPct),
+      resetsAt: mq.resetsAt ?? null,
+    }));
+}
+
+function getModelTierColor(pct: number): { fg: string; bg: string; border: string; bar: string } {
+  if (pct <= 20) {
+    return {
+      fg: "#DC2626",
+      bg: "rgba(220, 38, 38, 0.10)",
+      border: "rgba(220, 38, 38, 0.25)",
+      bar: "#DC2626",
+    };
+  }
+  if (pct <= 50) {
+    return {
+      fg: "#D97706",
+      bg: "rgba(217, 119, 6, 0.10)",
+      border: "rgba(217, 119, 6, 0.25)",
+      bar: "#D97706",
+    };
+  }
+  return {
+    fg: "#16A34A",
+    bg: "rgba(22, 163, 74, 0.10)",
+    border: "rgba(22, 163, 74, 0.24)",
+    bar: "#16A34A",
+  };
+}
+
 function getUnifiedModelQuota(row: QuotaResetCardRow): { leftPct: number; resetsAt: string | null } | null {
   if (row.modelQuotas.length === 0) return null;
   const geminiQuotas =
@@ -201,6 +242,7 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
               const fiveReset = formatResetDisplay(row.fiveHourResetsAt, nowMs, true);
               const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, true);
               const unifiedModel = getUnifiedModelQuota(row);
+              const namedModels = getNamedModelQuotas(row);
 
               const windows: Array<{
                 key: string;
@@ -215,7 +257,7 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
               if (row.sevenDayLeft !== null) {
                 windows.push({ key: "7d", label: "7d", pct: row.sevenDayLeft, reset: sevenReset });
               }
-              if (windows.length === 0 && unifiedModel) {
+              if (windows.length === 0 && namedModels.length === 0 && unifiedModel) {
                 windows.push({
                   key: "pool",
                   label: "池",
@@ -225,48 +267,92 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
               }
 
               return (
-                <span
-                  key={row.id}
-                  className="tp-tabular"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    flexShrink: 0,
-                    padding: "3px 8px",
-                    borderRadius: 999,
-                    background: "var(--m-surface)",
-                    border: "0.5px solid var(--m-hairline)",
-                    fontSize: 11.5,
-                    color: "var(--m-ink-2)",
-                  }}
-                >
-                  {(() => {
-                    const brand = engineToBrand(row.engine);
-                    return brand ? <BrandLogoIcon brand={brand} size={12} /> : null;
-                  })()}
-                  <span style={{ fontWeight: 500, color: "var(--m-ink)" }}>{row.engineTag}</span>
-                  {windows.length > 0 ? (
-                    windows.map((win) => {
-                      const isLow = win.pct < 20;
-                      return (
-                        <React.Fragment key={win.key}>
-                          <span style={{ color: "var(--m-ink-muted)" }}>·</span>
-                          <span style={{ color: isLow ? "#D97706" : "var(--m-ink-2)", fontWeight: isLow ? 600 : 450 }}>
-                            {win.label} {win.pct}%
-                          </span>
-                          {win.reset ? (
-                            <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
-                              {win.reset.countdown}
+                <React.Fragment key={row.id}>
+                  <span
+                    className="tp-tabular"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      flexShrink: 0,
+                      padding: "3px 8px",
+                      borderRadius: 999,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid var(--m-hairline)",
+                      fontSize: 11.5,
+                      color: "var(--m-ink-2)",
+                    }}
+                  >
+                    {(() => {
+                      const brand = engineToBrand(row.engine);
+                      return brand ? <BrandLogoIcon brand={brand} size={12} /> : null;
+                    })()}
+                    <span style={{ fontWeight: 500, color: "var(--m-ink)" }}>{row.engineTag}</span>
+                    {windows.length > 0 ? (
+                      windows.map((win) => {
+                        const isLow = win.pct < 20;
+                        return (
+                          <React.Fragment key={win.key}>
+                            <span style={{ color: "var(--m-ink-muted)" }}>·</span>
+                            <span style={{ color: isLow ? "#D97706" : "var(--m-ink-2)", fontWeight: isLow ? 600 : 450 }}>
+                              {win.label} {win.pct}%
                             </span>
-                          ) : null}
-                        </React.Fragment>
-                      );
-                    })
-                  ) : (
-                    <span style={{ color: "var(--m-ink-3)" }}>已连接</span>
-                  )}
-                </span>
+                            {win.reset ? (
+                              <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
+                                {win.reset.countdown}
+                              </span>
+                            ) : null}
+                          </React.Fragment>
+                        );
+                      })
+                    ) : namedModels.length > 0 ? (
+                      <span style={{ color: "var(--m-ink-3)", fontSize: 10.5 }}>
+                        {namedModels.length} 模型
+                      </span>
+                    ) : (
+                      <span style={{ color: "var(--m-ink-3)" }}>已连接</span>
+                    )}
+                  </span>
+                  {namedModels.map((mq) => {
+                    const tier = getModelTierColor(mq.leftPct);
+                    const mqReset = formatResetDisplay(mq.resetsAt, nowMs, true);
+                    return (
+                      <span
+                        key={`${row.id}:m:${mq.name}`}
+                        className="tp-tabular"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          flexShrink: 0,
+                          padding: "3px 7px",
+                          borderRadius: 999,
+                          background: tier.bg,
+                          border: `0.5px solid ${tier.border}`,
+                          fontSize: 11,
+                          color: "var(--m-ink-2)",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 5,
+                            height: 5,
+                            borderRadius: 999,
+                            background: tier.bar,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span style={{ fontWeight: 500, color: "var(--m-ink)" }}>{mq.name}</span>
+                        <span style={{ fontWeight: 600, color: tier.fg }}>{mq.leftPct}%</span>
+                        {mqReset ? (
+                          <span style={{ color: "var(--m-ink-3)", fontSize: 10 }}>
+                            {mqReset.countdown}
+                          </span>
+                        ) : null}
+                      </span>
+                    );
+                  })}
+                </React.Fragment>
               );
             })}
           </div>
@@ -330,6 +416,7 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
             const sevenReset = formatResetDisplay(row.sevenDayResetsAt, nowMs, false);
             const hasWindows = row.fiveHourLeft !== null || row.sevenDayLeft !== null;
             const unifiedModel = getUnifiedModelQuota(row);
+            const namedModels = getNamedModelQuotas(row);
 
             return (
               <div
@@ -399,7 +486,20 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                   </div>
                 )}
 
-                {!hasWindows && unifiedModel && (
+                {namedModels.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {namedModels.map((mq) => (
+                      <QuotaProgressBar
+                        key={mq.name}
+                        label={mq.name}
+                        leftPct={mq.leftPct}
+                        resetInfo={formatResetDisplay(mq.resetsAt, nowMs, false)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {!hasWindows && namedModels.length === 0 && unifiedModel && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <QuotaProgressBar
                       label="额度池"
@@ -409,7 +509,7 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                   </div>
                 )}
 
-                {!hasWindows && !unifiedModel && (
+                {!hasWindows && namedModels.length === 0 && !unifiedModel && (
                   <div style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
                     {row.resetLabel || "已连接就绪 · 按量计费或无固定重置窗口"}
                   </div>

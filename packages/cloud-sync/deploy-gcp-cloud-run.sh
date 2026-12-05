@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_NAME="${SERVICE_NAME:-3pace-cloud-sync}"
 REGION="${REGION:-asia-east1}"
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
+GCS_BUCKET="${GCS_BUCKET:-}"
 
 MAX_BLOB_BYTES="${MAX_BLOB_BYTES:-20971520}"                 # 20 MB per blob
 MAX_TOTAL_STORAGE_BYTES="${MAX_TOTAL_STORAGE_BYTES:-2147483648}" # 2 GB total cap
@@ -30,9 +31,26 @@ if [[ -z "${CLOUD_ADMIN_SECRET:-}" ]]; then
   GENERATED_SECRET=1
 fi
 
+DATA_DIR="/tmp/3pace-cloud-sync-data"
+VOLUME_ARGS=()
+if [[ -n "$GCS_BUCKET" ]]; then
+  DATA_DIR="/data"
+  VOLUME_ARGS+=(
+    "--execution-environment=gen2"
+    "--add-volume=name=cloud-sync-data,type=cloud-storage,bucket=${GCS_BUCKET}"
+    "--add-volume-mount=volume=cloud-sync-data,mount-path=/data"
+  )
+fi
+
 echo "==> Deploying ${SERVICE_NAME} to Google Cloud Run (project=${PROJECT_ID}, region=${REGION})..."
 echo "    Cost guardrails: --min-instances=0 --max-instances=2 --memory=256Mi --cpu=1"
 echo "    Storage guardrails: MAX_BLOB_BYTES=${MAX_BLOB_BYTES}, MAX_TOTAL_STORAGE_BYTES=${MAX_TOTAL_STORAGE_BYTES}, RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE}, BLOB_TTL_DAYS=${BLOB_TTL_DAYS}"
+if [[ -n "$GCS_BUCKET" ]]; then
+  echo "    Persistent Storage: GCS FUSE bucket=${GCS_BUCKET} mounted at /data"
+else
+  echo "    ⚠️  Notice: GCS_BUCKET is not set — using ephemeral /tmp storage (data resets on cold start)."
+  echo "       Set GCS_BUCKET=<your-bucket-name> to mount a persistent Cloud Storage FUSE volume at /data."
+fi
 
 gcloud run deploy "${SERVICE_NAME}" \
   --project "${PROJECT_ID}" \
@@ -44,7 +62,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --memory=256Mi \
   --cpu=1 \
   --timeout=60 \
-  --set-env-vars="DATA_DIR=/tmp/3pace-cloud-sync-data,CLOUD_ADMIN_SECRET=${CLOUD_ADMIN_SECRET},MAX_BLOB_BYTES=${MAX_BLOB_BYTES},MAX_TOTAL_STORAGE_BYTES=${MAX_TOTAL_STORAGE_BYTES},RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE},BLOB_TTL_DAYS=${BLOB_TTL_DAYS}"
+  "${VOLUME_ARGS[@]}" \
+  --set-env-vars="DATA_DIR=${DATA_DIR},CLOUD_ADMIN_SECRET=${CLOUD_ADMIN_SECRET},MAX_BLOB_BYTES=${MAX_BLOB_BYTES},MAX_TOTAL_STORAGE_BYTES=${MAX_TOTAL_STORAGE_BYTES},RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE},BLOB_TTL_DAYS=${BLOB_TTL_DAYS}"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project "${PROJECT_ID}" --region "${REGION}" --format='value(status.url)')"
 
@@ -56,4 +75,8 @@ if [[ "$GENERATED_SECRET" -eq 1 ]]; then
   echo "   (Save this secret into 3pace Settings -> Cloud Sync; it is only printed once!)"
 fi
 echo ""
-echo "Tip: To persist data across cold starts on Cloud Run, mount a Cloud Storage FUSE volume at /data and set DATA_DIR=/data."
+if [[ -n "$GCS_BUCKET" ]]; then
+  echo "Persistent GCS FUSE volume active: gs://${GCS_BUCKET} -> /data"
+else
+  echo "Tip: Re-run with GCS_BUCKET=<your-gcs-bucket> to persist data across cold starts on Cloud Run."
+fi

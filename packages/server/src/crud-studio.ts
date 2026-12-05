@@ -215,7 +215,14 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         if (body.visibility === "private" || body.visibility === "shared") {
           doc.visibility = body.visibility;
         } else if (incomingGrants !== undefined) {
-          doc.visibility = doc.grants.length > 0 ? "shared" : "private";
+          const hasWorkspaceGrant = doc.grants.some(
+            (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
+          );
+          if (hasWorkspaceGrant) {
+            doc.visibility = "shared";
+          } else if (doc.grants.length === 0) {
+            doc.visibility = "private";
+          }
         }
         doc.updatedAt = Date.now();
         return { ok: true, doc: structuredClone(doc) };

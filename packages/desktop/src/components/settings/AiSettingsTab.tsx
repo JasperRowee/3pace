@@ -13,6 +13,7 @@ import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
   clampQuotaPct,
+  formatQuotaResetCountdown,
   formatQuotaUsageSummary,
   hasLiveQuotaSignal,
   isGeminiFamilyEngine,
@@ -225,6 +226,38 @@ function normalizeEngineAccounts(eng: EngineAccountStatus): EngineAccountProfile
   return [fallbackDefault, ...existing];
 }
 
+interface CompactModelQuotaPill {
+  name: string;
+  leftPct: number;
+  resetsAt: string | null;
+  resetLabel: string | null;
+}
+
+function getQuotaTierColor(pct: number): { fg: string; bg: string; border: string; bar: string } {
+  if (pct <= 20) {
+    return {
+      fg: "#DC2626",
+      bg: "rgba(220, 38, 38, 0.08)",
+      border: "rgba(220, 38, 38, 0.24)",
+      bar: "#DC2626",
+    };
+  }
+  if (pct <= 50) {
+    return {
+      fg: "#D97706",
+      bg: "rgba(217, 119, 6, 0.08)",
+      border: "rgba(217, 119, 6, 0.24)",
+      bar: "#D97706",
+    };
+  }
+  return {
+    fg: "#16A34A",
+    bg: "rgba(22, 163, 74, 0.08)",
+    border: "rgba(22, 163, 74, 0.22)",
+    bar: "#16A34A",
+  };
+}
+
 function buildCompactQuotaSummary(
   engine: AiEngineId,
   quota: EngineQuotaReading | undefined,
@@ -232,12 +265,14 @@ function buildCompactQuotaSummary(
 ): {
   text: string;
   bars: Array<{ pct: number; secondary?: boolean }>;
+  modelPills: CompactModelQuotaPill[];
   isLow: boolean;
 } {
   if (!quota) {
     return {
       text: connected ? "已就绪" : "待登录",
       bars: [],
+      modelPills: [],
       isLow: false,
     };
   }
@@ -273,9 +308,17 @@ function buildCompactQuotaSummary(
         return gem.length > 0 ? gem : modelQuotas;
       })()
     : modelQuotas;
+  const modelPills: CompactModelQuotaPill[] = relevantModels
+    .filter((m) => m.name && m.name.trim().length > 0)
+    .map((m) => ({
+      name: m.name.trim(),
+      leftPct: clampQuotaPct(m.leftPct),
+      resetsAt: m.resetsAt ?? null,
+      resetLabel: formatQuotaResetCountdown(m.resetsAt, { includeClock: true }),
+    }));
   const modelAvgLeft =
-    relevantModels.length > 0
-      ? clampQuotaPct(relevantModels.reduce((sum, m) => sum + m.leftPct, 0) / relevantModels.length)
+    modelPills.length > 0
+      ? clampQuotaPct(modelPills.reduce((sum, m) => sum + m.leftPct, 0) / modelPills.length)
       : null;
 
   const bars: Array<{ pct: number; secondary?: boolean }> = [];
@@ -306,11 +349,11 @@ function buildCompactQuotaSummary(
   const isLow =
     (fiveHourLeft !== null && fiveHourLeft <= 20) ||
     (sevenDayLeft !== null && sevenDayLeft <= 20) ||
-    (modelAvgLeft !== null && modelAvgLeft <= 20) ||
+    modelPills.some((m) => m.leftPct <= 20) ||
     quota.status === "warning" ||
     quota.status === "rerouted";
 
-  return { text, bars, isLow };
+  return { text, bars, modelPills, isLow };
 }
 
 function makeFallbackEngine(engine: AiEngineId, label: string): EngineAccountStatus {
@@ -1712,120 +1755,162 @@ export function AiSettingsTab({
                           accountId: item.account.id,
                         })
                       }
-                      className="flex w-full items-center justify-between gap-3 border-0 bg-transparent px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
+                      className="flex w-full flex-col gap-2 border-0 bg-transparent px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
                       style={{ borderColor: "var(--edge-hairline)" }}
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full"
-                          style={{
-                            background: !item.isConnected
-                              ? "var(--edge-strong)"
-                              : summary.isLow
-                                ? "var(--status-warning)"
-                                : "var(--status-online)",
-                          }}
-                        />
-                        <span
-                          className="truncate font-medium"
-                          style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
-                        >
-                          {item.displayName}
-                        </span>
-                        {item.isActive ? (
+                      <div className="flex w-full items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
                           <span
-                            className="shrink-0 rounded-full px-2 py-0.5 font-medium"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
                             style={{
-                              background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              color: "var(--ink-secondary)",
-                              fontSize: 10.5,
-                              fontWeight: 500,
+                              background: !item.isConnected
+                                ? "var(--edge-strong)"
+                                : summary.isLow
+                                  ? "var(--status-warning)"
+                                  : "var(--status-online)",
                             }}
+                          />
+                          <span
+                            className="truncate font-medium"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
                           >
-                            当前默认
+                            {item.displayName}
                           </span>
-                        ) : null}
-                        {(() => {
-                          const planTag = resolveAccountPlanTag(item.engine, item.account, item.quota);
-                          return planTag ? (
+                          {item.isActive ? (
                             <span
-                              className="shrink-0 rounded-full px-1.5 py-0.5 font-medium"
+                              className="shrink-0 rounded-full px-2 py-0.5 font-medium"
                               style={{
-                                background: "var(--bg-subtle)",
-                                color: "var(--ink-tertiary)",
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-secondary)",
                                 fontSize: 10.5,
                                 fontWeight: 500,
                               }}
                             >
-                              {planTag}
+                              当前默认
                             </span>
-                          ) : null;
-                        })()}
-                        {billingBadge ? (
-                          <span
-                            className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-tertiary)",
-                              fontSize: 10.5,
-                              fontWeight: 400,
-                            }}
-                          >
-                            {billingBadge}
-                          </span>
-                        ) : null}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-3">
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            className="tp-tabular whitespace-nowrap"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: summary.isLow ? 500 : 400,
-                              color: !item.isConnected
-                                ? "var(--ink-muted)"
-                                : summary.isLow
-                                  ? "var(--status-warning)"
-                                  : "var(--ink-tertiary)",
-                            }}
-                          >
-                            {summary.text}
-                          </span>
-                          {summary.bars.length > 0 ? (
-                            <div
-                              className={cn(
-                                "grid w-[64px] shrink-0 gap-1",
-                                summary.bars.length > 1 ? "grid-cols-2" : "grid-cols-1",
-                              )}
+                          ) : null}
+                          {(() => {
+                            const planTag = resolveAccountPlanTag(item.engine, item.account, item.quota);
+                            return planTag ? (
+                              <span
+                                className="shrink-0 rounded-full px-1.5 py-0.5 font-medium"
+                                style={{
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-tertiary)",
+                                  fontSize: 10.5,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                {planTag}
+                              </span>
+                            ) : null;
+                          })()}
+                          {billingBadge ? (
+                            <span
+                              className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                color: "var(--ink-tertiary)",
+                                fontSize: 10.5,
+                                fontWeight: 400,
+                              }}
                             >
-                              {summary.bars.map((bar, idx) => (
-                                <div
-                                  key={idx}
-                                  className="h-[3.5px] w-full overflow-hidden rounded-full"
-                                  style={{ background: "var(--bg-subtle)" }}
-                                >
-                                  <div
-                                    className="h-full rounded-full transition-all duration-300"
-                                    style={{
-                                      width: `${bar.pct}%`,
-                                      background:
-                                        bar.pct <= 20
-                                          ? "var(--status-warning)"
-                                          : bar.secondary
-                                            ? "var(--ink-secondary)"
-                                            : "var(--ink-primary)",
-                                    }}
-                                  />
-                                </div>
-                              ))}
-                            </div>
+                              {billingBadge}
+                            </span>
                           ) : null}
                         </div>
 
-                        <ChevronRight size={14} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
+                        <div className="flex shrink-0 items-center gap-3">
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className="tp-tabular whitespace-nowrap"
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: summary.isLow ? 500 : 400,
+                                color: !item.isConnected
+                                  ? "var(--ink-muted)"
+                                  : summary.isLow
+                                    ? "var(--status-warning)"
+                                    : "var(--ink-tertiary)",
+                              }}
+                            >
+                              {summary.text}
+                            </span>
+                            {summary.bars.length > 0 ? (
+                              <div
+                                className={cn(
+                                  "grid w-[64px] shrink-0 gap-1",
+                                  summary.bars.length > 1 ? "grid-cols-2" : "grid-cols-1",
+                                )}
+                              >
+                                {summary.bars.map((bar, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="h-[3.5px] w-full overflow-hidden rounded-full"
+                                    style={{ background: "var(--bg-subtle)" }}
+                                  >
+                                    <div
+                                      className="h-full rounded-full transition-all duration-300"
+                                      style={{
+                                        width: `${bar.pct}%`,
+                                        background:
+                                          bar.pct <= 20
+                                            ? "var(--status-warning)"
+                                            : bar.secondary
+                                              ? "var(--ink-secondary)"
+                                              : "var(--ink-primary)",
+                                      }}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <ChevronRight size={14} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
+                        </div>
                       </div>
+
+                      {summary.modelPills.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5 pl-3.5">
+                          {summary.modelPills.map((mp) => {
+                            const tier = getQuotaTierColor(mp.leftPct);
+                            const tooltip = `${mp.name}: 剩余 ${mp.leftPct}%${mp.resetLabel ? ` · 重置: ${mp.resetLabel}` : ""}`;
+                            return (
+                              <span
+                                key={mp.name}
+                                title={tooltip}
+                                className="tp-tabular inline-flex items-center gap-1.5 rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  background: tier.bg,
+                                  border: `0.5px solid ${tier.border}`,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{ background: tier.bar }}
+                                />
+                                <span className="max-w-[160px] truncate" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                                  {mp.name}
+                                </span>
+                                <span style={{ color: tier.fg, fontWeight: 600 }}>剩余 {mp.leftPct}%</span>
+                                <span
+                                  className="inline-block h-[3px] w-7 overflow-hidden rounded-full"
+                                  style={{ background: "var(--bg-subtle)" }}
+                                >
+                                  <span
+                                    className="block h-full rounded-full"
+                                    style={{ width: `${mp.leftPct}%`, background: tier.bar }}
+                                  />
+                                </span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : null}
                     </button>
                   );
                 })}

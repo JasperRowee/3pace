@@ -1,7 +1,67 @@
 import type { DocItem, DocKind, SlidePage } from "@3pace/shared";
+import { normalizeNodeId } from "../../lib/api.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+export type DocCategoryFilter =
+  | "all"
+  | "private"
+  | "shared"
+  | { kind: "all" }
+  | { kind: "private" }
+  | { kind: "shared" }
+  | { kind: "project"; projectId: string };
+
+type SharedMetaDocItem = DocItem & {
+  sharedByFriendId?: string | null;
+  ownerNodeId?: string | null;
+  isRemoteShared?: boolean;
+};
+
+/**
+ * Strictly returns true ONLY for documents explicitly shared by another peer/friend,
+ * never for documents created locally by the current user.
+ */
+export function isRemoteSharedDoc(doc: DocItem, localNodeId?: string | null): boolean {
+  const d = doc as SharedMetaDocItem;
+  if (d.isRemoteShared === true) return true;
+  if (typeof d.sharedByFriendId === "string" && d.sharedByFriendId.trim().length > 0) {
+    return true;
+  }
+  const normOwnerNode = normalizeNodeId(d.ownerNodeId);
+  const normLocalNode = normalizeNodeId(localNodeId);
+  if (normOwnerNode && (!normLocalNode || normOwnerNode !== normLocalNode)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true for locally owned private documents (never remote-shared docs).
+ */
+export function isMyPrivateDoc(doc: DocItem, localNodeId?: string | null): boolean {
+  return !isRemoteSharedDoc(doc, localNodeId) && doc.visibility === "private";
+}
+
+/**
+ * Unified category visibility predicate shared by DocsLeftTree, DocsCardWall,
+ * and DocsWorkspaceView so sidebar counts and wall lists never drift.
+ */
+export function isDocVisibleInCategory(
+  doc: DocItem,
+  category: DocCategoryFilter,
+  localNodeId?: string | null,
+): boolean {
+  const kind = typeof category === "string" ? category : category.kind;
+  if (kind === "all") return true;
+  if (kind === "private") return isMyPrivateDoc(doc, localNodeId);
+  if (kind === "shared") return isRemoteSharedDoc(doc, localNodeId);
+  if (typeof category === "object" && category.kind === "project") {
+    return doc.projectId === category.projectId;
+  }
+  return true;
+}
 
 export type PdfTemplatePresetId = "invoice" | "quotation" | "contract" | "weekly_report";
 export type PdfCurrency = "CNY" | "USD" | "EUR";
@@ -79,7 +139,7 @@ export const DOC_KIND_LABEL: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格",
   pdf_template: "PDF 模板",
-  board: "UI 画布",
+  board: "白板",
   slide: "演示文稿",
   design: "UI 画布",
   code: "代码",
@@ -479,6 +539,19 @@ export function getDefaultDocCreatePayload(
 </script>
 </body>
 </html>`,
+    };
+  }
+  if (kind === "board") {
+    return {
+      title: customTitle ?? "未命名白板",
+      kind: "board",
+      projectId: projectId ?? null,
+      visibility: "private",
+      boardNodes: [
+        { id: "n-1", x: 120, y: 140, w: 168, h: 64, label: "核心目标", sublabel: "流程起点", kind: "pill" },
+        { id: "n-2", x: 360, y: 140, w: 176, h: 64, label: "协同模块", sublabel: "方案拆解", kind: "rect" },
+        { id: "n-3", x: 610, y: 140, w: 168, h: 64, label: "交付产物", sublabel: "验收上线", kind: "rect" },
+      ],
     };
   }
   if (kind === "design") {

@@ -4,9 +4,11 @@ import { GripVertical, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   colIndexToLetter,
+  createSheetEvalCache,
   evaluateSheetCell,
   formatCellDisplay,
   formatCoordLabel,
+  letterToColIndex,
 } from "../../lib/formulas.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
@@ -148,12 +150,13 @@ function tryExtractNumeric(value: string | number, raw: string): number | null {
 }
 
 function exportRichSheetCsv(tab: SheetTab): string {
+  const cache = createSheetEvalCache(tab.rows);
   return tab.rows
     .map((row, rIdx) =>
       row
         .map((rawCell, cIdx) => {
           const cell = rawCell as RichSheetCell;
-          const evaluated = evaluateSheetCell(tab.rows, rIdx, cIdx);
+          const evaluated = cache.get(rIdx, cIdx);
           const text = formatRichCellDisplay(evaluated, cell);
           if (/[",\n]/.test(text)) {
             return `"${text.replace(/"/g, '""')}"`;
@@ -165,14 +168,82 @@ function exportRichSheetCsv(tab: SheetTab): string {
     .join("\n");
 }
 
-function cloneSheets(tabs: SheetTab[]): SheetTab[] {
-  return tabs.map((t) => ({
+function cloneSingleTab(t: SheetTab): SheetTab {
+  return {
     ...t,
     frozenRows: t.frozenRows ?? 0,
     frozenCols: t.frozenCols ?? 0,
     colWidths: { ...(t.colWidths ?? {}) },
     rows: (Array.isArray(t.rows) ? t.rows : []).map((r) => (Array.isArray(r) ? r.map((c) => ({ ...c })) : [])),
-  }));
+  };
+}
+
+function cloneSheets(tabs: SheetTab[]): SheetTab[] {
+  return tabs.map(cloneSingleTab);
+}
+
+type SheetUndoEntry =
+  | { kind: "tab"; tabId: string; tab: SheetTab }
+  | { kind: "workbook"; sheets: SheetTab[] };
+
+function shiftFormulaRefs(formula: string, rowDelta: number, colDelta: number): string {
+  if (!formula.trim().startsWith("=")) return formula;
+  return formula.replace(/(\$?)([A-Za-z]{1,3})(\$?)(\d{1,6})/g, (match, colAbs: string, colLetters: string, rowAbs: string, rowNumStr: string) => {
+    const colIdx = letterToColIndex(colLetters);
+    const rowIdx = Number.parseInt(rowNumStr, 10) - 1;
+    if (colIdx < 0 || rowIdx < 0 || !Number.isFinite(rowIdx)) return match;
+    const nextCol = colAbs ? colIdx : Math.max(0, colIdx + colDelta);
+    const nextRow = rowAbs ? rowIdx : Math.max(0, rowIdx + rowDelta);
+    return `${colAbs}${colIndexToLetter(nextCol)}${rowAbs}${nextRow + 1}`;
+  });
+}
+
+function computeAutofillValue(
+  sourceRawValues: string[],
+  stepIndex: number,
+  rowDeltaFromLast: number,
+  colDeltaFromLast: number,
+): string {
+  if (sourceRawValues.length === 0) return "";
+  // Detect pure numeric sequence when >= 2 source cells
+  if (sourceRawValues.length >= 2) {
+    const parsedNums = sourceRawValues.map((s) => {
+      const t = s.trim();
+      return /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : null;
+    });
+    if (parsedNums.every((n): n is number => n !== null)) {
+      const diffs: number[] = [];
+      for (let i = 1; i < parsedNums.length; i += 1) {
+        diffs.push(parsedNums[i]! - parsedNums[i - 1]!);
+      }
+      const step = diffs[diffs.length - 1]!;
+      const isLinear = diffs.every((d) => Math.abs(d - step) < 1e-9);
+      if (isLinear) {
+        const nextVal = parsedNums[parsedNums.length - 1]! + step * (stepIndex + 1);
+        const rounded = Math.round(nextVal * 1e9) / 1e9;
+        return String(rounded);
+      }
+    }
+  }
+
+  const baseIdx = stepIndex % sourceRawValues.length;
+  const baseRaw = sourceRawValues[baseIdx] ?? "";
+  if (baseRaw.trim().startsWith("=")) {
+    const srcOffsetFromEnd = sourceRawValues.length - 1 - baseIdx;
+    const rShift = rowDeltaFromLast !== 0 ? rowDeltaFromLast + srcOffsetFromEnd : 0;
+    const cShift = colDeltaFromLast !== 0 ? colDeltaFromLast + srcOffsetFromEnd : 0;
+    return shiftFormulaRefs(baseRaw, rShift, cShift);
+  }
+  return baseRaw;
+}
+
+interface AutofillDragState {
+  srcMinR: number;
+  srcMaxR: number;
+  srcMinC: number;
+  srcMaxC: number;
+  targetR: number;
+  targetC: number;
 }
 
 const DEFAULT_SHEET: SheetTab = {
@@ -242,8 +313,9 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   const [selEnd, setSelEnd] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [editingCell, setEditingCell] = useState<ActiveCellEdit | null>(null);
   const [formulaEdit, setFormulaEdit] = useState<ActiveCellEdit | null>(null);
-  const [undoStack, setUndoStack] = useState<SheetTab[][]>([]);
-  const [redoStack, setRedoStack] = useState<SheetTab[][]>([]);
+  const [undoStack, setUndoStack] = useState<SheetUndoEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<SheetUndoEntry[]>([]);
+  const [autofillDrag, setAutofillDrag] = useState<AutofillDragState | null>(null);
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [resizingCol, setResizingCol] = useState<{
@@ -262,6 +334,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   undoStackRef.current = undoStack;
   const redoStackRef = useRef(redoStack);
   redoStackRef.current = redoStack;
+  const autofillDragRef = useRef(autofillDrag);
+  autofillDragRef.current = autofillDrag;
   const resizingColRef = useRef(resizingCol);
   resizingColRef.current = resizingCol;
   const formulaEditRef = useRef(formulaEdit);
@@ -320,6 +394,9 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     return maxCols;
   }, [activeTab.rows]);
 
+  // Memoized per-render-pass formula evaluation cache (O(1) on chained formulas across 10k+ rows)
+  const evalCache = useMemo(() => createSheetEvalCache(activeTab.rows), [activeTab.rows]);
+
   // Keep active cell visible when navigating with keyboard in virtualized grid
   useEffect(() => {
     if (viewMode !== "table") return;
@@ -368,25 +445,107 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     raw: "",
   };
 
+  const maxUndoEntries = activeTab.rows.length > 2000 ? 20 : 45;
+
   const commitSheets = useCallback(
     (nextSheets: SheetTab[], recordUndo = true) => {
       if (readOnly) return;
       if (recordUndo) {
-        setUndoStack((prev) => [...prev.slice(-49), cloneSheets(sheets)]);
+        setUndoStack((prev) => [...prev.slice(-(maxUndoEntries - 1)), { kind: "workbook", sheets: cloneSheets(sheets) }]);
         setRedoStack([]);
       }
       void updateDocOptimistic(doc.id, { sheets: nextSheets });
     },
-    [doc.id, readOnly, sheets, updateDocOptimistic],
+    [doc.id, maxUndoEntries, readOnly, sheets, updateDocOptimistic],
   );
 
   const commitTabPatch = useCallback(
     (updater: (tab: SheetTab) => SheetTab, recordUndo = true) => {
+      if (readOnly) return;
+      if (recordUndo) {
+        const snapshotEntry: SheetUndoEntry = {
+          kind: "tab",
+          tabId: activeTab.id,
+          tab: cloneSingleTab(activeTab),
+        };
+        setUndoStack((prev) => [...prev.slice(-(maxUndoEntries - 1)), snapshotEntry]);
+        setRedoStack([]);
+      }
       const next = sheets.map((t) => (t.id === activeTab.id ? updater(t) : t));
-      commitSheets(next, recordUndo);
+      void updateDocOptimistic(doc.id, { sheets: next });
     },
-    [activeTab.id, commitSheets, sheets],
+    [activeTab, doc.id, maxUndoEntries, readOnly, sheets, updateDocOptimistic],
   );
+
+  // Autofill handle drag completion (mouseup)
+  useEffect(() => {
+    if (!autofillDrag) return;
+    const onMouseUp = () => {
+      const drag = autofillDragRef.current;
+      autofillDragRef.current = null;
+      setAutofillDrag(null);
+      if (!drag || readOnly) return;
+
+      const { srcMinR, srcMaxR, srcMinC, srcMaxC, targetR, targetC } = drag;
+      const downDelta = Math.max(0, targetR - srcMaxR);
+      const rightDelta = Math.max(0, targetC - srcMaxC);
+      if (downDelta === 0 && rightDelta === 0) return;
+
+      if (downDelta >= rightDelta) {
+        // Fill down
+        const fillEndR = targetR;
+        commitTabPatch((tab) => {
+          const nextRows = tab.rows.map((r) => [...r]);
+          for (let r = srcMaxR + 1; r <= fillEndR; r += 1) {
+            const row = nextRows[r] ? [...nextRows[r]!] : [];
+            const neededCols = Math.max(row.length, colCount, srcMaxC + 1);
+            while (row.length < neededCols) row.push({ raw: "" });
+            const stepIdx = r - (srcMaxR + 1);
+            for (let c = srcMinC; c <= srcMaxC; c += 1) {
+              const srcRaws: string[] = [];
+              for (let sr = srcMinR; sr <= srcMaxR; sr += 1) {
+                srcRaws.push(tab.rows[sr]?.[c]?.raw ?? "");
+              }
+              const templateCell = (tab.rows[srcMinR + (stepIdx % (srcMaxR - srcMinR + 1))]?.[c] ?? { raw: "" }) as RichSheetCell;
+              const nextRaw = computeAutofillValue(srcRaws, stepIdx, stepIdx + 1, 0);
+              row[c] = { ...templateCell, raw: nextRaw };
+            }
+            nextRows[r] = row;
+          }
+          return { ...tab, rows: nextRows };
+        });
+        setSelStart({ r: srcMinR, c: srcMinC });
+        setSelEnd({ r: fillEndR, c: srcMaxC });
+      } else {
+        // Fill right
+        const fillEndC = targetC;
+        commitTabPatch((tab) => {
+          const nextRows = tab.rows.map((r, ri) => {
+            if (ri < srcMinR || ri > srcMaxR) return r;
+            const row = [...r];
+            const neededCols = Math.max(row.length, colCount, fillEndC + 1);
+            while (row.length < neededCols) row.push({ raw: "" });
+            const srcRaws: string[] = [];
+            for (let sc = srcMinC; sc <= srcMaxC; sc += 1) {
+              srcRaws.push(tab.rows[ri]?.[sc]?.raw ?? "");
+            }
+            for (let c = srcMaxC + 1; c <= fillEndC; c += 1) {
+              const stepIdx = c - (srcMaxC + 1);
+              const templateCell = (tab.rows[ri]?.[srcMinC + (stepIdx % (srcMaxC - srcMinC + 1))] ?? { raw: "" }) as RichSheetCell;
+              const nextRaw = computeAutofillValue(srcRaws, stepIdx, 0, stepIdx + 1);
+              row[c] = { ...templateCell, raw: nextRaw };
+            }
+            return row;
+          });
+          return { ...tab, rows: nextRows };
+        });
+        setSelStart({ r: srcMinR, c: srcMinC });
+        setSelEnd({ r: srcMaxR, c: fillEndC });
+      }
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => window.removeEventListener("mouseup", onMouseUp);
+  }, [autofillDrag !== null, colCount, commitTabPatch, readOnly]);
 
   // Column width resize drag handlers
   useEffect(() => {
@@ -419,11 +578,26 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   }, [resizingCol?.col, resizingCol?.startX, resizingCol?.startWidth, commitTabPatch]);
 
   const handleUndo = useCallback(() => {
+    if (readOnly) return;
     const prev = undoStackRef.current;
     if (prev.length === 0) return;
     const last = prev[prev.length - 1]!;
     const nextUndo = prev.slice(0, -1);
-    const nextRedo = [cloneSheets(sheets), ...redoStackRef.current.slice(0, 49)];
+
+    let nextSheets: SheetTab[];
+    let redoEntry: SheetUndoEntry;
+    if (last.kind === "tab") {
+      const currentTab = sheets.find((s) => s.id === last.tabId);
+      redoEntry = currentTab
+        ? { kind: "tab", tabId: last.tabId, tab: cloneSingleTab(currentTab) }
+        : { kind: "workbook", sheets: cloneSheets(sheets) };
+      nextSheets = sheets.map((s) => (s.id === last.tabId ? last.tab : s));
+    } else {
+      redoEntry = { kind: "workbook", sheets: cloneSheets(sheets) };
+      nextSheets = last.sheets;
+    }
+
+    const nextRedo = [redoEntry, ...redoStackRef.current.slice(0, maxUndoEntries - 1)];
     undoStackRef.current = nextUndo;
     redoStackRef.current = nextRedo;
     setUndoStack(nextUndo);
@@ -431,15 +605,30 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     setEditingCell(null);
     formulaEditRef.current = null;
     setFormulaEdit(null);
-    void updateDocOptimistic(doc.id, { sheets: last });
-  }, [doc.id, sheets, updateDocOptimistic]);
+    void updateDocOptimistic(doc.id, { sheets: nextSheets });
+  }, [doc.id, maxUndoEntries, readOnly, sheets, updateDocOptimistic]);
 
   const handleRedo = useCallback(() => {
+    if (readOnly) return;
     const prev = redoStackRef.current;
     if (prev.length === 0) return;
     const next = prev[0]!;
-    const nextUndo = [...undoStackRef.current.slice(-49), cloneSheets(sheets)];
     const nextRedo = prev.slice(1);
+
+    let nextSheets: SheetTab[];
+    let undoEntry: SheetUndoEntry;
+    if (next.kind === "tab") {
+      const currentTab = sheets.find((s) => s.id === next.tabId);
+      undoEntry = currentTab
+        ? { kind: "tab", tabId: next.tabId, tab: cloneSingleTab(currentTab) }
+        : { kind: "workbook", sheets: cloneSheets(sheets) };
+      nextSheets = sheets.map((s) => (s.id === next.tabId ? next.tab : s));
+    } else {
+      undoEntry = { kind: "workbook", sheets: cloneSheets(sheets) };
+      nextSheets = next.sheets;
+    }
+
+    const nextUndo = [...undoStackRef.current.slice(-(maxUndoEntries - 1)), undoEntry];
     undoStackRef.current = nextUndo;
     redoStackRef.current = nextRedo;
     setUndoStack(nextUndo);
@@ -447,8 +636,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     setEditingCell(null);
     formulaEditRef.current = null;
     setFormulaEdit(null);
-    void updateDocOptimistic(doc.id, { sheets: next });
-  }, [doc.id, sheets, updateDocOptimistic]);
+    void updateDocOptimistic(doc.id, { sheets: nextSheets });
+  }, [doc.id, maxUndoEntries, readOnly, sheets, updateDocOptimistic]);
 
   const commitActiveEdit = useCallback(
     (edit: ActiveCellEdit | null, move?: "down" | "right" | "left") => {
@@ -827,6 +1016,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
 
   const startCellEditing = useCallback(
     (r: number, c: number, initialDraft?: string) => {
+      if (readOnly) return;
       const originalRaw = activeTab.rows[r]?.[c]?.raw ?? "";
       editHandledRef.current = false;
       setFormulaEdit(null);
@@ -837,7 +1027,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         originalRaw,
       });
     },
-    [activeTab.rows],
+    [activeTab.rows, readOnly],
   );
 
   // Focus cell input with caret at end when starting edit
@@ -859,22 +1049,26 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     const key = e.key;
 
     if (mod && key.toLowerCase() === "z") {
+      if (readOnly) return;
       e.preventDefault();
       if (e.shiftKey) handleRedo();
       else handleUndo();
       return;
     }
     if (mod && key.toLowerCase() === "y") {
+      if (readOnly) return;
       e.preventDefault();
       handleRedo();
       return;
     }
     if (mod && key.toLowerCase() === "b") {
+      if (readOnly) return;
       e.preventDefault();
       applyCellsStyle({ bold: !primaryCell.bold });
       return;
     }
     if (mod && key.toLowerCase() === "i") {
+      if (readOnly) return;
       e.preventDefault();
       applyCellsStyle({ italic: !primaryCell.italic });
       return;
@@ -893,6 +1087,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       return;
     }
     if (mod && key.toLowerCase() === "v") {
+      if (readOnly) return;
       e.preventDefault();
       void navigator.clipboard.readText().then((clip) => {
         if (!clip) return;
@@ -943,12 +1138,14 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     }
 
     if (key === "Enter" || key === "F2") {
+      if (readOnly) return;
       e.preventDefault();
       startCellEditing(safeStartR, safeStartC);
       return;
     }
 
     if (key === "Backspace" || key === "Delete") {
+      if (readOnly) return;
       e.preventDefault();
       clearSelectedCells();
       return;
@@ -962,6 +1159,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
 
     // Direct typing starts editing immediately!
     if (key.length === 1 && !mod && !e.altKey && !e.nativeEvent.isComposing) {
+      if (readOnly) return;
       e.preventDefault();
       startCellEditing(safeStartR, safeStartC, key);
     }
@@ -986,7 +1184,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         const raw = cell?.raw ?? "";
         if (raw.trim() !== "") {
           count += 1;
-          const evaluated = evaluateSheetCell(activeTab.rows, r, c);
+          const evaluated = evalCache.get(r, c);
           const n = tryExtractNumeric(evaluated, raw);
           if (n !== null) {
             numericCount += 1;
@@ -1006,7 +1204,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       min: numericCount > 0 ? minVal : 0,
       max: numericCount > 0 ? maxVal : 0,
     };
-  }, [activeTab.rows, minR, maxR, minC, maxC]);
+  }, [activeTab.rows, evalCache, minR, maxR, minC, maxC]);
 
   // Kanban grouping column & lane derivation
   const resolvedKanbanCol = useMemo(() => {
@@ -1034,21 +1232,21 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       const row = activeTab.rows[r] ?? [];
       const hasAnyValue = row.some((cell) => (cell?.raw ?? "").trim() !== "");
       if (!hasAnyValue) continue;
-      const groupValRaw = evaluateSheetCell(activeTab.rows, r, resolvedKanbanCol);
+      const groupValRaw = evalCache.get(r, resolvedKanbanCol);
       const laneName = String(groupValRaw ?? "").trim() || "未分类";
       if (!laneMap.has(laneName)) {
         laneMap.set(laneName, []);
         laneOrder.push(laneName);
       }
       const titleCol = resolvedKanbanCol === 0 ? (colCount > 1 ? 1 : 0) : 0;
-      const titleEval = evaluateSheetCell(activeTab.rows, r, titleCol);
+      const titleEval = evalCache.get(r, titleCol);
       const titleText = String(titleEval ?? "").trim() || `第 ${r + 1} 行`;
       const fields: Array<{ label: string; value: string }> = [];
       for (let c = 0; c < colCount; c += 1) {
         if (c === resolvedKanbanCol || c === titleCol) continue;
         const cell = (row[c] as RichSheetCell | undefined) ?? { raw: "" };
         if (!cell.raw.trim()) continue;
-        const val = formatRichCellDisplay(evaluateSheetCell(activeTab.rows, r, c), cell);
+        const val = formatRichCellDisplay(evalCache.get(r, c), cell);
         if (val.trim()) {
           fields.push({ label: columnHeaders[c] ?? colIndexToLetter(c), value: val });
         }
@@ -1065,7 +1263,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       lanes: laneOrder.map((name) => ({ name, cards: laneMap.get(name) ?? [] })),
       allLaneNames: laneOrder,
     };
-  }, [viewMode, activeTab.rows, activeTab.frozenRows, resolvedKanbanCol, colCount, columnHeaders]);
+  }, [viewMode, activeTab.rows, activeTab.frozenRows, evalCache, resolvedKanbanCol, colCount, columnHeaders]);
 
   const handleMoveKanbanCard = useCallback(
     (rowIdx: number, targetLane: string) => {
@@ -1160,6 +1358,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     >
       <SheetToolbar
         isDark={isDark}
+        readOnly={readOnly}
         viewMode={viewMode}
         onChangeViewMode={(nextMode) => {
           if (editingCell) commitActiveEdit(editingCell);
@@ -1562,6 +1761,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                         aria-orientation="vertical"
                         title="拖动调整列宽"
                         onMouseDown={(e) => {
+                          if (readOnly) return;
                           e.stopPropagation();
                           e.preventDefault();
                           setResizingCol({
@@ -1635,7 +1835,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                       const isPrimary = safeStartR === r && safeStartC === c;
                       const isEditing = editingCell?.r === r && editingCell.c === c;
                       const isFormulaLive = formulaEdit?.r === r && formulaEdit.c === c;
-                      const evaluated = evaluateSheetCell(activeTab.rows, r, c);
+                      const evaluated = evalCache.get(r, c);
                       const display = isFormulaLive
                         ? formulaEdit.draft
                         : formatRichCellDisplay(evaluated, cell);
@@ -1647,6 +1847,25 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                       const isLeftEdge = inSel && c === minC;
                       const isRightEdge = inSel && c === maxC;
                       const isBottomRightCorner = inSel && r === maxR && c === maxC;
+
+                      let inAutofillPreview = false;
+                      if (autofillDrag) {
+                        const downDelta = Math.max(0, autofillDrag.targetR - autofillDrag.srcMaxR);
+                        const rightDelta = Math.max(0, autofillDrag.targetC - autofillDrag.srcMaxC);
+                        if (downDelta > 0 && downDelta >= rightDelta) {
+                          inAutofillPreview =
+                            r > autofillDrag.srcMaxR &&
+                            r <= autofillDrag.targetR &&
+                            c >= autofillDrag.srcMinC &&
+                            c <= autofillDrag.srcMaxC;
+                        } else if (rightDelta > 0) {
+                          inAutofillPreview =
+                            c > autofillDrag.srcMaxC &&
+                            c <= autofillDrag.targetC &&
+                            r >= autofillDrag.srcMinR &&
+                            r <= autofillDrag.srcMaxR;
+                        }
+                      }
 
                       const baseBg =
                         cell.bgColor ??
@@ -1690,11 +1909,16 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                             gridRef.current?.focus({ preventScroll: true });
                           }}
                           onMouseEnter={() => {
-                            if (isDraggingSelRef.current) {
+                            if (autofillDragRef.current) {
+                              const next = { ...autofillDragRef.current, targetR: r, targetC: c };
+                              autofillDragRef.current = next;
+                              setAutofillDrag(next);
+                            } else if (isDraggingSelRef.current) {
                               setSelEnd({ r, c });
                             }
                           }}
                           onDoubleClick={() => {
+                            if (readOnly) return;
                             setSelStart({ r, c });
                             setSelEnd({ r, c });
                             startCellEditing(r, c);
@@ -1745,9 +1969,24 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                                     : undefined,
                               }}
                             >
-                              {isBottomRightCorner ? (
+                              {isBottomRightCorner && !readOnly ? (
                                 <span
-                                  className="absolute -right-[3.5px] -bottom-[3.5px] h-[7px] w-[7px] rounded-[1px]"
+                                  title="拖动以自动填充序列或公式"
+                                  onMouseDown={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    const drag: AutofillDragState = {
+                                      srcMinR: minR,
+                                      srcMaxR: maxR,
+                                      srcMinC: minC,
+                                      srcMaxC: maxC,
+                                      targetR: maxR,
+                                      targetC: maxC,
+                                    };
+                                    autofillDragRef.current = drag;
+                                    setAutofillDrag(drag);
+                                  }}
+                                  className="pointer-events-auto absolute -right-[4px] -bottom-[4px] h-[8px] w-[8px] rounded-[1px] cursor-crosshair"
                                   style={{
                                     background: "#1A73E8",
                                     border: "1px solid #FFFFFF",
@@ -1756,6 +1995,17 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                                 />
                               ) : null}
                             </div>
+                          ) : null}
+
+                          {inAutofillPreview ? (
+                            <div
+                              className="pointer-events-none absolute inset-0"
+                              style={{
+                                background: "rgba(26, 115, 232, 0.08)",
+                                border: "1px dashed #1A73E8",
+                                zIndex: 3,
+                              }}
+                            />
                           ) : null}
 
                           {isEditing ? (

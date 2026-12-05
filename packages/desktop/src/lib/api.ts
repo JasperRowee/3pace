@@ -2342,7 +2342,206 @@ export const desktopApi = {
       error: res.data?.error ?? (!res.ok ? `同步失败 (HTTP ${res.status})` : undefined),
     };
   },
+
+  // --- Orca IDE Stateful PTY Terminal ---
+  async createIdeTerminalSession(cwd?: string): Promise<{
+    ok: boolean;
+    session?: IdeTerminalSessionInfo;
+    error?: string;
+  }> {
+    const res = await reqJson<{ ok?: boolean; session?: IdeTerminalSessionInfo; error?: string }>(
+      "/api/ide/terminal/sessions",
+      {
+        method: "POST",
+        body: JSON.stringify(cwd ? { cwd } : {}),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false && res.data?.session),
+      session: res.data?.session,
+      error: res.data?.error ?? (!res.ok ? `启动终端失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async pollIdeTerminalOutput(
+    sessionId: string,
+    sinceSeq = 0,
+  ): Promise<IdeTerminalOutputResponse> {
+    const qs = new URLSearchParams({ sinceSeq: String(sinceSeq) });
+    const res = await reqJson<IdeTerminalOutputResponse>(
+      `/api/ide/terminal/sessions/${encodeURIComponent(sessionId)}/output?${qs.toString()}`,
+    );
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        alive: false,
+        exitCode: null,
+        chunks: [],
+        latestSeq: sinceSeq,
+        error: res.data?.error ?? `终端连接中断 (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: res.data.ok !== false,
+      alive: Boolean(res.data.alive),
+      exitCode: res.data.exitCode ?? null,
+      chunks: Array.isArray(res.data.chunks) ? res.data.chunks : [],
+      latestSeq: typeof res.data.latestSeq === "number" ? res.data.latestSeq : sinceSeq,
+      error: res.data.error,
+    };
+  },
+
+  async writeIdeTerminal(sessionId: string, data: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/ide/terminal/sessions/${encodeURIComponent(sessionId)}/write`,
+      {
+        method: "POST",
+        body: JSON.stringify({ data }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `写入终端失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async signalIdeTerminal(
+    sessionId: string,
+    signal: "SIGINT" | "SIGTERM",
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/ide/terminal/sessions/${encodeURIComponent(sessionId)}/signal`,
+      {
+        method: "POST",
+        body: JSON.stringify({ signal }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `发送信号失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async closeIdeTerminalSession(sessionId: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(
+      `/api/ide/terminal/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" },
+    );
+    return Boolean(res.ok && res.data?.ok !== false);
+  },
+
+  // --- Orca Git Worktree Arena ---
+  async listWorktrees(): Promise<{ ok: boolean; worktrees: WorktreeItemClient[]; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; worktrees?: WorktreeItemClient[]; error?: string }>(
+      "/api/worktrees",
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      worktrees: Array.isArray(res.data?.worktrees) ? res.data.worktrees : [],
+      error: res.data?.error ?? (!res.ok ? `获取 Worktree 列表失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async allocateWorktree(payload: {
+    repoPath: string;
+    taskId: string;
+    label?: string;
+  }): Promise<{ ok: boolean; worktree?: WorktreeItemClient; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; worktree?: WorktreeItemClient; error?: string }>(
+      "/api/worktrees/allocate",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false && res.data?.worktree),
+      worktree: res.data?.worktree,
+      error: res.data?.error ?? (!res.ok ? `创建 Worktree 失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async getWorktreeDiff(id: string): Promise<WorktreeDiffResponse> {
+    const res = await reqJson<WorktreeDiffResponse>(
+      `/api/worktrees/${encodeURIComponent(id)}/diff`,
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      status: res.data?.status ?? "",
+      diff: res.data?.diff ?? "",
+      error: res.data?.error ?? (!res.ok ? `获取 Diff 失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async mergeWorktree(
+    id: string,
+    commitMessage?: string,
+  ): Promise<{ ok: boolean; merged?: boolean; conflict?: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; merged?: boolean; conflict?: boolean; error?: string }>(
+      `/api/worktrees/${encodeURIComponent(id)}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(commitMessage ? { commitMessage } : {}),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      merged: res.data?.merged,
+      conflict: res.data?.conflict,
+      error: res.data?.error ?? (!res.ok ? `合并分支失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async removeWorktree(id: string): Promise<{ ok: boolean; removedId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; removedId?: string; error?: string }>(
+      `/api/worktrees/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      removedId: res.data?.removedId,
+      error: res.data?.error ?? (!res.ok ? `清理 Worktree 失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 };
+
+export interface IdeTerminalSessionInfo {
+  id: string;
+  cwd: string;
+  alive: boolean;
+}
+
+export interface IdeTerminalChunk {
+  seq: number;
+  data: string;
+}
+
+export interface IdeTerminalOutputResponse {
+  ok: boolean;
+  alive: boolean;
+  exitCode: number | null;
+  chunks: IdeTerminalChunk[];
+  latestSeq: number;
+  error?: string;
+}
+
+export interface WorktreeItemClient {
+  id: string;
+  repoPath: string;
+  worktreePath: string;
+  branchName: string;
+  taskId: string;
+  label?: string;
+  createdAt?: number;
+  exists?: boolean;
+}
+
+export interface WorktreeDiffResponse {
+  ok: boolean;
+  status: string;
+  diff: string;
+  error?: string;
+}
 
 export interface CloudSyncServerStatsClient {
   usedBytes: number;

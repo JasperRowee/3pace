@@ -8,11 +8,13 @@ import {
   Eye,
   Monitor,
   Play,
+  Redo2,
   RotateCcw,
   Smartphone,
   Sparkles,
   Terminal,
   Trash2,
+  Undo2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -600,10 +602,16 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [viewport, setViewport] = useState<ViewportPreset>("desktop");
   const [hotReload, setHotReload] = useState(true);
-  const [runNonce, setRunNonce] = useState(0);
+  const [resetNonce, setResetNonce] = useState(0);
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
   const [consoleOpen, setConsoleOpen] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving">("saved");
+  const [pendingTemplate, setPendingTemplate] = useState<DemoTemplate | null>(null);
+  const [historyState, setHistoryState] = useState<{ past: string[]; future: string[] }>({
+    past: [],
+    future: [],
+  });
 
   const channelId = useMemo(() => `demo-${doc.id}`, [doc.id]);
   const docIdRef = useRef(doc.id);
@@ -634,7 +642,10 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
       setCode(doc.content || "");
       setRenderedCode(doc.content || "");
       setConsoleLogs([]);
-      setRunNonce((n) => n + 1);
+      setResetNonce((n) => n + 1);
+      setHistoryState({ past: [], future: [] });
+      setPendingTemplate(null);
+      setSaveStatus("saved");
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
@@ -685,16 +696,25 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
   }, [channelId]);
 
   const commitCode = useCallback(
-    (nextCode: string, immediateReload = false) => {
+    (nextCode: string, immediateReload = false, recordHistory = true) => {
+      if (recordHistory && nextCode !== codeRef.current) {
+        const prevSnapshot = codeRef.current;
+        setHistoryState((h) => ({
+          past: [...h.past.slice(-49), prevSnapshot],
+          future: [],
+        }));
+      }
       setCode(nextCode);
       codeRef.current = nextCode;
       if (!readOnly) {
         lastCommittedRef.current = nextCode;
+        setSaveStatus("saving");
         if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
         const targetId = doc.id;
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
           void updateDocOptimistic(targetId, { content: nextCode });
+          setSaveStatus("saved");
         }, 260);
       }
 
@@ -705,23 +725,110 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
       if (immediateReload) {
         setConsoleLogs([]);
         setRenderedCode(nextCode);
-        setRunNonce((n) => n + 1);
       } else if (hotReload) {
         reloadTimerRef.current = window.setTimeout(() => {
           reloadTimerRef.current = null;
           setConsoleLogs([]);
           setRenderedCode(nextCode);
-          setRunNonce((n) => n + 1);
         }, 240);
       }
     },
     [doc.id, hotReload, readOnly, updateDocOptimistic],
   );
 
+  const handleUndo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.past.length === 0) return h;
+      const prev = h.past[h.past.length - 1]!;
+      const cur = codeRef.current;
+      commitCode(prev, false, false);
+      return { past: h.past.slice(0, -1), future: [cur, ...h.future.slice(0, 49)] };
+    });
+  }, [readOnly, commitCode]);
+
+  const handleRedo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0]!;
+      const cur = codeRef.current;
+      commitCode(next, false, false);
+      return { past: [...h.past.slice(-49), cur], future: h.future.slice(1) };
+    });
+  }, [readOnly, commitCode]);
+
   const handleManualRun = () => {
     setConsoleLogs([]);
     setRenderedCode(code);
-    setRunNonce((n) => n + 1);
+    setResetNonce((n) => n + 1);
+  };
+
+  const handleApplyTemplate = (tpl: DemoTemplate) => {
+    if (readOnly) return;
+    if (codeRef.current.trim() && codeRef.current.trim() !== tpl.code.trim()) {
+      setPendingTemplate(tpl);
+      return;
+    }
+    commitCode(tpl.code, true);
+  };
+
+  const handleCodeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Tab" && !readOnly) {
+      e.preventDefault();
+      const el = e.currentTarget;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const val = el.value;
+
+      if (start === end && !e.shiftKey) {
+        let usedExec = false;
+        try {
+          usedExec = document.execCommand("insertText", false, "  ");
+        } catch {
+          usedExec = false;
+        }
+        if (usedExec) {
+          commitCode(el.value);
+          return;
+        }
+        const next = `${val.slice(0, start)}  ${val.slice(end)}`;
+        commitCode(next);
+        window.requestAnimationFrame(() => el.setSelectionRange(start + 2, start + 2));
+        return;
+      }
+
+      const lineStart = val.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const lineEndRaw = val.indexOf("\n", end);
+      const lineEnd = lineEndRaw === -1 ? val.length : lineEndRaw;
+      const selectedLines = val.slice(lineStart, lineEnd).split("\n");
+      let firstDelta = 0;
+      const transformed = selectedLines.map((l, idx) => {
+        const nl = e.shiftKey ? l.replace(/^ {1,2}/, "") : `  ${l}`;
+        if (idx === 0) firstDelta = nl.length - l.length;
+        return nl;
+      });
+      const rep = transformed.join("\n");
+      const nextStart = Math.max(lineStart, start + firstDelta);
+      const nextEnd = lineStart + rep.length;
+
+      let usedExec = false;
+      try {
+        el.setSelectionRange(lineStart, lineEnd);
+        usedExec = document.execCommand("insertText", false, rep);
+      } catch {
+        usedExec = false;
+      }
+      if (usedExec) {
+        commitCode(el.value);
+        el.setSelectionRange(nextStart, nextEnd);
+        return;
+      }
+
+      const next = `${val.slice(0, lineStart)}${rep}${val.slice(lineEnd)}`;
+      commitCode(next);
+      window.requestAnimationFrame(() => el.setSelectionRange(nextStart, nextEnd));
+    }
   };
 
   const handleCopyCode = async () => {
@@ -815,6 +922,40 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
               </button>
             </div>
           ) : null}
+
+          {!readOnly ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="撤销"
+                disabled={historyState.past.length === 0}
+                onClick={handleUndo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                title="重做"
+                disabled={historyState.future.length === 0}
+                onClick={handleRedo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Redo2 size={13} />
+              </button>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
+                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
+                }}
+              >
+                {saveStatus === "saving" ? "保存中…" : "已保存"}
+              </span>
+            </div>
+          ) : null}
         </div>
 
         {/* Starter Templates + Run Controls */}
@@ -829,7 +970,7 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
                   key={tpl.id}
                   type="button"
                   title={tpl.subtitle}
-                  onClick={() => commitCode(tpl.code, true)}
+                  onClick={() => handleApplyTemplate(tpl)}
                   className="tp-press inline-flex h-7 items-center rounded-[7px] px-2 text-[11.5px] cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                   style={{
                     background: "var(--bg-subtle)",
@@ -889,6 +1030,43 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
         </div>
       </div>
 
+      {/* Inline Template Overwrite Confirmation */}
+      {pendingTemplate ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2 text-[12px]"
+          style={{
+            background: "rgba(245,158,11,0.12)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <span>
+            载入模板「<strong>{pendingTemplate.label}</strong>」将替换当前代码（可随时撤销），确认继续吗？
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                commitCode(pendingTemplate.code, true);
+                setPendingTemplate(null);
+              }}
+              className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium text-white cursor-pointer border-0"
+              style={{ background: "#D97706" }}
+            >
+              确认替换
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingTemplate(null)}
+              className="rounded-[6px] px-2 py-1 text-[11.5px] cursor-pointer border-0 bg-transparent"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Main Split Workspace */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {viewMode !== "preview" ? (
@@ -910,6 +1088,7 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
               value={code}
               readOnly={readOnly}
               spellCheck={false}
+              onKeyDown={handleCodeKeyDown}
               onChange={(e) => commitCode(e.target.value)}
               placeholder="在此编写 HTML / CSS / JS / Canvas / SVG 交互演示代码，或点击顶部模板一键生成…"
               className="font-mono-code flex-1 w-full resize-none border-0 bg-transparent p-4 outline-none"
@@ -952,7 +1131,7 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
                   </div>
                 ) : null}
                 <iframe
-                  key={runNonce}
+                  key={resetNonce}
                   title={`demo-preview-${doc.id}`}
                   sandbox="allow-scripts"
                   srcDoc={srcDoc}

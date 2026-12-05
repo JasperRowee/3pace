@@ -5,13 +5,16 @@ import {
   Code2,
   Columns2,
   Copy,
+  Hand,
   Layers,
   Monitor,
   MousePointerClick,
   PanelRight,
+  Redo2,
   Smartphone,
   Sparkles,
   Tablet,
+  Undo2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -342,11 +345,13 @@ function rgbToHex(raw: string): string {
   return `#${hex(m[1]!)}${hex(m[2]!)}${hex(m[3]!)}`;
 }
 
-function buildInspectorScript(channelId: string): string {
+function buildInspectorScript(channelId: string, initialMode: "inspect" | "interact"): string {
   const safeId = JSON.stringify(channelId);
+  const safeMode = JSON.stringify(initialMode);
   return `<script data-tp-inspector="1">
 (function() {
   var cid = ${safeId};
+  var mode = ${safeMode};
   var hoverBox = document.createElement("div");
   hoverBox.id = "__tp-design-hover";
   hoverBox.style.cssText = "position:fixed;pointer-events:none;z-index:2147483645;border:1px dashed rgba(10,132,255,0.75);border-radius:3px;display:none;transition:all 40ms ease;";
@@ -445,6 +450,10 @@ function buildInspectorScript(channelId: string): string {
   }
 
   document.addEventListener("mousemove", function(e) {
+    if (mode !== "inspect") {
+      hoverBox.style.display = "none";
+      return;
+    }
     mountOverlays();
     var target = e.target;
     if (!target || isOverlay(target) || target === document.body || target === document.documentElement) {
@@ -463,6 +472,7 @@ function buildInspectorScript(channelId: string): string {
   }, true);
 
   document.addEventListener("click", function(e) {
+    if (mode !== "inspect") return;
     mountOverlays();
     var target = e.target;
     if (!target || isOverlay(target) || target === document.documentElement) return;
@@ -478,12 +488,23 @@ function buildInspectorScript(channelId: string): string {
   }, true);
 
   window.addEventListener("scroll", function() {
-    if (selectedEl) positionBox(selectBox, selectedEl);
+    if (mode === "inspect" && selectedEl) positionBox(selectBox, selectedEl);
   }, true);
 
   window.addEventListener("message", function(ev) {
     var msg = ev.data;
-    if (!msg || !msg.__tpDesignPatch || msg.channelId !== cid) return;
+    if (!msg || msg.channelId !== cid) return;
+    if (msg.__tpDesignMode) {
+      mode = msg.mode === "interact" ? "interact" : "inspect";
+      if (mode !== "inspect") {
+        hoverBox.style.display = "none";
+        selectBox.style.display = "none";
+      } else if (selectedEl) {
+        positionBox(selectBox, selectedEl);
+      }
+      return;
+    }
+    if (!msg.__tpDesignPatch) return;
     var el = resolvePath(msg.path || []);
     if (!el) return;
     var p = msg.patch || {};
@@ -494,14 +515,18 @@ function buildInspectorScript(channelId: string): string {
     if (typeof p.padding === "string") el.style.padding = p.padding;
     if (typeof p.borderRadius === "string") el.style.borderRadius = p.borderRadius;
     if (typeof p.className === "string") el.className = p.className;
-    positionBox(selectBox, el);
+    if (mode === "inspect") positionBox(selectBox, el);
   });
 })();
 </script>`;
 }
 
-function injectInspectorIntoHtml(cleanHtml: string, channelId: string): string {
-  const script = buildInspectorScript(channelId);
+function injectInspectorIntoHtml(
+  cleanHtml: string,
+  channelId: string,
+  initialMode: "inspect" | "interact",
+): string {
+  const script = buildInspectorScript(channelId, initialMode);
   const trimmed = cleanHtml.trim();
   if (!trimmed) {
     return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/></head><body style="margin:0;padding:48px;font-family:-apple-system,sans-serif;color:#64748B;">空画布 — 点击顶部模板快速创建 UI 设计稿${script}</body></html>`;
@@ -566,11 +591,21 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
   const [viewMode, setViewMode] = useState<DesignViewMode>("canvas");
   const [viewport, setViewport] = useState<ViewportId>("desktop");
   const [zoom, setZoom] = useState<ZoomPreset>(75);
+  const [interactionMode, setInteractionMode] = useState<"inspect" | "interact">("inspect");
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [selected, setSelected] = useState<InspectedElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving">("saved");
+  const [pendingTemplate, setPendingTemplate] = useState<(typeof UI_DESIGN_TEMPLATES)[number] | null>(null);
+  const [historyState, setHistoryState] = useState<{ past: string[]; future: string[] }>({
+    past: [],
+    future: [],
+  });
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const interactionModeRef = useRef(interactionMode);
+  interactionModeRef.current = interactionMode;
   const docIdRef = useRef(doc.id);
   const htmlRef = useRef(html);
   htmlRef.current = html;
@@ -579,6 +614,17 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
   const codeReloadTimerRef = useRef<number | null>(null);
 
   const channelId = useMemo(() => `design-${doc.id}`, [doc.id]);
+
+  // Sync interactionMode into iframe live without reloading srcDoc
+  useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { __tpDesignMode: true, channelId, mode: interactionMode },
+      "*",
+    );
+    if (interactionMode === "interact") {
+      setSelected(null);
+    }
+  }, [interactionMode, channelId]);
 
   useEffect(() => {
     setDocsSelectionLabel(
@@ -602,6 +648,9 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
       setHtml(next);
       setIframeHtml(next);
       setSelected(null);
+      setHistoryState({ past: [], future: [] });
+      setPendingTemplate(null);
+      setSaveStatus("saved");
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveTimerRef.current === null) {
@@ -655,17 +704,76 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
     (nextHtml: string) => {
       if (readOnly) return;
       lastCommittedRef.current = nextHtml;
+      setSaveStatus("saving");
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       const targetId = doc.id;
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
         void updateDocOptimistic(targetId, { content: nextHtml });
+        setSaveStatus("saved");
       }, 240);
     },
     [doc.id, readOnly, updateDocOptimistic],
   );
 
+  const pushHistory = useCallback((prevHtml: string) => {
+    setHistoryState((h) => {
+      if (h.past[h.past.length - 1] === prevHtml) return h;
+      return { past: [...h.past.slice(-49), prevHtml], future: [] };
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.past.length === 0) return h;
+      const prev = h.past[h.past.length - 1]!;
+      const cur = htmlRef.current;
+      setHtml(prev);
+      htmlRef.current = prev;
+      setIframeHtml(prev);
+      setSelected(null);
+      schedulePersistHtml(prev);
+      return { past: h.past.slice(0, -1), future: [cur, ...h.future.slice(0, 49)] };
+    });
+  }, [readOnly, schedulePersistHtml]);
+
+  const handleRedo = useCallback(() => {
+    if (readOnly) return;
+    setHistoryState((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0]!;
+      const cur = htmlRef.current;
+      setHtml(next);
+      htmlRef.current = next;
+      setIframeHtml(next);
+      setSelected(null);
+      schedulePersistHtml(next);
+      return { past: [...h.past.slice(-49), cur], future: h.future.slice(1) };
+    });
+  }, [readOnly, schedulePersistHtml]);
+
+  // Scoped ⌘Z / ⇧⌘Z Undo/Redo inside UiDesignCanvas
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (readOnly) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.key.toLowerCase() !== "z") return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
+      if (containerRef.current && target && !containerRef.current.contains(target) && target !== document.body) {
+        return;
+      }
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [readOnly, handleUndo, handleRedo]);
+
   const handleSourceEdit = (nextHtml: string) => {
+    pushHistory(htmlRef.current);
     setHtml(nextHtml);
     htmlRef.current = nextHtml;
     schedulePersistHtml(nextHtml);
@@ -677,19 +785,31 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
     }, 260);
   };
 
-  const handleApplyTemplate = (tpl: (typeof UI_DESIGN_TEMPLATES)[number]) => {
+  const applyTemplateNow = (tpl: (typeof UI_DESIGN_TEMPLATES)[number]) => {
     if (readOnly) return;
+    pushHistory(htmlRef.current);
     setViewport(tpl.viewport);
     setZoom(tpl.viewport === "mobile" ? 100 : 75);
     setHtml(tpl.html);
     htmlRef.current = tpl.html;
     setIframeHtml(tpl.html);
     setSelected(null);
+    setPendingTemplate(null);
     schedulePersistHtml(tpl.html);
+  };
+
+  const handleApplyTemplate = (tpl: (typeof UI_DESIGN_TEMPLATES)[number]) => {
+    if (readOnly) return;
+    if (htmlRef.current.trim() && htmlRef.current.trim() !== tpl.html.trim()) {
+      setPendingTemplate(tpl);
+      return;
+    }
+    applyTemplateNow(tpl);
   };
 
   const handleInspectorPatch = (patch: ElementPatch) => {
     if (readOnly || !selected) return;
+    pushHistory(htmlRef.current);
     setSelected((prev) => (prev ? { ...prev, ...patch } : prev));
     // Live-patch inside the iframe without reloading srcdoc
     iframeRef.current?.contentWindow?.postMessage(
@@ -713,12 +833,15 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
     }
   };
 
-  const srcDoc = useMemo(() => injectInspectorIntoHtml(iframeHtml, channelId), [iframeHtml, channelId]);
+  const srcDoc = useMemo(
+    () => injectInspectorIntoHtml(iframeHtml, channelId, interactionModeRef.current),
+    [iframeHtml, channelId],
+  );
   const vpSpec = VIEWPORTS[viewport];
   const scale = zoom / 100;
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div ref={containerRef} className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       {/* Top Toolbar */}
       <div
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
@@ -813,7 +936,77 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
                   </button>
                 ))}
               </div>
+
+              {/* Interaction Mode: 交互预览 | 点选检查 */}
+              <div
+                className="inline-flex items-center rounded-[9px] p-0.5"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setInteractionMode("interact")}
+                  title="交互预览：正常点击画布内的按钮和链接"
+                  className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] cursor-pointer border-0"
+                  style={{
+                    background: interactionMode === "interact" ? "var(--bg-elevated)" : "transparent",
+                    color: interactionMode === "interact" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                    fontWeight: interactionMode === "interact" ? 600 : 450,
+                  }}
+                >
+                  <Hand size={12} />
+                  <span>交互预览</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInteractionMode("inspect")}
+                  title="点选检查：点击任意元素检查并微调样式"
+                  className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] cursor-pointer border-0"
+                  style={{
+                    background: interactionMode === "inspect" ? "var(--bg-elevated)" : "transparent",
+                    color: interactionMode === "inspect" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                    fontWeight: interactionMode === "inspect" ? 600 : 450,
+                  }}
+                >
+                  <MousePointerClick size={12} />
+                  <span>点选检查</span>
+                </button>
+              </div>
             </>
+          ) : null}
+
+          {/* Undo / Redo + Save Status Badge */}
+          {!readOnly ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="撤销 (⌘Z)"
+                disabled={historyState.past.length === 0}
+                onClick={handleUndo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                title="重做 (⇧⌘Z)"
+                disabled={historyState.future.length === 0}
+                onClick={handleRedo}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <Redo2 size={13} />
+              </button>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
+                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
+                }}
+              >
+                {saveStatus === "saving" ? "保存中…" : "已保存"}
+              </span>
+            </div>
           ) : null}
         </div>
 
@@ -874,6 +1067,40 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
         </div>
       </div>
 
+      {/* Inline Template Overwrite Confirmation */}
+      {pendingTemplate ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2 text-[12px]"
+          style={{
+            background: "rgba(245,158,11,0.12)",
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <span>
+            应用模板「<strong>{pendingTemplate.label}</strong>」将覆盖当前画布 HTML（可随时 ⌘Z 撤销），确认替换吗？
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => applyTemplateNow(pendingTemplate)}
+              className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium text-white cursor-pointer border-0"
+              style={{ background: "#D97706" }}
+            >
+              确认替换
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingTemplate(null)}
+              className="rounded-[6px] px-2 py-1 text-[11.5px] cursor-pointer border-0 bg-transparent"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Workspace Body */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Source Code Pane (Split or Code mode) */}
@@ -927,7 +1154,9 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
                 <span style={{ color: "var(--ink-muted)" }}>·</span>
                 <span className="tp-tabular">{zoom}%</span>
                 <span style={{ color: "var(--ink-muted)" }}>·</span>
-                <span style={{ color: "var(--ink-tertiary)" }}>点击画布任意元素检查样式</span>
+                <span style={{ color: "var(--ink-tertiary)" }}>
+                  {interactionMode === "interact" ? "交互预览模式 · 可自由点击画布元素" : "点选检查模式 · 点击画布任意元素检查样式"}
+                </span>
               </div>
 
               {/* Scaled Wrapper preserving exact scrollable bounding box */}
@@ -1052,9 +1281,27 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
                       背景填充
                     </span>
                     <div className="flex items-center gap-1.5">
+                      {!selected.backgroundColor || selected.backgroundColor === "transparent" ? (
+                        <span
+                          className="inline-flex h-6 items-center rounded px-1.5 text-[10px] font-medium"
+                          style={{
+                            background: "repeating-conic-gradient(#e2e8f0 0% 25%, #ffffff 0% 50%) 50% / 8px 8px",
+                            border: "0.5px solid var(--edge-strong)",
+                            color: "#334155",
+                          }}
+                          title="当前背景为透明 (rgba 0)"
+                        >
+                          透明
+                        </span>
+                      ) : null}
                       <input
                         type="color"
                         disabled={readOnly}
+                        title={
+                          !selected.backgroundColor || selected.backgroundColor === "transparent"
+                            ? "选择背景填充色"
+                            : selected.backgroundColor
+                        }
                         value={/^#[0-9a-fA-F]{6}$/.test(selected.backgroundColor) ? selected.backgroundColor : "#ffffff"}
                         onChange={(e) => handleInspectorPatch({ backgroundColor: e.target.value })}
                         className="h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
@@ -1063,9 +1310,9 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
                         type="text"
                         disabled={readOnly}
                         value={selected.backgroundColor}
-                        placeholder="transparent"
+                        placeholder="透明"
                         onChange={(e) => handleInspectorPatch({ backgroundColor: e.target.value })}
-                        className="tp-input font-mono-code h-7 w-[108px] px-2 text-[11.5px]"
+                        className="tp-input font-mono-code h-7 w-[92px] px-2 text-[11.5px]"
                       />
                     </div>
                   </div>

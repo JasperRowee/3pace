@@ -36,6 +36,7 @@ import {
   Loader2,
   Lock,
   MessageSquareShare,
+  MousePointerClick,
   Play,
   Plus,
   RefreshCw,
@@ -74,6 +75,25 @@ export interface CapturedScreenContext {
   capturedAt: number;
 }
 
+export interface PickedDomElement {
+  tag: string;
+  id: string;
+  classes: string[];
+  selector: string;
+  text: string;
+  outerHTML: string;
+  computedStyles: {
+    color: string;
+    backgroundColor: string;
+    fontSize: string;
+    fontWeight: string;
+    padding: string;
+    margin: string;
+    borderRadius: string;
+    display: string;
+  };
+}
+
 export interface MiniAppSurfaceHandle {
   reload: () => void;
   getCurrentUrl: () => string;
@@ -89,6 +109,9 @@ interface MiniAppSurfaceProps {
   updatedAt?: number;
   partition: string;
   isElectron: boolean;
+  designMode?: boolean;
+  onPickElement?: (el: PickedDomElement) => void;
+  onDesignModeError?: (msg: string) => void;
   onNavStateChange?: (state: { url: string; loading: boolean }) => void;
 }
 
@@ -225,7 +248,20 @@ async function executeWebviewDomCommand(
 
 const SingleMiniAppSurface = memo(
   forwardRef<MiniAppSurfaceHandle, MiniAppSurfaceProps>(function SingleMiniAppSurface(
-    { appId, appName, kind, url, htmlContent, updatedAt, partition, isElectron, onNavStateChange },
+    {
+      appId,
+      appName,
+      kind,
+      url,
+      htmlContent,
+      updatedAt,
+      partition,
+      isElectron,
+      designMode = false,
+      onPickElement,
+      onDesignModeError,
+      onNavStateChange,
+    },
     ref,
   ) {
     const webviewRef = useRef<ElectronWebviewElement | null>(null);
@@ -233,6 +269,10 @@ const SingleMiniAppSurface = memo(
     const latestUrlRef = useRef(url);
     const navCbRef = useRef(onNavStateChange);
     navCbRef.current = onNavStateChange;
+    const pickCbRef = useRef(onPickElement);
+    pickCbRef.current = onPickElement;
+    const designErrCbRef = useRef(onDesignModeError);
+    designErrCbRef.current = onDesignModeError;
 
     const [iframeNonce, setIframeNonce] = useState(0);
 
@@ -369,6 +409,161 @@ const SingleMiniAppSurface = memo(
       return unsubscribe;
     }, [appId, kind, isElectron]);
 
+    // Orca Design Mode: inject lightweight element-picker overlay into same-origin/proxied MiniApp iframes
+    useEffect(() => {
+      if (!designMode) return;
+      const iframe = iframeRef.current;
+      if (!iframe) return;
+
+      let cleanupDoc: (() => void) | null = null;
+
+      const buildCssSelector = (el: Element): string => {
+        if (el.id) return `#${el.id}`;
+        const parts: string[] = [];
+        let cur: Element | null = el;
+        let depth = 0;
+        while (cur && cur.nodeType === 1 && cur.tagName.toLowerCase() !== "html" && depth < 5) {
+          let part = cur.tagName.toLowerCase();
+          if (cur.id) {
+            parts.unshift(`#${cur.id}`);
+            break;
+          }
+          const cls = typeof cur.className === "string"
+            ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2)
+            : [];
+          if (cls.length > 0) {
+            part += `.${cls.join(".")}`;
+          } else if (cur.parentElement) {
+            const siblings = Array.from(cur.parentElement.children).filter(
+              (s) => s.tagName === cur!.tagName,
+            );
+            if (siblings.length > 1) {
+              part += `:nth-of-type(${siblings.indexOf(cur) + 1})`;
+            }
+          }
+          parts.unshift(part);
+          cur = cur.parentElement;
+          depth += 1;
+        }
+        return parts.join(" > ");
+      };
+
+      const attachOverlay = () => {
+        cleanupDoc?.();
+        cleanupDoc = null;
+        try {
+          const doc = iframe.contentDocument;
+          const win = iframe.contentWindow;
+          if (!doc || !doc.body || !win) return;
+
+          const overlay = doc.createElement("div");
+          overlay.id = "__tp-orca-picker-overlay";
+          overlay.style.cssText =
+            "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563EB;background:rgba(37,99,235,0.10);border-radius:4px;display:none;box-sizing:border-box;transition:all 40ms ease;";
+
+          const tagLabel = doc.createElement("div");
+          tagLabel.style.cssText =
+            "position:absolute;top:-22px;left:-2px;background:#2563EB;color:#fff;font-family:-apple-system,BlinkMacSystemFont,ui-monospace,monospace;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;white-space:nowrap;line-height:1.3;box-shadow:0 2px 6px rgba(0,0,0,0.2);";
+          overlay.appendChild(tagLabel);
+          doc.body.appendChild(overlay);
+
+          const isOverlayNode = (n: EventTarget | null) =>
+            n === overlay || n === tagLabel || (n instanceof Node && overlay.contains(n));
+
+          const onMouseMove = (e: MouseEvent) => {
+            const target = e.target as HTMLElement | null;
+            if (!target || isOverlayNode(target) || target === doc.documentElement) {
+              overlay.style.display = "none";
+              return;
+            }
+            const rect = target.getBoundingClientRect();
+            overlay.style.display = "block";
+            overlay.style.left = `${rect.left}px`;
+            overlay.style.top = `${rect.top}px`;
+            overlay.style.width = `${rect.width}px`;
+            overlay.style.height = `${rect.height}px`;
+            const cls =
+              typeof target.className === "string" && target.className.trim()
+                ? `.${target.className.trim().split(/\s+/)[0]}`
+                : "";
+            tagLabel.textContent = `<${target.tagName.toLowerCase()}>${target.id ? `#${target.id}` : cls}`;
+            if (rect.top < 24) {
+              tagLabel.style.top = `${rect.height + 2}px`;
+            } else {
+              tagLabel.style.top = "-22px";
+            }
+          };
+
+          const onMouseLeave = () => {
+            overlay.style.display = "none";
+          };
+
+          const onClick = (e: MouseEvent) => {
+            const target = e.target as HTMLElement | null;
+            if (!target || isOverlayNode(target) || target === doc.documentElement) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+
+            const cs = win.getComputedStyle(target);
+            const classes =
+              typeof target.className === "string"
+                ? target.className.trim().split(/\s+/).filter(Boolean)
+                : [];
+            const rawHtml = (target.outerHTML || "").replace(/\s+/g, " ").trim();
+            const picked: PickedDomElement = {
+              tag: target.tagName.toLowerCase(),
+              id: target.id || "",
+              classes,
+              selector: buildCssSelector(target),
+              text: (target.innerText || target.textContent || "").trim().slice(0, 400),
+              outerHTML: rawHtml.length > 1500 ? `${rawHtml.slice(0, 1500)}…` : rawHtml,
+              computedStyles: {
+                color: cs.color || "",
+                backgroundColor: cs.backgroundColor || "",
+                fontSize: cs.fontSize || "",
+                fontWeight: cs.fontWeight || "",
+                padding: cs.padding || "",
+                margin: cs.margin || "",
+                borderRadius: cs.borderRadius || "",
+                display: cs.display || "",
+              },
+            };
+            pickCbRef.current?.(picked);
+          };
+
+          doc.addEventListener("mousemove", onMouseMove, true);
+          doc.addEventListener("mouseleave", onMouseLeave, true);
+          doc.addEventListener("click", onClick, true);
+          const prevCursor = doc.body.style.cursor;
+          doc.body.style.cursor = "crosshair";
+
+          cleanupDoc = () => {
+            try {
+              doc.removeEventListener("mousemove", onMouseMove, true);
+              doc.removeEventListener("mouseleave", onMouseLeave, true);
+              doc.removeEventListener("click", onClick, true);
+              doc.body.style.cursor = prevCursor;
+              overlay.remove();
+            } catch {
+              // ignore cleanup errors if iframe navigated
+            }
+          };
+        } catch {
+          designErrCbRef.current?.(
+            "当前小程序页面为跨域外部站点，浏览器安全策略阻止直接注入元素点选（本地 HTML / 同源代理小程序可直接点选）。",
+          );
+        }
+      };
+
+      attachOverlay();
+      iframe.addEventListener("load", attachOverlay);
+      return () => {
+        iframe.removeEventListener("load", attachOverlay);
+        cleanupDoc?.();
+      };
+    }, [designMode, appId, iframeNonce, updatedAt]);
+
     if (kind === "url" && isElectron && url) {
       return (
         <webview
@@ -433,7 +628,8 @@ const SingleMiniAppSurface = memo(
     prev.updatedAt === next.updatedAt &&
     prev.partition === next.partition &&
     prev.kind === next.kind &&
-    prev.isElectron === next.isElectron,
+    prev.isElectron === next.isElectron &&
+    prev.designMode === next.designMode,
 );
 
 interface LiveStreamChunk {
@@ -446,9 +642,11 @@ interface LiveStreamChunk {
 function MiniAppAiSidePanel({
   activeApp,
   onReadScreen,
+  preferredThreadId,
 }: {
   activeApp: MiniAppItem;
   onReadScreen: () => Promise<CapturedScreenContext | null>;
+  preferredThreadId?: string;
 }) {
   const { snapshot, sendMessage, resolveActionCard, refreshSnapshot } = useAppState();
 
@@ -472,8 +670,14 @@ function MiniAppAiSidePanel({
   }, [snapshot.bots, snapshot.groups]);
 
   const [selectedThreadId, setSelectedThreadId] = useState<string>(
-    () => assistantBot?.dmThreadId || switcherOptions[0]?.value || "",
+    () => preferredThreadId || assistantBot?.dmThreadId || switcherOptions[0]?.value || "",
   );
+
+  useEffect(() => {
+    if (preferredThreadId && switcherOptions.some((o) => o.value === preferredThreadId)) {
+      setSelectedThreadId(preferredThreadId);
+    }
+  }, [preferredThreadId, switcherOptions]);
   const [draft, setDraft] = useState("");
   const [capturing, setCapturing] = useState(false);
   const [capturedCtx, setCapturedCtx] = useState<CapturedScreenContext | null>(null);
@@ -1912,6 +2116,7 @@ export function MiniAppsView() {
     openMiniApp,
     closeMiniAppTab,
     updateMiniApp,
+    sendMessage,
     refreshSnapshot,
   } = useAppState();
 
@@ -1920,8 +2125,16 @@ export function MiniAppsView() {
   const [filter, setFilter] = useState<WallFilter>("all");
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [aiWidth, setAiWidth] = useState(360);
+  const [aiPreferredThreadId, setAiPreferredThreadId] = useState<string | undefined>(undefined);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [navState, setNavState] = useState<{ url: string; loading: boolean }>({ url: "", loading: false });
+
+  // Orca Feature #2: Design Mode Element Picker -> AI
+  const [designMode, setDesignMode] = useState(false);
+  const [pickedElement, setPickedElement] = useState<PickedDomElement | null>(null);
+  const [designInstruction, setDesignInstruction] = useState("");
+  const [designSending, setDesignSending] = useState(false);
+  const [designError, setDesignError] = useState<string | null>(null);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingAppId, setEditingAppId] = useState<string | null>(null);
@@ -1939,6 +2152,10 @@ export function MiniAppsView() {
   useEffect(() => {
     setOpenedId(activeMiniAppId || "");
     setPolicyOpen(false);
+    setDesignMode(false);
+    setPickedElement(null);
+    setDesignInstruction("");
+    setDesignError(null);
   }, [activeMiniAppId]);
 
   const activeApp = openedId ? snapshot.miniApps.find((a) => a.id === openedId) ?? null : null;
@@ -2083,6 +2300,66 @@ export function MiniAppsView() {
   const handleNavStateChange = useCallback((next: { url: string; loading: boolean }) => {
     setNavState(next);
   }, []);
+
+  const handlePickElement = useCallback((el: PickedDomElement) => {
+    setDesignError(null);
+    setPickedElement(el);
+    setDesignInstruction("");
+  }, []);
+
+  const handleDesignModeError = useCallback((msg: string) => {
+    setDesignError(msg);
+  }, []);
+
+  const handleSendPickedElementToAi = async (overrideInstruction?: string) => {
+    const instruction = (overrideInstruction ?? designInstruction).trim();
+    if (!pickedElement || !activeApp || !instruction || designSending) return;
+
+    const linkedGroup = activeApp.projectId
+      ? snapshot.groups.find((g) => g.projectId === activeApp.projectId)
+      : undefined;
+    const assistantBot =
+      snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId) ?? snapshot.bots[0];
+    const targetThreadId =
+      linkedGroup?.threadId ||
+      assistantBot?.dmThreadId ||
+      snapshot.groups[0]?.threadId ||
+      snapshot.threads[0]?.id ||
+      "";
+    if (!targetThreadId) return;
+
+    setDesignSending(true);
+    try {
+      const styleLines = Object.entries(pickedElement.computedStyles)
+        .filter(([, v]) => Boolean(v))
+        .map(([k, v]) => `  ${k}: ${v}`)
+        .join("\n");
+      const prompt = [
+        `【Design Mode 元素修改请求 · 小程序「${activeApp.name}」】`,
+        `修改指令：${instruction}`,
+        "",
+        `元素信息：`,
+        `- Tag: \`<${pickedElement.tag}>\``,
+        pickedElement.id ? `- ID: \`#${pickedElement.id}\`` : null,
+        pickedElement.classes.length > 0 ? `- Classes: \`${pickedElement.classes.join(" ")}\`` : null,
+        `- Selector: \`${pickedElement.selector}\``,
+        pickedElement.text ? `- 文本内容: ${pickedElement.text}` : null,
+        `- Computed Styles:\n\`\`\`css\n${styleLines}\n\`\`\``,
+        `- HTML 片段:\n\`\`\`html\n${pickedElement.outerHTML}\n\`\`\``,
+      ]
+        .filter((line) => line !== null)
+        .join("\n");
+
+      setAiPreferredThreadId(targetThreadId);
+      setAiDrawerOpen(true);
+      await sendMessage(targetThreadId, prompt);
+      setPickedElement(null);
+      setDesignInstruction("");
+      setDesignMode(false);
+    } finally {
+      setDesignSending(false);
+    }
+  };
 
   const handleReadScreen = useCallback(async () => {
     if (!surfaceRef.current) return null;
@@ -2445,6 +2722,27 @@ export function MiniAppsView() {
               </div>
             ) : null}
 
+            {hasVisualSurface ? (
+              <button
+                type="button"
+                title="Design Mode：开启后可在页面中点选任意 DOM 元素并直接发给 AI 修改"
+                className={cn("tp-chip", designMode && "tp-is-active")}
+                onClick={() => {
+                  setDesignMode((v) => {
+                    const next = !v;
+                    if (!next) {
+                      setPickedElement(null);
+                      setDesignError(null);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <MousePointerClick size={13.5} strokeWidth={1.75} />
+                <span>点选元素发给 AI</span>
+              </button>
+            ) : null}
+
             <button
               type="button"
               className={cn("tp-chip", aiDrawerOpen && "tp-is-active")}
@@ -2507,7 +2805,40 @@ export function MiniAppsView() {
           </div>
         ) : null}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Design Mode Active Hint Strip */}
+        {designMode && hasVisualSurface ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
+            style={{
+              background: designError ? "rgba(220,38,38,0.10)" : "rgba(37,99,235,0.10)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              color: designError ? "var(--status-danger)" : "#2563EB",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <MousePointerClick size={13} className="shrink-0" />
+              <span className="truncate font-medium">
+                {designError
+                  ? designError
+                  : "Design Mode 已开启 · 悬停高亮页面元素，点击任意元素即可向 AI 下达精准修改指令"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setDesignMode(false);
+                setPickedElement(null);
+                setDesignError(null);
+              }}
+              className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer border-0 bg-transparent hover:bg-black/5"
+              style={{ color: "inherit" }}
+            >
+              退出点选
+            </button>
+          </div>
+        ) : null}
+
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           {hasVisualSurface ? (
             <SingleMiniAppSurface
               ref={surfaceRef}
@@ -2519,6 +2850,9 @@ export function MiniAppsView() {
               updatedAt={activeApp.updatedAt}
               partition={partition}
               isElectron={isElectron}
+              designMode={designMode}
+              onPickElement={handlePickElement}
+              onDesignModeError={handleDesignModeError}
               onNavStateChange={handleNavStateChange}
             />
           ) : (
@@ -2656,12 +2990,110 @@ export function MiniAppsView() {
               </div>
             </div>
           )}
+
+          {/* Sleek Inline Element Modification Popover ("想怎么改这个元素？") */}
+          {pickedElement ? (
+            <div
+              className="absolute right-4 bottom-4 left-4 z-30 mx-auto max-w-[560px] rounded-[14px] p-3.5 shadow-2xl"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "1px solid #2563EB",
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className="font-mono-code rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                      style={{ background: "rgba(37,99,235,0.14)", color: "#2563EB" }}
+                    >
+                      &lt;{pickedElement.tag}&gt;
+                    </span>
+                    <span
+                      className="font-mono-code truncate text-[11px]"
+                      style={{ color: "var(--ink-secondary)", maxWidth: 340 }}
+                      title={pickedElement.selector}
+                    >
+                      {pickedElement.selector}
+                    </span>
+                  </div>
+                  {pickedElement.text ? (
+                    <div
+                      className="mt-1 truncate text-[11.5px]"
+                      style={{ color: "var(--ink-tertiary)" }}
+                    >
+                      “{pickedElement.text}”
+                    </div>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭元素修改浮窗"
+                  onClick={() => setPickedElement(null)}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border-0 bg-transparent hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+
+              <div className="mt-2.5 flex items-center gap-2">
+                <input
+                  autoFocus
+                  type="text"
+                  value={designInstruction}
+                  onChange={(e) => setDesignInstruction(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSendPickedElementToAi();
+                    } else if (e.key === "Escape") {
+                      setPickedElement(null);
+                    }
+                  }}
+                  placeholder="想怎么改这个元素？例如：改成圆角蓝色主按钮、增大字号和间距…"
+                  className="tp-input h-8 min-w-0 flex-1 px-2.5 text-[12.5px]"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!designInstruction.trim() || designSending}
+                  onClick={() => void handleSendPickedElementToAi()}
+                >
+                  {designSending ? <Loader2 size={12.5} className="animate-spin" /> : <Send size={12.5} />}
+                  <span>{designSending ? "发送中…" : "发给 AI"}</span>
+                </Button>
+              </div>
+
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {["优化配色与对比度", "增大内边距与圆角", "优化文案与排版", "改成响应式布局"].map((quick) => (
+                  <button
+                    key={quick}
+                    type="button"
+                    onClick={() => void handleSendPickedElementToAi(quick)}
+                    className="rounded-full px-2.5 py-0.5 text-[11px] cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    {quick}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
 
       {aiDrawerOpen ? (
         <SplitPane side="right" width={aiWidth} minWidth={300} maxWidth={480} onWidthChange={setAiWidth}>
-          <MiniAppAiSidePanel activeApp={activeApp} onReadScreen={handleReadScreen} />
+          <MiniAppAiSidePanel
+            activeApp={activeApp}
+            onReadScreen={handleReadScreen}
+            preferredThreadId={aiPreferredThreadId}
+          />
         </SplitPane>
       ) : null}
 

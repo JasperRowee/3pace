@@ -33,6 +33,7 @@ import {
   type P2pMessageEnvelope,
   type P2pSyncCoordinator,
   getP2pSyncCoordinator,
+  resolveAuthorizedMiniAppFriendIds,
 } from "./p2p/sync.ts";
 import { resolveTeamMemberRole } from "./permissions.ts";
 import { type ExtRouteResult, buildFilePreviewMeta } from "./routes-ext.ts";
@@ -1566,12 +1567,15 @@ export function registerP2pAndMiniAppRoutes(
             }))
             .filter((g) => g.targetId.length > 0)
         : [];
+      const hasWorkspaceGrant = rawAccessGrants.some(
+        (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
+      );
       const resolvedVisibility: "private" | "shared" =
         body.visibility === "shared"
           ? "shared"
           : body.visibility === "private"
             ? "private"
-            : rawAccessGrants.length > 0
+            : hasWorkspaceGrant
               ? "shared"
               : "private";
       const appItem: MiniAppItem = {
@@ -1707,10 +1711,12 @@ export function registerP2pAndMiniAppRoutes(
   };
 
   const onShareMiniApp = async (appId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
-    const existing = ctx.store.getSnapshot().miniApps.find((a) => a.id === appId);
+    const preSnap = ctx.store.getSnapshot();
+    const existing = preSnap.miniApps.find((a) => a.id === appId);
     if (!existing) {
       return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
     }
+    const prevAuthorizedFriendIds = resolveAuthorizedMiniAppFriendIds(preSnap, existing);
     const result = ctx.store.mutate("mini_app_shared", (snap) => {
       const target = snap.miniApps.find((a) => a.id === appId);
       if (!target) return { ok: false as const, error: `MiniApp not found: ${appId}` };
@@ -1729,14 +1735,27 @@ export function registerP2pAndMiniAppRoutes(
       if (body.visibility === "private" || body.visibility === "shared") {
         target.visibility = body.visibility;
       } else if (Array.isArray(body.accessGrants)) {
-        target.visibility = (target.accessGrants?.length ?? 0) > 0 ? "shared" : "private";
+        const hasWorkspaceGrant = (target.accessGrants ?? []).some(
+          (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
+        );
+        if (hasWorkspaceGrant) {
+          target.visibility = "shared";
+        } else if ((target.accessGrants?.length ?? 0) === 0) {
+          target.visibility = "private";
+        }
       }
       target.updatedAt = Date.now();
       return { ok: true as const, miniApp: structuredClone(target) };
     });
     if (result.ok && result.miniApp) {
+      const postSnap = ctx.store.getSnapshot();
+      const nextAuthorizedSet = new Set(resolveAuthorizedMiniAppFriendIds(postSnap, result.miniApp));
+      const revokedFriendIds = prevAuthorizedFriendIds.filter((fid) => !nextAuthorizedSet.has(fid));
       const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
       void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
+      if (revokedFriendIds.length > 0) {
+        void sync.pushMiniAppRevoke(result.miniApp.id, revokedFriendIds, result.miniApp.projectId ?? null).catch(() => {});
+      }
     }
     return { handled: true, status: result.ok ? 200 : 404, payload: result };
   };

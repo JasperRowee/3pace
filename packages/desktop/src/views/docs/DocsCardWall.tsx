@@ -15,6 +15,7 @@ import {
   Search,
   Table2,
   Trash2,
+  Workflow,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -28,6 +29,7 @@ import {
   computePdfTotals,
   formatMoney,
   getDefaultDocCreatePayload,
+  isDocVisibleInCategory,
   parseMediaStoryboard,
   parsePdfTemplateData,
 } from "./docTemplates.ts";
@@ -35,7 +37,7 @@ import {
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf_template" | "code_slide" | "design" | "media";
+type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf_template" | "code_slide" | "board" | "design" | "media";
 
 const PILLAR_TABS: ReadonlyArray<{
   id: OfficePillarFilter;
@@ -47,6 +49,7 @@ const PILLAR_TABS: ReadonlyArray<{
   { id: "sheet", label: "表格", Icon: Table2 },
   { id: "pdf_template", label: "PDF 模板", Icon: FileCheck2 },
   { id: "code_slide", label: "代码与演示", Icon: FileCode2 },
+  { id: "board", label: "白板", Icon: Workflow },
   { id: "design", label: "UI 画布", Icon: PenTool },
   { id: "media", label: "媒体导演", Icon: Clapperboard },
 ];
@@ -60,9 +63,10 @@ const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
   { kind: "doc", label: "文档", desc: "Markdown / 富文本双视图文档", Icon: FileText },
   { kind: "sheet", label: "表格", desc: "万行虚拟化电子表格 + 看板视图", Icon: Table2 },
   { kind: "pdf_template", label: "PDF 模板", desc: "A4 矢量发票 / 报价单 / 协议 / 周报", Icon: FileCheck2 },
-  { kind: "code", label: "代码片段", desc: "结构化代码与技术笔记", Icon: FileCode2 },
+  { kind: "code", label: "代码片段", desc: "实时 HTML/JS 交互沙箱与代码笔记", Icon: FileCode2 },
   { kind: "slide", label: "演示文稿", desc: "多页幻灯片与讲稿", Icon: Presentation },
-  { kind: "design", label: "UI 画布", desc: "交互流程与界面白板", Icon: PenTool },
+  { kind: "board", label: "白板", desc: "自由流程图与架构节点白板", Icon: Workflow },
+  { kind: "design", label: "UI 画布", desc: "响应式界面原型与样式检查器", Icon: PenTool },
   { kind: "media", label: "媒体导演", desc: "多镜头分镜脚本与视频导演台", Icon: Clapperboard },
 ];
 
@@ -70,7 +74,7 @@ const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
   sheet: Table2,
   pdf_template: FileCheck2,
-  board: PenTool,
+  board: Workflow,
   slide: Presentation,
   design: PenTool,
   code: FileCode2,
@@ -122,6 +126,44 @@ function parseCodePreviewLines(content: string, maxLines = 6): string[] {
     .filter((l) => l.trim().length > 0)
     .slice(0, maxLines)
     .map((l) => l.replace(/\t/g, "  ").slice(0, 64));
+}
+
+function extractDesignPreviewSummary(html: string, fallbackTitle: string): {
+  eyebrow: string;
+  headline: string;
+  subcopy: string;
+  cta: string;
+} {
+  if (!html || !html.trim()) {
+    return {
+      eyebrow: "UI Canvas",
+      headline: fallbackTitle || "UI 画布",
+      subcopy: "响应式界面原型",
+      cta: "Action",
+    };
+  }
+  const cleanHtml = html
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ");
+  const stripTags = (s: string) =>
+    s
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const h1Match = /<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i.exec(cleanHtml);
+  const pMatch = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(cleanHtml);
+  const btnMatch = /<(?:button|a)[^>]*>([\s\S]*?)<\/(?:button|a)>/i.exec(cleanHtml);
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(cleanHtml);
+
+  const headline = (h1Match ? stripTags(h1Match[1] ?? "") : "") || (titleMatch ? stripTags(titleMatch[1] ?? "") : "") || fallbackTitle || "UI 画布";
+  const subcopy = (pMatch ? stripTags(pMatch[1] ?? "") : "") || "可视化组件与响应式样式检查";
+  const cta = (btnMatch ? stripTags(btnMatch[1] ?? "") : "") || "立即开始";
+  return { eyebrow: "UI CANVAS", headline, subcopy, cta };
 }
 
 function DocThumbnail({ doc }: { doc: DocItem }) {
@@ -231,7 +273,66 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
     );
   }
 
-  if (doc.kind === "board" || doc.kind === "design") {
+  if (doc.kind === "design") {
+    const summary = extractDesignPreviewSummary(doc.content, doc.title);
+    return (
+      <div className="flex h-full w-full flex-col px-3 pt-3">
+        <div
+          className="flex h-full w-full flex-col overflow-hidden rounded-t-[10px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderBottom: 0,
+            boxShadow: "var(--shadow-xs)",
+          }}
+        >
+          {/* Mini browser chrome */}
+          <div
+            className="flex h-5 shrink-0 items-center justify-between px-2.5"
+            style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex items-center gap-1">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#FF5F56]/75" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[#FFBD2E]/75" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[#27C93F]/75" />
+            </div>
+            <span className="font-mono-code truncate text-[8px]" style={{ color: "var(--ink-muted)" }}>
+              1440px
+            </span>
+          </div>
+          {/* Mini UI wireframe hero */}
+          <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-3 py-2 text-center">
+            <span
+              className="rounded-full px-1.5 py-[1px] text-[7.5px] font-semibold tracking-wider uppercase"
+              style={{ background: "var(--bg-subtle)", color: "var(--ink-tertiary)" }}
+            >
+              {summary.eyebrow}
+            </span>
+            <div
+              className="line-clamp-2 w-full text-[10.5px] font-semibold leading-tight"
+              style={{ color: "var(--ink-primary)" }}
+            >
+              {summary.headline}
+            </div>
+            <div
+              className="line-clamp-1 w-full text-[8.5px]"
+              style={{ color: "var(--ink-tertiary)" }}
+            >
+              {summary.subcopy}
+            </div>
+            <span
+              className="mt-0.5 inline-block max-w-[100px] truncate rounded-[5px] px-2 py-0.5 text-[8px] font-medium text-white"
+              style={{ background: "#0071E3" }}
+            >
+              {summary.cta}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (doc.kind === "board") {
     const nodes = (doc.boardNodes ?? []).slice(0, 4);
     const parsedFallback = parseDocPreviewLines(doc.content, 3);
     const items =
@@ -466,7 +567,9 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
 
 function FolderThumbnail({ folder }: { folder: MountedFolder }) {
   const segments = folder.rootPath.split("/").filter(Boolean);
-  const tail = segments.slice(-2).join("/");
+  const parentPath = segments.length > 1 ? `/${segments.slice(0, -1).join("/")}` : "/";
+  const leafDir = segments[segments.length - 1] ?? folder.name;
+  const depth = segments.length;
   return (
     <div className="flex h-full w-full flex-col px-3 pt-3">
       <div
@@ -481,18 +584,20 @@ function FolderThumbnail({ folder }: { folder: MountedFolder }) {
         <div className="flex items-center gap-2">
           <FolderGit2 size={15} strokeWidth={1.6} style={{ color: "var(--ink-primary)" }} />
           <span className="font-mono-code truncate" style={{ fontSize: 11, fontWeight: 600, color: "var(--ink-primary)" }}>
-            {folder.name}/
+            {leafDir}/
           </span>
         </div>
-        <div className="flex flex-col gap-1 pl-1">
-          <div className="font-mono-code truncate" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
-            ├─ src/
+        <div className="flex flex-col gap-1">
+          <div
+            className="font-mono-code truncate rounded-[6px] px-2 py-1"
+            style={{ fontSize: 9.5, color: "var(--ink-secondary)", background: "var(--bg-subtle)" }}
+            title={folder.rootPath}
+          >
+            {parentPath}
           </div>
-          <div className="font-mono-code truncate" style={{ fontSize: 10, color: "var(--ink-secondary)" }}>
-            ├─ package.json
-          </div>
-          <div className="font-mono-code truncate" style={{ fontSize: 9.5, color: "var(--ink-tertiary)" }}>
-            └─ ~/{tail}
+          <div className="flex items-center justify-between gap-2 text-[9.5px]" style={{ color: "var(--ink-tertiary)" }}>
+            <span className="tp-tabular">本地挂载 · {depth} 级路径</span>
+            <span>点击进入 IDE</span>
           </div>
         </div>
       </div>
@@ -520,6 +625,7 @@ export function DocsCardWall({
   const [mountError, setMountError] = useState<string | null>(null);
   const [mounting, setMounting] = useState(false);
   const [wallError, setWallError] = useState<string | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<{ kind: "doc" | "folder"; id: string } | null>(null);
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
 
@@ -548,16 +654,13 @@ export function DocsCardWall({
   const matchesPillar = (kind: DocKind): boolean => {
     if (pillarFilter === "all") return true;
     if (pillarFilter === "code_slide") return kind === "code" || kind === "slide";
-    if (pillarFilter === "design") return kind === "design" || kind === "board";
     return kind === pillarFilter;
   };
 
   const q = query.trim().toLowerCase();
   const docs = snapshot.docs
     .filter((d) => {
-      if (navFilter.kind === "private" && d.visibility !== "private") return false;
-      if (navFilter.kind === "shared" && d.visibility !== "shared") return false;
-      if (navFilter.kind === "project" && d.projectId !== navFilter.projectId) return false;
+      if (!isDocVisibleInCategory(d, navFilter, localNodeId)) return false;
       if (!matchesPillar(d.kind)) return false;
       return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
     })
@@ -604,7 +707,7 @@ export function DocsCardWall({
   };
 
   const handleDeleteDocCard = async (doc: DocItem) => {
-    if (!window.confirm(`确定删除文档「${doc.title}」吗？此操作无法撤销。`)) return;
+    setConfirmTarget(null);
     setWallError(null);
     try {
       const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
@@ -620,7 +723,7 @@ export function DocsCardWall({
   };
 
   const handleUnmountFolderCard = async (folder: MountedFolder) => {
-    if (!window.confirm(`确定取消挂载「${folder.name}」吗？（不会删除磁盘上的本地文件）`)) return;
+    setConfirmTarget(null);
     setWallError(null);
     const res = await desktopApi.unmountFolder(folder.id);
     if (!res.ok) {
@@ -818,24 +921,53 @@ export function DocsCardWall({
                   style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
                 >
                   {!isRemoteDoc ? (
-                    <button
-                      type="button"
-                      aria-label={`删除文档 ${doc.title}`}
-                      title="删除文档"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteDocCard(doc);
-                      }}
-                      className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                        color: "var(--ink-secondary)",
-                        boxShadow: "var(--shadow-xs)",
-                      }}
-                    >
-                      <Trash2 size={11.5} />
-                    </button>
+                    confirmTarget?.kind === "doc" && confirmTarget.id === doc.id ? (
+                      <div
+                        className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-full px-1.5 py-1"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          boxShadow: "var(--shadow-sm)",
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDocCard(doc)}
+                          className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
+                          style={{ background: "var(--status-danger)" }}
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmTarget(null)}
+                          className="rounded-full px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`删除文档 ${doc.title}`}
+                        title="删除文档"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmTarget({ kind: "doc", id: doc.id });
+                        }}
+                        className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-secondary)",
+                          boxShadow: "var(--shadow-xs)",
+                        }}
+                      >
+                        <Trash2 size={11.5} />
+                      </button>
+                    )
                   ) : null}
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden"
@@ -889,24 +1021,53 @@ export function DocsCardWall({
                 className="group tp-press relative flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)] cursor-pointer"
                 style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
               >
-                <button
-                  type="button"
-                  aria-label={`取消挂载 ${folder.name}`}
-                  title="取消挂载"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleUnmountFolderCard(folder);
-                  }}
-                  className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    color: "var(--ink-secondary)",
-                    boxShadow: "var(--shadow-xs)",
-                  }}
-                >
-                  <X size={11.5} />
-                </button>
+                {confirmTarget?.kind === "folder" && confirmTarget.id === folder.id ? (
+                  <div
+                    className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-full px-1.5 py-1"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      boxShadow: "var(--shadow-sm)",
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleUnmountFolderCard(folder)}
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
+                      style={{ background: "var(--status-danger)" }}
+                    >
+                      取消挂载
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmTarget(null)}
+                      className="rounded-full px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`取消挂载 ${folder.name}`}
+                    title="取消挂载"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmTarget({ kind: "folder", id: folder.id });
+                    }}
+                    className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-secondary)",
+                      boxShadow: "var(--shadow-xs)",
+                    }}
+                  >
+                    <X size={11.5} />
+                  </button>
+                )}
                 <div
                   className="relative flex h-[144px] w-full overflow-hidden"
                   style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}

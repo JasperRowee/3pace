@@ -71,6 +71,7 @@ import {
   resolveAccountExecutionContext,
   resolveAntigravityAcpBinary,
   resolveApiCredentials,
+  resolveBestAvailableAccountForModel,
   resolveCliBinary,
   resolveGrokCliBinary,
   resolveLocalEngineConfig,
@@ -2975,6 +2976,27 @@ export async function runSinglePrompt(
     }
   }
 
+  // Model-scoped multi-account failover (e.g. Claude Fable 7d exhausted -> switch to healthy Claude account)
+  {
+    const modelAccRes = resolveBestAvailableAccountForModel(
+      store.dataDir,
+      store,
+      effectiveBot.engine,
+      effectiveBot.accountProfileId,
+      effectiveBot.model,
+    );
+    if (modelAccRes.switchedFrom && modelAccRes.accountId) {
+      effectiveBot = {
+        ...effectiveBot,
+        accountProfileId: modelAccRes.accountId,
+      };
+      opts.onStatus?.(
+        modelAccRes.reason ??
+          `当前账号模型配额已耗尽，已自动切换至同引擎备用账号「${modelAccRes.accountLabel ?? modelAccRes.accountId}」`,
+      );
+    }
+  }
+
   const cliCandidates: CliEngineId[] = [];
   if (
     effectiveBot.engine === "codex" ||
@@ -3136,6 +3158,7 @@ export async function runSinglePrompt(
           compatEngine,
           triedCompatAccounts,
           store,
+          primaryModel,
         );
         if (nextSameEngine) {
           opts.onStatus?.(`当前账号额度已满，已自动切换至同引擎备用账号「${nextSameEngine.label}」`);
@@ -3168,10 +3191,15 @@ export async function runSinglePrompt(
     }
 
     const triedEngAccounts = new Set<string>();
+    const initialModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
+    const initialAccForEng =
+      idx === 0
+        ? effectiveBot.accountProfileId
+        : resolveBestAvailableAccountForModel(store.dataDir, store, eng, null, initialModelForEng).accountId;
     let currentCliCtx =
       idx === 0
         ? primaryAccountCtx
-        : resolveAccountExecutionContext(store.dataDir, eng, undefined);
+        : resolveAccountExecutionContext(store.dataDir, eng, initialAccForEng ?? undefined);
 
     for (let accAttempt = 0; accAttempt < 4; accAttempt++) {
       if (run.controller.signal.aborted) return "";
@@ -3379,6 +3407,7 @@ export async function runSinglePrompt(
           eng,
           triedEngAccounts,
           store,
+          primaryModelForEng,
         );
         if (nextSameEngine) {
           opts.onStatus?.(`当前账号额度已满，已自动切换至同引擎备用账号「${nextSameEngine.label}」`);

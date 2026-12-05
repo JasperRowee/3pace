@@ -496,7 +496,7 @@ export function createRequestHandler(
         return;
       }
 
-      const extMut = await handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath);
+      const extMut = await handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath, p2pMiniApp.sync);
       if (extMut.handled) {
         if (
           (extMut.status ?? 200) < 400 &&
@@ -672,6 +672,11 @@ export function createRequestHandler(
       }
       if (method === "POST" && pathname === "/api/p2p/sync/read-receipt") {
         const out = p2pMiniApp.sync.handleIncomingReadReceipt(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/task-card-action") {
+        const out = p2pMiniApp.sync.handleIncomingTaskCardAction(body);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }

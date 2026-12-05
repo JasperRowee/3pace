@@ -492,6 +492,7 @@ export function ChatStream({
   } | null>(null);
 
   const lastMarkedReadRef = useRef<string>("");
+  const lastSentGuardRef = useRef<{ threadId: string; text: string; at: number } | null>(null);
   const batchCopyTimerRef = useRef<number | null>(null);
 
   const [liveEngines, setLiveEngines] = useState<EngineAccountStatus[]>([]);
@@ -2055,6 +2056,19 @@ export function ChatStream({
           : `[文件: ${atts.map((a) => a.name).join(", ")}]`
         : "";
     const finalText = trimmed || fallbackText;
+
+    // Rapid double-submit guard (prevents accidental duplicate messages within 2s)
+    const nowSendMs = Date.now();
+    if (
+      atts.length === 0 &&
+      lastSentGuardRef.current &&
+      lastSentGuardRef.current.threadId === sendThreadId &&
+      lastSentGuardRef.current.text === finalText &&
+      nowSendMs - lastSentGuardRef.current.at < 2000
+    ) {
+      return;
+    }
+    lastSentGuardRef.current = { threadId: sendThreadId, text: finalText, at: nowSendMs };
 
     const cap = attachedCapsule;
     const rep = replyTo;

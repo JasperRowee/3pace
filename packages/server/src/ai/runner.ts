@@ -1512,7 +1512,8 @@ export function buildSplitPromptContext(
       [
         "[Ticket Split — Structured Spec Breakdown]",
         "This turn has `specSplit: on`.",
-        "Break the work into structured Tickets (each with a clear title, scope, concrete file/module targets, and verifiable acceptance criteria) before executing edits or dispatching workers.",
+        "For substantive implementation, multi-file changes, or multi-step work, break the work into structured Tickets (each with a clear title, scope, concrete file/module targets, and verifiable acceptance criteria) before executing edits or dispatching workers.",
+        "Exception: For simple read-only Q&A, quick lookups, or status checks (no file edits or mutating actions), skip Ticket splitting and answer directly and concisely.",
       ].join("\n"),
     );
   }
@@ -1523,6 +1524,7 @@ export function buildSplitPromptContext(
         "[Plan Approval Gate — Mandatory Before Execution]",
         "This turn has `approvalMode: on` (`requirePlanApproval: true`).",
         "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` (or `spawn_workers` which will automatically pause in `awaiting_approval` until approved) and end your turn to wait for the user to click 「确认开工」.",
+        "Exception (Read-Only Fast Path): For simple read-only Q&A, status checks, or quick information lookups that do NOT edit files, run mutating commands, or require multi-worker orchestration, DO NOT call `propose_execution_plan` or `spawn_workers` — just check and answer directly in one fast turn.",
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
@@ -4430,14 +4432,28 @@ export function startThreadAiRun(
             }
           }
 
+          const dedupeDoubled = (raw: string): string => {
+            const trimmed = raw.trim();
+            if (trimmed.length < 40) return raw;
+            const mid = Math.floor(trimmed.length / 2);
+            for (let offset = -2; offset <= 2; offset += 1) {
+              const splitIdx = mid + offset;
+              if (splitIdx <= 20 || splitIdx >= trimmed.length - 20) continue;
+              const left = trimmed.slice(0, splitIdx).trim();
+              const right = trimmed.slice(splitIdx).trim();
+              if (left.length >= 20 && left === right) return left;
+            }
+            return raw;
+          };
+          const cleanOutput = dedupeDoubled(output);
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(existingMsg, run.toolCalls);
             if (!existingMsg.text.trim() || finalOutput) {
-              existingMsg.text = output;
+              existingMsg.text = cleanOutput;
             }
-            resolvedText = existingMsg.text || fallbackText;
+            resolvedText = dedupeDoubled(existingMsg.text || fallbackText);
             existingMsg.text = resolvedText;
             if (params.blindResult) {
               existingMsg.blindResult = structuredClone(params.blindResult);
@@ -4452,7 +4468,7 @@ export function startThreadAiRun(
           } else if (suppressVisiblePlaceholder && !ownAwaitingApproval && !ownHasActiveWorkers) {
             // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
             markRunningToolCallsDone(run.toolCalls);
-            resolvedText = output || fallbackText;
+            resolvedText = cleanOutput || fallbackText;
             const deliveryMsg: Message = {
               ...placeholder,
               text: resolvedText,

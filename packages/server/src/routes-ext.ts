@@ -75,6 +75,7 @@ import {
 import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
+import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
@@ -795,6 +796,7 @@ export async function handleExtendedMutationRoute(
   pathname: string,
   body: Record<string, unknown>,
   matchPath: (p: string, pat: string) => Record<string, string> | null,
+  p2pSync?: P2pSyncCoordinator,
 ): Promise<ExtRouteResult> {
   if (method === "POST" && pathname === "/api/engines/config") {
     const engines = saveEngineConfig(store.dataDir, body as SaveEngineConfigInput);
@@ -1003,7 +1005,7 @@ export async function handleExtendedMutationRoute(
 
   const patchTaskCardParams = method === "PATCH" ? matchPath(pathname, "/api/task-cards/:taskLineId") : null;
   if (patchTaskCardParams?.taskLineId) {
-    const res = patchLiveTaskCard(store, patchTaskCardParams.taskLineId, {
+    const patchPayload = {
       ...(typeof body.title === "string" ? { title: body.title } : {}),
       ...(body.mode === "solo" || body.mode === "parallel" || body.mode === "self_claim" || body.mode === "blind"
         ? { mode: body.mode as WorkflowExecutionMode }
@@ -1014,7 +1016,16 @@ export async function handleExtendedMutationRoute(
       ...(body.claimPool && typeof body.claimPool === "object"
         ? { claimPool: body.claimPool as LiveTaskCardPayload["claimPool"] }
         : {}),
-    });
+    };
+    const res = patchLiveTaskCard(store, patchTaskCardParams.taskLineId, patchPayload);
+    if (!res.ok && p2pSync) {
+      const relayed = await p2pSync.relayTaskCardAction(
+        patchTaskCardParams.taskLineId,
+        "patch",
+        patchPayload as Record<string, unknown>,
+      );
+      return { handled: true, status: relayed.ok ? 200 : 404, payload: relayed };
+    }
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 
@@ -1022,18 +1033,34 @@ export async function handleExtendedMutationRoute(
   if (approveTaskCardParams?.taskLineId) {
     const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
     const res = approveLiveTaskCard(store, approveTaskCardParams.taskLineId, { triggerAsync });
+    if (!res.ok && p2pSync) {
+      const relayed = await p2pSync.relayTaskCardAction(
+        approveTaskCardParams.taskLineId,
+        "approve",
+        triggerAsync !== undefined ? { triggerAsync } : undefined,
+      );
+      return { handled: true, status: relayed.ok ? 200 : 404, payload: relayed };
+    }
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 
   const cancelTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/cancel") : null;
   if (cancelTaskCardParams?.taskLineId) {
     const res = cancelLiveTaskCard(store, cancelTaskCardParams.taskLineId);
+    if (!res.ok && p2pSync) {
+      const relayed = await p2pSync.relayTaskCardAction(cancelTaskCardParams.taskLineId, "cancel");
+      return { handled: true, status: relayed.ok ? 200 : 404, payload: relayed };
+    }
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 
   const stopTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/stop") : null;
   if (stopTaskCardParams?.taskLineId) {
     const res = stopTaskLineById(store, stopTaskCardParams.taskLineId);
+    if (!res.ok && p2pSync) {
+      const relayed = await p2pSync.relayTaskCardAction(stopTaskCardParams.taskLineId, "stop");
+      return { handled: true, status: relayed.ok ? 200 : 404, payload: relayed };
+    }
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 

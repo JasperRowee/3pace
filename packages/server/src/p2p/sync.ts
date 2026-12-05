@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc, ThreadReadReceipt, ThreadSummary } from "@3pace/shared";
+import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, LiveTaskCardPayload, LiveTaskWorkerSlot, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc, ThreadReadReceipt, ThreadSummary, WorkflowExecutionMode } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
@@ -12,6 +12,12 @@ import {
   resolveTeamMemberRole,
   serializeTeamPermissionsForP2p,
 } from "../permissions.ts";
+import {
+  approveLiveTaskCard,
+  cancelLiveTaskCard,
+  patchLiveTaskCard,
+  stopTaskLineById,
+} from "../runtime/assignments.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
 import {
   RemoteControlManager,
@@ -1556,6 +1562,9 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/remote-control/end") {
         return this.handleIncomingRemoteControlEnd(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/task-card-action") {
+        return this.handleIncomingTaskCardAction(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       const avatarPrefix = "/api/p2p/avatar/";
       if (reqPath.startsWith(avatarPrefix)) {
@@ -4579,6 +4588,224 @@ export class P2pSyncCoordinator {
         receipt: result.receipt,
         at: Date.now(),
       });
+    }
+
+    return result;
+  }
+
+  /**
+   * Relay a workflow plan approval / cancel / stop / patch action on a remote
+   * Bot's LiveTaskCard to the Bot owner's node so any group human member (not
+   * just the Bot owner) can approve/cancel/stop workflow plans.
+   * Note: OS / terminal permission approvals remain strictly on the Bot owner's machine.
+   */
+  public async relayTaskCardAction(
+    taskLineId: string,
+    action: "approve" | "cancel" | "stop" | "patch",
+    payload?: Record<string, unknown>,
+  ): Promise<Record<string, unknown> & { ok: boolean; error?: string; relayed?: boolean }> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const selfRawId = normalizeRawNodeId(snap.me.irohNodeId || status?.nodeId || "");
+
+    let matchedThreadId = "";
+    let matchedMsg: Message | null = null;
+    for (const [tid, msgs] of Object.entries(snap.messagesByThread)) {
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (m?.liveTaskCard?.taskLineId === taskLineId) {
+          matchedThreadId = tid;
+          matchedMsg = m;
+          break;
+        }
+      }
+      if (matchedMsg) break;
+    }
+
+    if (!matchedMsg || !matchedThreadId) {
+      return { ok: false, error: `Live task card not found: ${taskLineId}` };
+    }
+
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    const seen = new Set<string>();
+    const addTarget = (rawNodeId?: string | null, note?: string) => {
+      if (!rawNodeId) return;
+      const norm = normalizeRawNodeId(rawNodeId);
+      if (!norm || (selfRawId && norm === selfRawId) || seen.has(norm)) return;
+      seen.add(norm);
+      targets.push({ peerNodeId: rawNodeId, peerUrl: this.resolvePeerHttpUrl(rawNodeId, note) });
+    };
+
+    // 1. Prioritize the lead Bot's owner nodeId
+    const leadBotId = matchedMsg.liveTaskCard?.leadBotId || matchedMsg.senderBotId;
+    const leadBot = leadBotId ? snap.bots.find((b) => b.id === leadBotId) : undefined;
+    if (leadBot?.ownerNodeId) {
+      const ownerFriend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === normalizeRawNodeId(leadBot.ownerNodeId!));
+      addTarget(ownerFriend?.irohNodeId ?? leadBot.ownerNodeId, ownerFriend?.note);
+    }
+    if (matchedMsg.senderFriendId) {
+      const senderFriend = snap.friends.find((f) => f.id === matchedMsg!.senderFriendId);
+      if (senderFriend) addTarget(senderFriend.irohNodeId, senderFriend.note);
+    }
+
+    // 2. Fallback: remote human peers in the same thread (DM or group)
+    const thread = snap.threads.find((t) => t.id === matchedThreadId);
+    if (thread?.kind === "friend_dm") {
+      const friend = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id);
+      if (friend && !friend.removedByPeer) addTarget(friend.irohNodeId, friend.note);
+    } else if (thread?.kind === "group") {
+      const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+      if (grp && !grp.removedByPeer) {
+        for (const fid of grp.memberFriendIds) {
+          const friend = snap.friends.find((f) => f.id === fid && !f.removedByPeer);
+          if (friend) addTarget(friend.irohNodeId, friend.note);
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      return { ok: false, error: "找不到该任务卡所属 Bot 的在线节点，无法转发审批" };
+    }
+
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const fromName = snap.me.name;
+    let lastError = "";
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/task-card-action",
+        {
+          fromNodeId,
+          fromName,
+          taskLineId,
+          action,
+          ...(payload ?? {}),
+        },
+        { peerUrl: cursor.peerUrl, timeoutMs: 12_000 },
+      );
+      const data = (res.data ?? {}) as Record<string, unknown> & {
+        ok?: boolean;
+        error?: string;
+        liveTaskCard?: LiveTaskCardPayload;
+      };
+      if (res.ok && data.ok) {
+        if (data.liveTaskCard) {
+          const updatedCard = data.liveTaskCard;
+          this.store.mutate("live_task_card_remote_synced", (draft) => {
+            const list = draft.messagesByThread[matchedThreadId];
+            if (!list) return;
+            for (const m of list) {
+              if (m.liveTaskCard?.taskLineId === taskLineId) {
+                m.liveTaskCard = structuredClone(updatedCard);
+              }
+            }
+          });
+        }
+        return { ...data, ok: true, relayed: true };
+      }
+      if (typeof data.error === "string" && data.error) {
+        lastError = data.error;
+      } else if (res.error) {
+        lastError = res.error;
+      }
+    }
+
+    return {
+      ok: false,
+      error: lastError || "Bot 所在设备当前离线或不可达，暂时无法执行工作流审批",
+    };
+  }
+
+  public handleIncomingTaskCardAction(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Record<string, unknown> & { ok: boolean; error?: string } {
+    const rawFromInput =
+      (remoteNodeId && remoteNodeId.trim()) ||
+      (typeof body.fromNodeId === "string" && body.fromNodeId.trim() ? body.fromNodeId.trim() : "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Invalid task card action: missing fromNodeId" };
+    }
+
+    const taskLineId = typeof body.taskLineId === "string" ? body.taskLineId.trim() : "";
+    const action = typeof body.action === "string" ? body.action.trim() : "";
+    if (!taskLineId || (action !== "approve" && action !== "cancel" && action !== "stop" && action !== "patch")) {
+      return { ok: false, error: "Invalid task card action payload" };
+    }
+
+    const snap = this.store.getSnapshot();
+    const friend = snap.friends.find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: false, error: "Rejected task card action from unknown or unaccepted peer" };
+    }
+
+    const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) {
+      return { ok: false, error: `Live task card not found: ${taskLineId}` };
+    }
+
+    // Verify peer is a member of the task line's parent thread (group, DM, or shared project)
+    const thread = snap.threads.find((t) => t.id === tl.threadId);
+    let authorized = false;
+    if (thread?.kind === "group") {
+      const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+      if (grp && !grp.removedByPeer && grp.memberFriendIds.includes(friend.id)) {
+        authorized = true;
+      }
+    } else if (thread?.kind === "friend_dm") {
+      if (thread.targetId === friend.id || friend.dmThreadId === thread.id) {
+        authorized = true;
+      }
+    } else if (thread?.projectId) {
+      const proj = snap.projects.find((p) => p.id === thread.projectId);
+      if (proj && (proj.memberFriendIds ?? []).includes(friend.id)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      return { ok: false, error: "Rejected task card action: peer is not a member of the target thread" };
+    }
+
+    let result: Record<string, unknown> & { ok: boolean; error?: string };
+    if (action === "approve") {
+      const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
+      result = approveLiveTaskCard(this.store, taskLineId, { triggerAsync });
+    } else if (action === "cancel") {
+      result = cancelLiveTaskCard(this.store, taskLineId);
+    } else if (action === "stop") {
+      result = stopTaskLineById(this.store, taskLineId);
+    } else {
+      result = patchLiveTaskCard(this.store, taskLineId, {
+        ...(typeof body.title === "string" ? { title: body.title } : {}),
+        ...(body.mode === "solo" || body.mode === "parallel" || body.mode === "self_claim" || body.mode === "blind"
+          ? { mode: body.mode as WorkflowExecutionMode }
+          : {}),
+        ...(typeof body.specEnabled === "boolean" ? { specEnabled: body.specEnabled } : {}),
+        ...(Array.isArray(body.steps) ? { steps: body.steps as LiveTaskCardPayload["steps"] } : {}),
+        ...(Array.isArray(body.workers) ? { workers: body.workers as LiveTaskWorkerSlot[] } : {}),
+        ...(body.claimPool && typeof body.claimPool === "object"
+          ? { claimPool: body.claimPool as LiveTaskCardPayload["claimPool"] }
+          : {}),
+      });
+    }
+
+    if (result.ok && thread) {
+      const latestSnap = this.store.getSnapshot();
+      const updatedMsg = (latestSnap.messagesByThread[thread.id] ?? [])
+        .slice()
+        .reverse()
+        .find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+      if (updatedMsg) {
+        void this.pushMessageToPeers(thread.id, updatedMsg).catch(() => {});
+      }
     }
 
     return result;

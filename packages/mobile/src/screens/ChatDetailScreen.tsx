@@ -532,6 +532,8 @@ export function ChatDetailScreen({
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let retryAttempt = 0;
+    let lastSseActivityAt = Date.now();
+    let hiddenSinceAt: number | null = null;
 
     const handleRaw = (raw: string) => {
       try {
@@ -592,13 +594,25 @@ export function ChatDetailScreen({
         retryTimer = null;
       }
       closeEs();
+      lastSseActivityAt = Date.now();
       const nextEs = new EventSource(eventsUrl);
       nextEs.onopen = () => {
+        lastSseActivityAt = Date.now();
         retryAttempt = 0;
       };
-      nextEs.onmessage = (e) => handleRaw(e.data);
+      nextEs.onmessage = (e) => {
+        lastSseActivityAt = Date.now();
+        handleRaw(e.data);
+      };
+      nextEs.addEventListener("ping", () => {
+        lastSseActivityAt = Date.now();
+        retryAttempt = 0;
+      });
       for (const evtName of ["stream_delta", "stream_done"]) {
-        nextEs.addEventListener(evtName, (e) => handleRaw((e as MessageEvent<string>).data));
+        nextEs.addEventListener(evtName, (e) => {
+          lastSseActivityAt = Date.now();
+          handleRaw((e as MessageEvent<string>).data);
+        });
       }
       nextEs.onerror = () => {
         if (disposed) return;
@@ -610,28 +624,69 @@ export function ChatDetailScreen({
 
     connect();
 
-    const onResume = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      if (!es || es.readyState === EventSource.CLOSED) {
+    const watchdogTimer = window.setInterval(() => {
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (Date.now() - lastSseActivityAt > 26_000) {
         retryAttempt = 0;
+        closeEs();
+        connect();
+      }
+    }, 8_000);
+
+    let lastResumeAt = 0;
+    const handleForeground = () => {
+      if (disposed) return;
+      const now = Date.now();
+      if (now - lastResumeAt < 350) return;
+      lastResumeAt = now;
+      const wasHiddenMs = hiddenSinceAt ? now - hiddenSinceAt : 0;
+      hiddenSinceAt = null;
+      if (
+        wasHiddenMs > 3000 ||
+        now - lastSseActivityAt > 18_000 ||
+        !es ||
+        es.readyState !== EventSource.OPEN
+      ) {
+        retryAttempt = 0;
+        closeEs();
         connect();
       }
     };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        hiddenSinceAt = Date.now();
+        return;
+      }
+      handleForeground();
+    };
+
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      handleForeground();
+    };
     if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onResume);
+      document.addEventListener("visibilitychange", onVisibilityChange);
     }
+    window.addEventListener("pageshow", onResume);
     window.addEventListener("online", onResume);
     window.addEventListener("focus", onResume);
+    window.addEventListener("3pace:native-foreground", onResume);
 
     return () => {
       disposed = true;
+      window.clearInterval(watchdogTimer);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       closeEs();
       if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onResume);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
       }
+      window.removeEventListener("pageshow", onResume);
       window.removeEventListener("online", onResume);
       window.removeEventListener("focus", onResume);
+      window.removeEventListener("3pace:native-foreground", onResume);
     };
   }, [api.baseUrl, thread.id]);
 
@@ -650,8 +705,35 @@ export function ChatDetailScreen({
 
   const messages = useMemo(() => {
     const serverMsgs = snapshot.messagesByThread[thread.id] ?? [];
-    const seen = new Set(serverMsgs.map((m) => m.id));
-    const extras = localMessages.filter((m) => !seen.has(m.id) && m.createdAt > clearedAfterTs);
+    const seen = new Set<string>();
+    for (const m of serverMsgs) {
+      seen.add(m.id);
+      const cmid = (m as Message & { clientMsgId?: string }).clientMsgId;
+      if (cmid) seen.add(cmid);
+    }
+    const claimedServerIds = new Set<string>();
+    const extras = localMessages.filter((m) => {
+      if (m.createdAt <= clearedAfterTs) return false;
+      if (seen.has(m.id)) return false;
+      // Fallback 1-to-1 dedupe when a server message arrives without echoing clientMsgId
+      if (m.id.startsWith("local-") && m.role === "user") {
+        const localText = (m.text ?? "").trim();
+        const localAttCount = m.attachments?.length ?? 0;
+        const matchedServer = serverMsgs.find(
+          (sm) =>
+            !claimedServerIds.has(sm.id) &&
+            sm.role === "user" &&
+            (sm.text ?? "").trim() === localText &&
+            (sm.attachments?.length ?? 0) === localAttCount &&
+            Math.abs(sm.createdAt - m.createdAt) < 15_000,
+        );
+        if (matchedServer) {
+          claimedServerIds.add(matchedServer.id);
+          return false;
+        }
+      }
+      return true;
+    });
     const merged = [...serverMsgs, ...extras].map((m) => {
       const live = streamsByMsgId[m.id];
       const overriddenReactions = reactionOverrides[m.id];
@@ -950,8 +1032,9 @@ export function ChatDetailScreen({
     const effectiveLoopEnabled = opts?.loopEnabled ?? loopEnabled;
     const effectiveLoopMaxRounds = opts && "loopMaxRounds" in opts ? opts.loopMaxRounds : loopMaxRounds;
 
+    const clientMsgId = `local-${now}-${Math.random().toString(36).slice(2, 6)}`;
     const optimistic: Message = {
-      id: `local-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      id: clientMsgId,
       threadId: thread.id,
       role: "user",
       senderUserId: snapshot.me.id,
@@ -970,6 +1053,7 @@ export function ChatDetailScreen({
     });
 
     await api.sendMessage(thread.id, text, capsule, attachments, {
+      clientMsgId,
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
       ...(targetGroup ? { recipientRouting: effectiveGroupRouting } : {}),

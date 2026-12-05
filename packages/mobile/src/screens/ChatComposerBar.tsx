@@ -99,6 +99,7 @@ export function ChatComposerBar({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastConsumedMentionIdRef = useRef<number | null>(null);
+  const lastSubmitAtRef = useRef(0);
 
   const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
   const setPickerOpen = (next: boolean) => {
@@ -212,8 +213,11 @@ export function ChatComposerBar({
 
   const submit = () => {
     if (disabled) return;
+    const now = Date.now();
+    if (now - lastSubmitAtRef.current < 600) return;
     const text = draft.trim().replace(/@{2,}/g, "@");
     if (!text && pendingAttachments.length === 0) return;
+    lastSubmitAtRef.current = now;
     onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined, {
       replyToId: replyingTo?.id ?? null,
       workMode,
@@ -550,7 +554,7 @@ export function ChatComposerBar({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               submit();
             }

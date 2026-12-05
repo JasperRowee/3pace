@@ -644,18 +644,44 @@ export function MobileFilePreviewSheet({
           </div>
         )}
 
-        {/* Bottom Action Bar: Native System Share + Download */}
+        {/* Bottom Action Bar: Forward to 3pace + Share to Other Apps + Download */}
         <div
           className="tp-hairline-t tp-safe-bottom"
           style={{
             background: "var(--m-surface)",
-            padding: "10px 14px",
+            padding: "10px 12px",
             display: "flex",
             alignItems: "center",
             gap: 8,
             flexShrink: 0,
           }}
         >
+          <button
+            type="button"
+            onClick={() => onForward(target)}
+            className="tp-tap"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 40,
+              minHeight: 40,
+              padding: "0 12px",
+              borderRadius: 12,
+              border: "none",
+              background: "var(--m-capsule-bg)",
+              color: "var(--m-capsule-ink)",
+              fontSize: 13,
+              fontWeight: 550,
+              gap: 5,
+              overflow: "hidden",
+            }}
+          >
+            <Forward size={14} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              转发到 3pace
+            </span>
+          </button>
+
           <button
             type="button"
             disabled={sharing}
@@ -666,26 +692,30 @@ export function MobileFilePreviewSheet({
               minWidth: 0,
               height: 40,
               minHeight: 40,
-              padding: "0 14px",
+              padding: "0 12px",
               borderRadius: 12,
               border: "0.5px solid var(--m-border)",
               background: "var(--m-subtle)",
               color: "var(--m-ink)",
               fontSize: 13,
               fontWeight: 500,
-              gap: 6,
+              gap: 5,
               overflow: "hidden",
             }}
           >
-            {sharing ? <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} /> : <Share2 size={14} style={{ flexShrink: 0 }} />}
+            {sharing ? (
+              <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+            ) : (
+              <Share2 size={14} style={{ flexShrink: 0 }} />
+            )}
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {sharing ? "正在准备分享…" : "分享到其他应用（Telegram / WhatsApp / 微信 / AirDrop）"}
+              {sharing ? "正在分享…" : "分享到其他 App"}
             </span>
           </button>
 
-          {downloadUrl && (
+          {(downloadUrl || rawUrl) && (
             <a
-              href={downloadUrl}
+              href={downloadUrl || rawUrl}
               download={fileName}
               target="_blank"
               rel="noreferrer"
@@ -694,7 +724,7 @@ export function MobileFilePreviewSheet({
               style={{
                 height: 40,
                 minHeight: 40,
-                padding: "0 14px",
+                padding: "0 12px",
                 borderRadius: 12,
                 border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",

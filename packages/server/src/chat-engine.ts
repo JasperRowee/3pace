@@ -2412,6 +2412,61 @@ export function postThreadMessage(
   execOpts?: PostThreadExecOptions,
 ) {
   const settings = loadUserSettings(store);
+  const normalizedClientMsgId =
+    typeof body.clientMsgId === "string" && body.clientMsgId.trim() ? body.clientMsgId.trim() : undefined;
+
+  // Idempotency guard: prevent duplicate user messages & double AI dispatch on retries/reconnects
+  const preSnap = store.getSnapshot();
+  const preThread = preSnap.threads.find((t) => t.id === threadId);
+  if (preThread) {
+    const preMsgs = preSnap.messagesByThread[threadId] ?? [];
+    if (normalizedClientMsgId) {
+      for (let i = preMsgs.length - 1; i >= 0; i--) {
+        const m = preMsgs[i]!;
+        if ((m as Message & { clientMsgId?: string }).clientMsgId === normalizedClientMsgId || m.id === normalizedClientMsgId) {
+          return {
+            ok: true,
+            deduplicated: true as const,
+            message: m,
+            userMessage: m,
+            botMessages: [] as Message[],
+            dispatchedBotIds: [] as string[],
+            thread: preThread,
+            reviewDiff: null,
+          };
+        }
+      }
+    }
+
+    const isFromLocalMe = !body.senderUserId || body.senderUserId === preSnap.me.id;
+    if (isFromLocalMe) {
+      const trimmedText = (body.text ?? "").trim();
+      const incomingAttachmentIds = (Array.isArray(body.attachments) ? body.attachments : []).map((a) => a.id);
+      const nowCheck = Date.now();
+      for (let i = preMsgs.length - 1; i >= 0; i--) {
+        const m = preMsgs[i]!;
+        if (m.role === "user" && !m.isRemoteFriend && !m.senderFriendId && (!m.senderUserId || m.senderUserId === preSnap.me.id)) {
+          const existingAttachmentIds = (Array.isArray(m.attachments) ? m.attachments : []).map((a) => a.id);
+          const attachmentsMatch =
+            incomingAttachmentIds.length === existingAttachmentIds.length &&
+            incomingAttachmentIds.every((id, idx) => id === existingAttachmentIds[idx]);
+          if (nowCheck - m.createdAt < 3000 && (m.text ?? "").trim() === trimmedText && attachmentsMatch) {
+            return {
+              ok: true,
+              deduplicated: true as const,
+              message: m,
+              userMessage: m,
+              botMessages: [] as Message[],
+              dispatchedBotIds: [] as string[],
+              thread: preThread,
+              reviewDiff: null,
+            };
+          }
+          break;
+        }
+      }
+    }
+  }
 
   const tx = store.mutate("message_posted", (snap, helpers) => {
     const thread = snap.threads.find((t) => t.id === threadId);
@@ -2537,15 +2592,16 @@ export function postThreadMessage(
 
     const existingMsgs = snap.messagesByThread[threadId] ?? [];
     const safeClientMsgId =
-      typeof body.clientMsgId === "string" &&
-      /^msg_[a-zA-Z0-9_-]{6,32}$/.test(body.clientMsgId.trim()) &&
-      !existingMsgs.some((m) => m.id === body.clientMsgId!.trim())
-        ? body.clientMsgId.trim()
+      normalizedClientMsgId &&
+      /^msg_[a-zA-Z0-9_-]{6,32}$/.test(normalizedClientMsgId) &&
+      !existingMsgs.some((m) => m.id === normalizedClientMsgId)
+        ? normalizedClientMsgId
         : null;
-    const userMsg: Message = {
+    const userMsg: Message & { clientMsgId?: string } = {
       id: safeClientMsgId ?? makeId("msg"), threadId, role: "user", senderUserId, senderName,
       kind: body.kind === "skill_share" && body.skillShare ? "skill_share" : "text",
       text: body.text, replyToId: body.replyToId ?? null,
+      ...(normalizedClientMsgId ? { clientMsgId: normalizedClientMsgId } : {}),
       ...(safeAttachments?.length ? { attachments: safeAttachments } : {}),
       contextCapsule: body.contextCapsule ?? null,
       skillShare: body.skillShare ?? null,

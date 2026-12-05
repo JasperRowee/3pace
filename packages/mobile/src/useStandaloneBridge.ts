@@ -517,6 +517,8 @@ export function useStandaloneBridge({
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let retryAttempt = 0;
+    let lastSseActivityAt = Date.now();
+    let hiddenSinceAt: number | null = null;
 
     const clearRetryTimer = () => {
       if (retryTimer !== null) {
@@ -539,8 +541,17 @@ export function useStandaloneBridge({
     const probeAndRecover = async (forceReconnect: boolean) => {
       if (disposed || probingRef.current) return;
       probingRef.current = true;
+      const guardController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      let guardTimer: number | null = null;
       try {
-        const result = await probeAndFailoverApiBase(effectiveApiBase, 3000);
+        const probePromise = probeAndFailoverApiBase(effectiveApiBase, 3000, guardController?.signal);
+        const timeoutPromise = new Promise<{ ok: boolean; baseUrl: string; switched: boolean }>((resolve) => {
+          guardTimer = window.setTimeout(() => {
+            guardController?.abort();
+            resolve({ ok: false, baseUrl: effectiveApiBase, switched: false });
+          }, 5000);
+        });
+        const result = await Promise.race([probePromise, timeoutPromise]);
         if (disposed) return;
         if (result.ok && result.switched && result.baseUrl && result.baseUrl !== effectiveApiBase) {
           // Seamlessly switch to the healthy alternate URL (LAN <-> Tailnet / custom domain)
@@ -554,7 +565,7 @@ export function useStandaloneBridge({
           setIsOffline(false);
           setConnectionState("connected");
           void fetchAutoBootstrap();
-          if (forceReconnect || !es || es.readyState === EventSource.CLOSED) {
+          if (forceReconnect || !es || es.readyState !== EventSource.OPEN) {
             retryAttempt = 0;
             connectSSE();
           }
@@ -569,6 +580,7 @@ export function useStandaloneBridge({
           scheduleReconnect();
         }
       } finally {
+        if (guardTimer !== null) window.clearTimeout(guardTimer);
         probingRef.current = false;
       }
     };
@@ -621,19 +633,28 @@ export function useStandaloneBridge({
       if (disposed) return;
       clearRetryTimer();
       closeEventSource();
+      lastSseActivityAt = Date.now();
       const nextEs = new EventSource(eventsUrl);
       nextEs.onopen = () => {
+        lastSseActivityAt = Date.now();
         retryAttempt = 0;
         clearRetryTimer();
         setIsOffline(false);
         setConnectionState("connected");
       };
       nextEs.onmessage = () => {
+        lastSseActivityAt = Date.now();
         retryAttempt = 0;
         setIsOffline(false);
         setConnectionState("connected");
         scheduleThrottledBootstrap();
       };
+      nextEs.addEventListener("ping", () => {
+        lastSseActivityAt = Date.now();
+        retryAttempt = 0;
+        setIsOffline(false);
+        setConnectionState("connected");
+      });
       nextEs.onerror = () => {
         if (disposed) return;
         closeEventSource();
@@ -650,25 +671,70 @@ export function useStandaloneBridge({
 
     connectSSE();
 
+    const watchdogTimer = window.setInterval(() => {
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (Date.now() - lastSseActivityAt > 26_000) {
+        closeEventSource();
+        void probeAndRecover(true);
+      }
+    }, 8_000);
+
     let lastResumeAt = 0;
-    const onResume = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const handleForegroundRecovery = () => {
+      if (disposed) return;
       const now = Date.now();
       if (now - lastResumeAt < 350) return;
       lastResumeAt = now;
+      const wasHiddenMs = hiddenSinceAt ? now - hiddenSinceAt : 0;
+      hiddenSinceAt = null;
       retryAttempt = 0;
       clearRetryTimer();
-      void probeAndRecover(false);
+      const needsForceReconnect =
+        wasHiddenMs > 3000 ||
+        now - lastSseActivityAt > 18_000 ||
+        !es ||
+        es.readyState !== EventSource.OPEN;
+      if (needsForceReconnect) {
+        closeEventSource();
+        void probeAndRecover(true);
+      } else {
+        void probeAndRecover(false);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        hiddenSinceAt = Date.now();
+        return;
+      }
+      handleForegroundRecovery();
+    };
+
+    const onResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      handleForegroundRecovery();
     };
 
     onNativeReconnectRef.current = () => {
       if (disposed) return;
+      const now = Date.now();
+      const wasHiddenMs = hiddenSinceAt ? now - hiddenSinceAt : 0;
+      hiddenSinceAt = null;
       retryAttempt = 0;
       clearRetryTimer();
-      if (!es || es.readyState === EventSource.CLOSED) {
-        connectSSE();
+      const needsForceReconnect =
+        wasHiddenMs > 3000 ||
+        now - lastSseActivityAt > 18_000 ||
+        !es ||
+        es.readyState !== EventSource.OPEN;
+      if (needsForceReconnect) {
+        closeEventSource();
+        void probeAndRecover(true);
+      } else {
+        scheduleThrottledBootstrap();
       }
-      scheduleThrottledBootstrap();
     };
 
     const onBrowserOffline = () => {
@@ -678,23 +744,28 @@ export function useStandaloneBridge({
       setConnectionState("offline");
     };
     if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onResume);
+      document.addEventListener("visibilitychange", onVisibilityChange);
     }
+    window.addEventListener("pageshow", onResume);
     window.addEventListener("online", onResume);
     window.addEventListener("offline", onBrowserOffline);
     window.addEventListener("focus", onResume);
+    window.addEventListener("3pace:native-foreground", onResume);
     return () => {
       disposed = true;
       onNativeReconnectRef.current = null;
+      window.clearInterval(watchdogTimer);
       clearRetryTimer();
       clearThrottleTimer();
       closeEventSource();
       if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onResume);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
       }
+      window.removeEventListener("pageshow", onResume);
       window.removeEventListener("online", onResume);
       window.removeEventListener("offline", onBrowserOffline);
       window.removeEventListener("focus", onResume);
+      window.removeEventListener("3pace:native-foreground", onResume);
     };
   }, [
     propSnapshot,

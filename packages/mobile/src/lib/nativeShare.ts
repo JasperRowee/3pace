@@ -103,6 +103,31 @@ function isAbortError(err: unknown): boolean {
 export async function shareExternally(options: ExternalShareOptions): Promise<ExternalShareResult> {
   const { title, text, fileUrl, fileName, mimeType, apiBase = "" } = options;
   const resolvedUrl = fileUrl ? resolveMobileFileUrl(fileUrl, apiBase) : "";
+
+  // 0. Native iOS share bridge (WKWebView UIActivityViewController)
+  if (typeof window !== "undefined") {
+    const nativeShare = (
+      window as unknown as {
+        webkit?: {
+          messageHandlers?: {
+            threePaceShare?: { postMessage: (p: unknown) => void };
+          };
+        };
+      }
+    ).webkit?.messageHandlers?.threePaceShare;
+    if (nativeShare) {
+      nativeShare.postMessage({
+        action: resolvedUrl ? "shareFile" : "shareText",
+        url: resolvedUrl || undefined,
+        fileName: fileName || title || "file",
+        mimeType,
+        text,
+        title,
+      });
+      return { ok: true, method: "files", message: "正在打开系统分享…" };
+    }
+  }
+
   const hasWebShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
 
   // 1. Try native file share when a file URL is present

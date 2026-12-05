@@ -80,6 +80,7 @@ export interface MobileApiClient {
       dispatchEffort?: string;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;
+      clientMsgId?: string;
     },
   ) => Promise<boolean>;
   stopThread: (threadId: string, botId?: string) => Promise<boolean>;
@@ -404,10 +405,19 @@ export function getCandidateApiBases(currentBase: string): string[] {
   return out;
 }
 
-export async function probeApiHealth(baseUrl: string, timeoutMs = 3000): Promise<boolean> {
+export async function probeApiHealth(
+  baseUrl: string,
+  timeoutMs = 3000,
+  externalSignal?: AbortSignal,
+): Promise<boolean> {
+  if (externalSignal?.aborted) return false;
   const norm = normalizeBaseUrl(baseUrl);
   const target = norm ? `${norm}/api/health` : "/api/health";
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer =
     controller && typeof window !== "undefined"
       ? window.setTimeout(() => controller.abort(), timeoutMs)
@@ -424,17 +434,21 @@ export async function probeApiHealth(baseUrl: string, timeoutMs = 3000): Promise
     return false;
   } finally {
     if (timer !== null) window.clearTimeout(timer);
+    if (externalSignal && controller) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
 export async function probeAndFailoverApiBase(
   currentBase: string,
   timeoutMs = 2200,
+  externalSignal?: AbortSignal,
 ): Promise<{ ok: boolean; baseUrl: string; switched: boolean }> {
   const normCurrent = normalizeBaseUrl(currentBase);
   const candidates = getCandidateApiBases(normCurrent);
   if (candidates.length === 0) {
-    const relativeOk = await probeApiHealth("", timeoutMs);
+    const relativeOk = await probeApiHealth("", timeoutMs, externalSignal);
     return { ok: relativeOk, baseUrl: normCurrent, switched: false };
   }
 
@@ -443,7 +457,7 @@ export async function probeAndFailoverApiBase(
   try {
     const winner = await Promise.any(
       candidates.map(async (candidate) => {
-        const ok = await probeApiHealth(candidate, timeoutMs);
+        const ok = await probeApiHealth(candidate, timeoutMs, externalSignal);
         if (!ok) throw new Error("unreachable");
         return candidate;
       }),
@@ -501,9 +515,13 @@ async function requestJson<T = unknown>(
   url: string,
   init?: RequestInit,
 ): Promise<{ ok: boolean; data: T | null }> {
+  const ownController =
+    !init?.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = ownController ? setTimeout(() => ownController.abort(), 15_000) : null;
   try {
     const res = await fetch(url, {
       ...init,
+      ...(ownController ? { signal: ownController.signal } : {}),
       headers: {
         "Content-Type": "application/json",
         ...getAuthHeaders(),
@@ -516,6 +534,8 @@ async function requestJson<T = unknown>(
     return { ok: true, data: JSON.parse(text) as T };
   } catch {
     return { ok: false, data: null };
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 
@@ -560,6 +580,7 @@ export function createMobileApi(
           ...(options?.dispatchEffort ? { dispatchEffort: options.dispatchEffort } : {}),
           ...(typeof options?.loopEnabled === "boolean" ? { loopEnabled: options.loopEnabled } : {}),
           ...(options && "loopMaxRounds" in options ? { loopMaxRounds: options.loopMaxRounds } : {}),
+          ...(options?.clientMsgId ? { clientMsgId: options.clientMsgId } : {}),
         }),
       });
       await refresh();

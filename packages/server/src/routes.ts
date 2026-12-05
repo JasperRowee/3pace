@@ -256,11 +256,15 @@ export function createRequestHandler(
         });
         res.write(`data: ${JSON.stringify({ type: "ready", at: Date.now() })}\n\n`);
         const unsubscribe = store.subscribe((evt) => {
-          res.write(`data: ${JSON.stringify(evt)}\n\n`);
+          try {
+            res.write(`data: ${JSON.stringify(evt)}\n\n`);
+          } catch {}
         });
         const heartbeat = setInterval(() => {
-          res.write(`: heartbeat ${Date.now()}\n\n`);
-        }, 15_000);
+          try {
+            res.write(`event: ping\ndata: ${JSON.stringify({ type: "ping", at: Date.now() })}\n\n`);
+          } catch {}
+        }, 12_000);
         heartbeat.unref?.();
         req.on("close", () => {
           clearInterval(heartbeat);
@@ -791,7 +795,12 @@ export function createRequestHandler(
         }
         const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
         const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
-        if (result.ok && result.message && (thread?.kind === "friend_dm" || thread?.kind === "group")) {
+        if (
+          result.ok &&
+          result.message &&
+          !("deduplicated" in result && result.deduplicated) &&
+          (thread?.kind === "friend_dm" || thread?.kind === "group")
+        ) {
           void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
         }
         sendJson(res, 200, result);
@@ -805,7 +814,12 @@ export function createRequestHandler(
         }
         const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
         const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
-        if (result.ok && result.message && (thread?.kind === "friend_dm" || thread?.kind === "group")) {
+        if (
+          result.ok &&
+          result.message &&
+          !("deduplicated" in result && result.deduplicated) &&
+          (thread?.kind === "friend_dm" || thread?.kind === "group")
+        ) {
           void p2pMiniApp.sync.pushMessageToPeers(threadId, result.message).catch(() => {});
         }
         sendJson(res, 200, result);
@@ -1344,9 +1358,14 @@ function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typ
     typeof rawReplyToId === "string" && rawReplyToId.trim().length > 0
       ? rawReplyToId.trim()
       : null;
+  const clientMsgId =
+    typeof body.clientMsgId === "string" && body.clientMsgId.trim()
+      ? body.clientMsgId.trim()
+      : undefined;
   return {
     ...(body as unknown as Parameters<typeof postThreadMessage>[2]),
     replyToId,
+    clientMsgId,
   };
 }
 

@@ -50,6 +50,7 @@ import {
 } from "lucide-react";
 import { appendAuthTokenToUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
+import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import {
   isTaskCardConfirmed,
@@ -652,25 +653,26 @@ function MobileAttachmentsStrip({
   onPreview: (url: string) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
 }) {
-  const resolveUrl = (u: string) => {
-    if (u.startsWith("data:")) return u;
-    const abs =
-      u.startsWith("http://") || u.startsWith("https://")
-        ? u
-        : `${apiBase.replace(/\/+$/, "")}${u.startsWith("/") ? u : `/${u}`}`;
-    return appendAuthTokenToUrl(abs);
+  const resolveUrl = (att: ChatAttachment) => {
+    const raw = att.url || (att.id ? `/api/files/raw?attachmentId=${encodeURIComponent(att.id)}` : "");
+    return resolveMobileFileUrl(raw, apiBase);
   };
 
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxWidth: "100%" }}>
       {attachments.map((att) => {
-        const fullUrl = resolveUrl(att.url);
-        if (att.kind === "image") {
+        const fullUrl = resolveUrl(att);
+        const isImage =
+          att.kind === "image" ||
+          Boolean(att.mimeType?.toLowerCase().startsWith("image/")) ||
+          /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(att.name || "");
+        if (isImage && fullUrl) {
           return (
             <button
               key={att.id}
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 if (onOpenAttachment?.(att, fullUrl)) return;
                 onPreview(fullUrl);
               }}
@@ -694,11 +696,14 @@ function MobileAttachmentsStrip({
         return (
           <a
             key={att.id}
-            href={fullUrl}
+            href={fullUrl || "#"}
             target="_blank"
             rel="noreferrer"
             onClick={(e) => {
+              e.stopPropagation();
               if (onOpenAttachment?.(att, fullUrl)) {
+                e.preventDefault();
+              } else if (!fullUrl) {
                 e.preventDefault();
               }
             }}

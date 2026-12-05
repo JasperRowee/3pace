@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld("threePace", {
   openExternalPath: (absPath) => ipcRenderer.invoke("threePace:openExternalPath", absPath),
   openWithApp: (absPath, appName) => ipcRenderer.invoke("threePace:openWithApp", absPath, appName),
   showNativeShareMenu: (payload) => ipcRenderer.invoke("threePace:showNativeShareMenu", payload),
+  setDockBadge: (count) => ipcRenderer.invoke("threePace:setDockBadge", Number(count) || 0),
   ...macPermBridge,
   getPathForFile: (file) => {
     try {

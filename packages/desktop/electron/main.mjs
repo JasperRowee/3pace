@@ -1261,6 +1261,18 @@ function registerIpcHandlers() {
     return true;
   });
 
+  ipcMain.handle("threePace:setDockBadge", async (_event, count) => {
+    try {
+      const n = Math.max(0, Math.floor(Number(count) || 0));
+      if (process.platform === "darwin" && app.dock && typeof app.dock.setBadge === "function") {
+        app.dock.setBadge(n > 0 ? String(n) : "");
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
   ipcMain.handle("threePace:copyFileToClipboard", async (_event, absPath) => {
     if (typeof absPath !== "string" || !absPath.trim()) return false;
     const resolvedPath = path.resolve(absPath.trim());

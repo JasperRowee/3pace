@@ -136,6 +136,43 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
+  const activeThreadIdRef = useRef(activeThreadId);
+  activeThreadIdRef.current = activeThreadId;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
+
+  const isViewingThreadNow = (threadId: string): boolean => {
+    if (typeof document === "undefined") return false;
+    if (document.hidden || !document.hasFocus()) return false;
+    return activeSectionRef.current === "messages" && activeThreadIdRef.current === threadId;
+  };
+
+  const markNotifiedOnce = (msgId: string): boolean => {
+    if (!msgId) return true;
+    const set = notifiedMsgIdsRef.current;
+    if (set.has(msgId)) return false;
+    set.add(msgId);
+    if (set.size > 200) {
+      const first = set.values().next().value;
+      if (first) set.delete(first);
+    }
+    return true;
+  };
+
+  // Sync macOS Dock red badge count with live unread threads + unread inbox
+  useEffect(() => {
+    const threadUnread = snapshot.threads
+      .filter((t) => !t.hidden)
+      .reduce((acc, t) => acc + (t.unreadCount || 0), 0);
+    const inboxUnread = (snapshot.inbox ?? []).filter((i) => !i.read).length;
+    const total = threadUnread + inboxUnread;
+    const bridge = (window as unknown as { threePace?: { setDockBadge?: (n: number) => void } }).threePace;
+    bridge?.setDockBadge?.(total);
+  }, [snapshot.threads, snapshot.inbox]);
+
   const refreshSnapshot = useCallback(async () => {
     const data = await desktopApi.fetchBootstrap();
     if (data) {
@@ -219,15 +256,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                     },
                   ];
             const nextBots = prev.bots.map((b) => (b.id === ev.botId ? { ...b, busy: false, turnPhase: "idle" as const } : b));
-            if (typeof document !== "undefined" && document.hidden && ev.text.trim()) {
-              fireDesktopNotification(
-                bot?.name ?? "3pace AI",
-                ev.text.replace(/\s+/g, " ").trim(),
-                () => {
-                  setActiveSection("messages");
-                  setActiveThreadId(ev.threadId);
-                },
-              );
+            if (!isViewingThreadNow(ev.threadId) && ev.text.trim() && markNotifiedOnce(ev.messageId)) {
+              const th = prev.threads.find((t) => t.id === ev.threadId);
+              const senderName = bot?.name ?? "3pace AI";
+              const cleanText = ev.text.replace(/\s+/g, " ").trim();
+              const title = th?.kind === "group" && th.title ? th.title : senderName;
+              const body = th?.kind === "group" ? `${senderName}：${cleanText}` : cleanText;
+              fireDesktopNotification(title, body, () => {
+                setActiveSection("messages");
+                setActiveThreadId(ev.threadId);
+              });
             }
             return {
               ...prev,
@@ -276,15 +314,38 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
 
         if (ev.type === "message_created") {
-          if (ev.message.kind === "action_card" && ev.message.actionCard?.status === "pending") {
+          const incoming = ev.message;
+          if (incoming.kind === "action_card" && incoming.actionCard?.status === "pending") {
             fireDesktopNotification(
-              `待你确认 · ${ev.message.actionCard.botName}`,
-              ev.message.actionCard.actionSummary,
+              `待你确认 · ${incoming.actionCard.botName}`,
+              incoming.actionCard.actionSummary,
               () => {
                 setActiveSection("messages");
                 setActiveThreadId(ev.threadId);
               },
             );
+          } else if (
+            incoming.role !== "user" &&
+            incoming.role !== "system" &&
+            incoming.senderUserId !== snapshotRef.current.me.id &&
+            !isViewingThreadNow(ev.threadId)
+          ) {
+            const rawText = (incoming.text ?? "").replace(/\s+/g, " ").trim();
+            const attText =
+              incoming.attachments && incoming.attachments.length > 0
+                ? `[文件] ${incoming.attachments[0]!.name}`
+                : "";
+            const preview = rawText || attText;
+            if (preview && markNotifiedOnce(incoming.id)) {
+              const th = snapshotRef.current.threads.find((t) => t.id === ev.threadId);
+              const senderName = incoming.senderName?.trim() || th?.title || "3pace";
+              const title = th?.kind === "group" && th.title ? th.title : senderName;
+              const body = th?.kind === "group" ? `${senderName}：${preview}` : preview;
+              fireDesktopNotification(title, body, () => {
+                setActiveSection("messages");
+                setActiveThreadId(ev.threadId);
+              });
+            }
           }
           setSnapshot((prev) => {
             const existing = prev.messagesByThread[ev.threadId] ?? [];

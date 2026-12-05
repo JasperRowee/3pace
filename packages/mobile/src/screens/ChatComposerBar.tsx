@@ -14,6 +14,7 @@ export interface ExternalMentionInsert {
   id: number;
   name: string;
   rawText?: string;
+  replaceDraft?: boolean;
 }
 
 export interface ChatComposerBarProps {
@@ -119,6 +120,7 @@ export function ChatComposerBar({
     if (externalMentionInsert.rawText !== undefined) {
       const snippet = externalMentionInsert.rawText;
       setDraft((prev) => {
+        if (externalMentionInsert.replaceDraft) return snippet;
         const trimmedEnd = prev.trimEnd();
         if (!trimmedEnd) return snippet;
         const sep = /\s$/.test(prev) ? "" : " ";

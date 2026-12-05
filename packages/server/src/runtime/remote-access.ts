@@ -462,11 +462,45 @@ function hasProxyForwardHeaders(req: IncomingMessage): boolean {
   return nonEmpty(cf) || nonEmpty(xff) || nonEmpty(xri) || nonEmpty(tsUser);
 }
 
+export const MINI_APP_PROXY_COOKIE_NAME = "3pace_ma_token";
+const MINI_APP_PROXY_PATH_RE = /^\/api\/mini-apps\/[^/]+\/proxy(?:\/|$)/;
+
+function parseCookieValue(cookieHeader: string | string[] | undefined, name: string): string | null {
+  const raw = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
+  if (!raw) return null;
+  const parts = raw.split(";");
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== name) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!rawVal) return null;
+    try {
+      const decoded = decodeURIComponent(rawVal).trim();
+      return decoded || null;
+    } catch {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
 function tokensEqual(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length === 0 || a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+export function isValidRemoteToken(
+  token: string | null | undefined,
+  config: RemoteAccessConfig,
+): boolean {
+  if (!token || typeof token !== "string") return false;
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  return tokensEqual(trimmed, config.pairToken);
 }
 
 function extractRequestToken(req: IncomingMessage, url: URL): string | null {
@@ -479,6 +513,24 @@ function extractRequestToken(req: IncomingMessage, url: URL): string | null {
   const queryToken = url.searchParams.get("token");
   if (queryToken && queryToken.trim()) {
     return queryToken.trim();
+  }
+  if (MINI_APP_PROXY_PATH_RE.test(url.pathname)) {
+    const cookieToken = parseCookieValue(req.headers.cookie, MINI_APP_PROXY_COOKIE_NAME);
+    if (cookieToken) {
+      return cookieToken;
+    }
+  }
+  return null;
+}
+
+export function extractValidRequestToken(
+  req: IncomingMessage,
+  url: URL,
+  config: RemoteAccessConfig,
+): string | null {
+  const token = extractRequestToken(req, url);
+  if (token && tokensEqual(token, config.pairToken)) {
+    return token;
   }
   return null;
 }

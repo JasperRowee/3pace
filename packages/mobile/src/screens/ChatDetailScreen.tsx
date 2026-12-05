@@ -1,22 +1,24 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type {
-  ActionCardPayload,
-  AppBootstrapSnapshot,
-  Bot,
-  ChatAttachment,
-  CoreWorkflowRhythm,
-  DiscussionStyleId,
-  EngineAccountStatus,
-  FileContextCapsule,
-  Group,
-  GroupRecipientRouting,
-  Message,
-  MessageReaction,
-  ReviewDiffItem,
-  ServerEvent,
-  SkillSharePayload,
-  ThreadSummary,
-  WorkflowExecutionMode,
+import {
+  getNativeEffortOptions,
+  type ActionCardPayload,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type ChatAttachment,
+  type CoreWorkflowRhythm,
+  type DiscussionChannelState,
+  type DiscussionStyleId,
+  type EngineAccountStatus,
+  type FileContextCapsule,
+  type Group,
+  type GroupRecipientRouting,
+  type Message,
+  type MessageReaction,
+  type ReviewDiffItem,
+  type ServerEvent,
+  type SkillSharePayload,
+  type ThreadSummary,
+  type WorkflowExecutionMode,
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import {
@@ -67,6 +69,97 @@ interface LiveMobileStream {
   text: string;
   startedAt: number;
 }
+
+const DISCUSSION_STYLES: ReadonlyArray<{
+  id: DiscussionStyleId;
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+}> = [
+  {
+    id: "free",
+    label: "自由讨论",
+    shortLabel: "自由讨论",
+    subtitle: "只读自由讨论与头脑风暴，不改文件",
+  },
+  {
+    id: "listen_collect",
+    label: "倾听收集",
+    shortLabel: "倾听收集",
+    subtitle: "先倾听并结构化整理你的想法，不急于下结论",
+  },
+  {
+    id: "research_first",
+    label: "先调研再聊",
+    shortLabel: "先调研",
+    subtitle: "先只读查阅代码与文档事实再给结论",
+  },
+  {
+    id: "interview",
+    label: "采访式追问",
+    shortLabel: "采访追问",
+    subtitle: "逐条向你提问澄清边界与决策点",
+  },
+];
+
+type DiscussionThinkingValue = NonNullable<DiscussionChannelState["thinking"]>;
+
+const DISCUSSION_THINKING_OPTIONS: ReadonlyArray<{
+  value: DiscussionThinkingValue;
+  label: string;
+}> = [
+  { value: "none", label: "自动" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
+
+type AbstractExecutionEffort = "auto" | "low" | "medium" | "high" | "max";
+
+const EXECUTION_EFFORT_OPTIONS: ReadonlyArray<{
+  value: AbstractExecutionEffort;
+  label: string;
+}> = [
+  { value: "auto", label: "自动" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "max", label: "最高" },
+];
+
+function readSavedGroupRouting(groupId: string): GroupRecipientRouting | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`3pace_group_routing_${groupId}`);
+    if (!raw) return null;
+    if (raw === "mention_only" || raw === "by_member" || raw === "auto" || raw.startsWith("model:")) {
+      return raw as GroupRecipientRouting;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedGroupRouting(groupId: string, value: GroupRecipientRouting): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(`3pace_group_routing_${groupId}`, value);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function resolveAuthedAvatarUrl(raw: string | null | undefined, base: string): string | null {
+  const trimmed = raw?.trim() || null;
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    return appendAuthTokenToUrl(`${base}${trimmed}`);
+  }
+  return trimmed;
+}
+
+const STALE_TASK_IDLE_MS = 30 * 60 * 1000;
 
 export interface ChatDetailScreenProps {
   thread: ThreadSummary;
@@ -133,6 +226,12 @@ export function ChatDetailScreen({
   const [activePresetOverride, setActivePresetOverride] = useState<string | null>(null);
   const [modelBrandTab, setModelBrandTab] = useState<UnifiedBrandId | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [botEffortOverrides, setBotEffortOverrides] = useState<Record<string, Bot["effortLevel"]>>({});
+  const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
+  const [workflowTab, setWorkflowTab] = useState<"discuss" | "execute">("discuss");
+  const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
+  const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
+  const lastSentGuardRef = useRef<{ sig: string; at: number } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<MobileFilePreviewTarget | null>(null);
   const [forwardSource, setForwardSource] = useState<ForwardSourcePayload | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -199,15 +298,14 @@ export function ChatDetailScreen({
     [snapshot.me.id, snapshot.me.irohNodeId],
   );
 
+  const normalizedApiBase = useMemo(() => api.baseUrl.replace(/\/+$/, ""), [api.baseUrl]);
+
   const botMap = useMemo(() => {
-    const base = api.baseUrl.replace(/\/+$/, "");
     return new Map<string, Bot>(
       snapshot.bots.map((b) => {
         const avatarShape = b.avatarShape?.trim() || undefined;
         const avatarColor = b.avatarColor?.trim() || undefined;
-        const rawUrl = b.avatarUrl?.trim() || null;
-        const avatarUrl =
-          rawUrl && rawUrl.startsWith("/") ? `${base}${rawUrl}` : rawUrl;
+        const avatarUrl = resolveAuthedAvatarUrl(b.avatarUrl, normalizedApiBase);
         return [
           b.id,
           {
@@ -219,7 +317,7 @@ export function ChatDetailScreen({
         ];
       }),
     );
-  }, [snapshot.bots, api.baseUrl]);
+  }, [snapshot.bots, normalizedApiBase]);
 
   useEffect(() => {
     if (selectedHeaderBotId) {
@@ -248,6 +346,41 @@ export function ChatDetailScreen({
         : undefined,
     [snapshot.groups, thread.id, thread.kind, thread.targetId],
   );
+
+  useEffect(() => {
+    if (!targetGroup) {
+      setLocalGroupRouting(null);
+      setLocalDiscussionOverride(null);
+      return;
+    }
+    setLocalGroupRouting(readSavedGroupRouting(targetGroup.id));
+    setLocalDiscussionOverride(null);
+    const hasActiveRhythm = Boolean(targetGroup.activeRhythmId);
+    const discussionEnabled = targetGroup.discussionState?.enabled !== false;
+    setWorkflowTab(hasActiveRhythm && !discussionEnabled ? "execute" : "discuss");
+  }, [targetGroup?.id]);
+
+  const effectiveGroupRouting = useMemo<GroupRecipientRouting>(() => {
+    if (!targetGroup) return "by_member";
+    if (localGroupRouting) return localGroupRouting;
+    if ((targetGroup.memberFriendIds?.length ?? 0) > 0) return "mention_only";
+    return targetGroup.recipientRouting ?? "by_member";
+  }, [targetGroup, localGroupRouting]);
+
+  const effectiveDiscussionState = useMemo<DiscussionChannelState>(() => {
+    const raw = localDiscussionOverride ?? targetGroup?.discussionState;
+    const style: DiscussionStyleId =
+      raw?.style && DISCUSSION_STYLES.some((s) => s.id === raw.style) ? raw.style : "free";
+    const thinking: DiscussionThinkingValue =
+      raw?.thinking === "none" || raw?.thinking === "low" || raw?.thinking === "medium" || raw?.thinking === "high"
+        ? raw.thinking
+        : "none";
+    const enabled =
+      typeof raw?.enabled === "boolean"
+        ? raw.enabled
+        : !targetGroup?.activeRhythmId;
+    return { enabled, style, thinking };
+  }, [localDiscussionOverride, targetGroup?.discussionState, targetGroup?.activeRhythmId]);
   const groupBots = useMemo(
     () => (targetGroup ? targetGroup.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b)) : []),
     [targetGroup, botMap],
@@ -774,9 +907,15 @@ export function ChatDetailScreen({
   const pendingDiffCount = snapshot.reviewDiffs.filter(
     (d) => d.threadId === thread.id && (diffStatusOverrides[d.id] ?? d.status) === "pending",
   ).length;
-  const activeTaskCount = snapshot.taskLines.filter(
-    (t) => t.threadId === thread.id && (t.status === "running" || t.status === "waiting_user"),
-  ).length;
+  const activeTaskCount = snapshot.taskLines.filter((t) => {
+    if (t.threadId !== thread.id) return false;
+    if (t.status !== "running" && t.status !== "waiting_user") return false;
+    const cardPhase = t.liveTaskCard?.phase;
+    if (cardPhase === "completed" || cardPhase === "cancelled") return false;
+    const lastActiveAt = t.updatedAt ?? t.createdAt ?? 0;
+    if (lastActiveAt > 0 && Date.now() - lastActiveAt > STALE_TASK_IDLE_MS) return false;
+    return true;
+  }).length;
   const pendingWakeupCount = (snapshot.wakeups ?? []).filter(
     (w) => w.threadId === thread.id && w.status === "pending",
   ).length;
@@ -794,13 +933,25 @@ export function ChatDetailScreen({
     },
   ) => {
     if (isRemovedByPeer || isOffline) return;
+    const now = Date.now();
+    const attSig = (attachments ?? []).map((a) => a.id).join(",");
+    const submitSig = `${thread.id}::${text}::${attSig}`;
+    if (
+      lastSentGuardRef.current &&
+      lastSentGuardRef.current.sig === submitSig &&
+      now - lastSentGuardRef.current.at < 2000
+    ) {
+      return;
+    }
+    lastSentGuardRef.current = { sig: submitSig, at: now };
+
     const replyToId = opts?.replyToId ?? replyingTo?.id ?? null;
     const effectiveMode = opts?.workMode ?? workMode;
     const effectiveLoopEnabled = opts?.loopEnabled ?? loopEnabled;
     const effectiveLoopMaxRounds = opts && "loopMaxRounds" in opts ? opts.loopMaxRounds : loopMaxRounds;
 
     const optimistic: Message = {
-      id: `local-${Date.now()}`,
+      id: `local-${now}-${Math.random().toString(36).slice(2, 6)}`,
       threadId: thread.id,
       role: "user",
       senderUserId: snapshot.me.id,
@@ -810,7 +961,7 @@ export function ChatDetailScreen({
       replyToId,
       contextCapsule: capsule,
       attachments,
-      createdAt: Date.now(),
+      createdAt: now,
     };
     onAppendLocalMessage(optimistic);
     setReplyingTo(null);
@@ -821,6 +972,9 @@ export function ChatDetailScreen({
     await api.sendMessage(thread.id, text, capsule, attachments, {
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
+      ...(targetGroup ? { recipientRouting: effectiveGroupRouting } : {}),
+      ...(targetGroup && workflowTab === "discuss" ? { discussion: effectiveDiscussionState } : {}),
+      ...(workflowTab === "execute" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
       ...(effectiveLoopEnabled
         ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
         : { loopEnabled: false }),
@@ -853,7 +1007,7 @@ export function ChatDetailScreen({
             emoji,
             userId: snapshot.me.id,
             userName: snapshot.me.name || "我",
-            avatar: snapshot.me.avatarUrl ?? null,
+            avatar: resolveAuthedAvatarUrl(snapshot.me.avatarUrl, normalizedApiBase),
             createdAt: Date.now(),
           },
         ];
@@ -888,11 +1042,7 @@ export function ChatDetailScreen({
   }, [targetGroup, groupBots, targetBot, snapshot.friends, targetFriend]);
 
   const conversationMembers = useMemo<InlineMentionMember[]>(() => {
-    const base = api.baseUrl.replace(/\/+$/, "");
-    const resolveAvatar = (raw?: string | null) => {
-      const trimmed = raw?.trim() || null;
-      return trimmed && trimmed.startsWith("/") ? `${base}${trimmed}` : trimmed;
-    };
+    const resolveAvatar = (raw?: string | null) => resolveAuthedAvatarUrl(raw, normalizedApiBase);
     const members: InlineMentionMember[] = [];
     const seen = new Set<string>();
     const pushMember = (member: InlineMentionMember) => {
@@ -1306,7 +1456,7 @@ export function ChatDetailScreen({
                 ) : (
                   <PersonAvatar
                     name={targetFriend?.name ?? thread.title}
-                    avatarUrl={targetFriend?.avatarUrl}
+                    avatarUrl={resolveAuthedAvatarUrl(targetFriend?.avatarUrl, normalizedApiBase)}
                     size={32}
                     online={targetFriend?.status === "online"}
                   />
@@ -1698,6 +1848,73 @@ export function ChatDetailScreen({
                             );
                           })}
                         </div>
+
+                        {/* Model-Native Thinking Effort Pills */}
+                        {!selectedHeaderBot.isRemoteFriendBot && (() => {
+                          const nativeEffortOpts = getNativeEffortOptions(
+                            selectedHeaderBot.engine,
+                            selectedHeaderBot.model,
+                          );
+                          if (nativeEffortOpts.length === 0) return null;
+                          const activeEffort =
+                            botEffortOverrides[selectedHeaderBot.id] ?? selectedHeaderBot.effortLevel;
+                          return (
+                            <div
+                              className="tp-hairline-t"
+                              style={{
+                                padding: "8px 12px 10px",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span style={{ fontSize: 11.5, fontWeight: 550, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                                思考深度
+                              </span>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                                {nativeEffortOpts.map((opt) => {
+                                  const isSelected = activeEffort === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      disabled={switchingModel}
+                                      onClick={async () => {
+                                        setBotEffortOverrides((prev) => ({
+                                          ...prev,
+                                          [selectedHeaderBot.id]: opt.value,
+                                        }));
+                                        setSwitchingModel(true);
+                                        try {
+                                          await api.updateBotEffort(selectedHeaderBot.id, opt.value);
+                                        } finally {
+                                          setSwitchingModel(false);
+                                        }
+                                      }}
+                                      className="tp-tap"
+                                      style={{
+                                        height: 25,
+                                        minHeight: 25,
+                                        padding: "0 9px",
+                                        borderRadius: 999,
+                                        border: isSelected
+                                          ? "1px solid var(--m-ink)"
+                                          : "1px solid var(--m-border)",
+                                        background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                        color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                        fontSize: 11.5,
+                                        fontWeight: isSelected ? 600 : 450,
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </>
                     ) : (
                       <div
@@ -1936,7 +2153,7 @@ export function ChatDetailScreen({
                         ) : (
                           <PersonAvatar
                             name={matchedFriend?.name ?? c.name}
-                            avatarUrl={matchedFriend?.avatarUrl}
+                            avatarUrl={resolveAuthedAvatarUrl(matchedFriend?.avatarUrl, normalizedApiBase)}
                             size={24}
                             online={matchedFriend?.status === "online"}
                           />
@@ -1961,13 +2178,14 @@ export function ChatDetailScreen({
                 })}
 
               {modeSheet === "routing" && targetGroup && (() => {
-                const cur = targetGroup.recipientRouting ?? "auto";
+                const cur = effectiveGroupRouting;
                 const uniqueModels = Array.from(
                   new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
                 );
                 const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
-                  { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
+                  { value: "mention_only", title: "仅 @ 触发", desc: "仅在显式 @ 提及成员时回复（多人协作群安全默认）" },
                   { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人路由" },
+                  { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
                   ...uniqueModels.map((m) => ({
                     value: `model:${m}` as GroupRecipientRouting,
                     title: `指定模型 · ${m}`,
@@ -1981,6 +2199,8 @@ export function ChatDetailScreen({
                       key={opt.value}
                       type="button"
                       onClick={() => {
+                        setLocalGroupRouting(opt.value);
+                        writeSavedGroupRouting(targetGroup.id, opt.value);
                         void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
                         setModeSheet(null);
                       }}
@@ -2016,7 +2236,7 @@ export function ChatDetailScreen({
                   { value: null, label: "不限" },
                 ];
                 const rhythms = snapshot.coreWorkflows ?? [];
-                const cur = targetGroup?.activeRhythmId ?? null;
+                const curRhythmId = targetGroup?.activeRhythmId ?? null;
                 const buildGroupPatchForRhythm = (rhythm: CoreWorkflowRhythm | null) => {
                   if (!rhythm) {
                     return {
@@ -2059,80 +2279,106 @@ export function ChatDetailScreen({
                     requirePlanApproval,
                   };
                 };
+
+                const selectDiscussion = (
+                  nextStyle: DiscussionStyleId,
+                  nextThinking: DiscussionThinkingValue,
+                  closeAfter: boolean,
+                ) => {
+                  const nextState: DiscussionChannelState = {
+                    enabled: true,
+                    style: nextStyle,
+                    thinking: nextThinking,
+                  };
+                  setLocalDiscussionOverride(nextState);
+                  if (targetGroup) {
+                    void api.updateGroupMembers(targetGroup.id, {
+                      discussionState: nextState,
+                      activeRhythmId: null,
+                      workflowMode: "chat",
+                    });
+                  }
+                  if (closeAfter) setModeSheet(null);
+                };
+
                 return (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {/* Orthogonal Continuous Loop Toggle + Round Limit */}
-                    <div
-                      style={{
-                        padding: "8px 9px",
-                        borderRadius: 12,
-                        background: "var(--m-card-soft)",
-                        border: "0.5px solid var(--m-border)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        marginBottom: targetGroup ? 4 : 0,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 13, fontWeight: 620, color: "var(--m-ink)" }}>
-                            <Repeat size={13} strokeWidth={2} />
-                            <span>持续循环</span>
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
-                            自动迭代优化直至达标或达到轮次上限
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={loopEnabled}
-                          aria-label="切换持续循环"
-                          onClick={() => handleToggleLoop(!loopEnabled)}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {/* 2-Tab Segmented Switcher: 讨论 / 执行 */}
+                    {targetGroup && (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: 4,
+                          padding: 3,
+                          borderRadius: 11,
+                          background: "var(--m-subtle)",
+                          marginBottom: 2,
+                        }}
+                      >
+                        {(
+                          [
+                            { id: "discuss" as const, label: "讨论" },
+                            { id: "execute" as const, label: "执行" },
+                          ] as const
+                        ).map((tab) => {
+                          const active = workflowTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setWorkflowTab(tab.id)}
+                              className="tp-tap"
+                              style={{
+                                height: 30,
+                                minHeight: 30,
+                                borderRadius: 8.5,
+                                border: "none",
+                                background: active ? "var(--m-surface)" : "transparent",
+                                boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
+                                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                fontSize: 12.5,
+                                fontWeight: active ? 650 : 500,
+                              }}
+                            >
+                              {tab.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Tab 1: 讨论 (Default: 自由讨论, NO「无」option) */}
+                    {targetGroup && workflowTab === "discuss" ? (
+                      <>
+                        {/* Discussion Thinking Effort */}
+                        <div
                           style={{
-                            width: 42,
-                            height: 24,
-                            borderRadius: 999,
-                            border: "none",
-                            padding: 2,
-                            background: loopEnabled ? "var(--m-capsule-bg)" : "var(--m-border-strong)",
-                            display: "inline-flex",
+                            padding: "8px 9px",
+                            borderRadius: 12,
+                            background: "var(--m-card-soft)",
+                            border: "0.5px solid var(--m-border)",
+                            display: "flex",
                             alignItems: "center",
-                            justifyContent: loopEnabled ? "flex-end" : "flex-start",
-                            cursor: "pointer",
-                            flexShrink: 0,
-                            transition: "background-color 150ms ease",
+                            justifyContent: "space-between",
+                            gap: 8,
                           }}
                         >
-                          <span
-                            style={{
-                              width: 20,
-                              height: 20,
-                              borderRadius: 999,
-                              background: loopEnabled ? "var(--m-capsule-ink)" : "#ffffff",
-                              boxShadow: "0 1px 3px rgba(0, 0, 0, 0.18)",
-                            }}
-                          />
-                        </button>
-                      </div>
-
-                      {loopEnabled && (
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>最大轮次</span>
+                          <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink-2)", flexShrink: 0 }}>
+                            讨论思考深度
+                          </span>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                            {roundOptions.map((opt) => {
-                              const active = loopMaxRounds === opt.value;
+                            {DISCUSSION_THINKING_OPTIONS.map((opt) => {
+                              const active = (effectiveDiscussionState.thinking ?? "none") === opt.value;
                               return (
                                 <button
-                                  key={opt.label}
+                                  key={opt.value}
                                   type="button"
-                                  onClick={() => handleSelectLoopMaxRounds(opt.value)}
+                                  onClick={() => selectDiscussion(effectiveDiscussionState.style, opt.value, false)}
                                   className="tp-tap"
                                   style={{
                                     height: 25,
                                     minHeight: 25,
-                                    minWidth: 0,
                                     padding: "0 9px",
                                     borderRadius: 999,
                                     border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
@@ -2148,58 +2394,223 @@ export function ChatDetailScreen({
                             })}
                           </div>
                         </div>
-                      )}
-                    </div>
 
-                    {targetGroup &&
-                      [
-                        { id: null as string | null, name: "默认对话（不绑定工作流）", description: "自由沟通，不强制节奏", rhythm: null as CoreWorkflowRhythm | null },
-                        ...rhythms.map((r) => ({ id: r.id as string | null, name: r.name, description: r.description ?? "", rhythm: r as CoreWorkflowRhythm | null })),
-                      ].map((item, idx) => {
-                        const active = cur === item.id;
-                        return (
-                          <button
-                            key={item.id ?? "none"}
-                            type="button"
-                            onClick={() => {
-                              void api.updateGroupMembers(targetGroup.id, buildGroupPatchForRhythm(item.rhythm));
-                              setModeSheet(null);
-                            }}
-                            className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                            style={{
-                              width: "100%",
-                              padding: "7px 8px",
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--m-ink)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              textAlign: "left",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{item.name}</div>
-                              {item.description && (
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: "var(--m-ink-3)",
-                                    marginTop: 1,
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {item.description}
+                        {/* Discussion Styles */}
+                        {DISCUSSION_STYLES.map((styleOpt, idx) => {
+                          const active =
+                            effectiveDiscussionState.enabled && effectiveDiscussionState.style === styleOpt.id;
+                          return (
+                            <button
+                              key={styleOpt.id}
+                              type="button"
+                              onClick={() =>
+                                selectDiscussion(styleOpt.id, effectiveDiscussionState.thinking ?? "none", true)
+                              }
+                              className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                              style={{
+                                width: "100%",
+                                padding: "7px 8px",
+                                border: "none",
+                                background: "transparent",
+                                color: "var(--m-ink)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                textAlign: "left",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>
+                                  {styleOpt.label}
                                 </div>
-                              )}
+                                <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                  {styleOpt.subtitle}
+                                </div>
+                              </div>
+                              {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                            </button>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <>
+                        {/* Tab 2: 执行 — Continuous Loop + Abstract Effort Tiers + Workflow Rhythms */}
+                        <div
+                          style={{
+                            padding: "8px 9px",
+                            borderRadius: 12,
+                            background: "var(--m-card-soft)",
+                            border: "0.5px solid var(--m-border)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 13, fontWeight: 620, color: "var(--m-ink)" }}>
+                                <Repeat size={13} strokeWidth={2} />
+                                <span>持续循环</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                自动迭代优化直至达标或达到轮次上限
+                              </div>
                             </div>
-                            {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
-                          </button>
-                        );
-                      })}
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={loopEnabled}
+                              aria-label="切换持续循环"
+                              onClick={() => handleToggleLoop(!loopEnabled)}
+                              style={{
+                                width: 42,
+                                height: 24,
+                                borderRadius: 999,
+                                border: "none",
+                                padding: 2,
+                                background: loopEnabled ? "var(--m-capsule-bg)" : "var(--m-border-strong)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: loopEnabled ? "flex-end" : "flex-start",
+                                cursor: "pointer",
+                                flexShrink: 0,
+                                transition: "background-color 150ms ease",
+                              }}
+                            >
+                              <span
+                                style={{
+                                  width: 20,
+                                  height: 20,
+                                  borderRadius: 999,
+                                  background: loopEnabled ? "var(--m-capsule-ink)" : "#ffffff",
+                                  boxShadow: "0 1px 3px rgba(0, 0, 0, 0.18)",
+                                }}
+                              />
+                            </button>
+                          </div>
+
+                          {loopEnabled && (
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>最大轮次</span>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                                {roundOptions.map((opt) => {
+                                  const active = loopMaxRounds === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.label}
+                                      type="button"
+                                      onClick={() => handleSelectLoopMaxRounds(opt.value)}
+                                      className="tp-tap"
+                                      style={{
+                                        height: 25,
+                                        minHeight: 25,
+                                        minWidth: 0,
+                                        padding: "0 9px",
+                                        borderRadius: 999,
+                                        border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                        background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                        color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                        fontSize: 11.5,
+                                        fontWeight: active ? 600 : 450,
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Abstract Execution Effort Tiers */}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}>执行深度</span>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                              {EXECUTION_EFFORT_OPTIONS.map((opt) => {
+                                const active = executionEffort === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() => setExecutionEffort(opt.value)}
+                                    className="tp-tap"
+                                    style={{
+                                      height: 25,
+                                      minHeight: 25,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                      background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                      color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                      fontSize: 11.5,
+                                      fontWeight: active ? 600 : 450,
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+
+                        {targetGroup &&
+                          rhythms.map((r, idx) => {
+                            const active = curRhythmId === r.id && !effectiveDiscussionState.enabled;
+                            return (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => {
+                                  const nextDisc: DiscussionChannelState = {
+                                    ...effectiveDiscussionState,
+                                    enabled: false,
+                                  };
+                                  setLocalDiscussionOverride(nextDisc);
+                                  void api.updateGroupMembers(targetGroup.id, {
+                                    ...buildGroupPatchForRhythm(r),
+                                    discussionState: nextDisc,
+                                  });
+                                  setModeSheet(null);
+                                }}
+                                className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
+                                style={{
+                                  width: "100%",
+                                  padding: "7px 8px",
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--m-ink)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  textAlign: "left",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{r.name}</div>
+                                  {r.description && (
+                                    <div
+                                      style={{
+                                        fontSize: 11,
+                                        color: "var(--m-ink-3)",
+                                        marginTop: 1,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {r.description}
+                                    </div>
+                                  )}
+                                </div>
+                                {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
+                              </button>
+                            );
+                          })}
+                      </>
+                    )}
                   </div>
                 );
               })()}
@@ -2335,16 +2746,24 @@ export function ChatDetailScreen({
                         },
                       ]
                     : []),
-                  ...(snapshot.skills ?? []).map((sk) => ({
-                    cmd: `/${sk.name}`,
-                    title: "技能",
-                    desc: sk.description || "调用该技能执行任务",
-                    run: () => {
-                      setClearDraftSignal((s) => s + 1);
-                      setExternalMentionInsert({ id: Date.now(), name: "", rawText: `/${sk.name} ` });
-                      setModeSheet(null);
-                    },
-                  })),
+                  ...(snapshot.skills ?? []).map((sk) => {
+                    const slug = (sk.slug || sk.name).replace(/^\/+/, "").trim();
+                    return {
+                      cmd: `/${slug}`,
+                      title: sk.name,
+                      badge: "Skill",
+                      desc: sk.description || "调用该技能执行任务",
+                      run: () => {
+                        setExternalMentionInsert({
+                          id: Date.now(),
+                          name: "",
+                          rawText: `/${slug} `,
+                          replaceDraft: true,
+                        });
+                        setModeSheet(null);
+                      },
+                    };
+                  }),
                 ];
                 const filtered = baseCommands.filter(
                   (c) => !q || c.cmd.toLowerCase().includes(q) || c.title.toLowerCase().includes(q),
@@ -2358,7 +2777,7 @@ export function ChatDetailScreen({
                 }
                 return filtered.map((item, idx) => (
                   <button
-                    key={item.cmd}
+                    key={`${item.cmd}-${idx}`}
                     type="button"
                     onClick={item.run}
                     className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
@@ -2380,6 +2799,21 @@ export function ChatDetailScreen({
                         <span style={{ fontSize: 12.5, fontWeight: 700, fontFamily: "var(--font-mono)" }}>
                           {item.cmd}
                         </span>
+                        {"badge" in item && item.badge ? (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
+                              border: "0.5px solid var(--m-border)",
+                            }}
+                          >
+                            {item.badge}
+                          </span>
+                        ) : null}
                         <span style={{ fontSize: 12, fontWeight: 560, color: "var(--m-ink-2)" }}>
                           {item.title}
                         </span>
@@ -2607,14 +3041,16 @@ export function ChatDetailScreen({
             {targetGroup ? (
               <>
                 {(() => {
-                  const routing = targetGroup.recipientRouting ?? "auto";
+                  const routing = effectiveGroupRouting;
                   const routingLabel =
-                    routing === "auto"
-                      ? "自动匹配"
-                      : routing === "by_member"
-                        ? "按成员匹配"
-                        : routing.replace(/^model:/, "");
-                  const isCustom = routing !== "auto" || modeSheet === "routing";
+                    routing === "mention_only"
+                      ? "仅 @ 触发"
+                      : routing === "auto"
+                        ? "自动匹配"
+                        : routing === "by_member"
+                          ? "按成员匹配"
+                          : routing.replace(/^model:/, "");
+                  const isCustom = modeSheet === "routing" || routing.startsWith("model:");
                   return (
                     <button
                       type="button"
@@ -2645,14 +3081,18 @@ export function ChatDetailScreen({
                 {(() => {
                   const rhythms = snapshot.coreWorkflows ?? [];
                   const activeRhythm = rhythms.find((r) => r.id === targetGroup.activeRhythmId);
-                  const isOn = Boolean(activeRhythm) || loopEnabled || modeSheet === "workflow";
-                  const label = activeRhythm
+                  const activeDiscussionStyle = DISCUSSION_STYLES.find(
+                    (s) => s.id === effectiveDiscussionState.style,
+                  );
+                  const isExecuteActive = !effectiveDiscussionState.enabled && Boolean(activeRhythm);
+                  const isOn = isExecuteActive || loopEnabled || modeSheet === "workflow";
+                  const label = isExecuteActive && activeRhythm
                     ? loopEnabled
                       ? `${activeRhythm.name} · 循环`
                       : activeRhythm.name
                     : loopEnabled
                       ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
-                      : "工作流";
+                      : activeDiscussionStyle?.shortLabel ?? "自由讨论";
                   return (
                     <button
                       type="button"
@@ -3033,7 +3473,7 @@ export function ChatDetailScreen({
                         ) : (
                           <PersonAvatar
                             name={friend?.name ?? t.title}
-                            avatarUrl={friend?.avatarUrl}
+                            avatarUrl={resolveAuthedAvatarUrl(friend?.avatarUrl, normalizedApiBase)}
                             size={34}
                             online={friend?.status === "online"}
                           />

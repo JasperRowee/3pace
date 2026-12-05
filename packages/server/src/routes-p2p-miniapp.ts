@@ -16,6 +16,8 @@ import {
 } from "@3pace/shared";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
 import path from "node:path";
 import QRCode from "qrcode";
 import { saveUploadedAttachment } from "./attachments.ts";
@@ -45,6 +47,7 @@ import {
   updatePlan,
 } from "./runtime/plans.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
+import { MINI_APP_PROXY_COOKIE_NAME } from "./runtime/remote-access.ts";
 import {
   type MiniAppDomAction,
   invokeMiniAppDomToolAsync,
@@ -456,9 +459,18 @@ export function buildMiniAppSdkJs(): string {
     return id;
   }
 
+  function getAuthToken() {
+    var token = global.__THREEPACE_TOKEN__;
+    return typeof token === "string" && token.trim() ? token.trim() : null;
+  }
+
   function requestJson(url, options) {
     var opts = Object.assign({ credentials: "same-origin" }, options || {});
     opts.headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    var token = getAuthToken();
+    if (token && !opts.headers.Authorization && !opts.headers.authorization) {
+      opts.headers.Authorization = "Bearer " + token;
+    }
     if (opts.body !== undefined && typeof opts.body !== "string") {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
@@ -514,7 +526,9 @@ export function buildMiniAppSdkJs(): string {
       },
       subscribe: function (cb, appId) {
         var id = resolveAppId(appId);
-        var es = new EventSource("/api/events");
+        var token = getAuthToken();
+        var eventsUrl = token ? "/api/events?token=" + encodeURIComponent(token) : "/api/events";
+        var es = new EventSource(eventsUrl);
         es.onmessage = function (evt) {
           try {
             var data = JSON.parse(evt.data);
@@ -569,15 +583,20 @@ export function buildMiniAppSdkJs(): string {
 `;
 }
 
+function escapeHtmlText(value: string): string {
+  return value.replace(/[<>&"']/g, (ch) =>
+    ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : ch === '"' ? "&quot;" : "&#39;",
+  );
+}
+
 export function renderMiniAppHtml(
   store: ThreePaceStore,
   appId: string,
+  options?: { token?: string | null },
 ): { found: boolean; status: number; html: string } {
   const app = store.getSnapshot().miniApps.find((a) => a.id === appId);
   if (!app || typeof app.htmlContent !== "string") {
-    const safeId = appId.replace(/[<>&"']/g, (ch) =>
-      ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : ch === '"' ? "&quot;" : "&#39;",
-    );
+    const safeId = escapeHtmlText(appId);
     return {
       found: false,
       status: 404,
@@ -585,12 +604,424 @@ export function renderMiniAppHtml(
     };
   }
   const safeAppIdJson = JSON.stringify(app.id).replace(/<\//g, "<\\/");
-  const sdkSnippet = `<script>window.__THREEPACE_APP_ID__=${safeAppIdJson};</script><script src="/api/mini-apps/sdk.js"></script>`;
+  const token = typeof options?.token === "string" && options.token.trim() ? options.token.trim() : null;
+  const tokenScript = token
+    ? `window.__THREEPACE_TOKEN__=${JSON.stringify(token).replace(/<\//g, "<\\/")};`
+    : "";
+  const sdkSrc = token ? `/api/mini-apps/sdk.js?token=${encodeURIComponent(token)}` : "/api/mini-apps/sdk.js";
+  const sdkSnippet = `<script>window.__THREEPACE_APP_ID__=${safeAppIdJson};${tokenScript}</script><script src="${sdkSrc}"></script>`;
   const rawHtml = app.htmlContent;
   const html = /<\/head>/i.test(rawHtml)
     ? rawHtml.replace(/<\/head>/i, `${sdkSnippet}</head>`)
     : `${sdkSnippet}${rawHtml}`;
   return { found: true, status: 200, html };
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailers",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+export function matchMiniAppProxyPath(pathname: string): { id: string; subPath: string } | null {
+  const match = pathname.match(/^\/api\/mini-apps\/([^/]+)\/proxy(\/.*)?$/);
+  if (!match) return null;
+  try {
+    const id = decodeURIComponent(match[1]!);
+    if (!id) return null;
+    return { id, subPath: match[2] ?? "" };
+  } catch {
+    return null;
+  }
+}
+
+function stripFrameAncestorsFromCsp(csp: string): string {
+  const directives = csp
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !/^frame-ancestors\b/i.test(part));
+  return directives.join("; ");
+}
+
+function stripCookieByName(cookieHeader: string, name: string): string {
+  return cookieHeader
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const eqIdx = part.indexOf("=");
+      if (eqIdx <= 0) return true;
+      return part.slice(0, eqIdx).trim() !== name;
+    })
+    .join("; ");
+}
+
+function rewriteProxyLocationHeader(
+  rawLocation: string,
+  targetOrigin: string,
+  proxyBasePath: string,
+): string {
+  const trimmed = rawLocation.trim();
+  if (!trimmed) return rawLocation;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    if (trimmed === proxyBasePath || trimmed.startsWith(`${proxyBasePath}/`) || trimmed.startsWith(`${proxyBasePath}?`)) {
+      return trimmed;
+    }
+    return `${proxyBasePath}${trimmed}`;
+  }
+  if (trimmed === targetOrigin) {
+    return `${proxyBasePath}/`;
+  }
+  if (trimmed.startsWith(`${targetOrigin}/`) || trimmed.startsWith(`${targetOrigin}?`)) {
+    return `${proxyBasePath}${trimmed.slice(targetOrigin.length)}`;
+  }
+  return rawLocation;
+}
+
+function buildMiniAppProxyOfflineHtml(
+  app: MiniAppItem,
+  authToken: string | null,
+  reason: string,
+): string {
+  const safeName = escapeHtmlText(app.name || app.id);
+  const safeUrl = escapeHtmlText(app.url || "");
+  const safeReason = escapeHtmlText(reason);
+  const canLaunch = Boolean(app.startCommand?.trim() && app.localPath?.trim());
+  const safeAppIdJson = JSON.stringify(app.id).replace(/<\//g, "<\\/");
+  const safeTokenJson = JSON.stringify(authToken ?? "").replace(/<\//g, "<\\/");
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>${safeName} - 本地服务未运行</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: #0f1115;
+      color: #f3f4f6;
+    }
+    @media (prefers-color-scheme: light) {
+      body { background: #f5f6f8; color: #111827; }
+      .card { background: #ffffff; border-color: #e5e7eb; }
+      .muted { color: #4b5563; }
+      .url { background: #f3f4f6; color: #1f2937; }
+      .btn-secondary { background: #e5e7eb; color: #111827; }
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #181b22;
+      border: 1px solid #2a2f3a;
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+    }
+    h1 { margin: 0 0 8px; font-size: 18px; line-height: 1.35; }
+    .muted { margin: 0 0 14px; font-size: 14px; line-height: 1.5; color: #9ca3af; }
+    .url {
+      display: block;
+      margin: 0 0 18px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #111318;
+      color: #d1d5db;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .actions { display: flex; flex-direction: column; gap: 10px; }
+    button {
+      width: 100%;
+      border: 0;
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary { background: #2563eb; color: #ffffff; }
+    .btn-primary:disabled { opacity: 0.6; cursor: default; }
+    .btn-secondary { background: #272c36; color: #f3f4f6; }
+    .status { margin-top: 12px; font-size: 13px; min-height: 18px; color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Mac 本地服务尚未启动</h1>
+    <p class="muted">MiniApp「${safeName}」对应的本地服务当前无法连接（${safeReason}）。</p>
+    <code class="url">${safeUrl}</code>
+    <div class="actions">
+      ${
+        canLaunch
+          ? `<button id="launch-btn" class="btn-primary" type="button">一键启动 Mac 本地服务</button>`
+          : ""
+      }
+      <button id="reload-btn" class="btn-secondary" type="button">刷新重试</button>
+    </div>
+    <div id="status" class="status" role="status"></div>
+  </main>
+  <script>
+    (function () {
+      var reloadBtn = document.getElementById("reload-btn");
+      if (reloadBtn) {
+        reloadBtn.addEventListener("click", function () { location.reload(); });
+      }
+      var launchBtn = document.getElementById("launch-btn");
+      var statusEl = document.getElementById("status");
+      if (launchBtn) {
+        var appId = ${safeAppIdJson};
+        var token = ${safeTokenJson};
+        launchBtn.addEventListener("click", function () {
+          launchBtn.disabled = true;
+          if (statusEl) statusEl.textContent = "正在启动 Mac 本地服务…";
+          var headers = { "Content-Type": "application/json", Accept: "application/json" };
+          if (token) headers.Authorization = "Bearer " + token;
+          fetch("/api/mini-apps/" + encodeURIComponent(appId) + "/launch", {
+            method: "POST",
+            headers: headers,
+            body: "{}"
+          })
+            .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; }); })
+            .then(function (res) {
+              if (!res.ok || res.data.ok === false) {
+                throw new Error((res.data && (res.data.error || res.data.message)) || "启动失败");
+              }
+              if (statusEl) statusEl.textContent = "服务已启动，正在重新加载…";
+              setTimeout(function () { location.reload(); }, 1200);
+            })
+            .catch(function (err) {
+              launchBtn.disabled = false;
+              if (statusEl) statusEl.textContent = "启动失败：" + (err && err.message ? err.message : String(err));
+            });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export async function handleMiniAppProxyRequest(
+  store: ThreePaceStore,
+  appId: string,
+  subPath: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  options: {
+    validQueryToken: string | null;
+    validAuthToken: string | null;
+  },
+): Promise<void> {
+  const app = store.getSnapshot().miniApps.find((a) => a.id === appId);
+  if (!app) {
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: `MiniApp not found: ${appId}` }));
+    return;
+  }
+
+  let targetBaseUrl: URL;
+  try {
+    targetBaseUrl = new URL((app.url || "").trim());
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "MiniApp does not have a valid http/https url" }));
+    return;
+  }
+  if (targetBaseUrl.protocol !== "http:" && targetBaseUrl.protocol !== "https:") {
+    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "MiniApp url must use http or https protocol" }));
+    return;
+  }
+
+  const targetOrigin = targetBaseUrl.origin;
+  const proxyBasePath = `/api/mini-apps/${encodeURIComponent(appId)}/proxy`;
+
+  const effectivePath = !subPath || subPath === "/" ? (targetBaseUrl.pathname || "/") : subPath;
+  const filteredParams = new URLSearchParams(url.searchParams);
+  filteredParams.delete("token");
+  if ((!subPath || subPath === "/") && targetBaseUrl.search) {
+    for (const [k, v] of targetBaseUrl.searchParams.entries()) {
+      if (!filteredParams.has(k)) {
+        filteredParams.append(k, v);
+      }
+    }
+  }
+  const filteredQuery = filteredParams.toString();
+  const upstreamPathAndQuery = `${effectivePath}${filteredQuery ? `?${filteredQuery}` : ""}`;
+
+  // SSRF safety: ensure resolved URL remains strictly on the registered app.url origin
+  let resolvedTarget: URL;
+  try {
+    resolvedTarget = new URL(upstreamPathAndQuery, targetOrigin);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Invalid proxy target path" }));
+    return;
+  }
+  if (resolvedTarget.origin !== targetOrigin) {
+    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Proxy target origin mismatch" }));
+    return;
+  }
+
+  let setCookieHeader: string | null = null;
+  if (options.validQueryToken) {
+    const forwardedProto = req.headers["x-forwarded-proto"];
+    const isHttps =
+      (typeof forwardedProto === "string" && forwardedProto.split(",")[0]?.trim().toLowerCase() === "https") ||
+      Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const cookieAttrs = [
+      `${MINI_APP_PROXY_COOKIE_NAME}=${encodeURIComponent(options.validQueryToken)}`,
+      "HttpOnly",
+      "SameSite=Lax",
+      `Path=${proxyBasePath}`,
+    ];
+    if (isHttps) cookieAttrs.push("Secure");
+    setCookieHeader = cookieAttrs.join("; ");
+  }
+
+  const forwardHeaders: Record<string, string | string[]> = {};
+  for (const [rawKey, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    const key = rawKey.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(key) || key === "host") continue;
+    if (key === "cookie") {
+      const rawCookie = Array.isArray(value) ? value.join("; ") : value;
+      const cleanedCookie = stripCookieByName(rawCookie, MINI_APP_PROXY_COOKIE_NAME);
+      if (cleanedCookie) forwardHeaders.cookie = cleanedCookie;
+      continue;
+    }
+    if (key === "authorization" && options.validAuthToken) {
+      const rawAuth = Array.isArray(value) ? value[0] ?? "" : value;
+      const m = rawAuth.trim().match(/^Bearer\s+(.+)$/i);
+      if (m?.[1]?.trim() === options.validAuthToken) {
+        continue;
+      }
+    }
+    forwardHeaders[key] = value;
+  }
+  forwardHeaders.host = targetBaseUrl.host;
+
+  const method = (req.method || "GET").toUpperCase();
+  const transport = resolvedTarget.protocol === "https:" ? https : http;
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+
+    const proxyReq = transport.request(
+      {
+        protocol: resolvedTarget.protocol,
+        hostname: resolvedTarget.hostname,
+        port: resolvedTarget.port || (resolvedTarget.protocol === "https:" ? 443 : 80),
+        method,
+        path: `${resolvedTarget.pathname}${resolvedTarget.search}`,
+        headers: forwardHeaders,
+      },
+      (proxyRes) => {
+        const outHeaders: Record<string, string | string[]> = {};
+        const upstreamHeaders: IncomingHttpHeaders = proxyRes.headers;
+        for (const [rawKey, value] of Object.entries(upstreamHeaders)) {
+          if (value === undefined) continue;
+          const key = rawKey.toLowerCase();
+          if (HOP_BY_HOP_HEADERS.has(key) || key === "x-frame-options") continue;
+          if (key === "content-security-policy") {
+            const rawCsp = Array.isArray(value) ? value.join(", ") : value;
+            const cleaned = stripFrameAncestorsFromCsp(rawCsp);
+            if (cleaned) outHeaders["content-security-policy"] = cleaned;
+            continue;
+          }
+          if (key === "location") {
+            const rawLoc = Array.isArray(value) ? value[0] ?? "" : value;
+            outHeaders.location = rewriteProxyLocationHeader(rawLoc, targetOrigin, proxyBasePath);
+            continue;
+          }
+          if (key === "set-cookie") {
+            outHeaders["set-cookie"] = Array.isArray(value) ? [...value] : [value];
+            continue;
+          }
+          outHeaders[key] = value;
+        }
+
+        if (setCookieHeader) {
+          const existing = outHeaders["set-cookie"];
+          if (Array.isArray(existing)) {
+            existing.push(setCookieHeader);
+          } else if (typeof existing === "string") {
+            outHeaders["set-cookie"] = [existing, setCookieHeader];
+          } else {
+            outHeaders["set-cookie"] = [setCookieHeader];
+          }
+        }
+
+        res.writeHead(proxyRes.statusCode ?? 200, outHeaders);
+        proxyRes.pipe(res);
+        proxyRes.on("end", finish);
+        proxyRes.on("error", () => {
+          if (!res.writableEnded) res.end();
+          finish();
+        });
+      },
+    );
+
+    proxyReq.on("error", (err: NodeJS.ErrnoException) => {
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        finish();
+        return;
+      }
+      const code = err.code || "UPSTREAM_ERROR";
+      const reason =
+        code === "ECONNREFUSED"
+          ? "ECONNREFUSED — 本地端口未监听"
+          : `${code}: ${err.message}`;
+      const html = buildMiniAppProxyOfflineHtml(app, options.validAuthToken, reason);
+      const headers: Record<string, string | string[]> = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      };
+      if (setCookieHeader) {
+        headers["Set-Cookie"] = setCookieHeader;
+      }
+      res.writeHead(502, headers);
+      res.end(html);
+      finish();
+    });
+
+    res.on("close", () => {
+      if (!res.writableEnded && !proxyReq.destroyed) {
+        proxyReq.destroy();
+      }
+      finish();
+    });
+
+    if (method === "GET" || method === "HEAD") {
+      proxyReq.end();
+    } else {
+      req.pipe(proxyReq);
+    }
+  });
 }
 
 export function registerP2pAndMiniAppRoutes(

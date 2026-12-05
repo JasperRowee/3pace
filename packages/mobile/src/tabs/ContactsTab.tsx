@@ -14,6 +14,7 @@ import {
   FolderKanban,
   Lock,
   MessageSquare,
+  Plus,
   Trash2,
   UserPlus,
   Users,
@@ -158,6 +159,14 @@ export function ContactsTab({
   >({});
   const [syncingProjectMembersId, setSyncingProjectMembersId] = useState<string | null>(null);
   const [syncedProjectMembersId, setSyncedProjectMembersId] = useState<string | null>(null);
+  const [groupProjectOverrides, setGroupProjectOverrides] = useState<Record<string, string | null>>({});
+  const [linkGroupPickerOpen, setLinkGroupPickerOpen] = useState(false);
+  const [pendingKickConfirm, setPendingKickConfirm] = useState<{
+    project: Project;
+    friendId: string;
+    friendName: string;
+    groupCount: number;
+  } | null>(null);
 
   const allFriends = useMemo(() => {
     const merged = [
@@ -238,12 +247,46 @@ export function ContactsTab({
     }
   };
 
+  const getEffectiveGroupProjectId = (groupId: string, fallback: string | null | undefined) =>
+    groupId in groupProjectOverrides ? groupProjectOverrides[groupId] : (fallback ?? null);
+
+  const handleLinkGroupToProject = async (groupId: string, projectId: string | null) => {
+    setGroupProjectOverrides((prev) => ({ ...prev, [groupId]: projectId }));
+    await api.updateGroupProject(groupId, projectId);
+  };
+
   const handleToggleProjectFriend = (project: Project, friendId: string) => {
     const current = getEffectiveProjectMembers(project);
     const exists = current.memberFriendIds.includes(friendId);
+    if (exists) {
+      const affectedGroups = snapshot.groups.filter(
+        (g) =>
+          getEffectiveGroupProjectId(g.id, g.projectId) === project.id &&
+          g.memberFriendIds.includes(friendId),
+      );
+      if (affectedGroups.length > 0) {
+        const friend = allFriends.find((f) => f.id === friendId);
+        setPendingKickConfirm({
+          project,
+          friendId,
+          friendName: friend?.name ?? "该成员",
+          groupCount: affectedGroups.length,
+        });
+        return;
+      }
+    }
     const nextFriendIds = exists
       ? current.memberFriendIds.filter((id) => id !== friendId)
       : [...current.memberFriendIds, friendId];
+    void persistProjectMembers(project, nextFriendIds, current.botIds);
+  };
+
+  const confirmCascadeKickFriend = () => {
+    if (!pendingKickConfirm) return;
+    const { project, friendId } = pendingKickConfirm;
+    setPendingKickConfirm(null);
+    const current = getEffectiveProjectMembers(project);
+    const nextFriendIds = current.memberFriendIds.filter((id) => id !== friendId);
     void persistProjectMembers(project, nextFriendIds, current.botIds);
   };
 
@@ -994,23 +1037,79 @@ export function ContactsTab({
                           })}
                         </div>
                       )}
+
+                      {pendingKickConfirm && pendingKickConfirm.project.id === selectedProject.id && (
+                        <div
+                          style={{
+                            marginTop: 6,
+                            padding: "10px 12px",
+                            borderRadius: 12,
+                            border: "0.5px solid rgba(220, 38, 38, 0.3)",
+                            background: "rgba(220, 38, 38, 0.06)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 12.5, color: "var(--m-ink)", lineHeight: 1.45 }}>
+                            移出「{pendingKickConfirm.friendName}」将同时移出本项目的{" "}
+                            {pendingKickConfirm.groupCount} 个关联群聊，确认移出？
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <button
+                              type="button"
+                              onClick={() => setPendingKickConfirm(null)}
+                              className="tp-tap"
+                              style={{
+                                flex: 1,
+                                height: 32,
+                                minHeight: 32,
+                                borderRadius: 9,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink-2)",
+                                fontSize: 12,
+                                fontWeight: 550,
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={confirmCascadeKickFriend}
+                              className="tp-tap"
+                              style={{
+                                flex: 1,
+                                height: 32,
+                                minHeight: 32,
+                                borderRadius: 9,
+                                border: "none",
+                                background: "#DC2626",
+                                color: "#FFFFFF",
+                                fontSize: 12,
+                                fontWeight: 600,
+                              }}
+                            >
+                              确认移出
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    {/* AI Bots strictly belonging to this team */}
+                    {/* AI Bots belonging to this project */}
                     {(() => {
                       const teamBots = snapshot.bots.filter(
                         (bot) =>
                           (!assistantBotId || bot.id !== assistantBotId) &&
-                          (bot.exclusiveProjectId === selectedProject.id || members.botIds.includes(bot.id)),
+                          members.botIds.includes(bot.id),
                       );
                       const teamLocalBots = teamBots.filter((bot) => !bot.isRemoteFriendBot);
                       const teamRemoteBots = teamBots.filter((bot) => bot.isRemoteFriendBot === true);
                       const addableOwnBots = ownBots.filter(
                         (bot) =>
                           (!assistantBotId || bot.id !== assistantBotId) &&
-                          !members.botIds.includes(bot.id) &&
-                          bot.exclusiveProjectId !== selectedProject.id &&
-                          (!bot.exclusiveProjectId || bot.exclusiveProjectId === selectedProject.id),
+                          !members.botIds.includes(bot.id),
                       );
 
                       return (
@@ -1027,38 +1126,30 @@ export function ContactsTab({
                               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                                 {teamLocalBots.length > 0 && (
                                   <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
-                                    {teamLocalBots.map((bot) => {
-                                      const exclusiveThis = bot.exclusiveProjectId === selectedProject.id;
-                                      return (
-                                        <button
-                                          key={bot.id}
-                                          type="button"
-                                          disabled={exclusiveThis}
-                                          onClick={() => handleToggleProjectBot(selectedProject, bot.id)}
-                                          className="tp-tap"
-                                          style={{
-                                            height: 34,
-                                            minHeight: 34,
-                                            padding: "0 10px 0 6px",
-                                            borderRadius: 999,
-                                            border: "1px solid var(--m-capsule-bg)",
-                                            background: "var(--m-capsule-bg)",
-                                            color: "var(--m-capsule-ink)",
-                                            fontSize: 12.5,
-                                            fontWeight: 500,
-                                            gap: 6,
-                                          }}
-                                        >
-                                          <BotAvatar bot={bot} size={22} staticOnly />
-                                          <span>{bot.name}</span>
-                                          {exclusiveThis ? (
-                                            <span style={{ fontSize: 10, opacity: 0.75 }}>专属</span>
-                                          ) : (
-                                            <Check size={12} strokeWidth={2.2} />
-                                          )}
-                                        </button>
-                                      );
-                                    })}
+                                    {teamLocalBots.map((bot) => (
+                                      <button
+                                        key={bot.id}
+                                        type="button"
+                                        onClick={() => handleToggleProjectBot(selectedProject, bot.id)}
+                                        className="tp-tap"
+                                        style={{
+                                          height: 34,
+                                          minHeight: 34,
+                                          padding: "0 10px 0 6px",
+                                          borderRadius: 999,
+                                          border: "1px solid var(--m-capsule-bg)",
+                                          background: "var(--m-capsule-bg)",
+                                          color: "var(--m-capsule-ink)",
+                                          fontSize: 12.5,
+                                          fontWeight: 500,
+                                          gap: 6,
+                                        }}
+                                      >
+                                        <BotAvatar bot={bot} size={22} staticOnly />
+                                        <span>{bot.name}</span>
+                                        <Check size={12} strokeWidth={2.2} />
+                                      </button>
+                                    ))}
                                   </div>
                                 )}
 
@@ -1176,6 +1267,158 @@ export function ContactsTab({
                       );
                     })()}
                   </div>
+
+                  {/* 1.5 关联群聊 */}
+                  {(() => {
+                    const linkedGroups = snapshot.groups.filter(
+                      (g) => getEffectiveGroupProjectId(g.id, g.projectId) === selectedProject.id,
+                    );
+                    const linkableGroups = snapshot.groups.filter(
+                      (g) => getEffectiveGroupProjectId(g.id, g.projectId) !== selectedProject.id,
+                    );
+                    return (
+                      <div className="tp-hairline-t" style={{ paddingTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 650 }}>
+                            关联群聊（{linkedGroups.length}）
+                          </span>
+                          {linkableGroups.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setLinkGroupPickerOpen((v) => !v)}
+                              className="tp-tap"
+                              style={{
+                                height: 27,
+                                minHeight: 27,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: linkGroupPickerOpen ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                color: linkGroupPickerOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 600,
+                                gap: 3,
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>关联已有群聊</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {linkedGroups.length === 0 ? (
+                          <div style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+                            暂无关联群聊，可点击右上角关联已有群聊
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                            {linkedGroups.map((g) => (
+                              <div
+                                key={g.id}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  height: 32,
+                                  padding: "0 6px 0 11px",
+                                  borderRadius: 999,
+                                  border: "0.5px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  fontSize: 12.5,
+                                  fontWeight: 550,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedProjectId(null);
+                                    onOpenThread(g.threadId);
+                                  }}
+                                  style={{
+                                    border: "none",
+                                    background: "transparent",
+                                    color: "inherit",
+                                    fontSize: "inherit",
+                                    fontWeight: "inherit",
+                                    padding: 0,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  {g.name}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`取消关联 ${g.name}`}
+                                  onClick={() => void handleLinkGroupToProject(g.id, null)}
+                                  className="tp-tap"
+                                  style={{
+                                    width: 22,
+                                    minWidth: 22,
+                                    height: 22,
+                                    minHeight: 22,
+                                    borderRadius: 999,
+                                    border: "none",
+                                    background: "var(--m-subtle)",
+                                    color: "var(--m-ink-3)",
+                                  }}
+                                >
+                                  <X size={11.5} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {linkGroupPickerOpen && linkableGroups.length > 0 && (
+                          <div
+                            style={{
+                              borderRadius: 12,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-card-soft)",
+                              padding: 6,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                            }}
+                          >
+                            {linkableGroups.map((g) => (
+                              <button
+                                key={g.id}
+                                type="button"
+                                onClick={() => {
+                                  void handleLinkGroupToProject(g.id, selectedProject.id);
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  width: "100%",
+                                  padding: "7px 10px",
+                                  borderRadius: 9,
+                                  border: "none",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  textAlign: "left",
+                                  fontSize: 12.5,
+                                  fontWeight: 550,
+                                }}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {g.name}
+                                </span>
+                                <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                                  + 关联
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* 2. 项目共享 .md 规范 */}
                   <div className="tp-hairline-t" style={{ paddingTop: 14 }}>

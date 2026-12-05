@@ -654,8 +654,10 @@ export function MobileApp({
       {topScreen?.kind === "mini_app" && activeMiniApp && (
         <MiniAppViewerScreen
           app={activeMiniApp}
+          bots={snapshot.bots}
           signedInOverride={miniAppSignedInOverrides[activeMiniApp.id]}
           api={api}
+          onRefresh={onRefresh}
           onToggleSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}
           onBack={popScreen}
         />

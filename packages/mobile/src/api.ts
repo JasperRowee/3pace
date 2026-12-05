@@ -1,6 +1,7 @@
 import type {
   ActionCardPayload,
   AssistantHeartbeatConfig,
+  Bot,
   BotCallPolicy,
   ChatAttachment,
   DefaultResponderMode,
@@ -63,6 +64,7 @@ export interface ThreePaceNativeConfig {
 
 export interface MobileApiClient {
   baseUrl: string;
+  buildAuthedUrl: (path: string) => string;
   sendMessage: (
     threadId: string,
     text: string,
@@ -72,6 +74,10 @@ export interface MobileApiClient {
       replyToId?: string;
       workMode?: "chat" | "dispatch";
       dispatchStrategy?: string;
+      recipientRouting?: GroupRecipientRouting;
+      discussion?: DiscussionChannelState | null;
+      rhythmId?: string | null;
+      dispatchEffort?: string;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;
     },
@@ -186,6 +192,7 @@ export interface MobileApiClient {
     groupId: string,
     patch: {
       name?: string;
+      projectId?: string | null;
       memberFriendIds?: string[];
       memberBotIds?: string[];
       defaultResponder?: DefaultResponderMode;
@@ -199,6 +206,7 @@ export interface MobileApiClient {
       discussionState?: DiscussionChannelState | null;
     },
   ) => Promise<boolean>;
+  updateGroupProject: (groupId: string, projectId: string | null) => Promise<boolean>;
   createGroup: (payload: {
     name: string;
     projectId?: string;
@@ -226,7 +234,13 @@ export interface MobileApiClient {
     },
   ) => Promise<boolean>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
-  updateBotModel: (botId: string, model: string, engine?: string) => Promise<boolean>;
+  updateBotModel: (
+    botId: string,
+    model: string,
+    engine?: string,
+    effortLevel?: Bot["effortLevel"],
+  ) => Promise<boolean>;
+  updateBotEffort: (botId: string, effortLevel: Bot["effortLevel"]) => Promise<boolean>;
   addFriend: (payload: { name: string; irohNodeId: string; note?: string }) => Promise<boolean>;
   deleteFriend: (friendId: string) => Promise<boolean>;
   pickBotForMessage: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
@@ -298,6 +312,9 @@ export interface MobileApiClient {
   patchRoutine: (routineId: string, patch: { enabled?: boolean; scheduleLabel?: string; cronExpr?: string; name?: string }) => Promise<boolean>;
   deleteRoutine: (routineId: string) => Promise<boolean>;
   markMiniAppSignedIn: (appId: string, sessionSignedIn: boolean) => Promise<boolean>;
+  updateMiniApp: (appId: string, patch: Record<string, unknown>) => Promise<boolean>;
+  launchMiniApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
+  stopMiniApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
   fetchMountedTree: (folderId: string) => Promise<LocalFileNode[]>;
   fetchLocalFileContent: (filePath: string, folderId?: string) => Promise<string | null>;
 }
@@ -522,6 +539,11 @@ export function createMobileApi(
   return {
     baseUrl: base,
 
+    buildAuthedUrl(path) {
+      const normalized = path.startsWith("/") ? path : `/${path}`;
+      return appendAuthTokenToUrl(`${base}${normalized}`);
+    },
+
     async sendMessage(threadId, text, contextCapsule, attachments, options) {
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
@@ -532,6 +554,10 @@ export function createMobileApi(
           ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
           ...(options?.workMode ? { workMode: options.workMode } : {}),
           ...(options?.dispatchStrategy ? { dispatchStrategy: options.dispatchStrategy } : {}),
+          ...(options?.recipientRouting ? { recipientRouting: options.recipientRouting } : {}),
+          ...(options && "discussion" in options ? { discussion: options.discussion } : {}),
+          ...(options && "rhythmId" in options ? { rhythmId: options.rhythmId } : {}),
+          ...(options?.dispatchEffort ? { dispatchEffort: options.dispatchEffort } : {}),
           ...(typeof options?.loopEnabled === "boolean" ? { loopEnabled: options.loopEnabled } : {}),
           ...(options && "loopMaxRounds" in options ? { loopMaxRounds: options.loopMaxRounds } : {}),
         }),
@@ -988,6 +1014,15 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async updateGroupProject(groupId, projectId) {
+      const res = await requestJson(`${base}/api/groups/${encodeURIComponent(groupId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ projectId }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
     async createGroup(payload) {
       const res = await requestJson<{ ok?: boolean; threadId?: string; group?: { threadId?: string } }>(
         `${base}/api/groups`,
@@ -1047,10 +1082,23 @@ export function createMobileApi(
       return res.ok;
     },
 
-    async updateBotModel(botId, model, engine) {
+    async updateBotModel(botId, model, engine, effortLevel) {
       const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
         method: "PATCH",
-        body: JSON.stringify({ model, ...(engine ? { engine } : {}) }),
+        body: JSON.stringify({
+          model,
+          ...(engine ? { engine } : {}),
+          ...(effortLevel !== undefined ? { effortLevel } : {}),
+        }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async updateBotEffort(botId, effortLevel) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ effortLevel }),
       });
       await refresh();
       return res.ok;
@@ -1392,6 +1440,45 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async updateMiniApp(appId, patch) {
+      const res = await requestJson(`${base}/api/mini-apps/${encodeURIComponent(appId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async launchMiniApp(appId) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/mini-apps/${encodeURIComponent(appId)}/launch`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      await refresh();
+      if (res.ok && res.data?.ok !== false) {
+        return { ok: true };
+      }
+      return { ok: false, error: res.data?.error ?? "启动服务失败" };
+    },
+
+    async stopMiniApp(appId) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/mini-apps/${encodeURIComponent(appId)}/stop`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      await refresh();
+      if (res.ok && res.data?.ok !== false) {
+        return { ok: true };
+      }
+      return { ok: false, error: res.data?.error ?? "停止服务失败" };
     },
 
     async fetchMountedTree(folderId) {

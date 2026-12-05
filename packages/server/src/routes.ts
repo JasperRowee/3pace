@@ -35,6 +35,8 @@ import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-co
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
 import {
   buildMiniAppSdkJs,
+  handleMiniAppProxyRequest,
+  matchMiniAppProxyPath,
   registerP2pAndMiniAppRoutes,
   renderMiniAppHtml,
 } from "./routes-p2p-miniapp.ts";
@@ -54,7 +56,12 @@ import {
   removeMobilePushDevice,
   unregisterMobilePushDevice,
 } from "./runtime/push-notify.ts";
-import { RemoteAccessManager, checkApiBearerAuth } from "./runtime/remote-access.ts";
+import {
+  RemoteAccessManager,
+  checkApiBearerAuth,
+  extractValidRequestToken,
+  isValidRemoteToken,
+} from "./runtime/remote-access.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { controlThreadLoop } from "./runtime/loop-engine.ts";
@@ -385,6 +392,33 @@ export function createRequestHandler(
         return;
       }
 
+      const miniAppProxyMatch = matchMiniAppProxyPath(pathname);
+      if (
+        miniAppProxyMatch &&
+        (method === "GET" ||
+          method === "POST" ||
+          method === "PUT" ||
+          method === "PATCH" ||
+          method === "DELETE" ||
+          method === "HEAD" ||
+          method === "OPTIONS")
+      ) {
+        const rawQueryToken = url.searchParams.get("token")?.trim() || null;
+        const validQueryToken =
+          rawQueryToken && isValidRemoteToken(rawQueryToken, remoteAccessCfg) ? rawQueryToken : null;
+        const validAuthToken = extractValidRequestToken(req, url, remoteAccessCfg);
+        await handleMiniAppProxyRequest(
+          store,
+          miniAppProxyMatch.id,
+          miniAppProxyMatch.subPath,
+          req,
+          res,
+          url,
+          { validQueryToken, validAuthToken },
+        );
+        return;
+      }
+
       if (method === "GET") {
         if (pathname === "/api/mini-apps/sdk.js") {
           const js = buildMiniAppSdkJs();
@@ -397,7 +431,10 @@ export function createRequestHandler(
         }
         const miniAppRenderParams = matchPath(pathname, "/api/mini-apps/:id/render");
         if (miniAppRenderParams?.id) {
-          const rendered = renderMiniAppHtml(store, miniAppRenderParams.id);
+          const rawQueryToken = url.searchParams.get("token")?.trim() || null;
+          const validQueryToken =
+            rawQueryToken && isValidRemoteToken(rawQueryToken, remoteAccessCfg) ? rawQueryToken : null;
+          const rendered = renderMiniAppHtml(store, miniAppRenderParams.id, { token: validQueryToken });
           res.writeHead(rendered.status, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",

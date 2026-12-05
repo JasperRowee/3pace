@@ -33,7 +33,6 @@ const POLICY_TOGGLES: Array<{
 
 export function ContactsBotsSection({
   bots,
-  projects,
   api,
   botPolicyOverrides,
   onUpdateBotPolicyLocal,
@@ -44,27 +43,10 @@ export function ContactsBotsSection({
   const [deletingBot, setDeletingBot] = useState(false);
   const [deletedBotIds, setDeletedBotIds] = useState<Record<string, boolean>>({});
 
-  const projectNameById = useMemo(() => {
-    return new Map((projects ?? []).map((p) => [p.id, p.name]));
-  }, [projects]);
-
   const visibleBots = useMemo(
     () => bots.filter((b) => !deletedBotIds[b.id]),
     [bots, deletedBotIds],
   );
-
-  const { globalBots, exclusiveBots } = useMemo(() => {
-    const globalList: Bot[] = [];
-    const exclusiveList: Bot[] = [];
-    for (const bot of visibleBots) {
-      if (!bot.exclusiveProjectId) {
-        globalList.push(bot);
-      } else {
-        exclusiveList.push(bot);
-      }
-    }
-    return { globalBots: globalList, exclusiveBots: exclusiveList };
-  }, [visibleBots]);
 
   const selectedBot = useMemo(
     () => (selectedBotId ? visibleBots.find((b) => b.id === selectedBotId) ?? null : null),
@@ -246,57 +228,10 @@ export function ContactsBotsSection({
   const selectedPolicy = selectedBot
     ? (botPolicyOverrides[selectedBot.id] ?? selectedBot.callPolicy)
     : null;
-  const selectedProjectName = selectedBot?.exclusiveProjectId
-    ? (projectNameById.get(selectedBot.exclusiveProjectId) ?? selectedBot.exclusiveProjectId)
-    : null;
 
   return (
     <div>
-      {globalBots.length > 0 && (
-        <div>
-          <div
-            className="tp-hairline-b"
-            style={{
-              padding: "10px 16px 6px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              fontSize: 11.5,
-              fontWeight: 650,
-              color: "var(--m-ink-3)",
-              letterSpacing: "0.02em",
-              background: "var(--m-canvas)",
-            }}
-          >
-            <span>全局常驻</span>
-            <span className="tp-tabular">{globalBots.length}</span>
-          </div>
-          {globalBots.map(renderBotRow)}
-        </div>
-      )}
-
-      {exclusiveBots.length > 0 && (
-        <div>
-          <div
-            className="tp-hairline-b"
-            style={{
-              padding: globalBots.length > 0 ? "16px 16px 6px" : "10px 16px 6px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              fontSize: 11.5,
-              fontWeight: 650,
-              color: "var(--m-ink-3)",
-              letterSpacing: "0.02em",
-              background: "var(--m-canvas)",
-            }}
-          >
-            <span>项目专属</span>
-            <span className="tp-tabular">{exclusiveBots.length}</span>
-          </div>
-          {exclusiveBots.map(renderBotRow)}
-        </div>
-      )}
+      {visibleBots.map(renderBotRow)}
 
       {/* Bot Detail & Permissions Sheet */}
       {selectedBot && selectedPolicy && (
@@ -383,9 +318,6 @@ export function ContactsBotsSection({
                   </div>
                   <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", marginTop: 3 }}>
                     {selectedBot.title}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                    {selectedProjectName ? `项目专属 · ${selectedProjectName}` : "全局常驻"}
                   </div>
                 </div>
               </div>

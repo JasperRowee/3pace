@@ -2,6 +2,8 @@ import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
   detectModelFamily,
+  getNativeEffortOptions,
+  mapWorkflowEffortToNative,
   type AiEngineId,
   type Bot,
   type EngineAccountStatus,
@@ -25,13 +27,6 @@ export interface QuickCreateBotModalProps {
 }
 
 type EffortLevel = NonNullable<Bot["effortLevel"]>;
-
-const EFFORT_OPTIONS: ReadonlyArray<{ value: EffortLevel; label: string }> = [
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "max", label: "最高" },
-];
 
 function pickRandom<T>(list: readonly T[], exclude?: T): T {
   if (list.length <= 1) return list[0]!;
@@ -74,6 +69,17 @@ export function QuickCreateBotModal({
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const nativeEffortOptions = useMemo(
+    () => getNativeEffortOptions(selectedEngine, selectedModel),
+    [selectedEngine, selectedModel],
+  );
+  const effectiveEffortLevel = useMemo(
+    () =>
+      mapWorkflowEffortToNative(effortLevel, selectedEngine, selectedModel) ??
+      nativeEffortOptions[Math.floor((nativeEffortOptions.length - 1) / 2)]?.value,
+    [effortLevel, selectedEngine, selectedModel, nativeEffortOptions],
+  );
 
   // Reset form state & load live connected engines each time the modal opens
   useEffect(() => {
@@ -183,7 +189,7 @@ export function QuickCreateBotModal({
         title: roleTitle.trim() || "AI 成员",
         engine: activeEngineGroup?.engine ?? "codex",
         model: activeEngineGroup ? selectedModel : "",
-        effortLevel,
+        effortLevel: nativeEffortOptions.length > 0 ? effectiveEffortLevel : undefined,
         avatarShape: shape,
         avatarColor: color,
         exclusiveProjectId: exclusiveProjectId ?? null,
@@ -412,49 +418,52 @@ export function QuickCreateBotModal({
           </div>
         </div>
 
-        {/* Thinking Effort Selector */}
-        <div
-          className="flex items-center justify-between gap-3 pt-3"
-          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-        >
-          <div className="flex flex-col">
-            <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">思考深度</span>
-            <span className="text-[11px] text-[var(--ink-tertiary)]">
-              控制默认推理预算，后续可随时在顶部头像卡片调整
-            </span>
-          </div>
-
+        {/* Model-Native Thinking Effort Selector (hidden when model has no effort knob) */}
+        {nativeEffortOptions.length > 0 ? (
           <div
-            role="radiogroup"
-            aria-label="思考深度"
-            className="grid shrink-0 grid-cols-4 gap-0.5 rounded-[9px] p-0.5"
-            style={{
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
+            className="flex items-center justify-between gap-3 pt-3"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            {EFFORT_OPTIONS.map((opt) => {
-              const active = effortLevel === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => setEffortLevel(opt.value)}
-                  className={cn(
-                    "tp-press flex h-[26px] min-w-[40px] cursor-pointer items-center justify-center rounded-[7px] border-0 px-2 text-[11.5px] outline-none transition-all",
-                    active
-                      ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                      : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+            <div className="flex flex-col">
+              <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">思考深度</span>
+              <span className="text-[11px] text-[var(--ink-tertiary)]">
+                控制默认推理预算，后续可随时在顶部头像卡片调整
+              </span>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="思考深度"
+              className="grid shrink-0 gap-0.5 rounded-[9px] p-0.5"
+              style={{
+                gridTemplateColumns: `repeat(${nativeEffortOptions.length}, minmax(0, 1fr))`,
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {nativeEffortOptions.map((opt) => {
+                const active = effectiveEffortLevel === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setEffortLevel(opt.value)}
+                    className={cn(
+                      "tp-press flex h-[26px] min-w-[44px] cursor-pointer items-center justify-center rounded-[7px] border-0 px-2 text-[11.5px] outline-none transition-all",
+                      active
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        ) : null}
 
         {errorMsg ? (
           <div

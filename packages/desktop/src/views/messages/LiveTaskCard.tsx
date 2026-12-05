@@ -1,5 +1,7 @@
 import {
   detectModelFamily,
+  getNativeEffortOptions,
+  mapWorkflowEffortToNative,
   type AiEngineId,
   type Bot,
   type LiveTaskBlindResult,
@@ -43,16 +45,6 @@ const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
   blind: "盲选对比",
 };
 
-const EFFORT_SELECT_OPTIONS: ReadonlyArray<{
-  value: NonNullable<Bot["effortLevel"]>;
-  label: string;
-}> = [
-  { value: "low", label: "轻度" },
-  { value: "medium", label: "中等" },
-  { value: "high", label: "高级" },
-  { value: "max", label: "最高" },
-];
-
 function CompactModelEffortPill({
   engine,
   model,
@@ -73,11 +65,19 @@ function CompactModelEffortPill({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const effectiveEffort: NonNullable<Bot["effortLevel"]> = effort ?? "medium";
+  const nativeEffortOptions = useMemo(
+    () => getNativeEffortOptions(engine, model),
+    [engine, model],
+  );
+  const effectiveEffort =
+    mapWorkflowEffortToNative(effort, engine, model) ??
+    nativeEffortOptions[Math.floor((nativeEffortOptions.length - 1) / 2)]?.value;
   const family = detectModelFamily(model, engine);
   const effortLabel =
-    EFFORT_SELECT_OPTIONS.find((o) => o.value === effectiveEffort)?.label ??
-    formatEffortLabel(effectiveEffort);
+    nativeEffortOptions.length > 0 && effectiveEffort
+      ? (nativeEffortOptions.find((o) => o.value === effectiveEffort)?.label ??
+        formatEffortLabel(effectiveEffort))
+      : null;
 
   const openPopover = () => {
     const rect = triggerRef.current?.getBoundingClientRect();
@@ -141,8 +141,12 @@ function CompactModelEffortPill({
         <span className="truncate font-medium text-[var(--ink-primary)]">
           {formatModelLabel(model)}
         </span>
-        <span className="shrink-0 text-[var(--ink-muted)]">·</span>
-        <span className="shrink-0 text-[var(--ink-tertiary)]">{effortLabel}</span>
+        {effortLabel ? (
+          <>
+            <span className="shrink-0 text-[var(--ink-muted)]">·</span>
+            <span className="shrink-0 text-[var(--ink-tertiary)]">{effortLabel}</span>
+          </>
+        ) : null}
         <ChevronDown size={10.5} className="shrink-0 text-[var(--ink-muted)]" />
       </button>
 
@@ -163,41 +167,48 @@ function CompactModelEffortPill({
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              <div className="flex items-center justify-between gap-2 px-0.5">
-                <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考强度</span>
-                <div
-                  role="radiogroup"
-                  aria-label="思考强度"
-                  className="grid flex-1 grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
-                  style={{ background: "var(--bg-subtle)" }}
-                >
-                  {EFFORT_SELECT_OPTIONS.map((opt) => {
-                    const active = effectiveEffort === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => onChangeEffort(opt.value)}
-                        className={cn(
-                          "tp-press flex h-[22px] items-center justify-center rounded-[6px] border-0 px-1 text-[11px] transition-all cursor-pointer",
-                          active
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              {nativeEffortOptions.length > 0 ? (
+                <>
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考强度</span>
+                    <div
+                      role="radiogroup"
+                      aria-label="思考强度"
+                      className="grid flex-1 gap-0.5 rounded-[8px] p-0.5"
+                      style={{
+                        gridTemplateColumns: `repeat(${nativeEffortOptions.length}, minmax(0, 1fr))`,
+                        background: "var(--bg-subtle)",
+                      }}
+                    >
+                      {nativeEffortOptions.map((opt) => {
+                        const active = effectiveEffort === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => onChangeEffort(opt.value)}
+                            className={cn(
+                              "tp-press flex h-[22px] items-center justify-center rounded-[6px] border-0 px-1 text-[11px] transition-all cursor-pointer",
+                              active
+                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                                : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              <div
-                className="h-[0.5px] w-full shrink-0"
-                style={{ background: "var(--edge-hairline)" }}
-              />
+                  <div
+                    className="h-[0.5px] w-full shrink-0"
+                    style={{ background: "var(--edge-hairline)" }}
+                  />
+                </>
+              ) : null}
 
               <div className="flex max-h-[196px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 {!hasCurrent ? (

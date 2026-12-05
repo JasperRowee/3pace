@@ -73,6 +73,7 @@ import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
 import { stripMarkdownFileLinks } from "./LiveTaskCard.tsx";
+import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import {
   SHARED_SCREEN_OPTIONS,
@@ -3935,39 +3936,9 @@ function DockSettingsTab({
             />
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex flex-col gap-1.5 pt-1">
             <span className="text-[12px] text-[var(--ink-secondary)]">群内路由模式</span>
-            <div
-              className="inline-flex rounded-[8px] p-0.5"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              {(
-                [
-                  { id: "auto" as const, label: "智能匹配" },
-                  { id: "by_member" as const, label: "按成员" },
-                ]
-              ).map((opt) => {
-                const active = (group.recipientRouting ?? "auto") === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => void updateGroup(group.id, { recipientRouting: opt.id })}
-                    className={cn(
-                      "h-[22px] cursor-pointer rounded-[6px] border-0 px-2 text-[11px] outline-none transition-colors",
-                      active
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+            <GroupRoutingSegmentedControl group={group} compact />
           </div>
         </div>
       ) : null}

@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
-import type { AiEngineId } from "@3pace/shared";
+import { type AiEngineId, type Bot, mapWorkflowEffortToNative } from "@3pace/shared";
 
 export interface StreamRunHandle {
   controller: AbortController;
@@ -12,7 +12,7 @@ export type CliStreamEvent =
   | { kind: "status"; statusText: string }
   | { kind: "session"; sessionId: string };
 
-export type CliEffortLevel = "low" | "medium" | "high" | "max";
+export type CliEffortLevel = NonNullable<Bot["effortLevel"]>;
 
 export interface RunCliEngineOptions {
   model?: string;
@@ -592,14 +592,43 @@ export function buildCliEngineArgs(
   const rawOverrides = options?.codexConfigOverrides ?? [];
   const codexOverrides = rawOverrides.flatMap((ov) => ["-c", ov]);
   const rawEffort = typeof options?.effortLevel === "string" ? options.effortLevel.trim().toLowerCase() : "";
-  const validEffort: CliEffortLevel | null =
-    rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "max"
-      ? rawEffort
+  const normalizedEngine = engine === "antigravity" || engine === "antigravity-acp" ? "agy" : engine;
+  const mappedNativeEffort =
+    rawEffort && rawEffort !== "auto"
+      ? mapWorkflowEffortToNative(rawEffort, normalizedEngine, options?.model)
+      : undefined;
+  const fallbackNoModelEffort =
+    !mappedNativeEffort && !options?.model?.trim() && rawEffort && rawEffort !== "auto"
+      ? rawEffort === "off" ||
+        rawEffort === "minimal" ||
+        rawEffort === "low" ||
+        rawEffort === "medium" ||
+        rawEffort === "high" ||
+        rawEffort === "xhigh" ||
+        rawEffort === "max"
+        ? rawEffort
+        : null
       : null;
+  const resolvedEffort = mappedNativeEffort ?? fallbackNoModelEffort;
+  const codexEffort =
+    resolvedEffort && resolvedEffort !== "off"
+      ? resolvedEffort === "max"
+        ? "xhigh"
+        : resolvedEffort
+      : null;
+  const claudeEffort =
+    resolvedEffort && resolvedEffort !== "off"
+      ? resolvedEffort === "xhigh"
+        ? "max"
+        : resolvedEffort === "minimal"
+          ? "low"
+          : resolvedEffort
+      : null;
+  const agyGeminiEffort = resolvedEffort ?? null;
   const hasCodexEffortOverride = rawOverrides.some((ov) => /^\s*model_reasoning_effort\s*=/i.test(ov));
   const codexEffortFlags =
-    validEffort && !hasCodexEffortOverride
-      ? ["-c", `model_reasoning_effort=${validEffort === "max" ? "xhigh" : validEffort}`]
+    codexEffort && !hasCodexEffortOverride
+      ? ["-c", `model_reasoning_effort=${codexEffort}`]
       : [];
   const claudeMcpFlags =
     options?.claudeMcpConfigPath && fs.existsSync(options.claudeMcpConfigPath)
@@ -635,7 +664,7 @@ export function buildCliEngineArgs(
       "--permission-mode",
       permissionMode,
       ...readOnlyFlags,
-      ...(validEffort ? ["--effort", validEffort] : []),
+      ...(claudeEffort ? ["--effort", claudeEffort] : []),
       ...claudeMcpFlags,
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
@@ -648,7 +677,7 @@ export function buildCliEngineArgs(
       "--output-format",
       "stream-json",
       ...(options?.autoApprove !== false ? ["--dangerously-skip-permissions"] : []),
-      ...(validEffort ? ["--effort", validEffort] : []),
+      ...(agyGeminiEffort ? ["--effort", agyGeminiEffort] : []),
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),
       ...(options?.model ? ["--model", options.model] : []),
@@ -658,6 +687,14 @@ export function buildCliEngineArgs(
     return [
       "-p",
       prompt,
+      ...(options?.model ? ["--model", options.model] : []),
+    ];
+  }
+  if (engine === "gemini") {
+    return [
+      "-p",
+      prompt,
+      ...(agyGeminiEffort ? ["--effort", agyGeminiEffort] : []),
       ...(options?.model ? ["--model", options.model] : []),
     ];
   }
@@ -1074,10 +1111,10 @@ export async function runOpenAiStream(
   messages.push({ role: "user", content: userPrompt });
 
   const rawEffort = typeof options?.effortLevel === "string" ? options.effortLevel.trim().toLowerCase() : "";
-  const validEffort: CliEffortLevel | null =
-    rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" || rawEffort === "max"
-      ? rawEffort
-      : null;
+  const nativeEffort =
+    rawEffort && rawEffort !== "auto"
+      ? mapWorkflowEffortToNative(rawEffort, options?.engine ?? "openai", creds.model)
+      : undefined;
 
   const normalizedBaseUrl = creds.baseUrl.replace(/\/+$/, "");
   const endpointUrl = `${normalizedBaseUrl}/chat/completions`;
@@ -1096,8 +1133,8 @@ export async function runOpenAiStream(
       stream: true,
       messages,
     };
-    if (validEffort && isOpenAiReasoningModel(creds.model)) {
-      body.reasoning_effort = validEffort === "max" ? "high" : validEffort;
+    if (nativeEffort && nativeEffort !== "off" && isOpenAiReasoningModel(creds.model)) {
+      body.reasoning_effort = nativeEffort === "max" ? "high" : nativeEffort;
     }
     if (maxTokens !== null) {
       body.max_tokens = maxTokens;

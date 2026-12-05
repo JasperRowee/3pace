@@ -33,7 +33,11 @@ import {
 import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
-import { registerP2pAndMiniAppRoutes } from "./routes-p2p-miniapp.ts";
+import {
+  buildMiniAppSdkJs,
+  registerP2pAndMiniAppRoutes,
+  renderMiniAppHtml,
+} from "./routes-p2p-miniapp.ts";
 import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./routes-plugins-i18n.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
@@ -382,6 +386,25 @@ export function createRequestHandler(
       }
 
       if (method === "GET") {
+        if (pathname === "/api/mini-apps/sdk.js") {
+          const js = buildMiniAppSdkJs();
+          res.writeHead(200, {
+            "Content-Type": "application/javascript; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end(js);
+          return;
+        }
+        const miniAppRenderParams = matchPath(pathname, "/api/mini-apps/:id/render");
+        if (miniAppRenderParams?.id) {
+          const rendered = renderMiniAppHtml(store, miniAppRenderParams.id);
+          res.writeHead(rendered.status, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end(rendered.html);
+          return;
+        }
         const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname, url.searchParams);
         if (extGet.handled) return sendJson(res, extGet.status ?? 200, extGet.payload);
         const voiceUpdGet = await handleVoiceAndUpdaterGetRoute(pathname, {
@@ -668,6 +691,18 @@ export function createRequestHandler(
       if (method === "POST" && pathname === "/api/p2p/sync/doc") {
         const out = p2pMiniApp.sync.handleIncomingDocSync(body);
         sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/sync/miniapp-state") {
+        const out = p2pMiniApp.sync.handleIncomingMiniAppStateSync(body);
+        const status = out.ok
+          ? 200
+          : out.error?.includes("Rejected")
+            ? 403
+            : out.error?.includes("not found")
+              ? 404
+              : 400;
+        sendJson(res, status, out);
         return;
       }
       if (method === "POST" && pathname === "/api/p2p/sync/read-receipt") {

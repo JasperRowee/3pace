@@ -218,6 +218,20 @@ function isAsciiWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /[A-Za-z0-9_]/.test(ch));
 }
 
+const BUILTIN_SLASH_COMMANDS = new Set([
+  "stop",
+  "clear",
+  "reset",
+  "plan",
+  "goal",
+  "loop",
+  "model",
+  "help",
+  "compact",
+  "status",
+  "new",
+]);
+
 export function extractInvokedSkills(
   snap: AppBootstrapSnapshot,
   text: string,
@@ -239,8 +253,10 @@ export function extractInvokedSkills(
   for (const skill of installed) {
     const slug = skill.slug.trim();
     const slugPattern = escapeRegExp(slug);
+    const isBuiltinCollision = BUILTIN_SLASH_COMMANDS.has(slug.toLowerCase());
+    const prefixPattern = isBuiltinCollision ? "\\/skill:" : "\\/(?:skill:)?";
     const re = new RegExp(
-      `(?:^|\\s)(\\/(?:skill:)?${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
+      `(?:^|\\s)(${prefixPattern}${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
       "gi",
     );
     let match: RegExpExecArray | null;
@@ -254,19 +270,21 @@ export function extractInvokedSkills(
       break;
     }
 
-    // Also match `/@BotName <slug>` syntax when `<slug>` is an installed skill
-    const slashBotSkillRe = new RegExp(
-      `^\\/@[^\\s/]+\\s+(\\/?${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
-      "i",
-    );
-    const botSkillMatch = slashBotSkillRe.exec(raw);
-    if (botSkillMatch && botSkillMatch[1]) {
-      const token = botSkillMatch[1];
-      const tokenStart = botSkillMatch[0].length - token.length;
-      const tokenEnd = tokenStart + token.length;
-      if (!isClaimed(tokenStart, tokenEnd)) {
-        claimedRanges.push({ start: tokenStart, end: tokenEnd });
-        hits.push({ skill, index: tokenStart, start: tokenStart, end: tokenEnd });
+    // Also match `/@BotName <slug>` syntax when `<slug>` is an installed skill (skip bare builtin collisions)
+    if (!isBuiltinCollision) {
+      const slashBotSkillRe = new RegExp(
+        `^\\/@[^\\s/]+\\s+(\\/?${slugPattern})(?=$|[\\s,.;:!?，。；：！？)）\\]】])`,
+        "i",
+      );
+      const botSkillMatch = slashBotSkillRe.exec(raw);
+      if (botSkillMatch && botSkillMatch[1]) {
+        const token = botSkillMatch[1];
+        const tokenStart = botSkillMatch[0].length - token.length;
+        const tokenEnd = tokenStart + token.length;
+        if (!isClaimed(tokenStart, tokenEnd)) {
+          claimedRanges.push({ start: tokenStart, end: tokenEnd });
+          hits.push({ skill, index: tokenStart, start: tokenStart, end: tokenEnd });
+        }
       }
     }
   }
@@ -516,7 +534,15 @@ export function pickRespondingBot(
   const effectiveRouting: GroupRecipientRouting =
     opts?.recipientRouting ??
     group.recipientRouting ??
-    (group.defaultResponder.kind === "auto" ? "auto" : "by_member");
+    (group.defaultResponder.kind === "auto"
+      ? "auto"
+      : group.defaultResponder.kind === "mention_only"
+        ? "mention_only"
+        : "by_member");
+
+  if (effectiveRouting === "mention_only") {
+    return null;
+  }
 
   // Priority 4 (Explicit group routing): orchestrated workflow lead, model:<slug>, or by_member defaultResponder
   if (opts?.workflowFirstBotId && !effectiveRouting.startsWith("model:")) {
@@ -2452,10 +2478,12 @@ export function postThreadMessage(
     const effectiveRouting: GroupRecipientRouting | undefined =
       body.recipientRouting ?? group?.recipientRouting;
     const isModelPinned = Boolean(effectiveRouting && effectiveRouting.startsWith("model:"));
+    const isMentionOnly = effectiveRouting === "mention_only";
 
     const effectiveWorkflowMode = body.workflowMode ?? group?.workflowMode ?? "chat";
     const activeWorkflow =
       !isReadOnlyDiscussion &&
+      !isMentionOnly &&
       thread.kind === "group" &&
       group &&
       effectiveWorkflowMode === "orchestrated" &&
@@ -2483,6 +2511,7 @@ export function postThreadMessage(
     // so replyToId lookup sees clean prior history
     const contextualCapsuleBotId =
       !isModelPinned &&
+      !isMentionOnly &&
       !body.targetBotId &&
       !explicitMentionedBot &&
       !repliedToBot &&
@@ -2493,7 +2522,7 @@ export function postThreadMessage(
     const bot = pickRespondingBot(snap, threadId, body.text, {
       explicitBotId:
         body.targetBotId ??
-        (!isModelPinned && !explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
+        (!isModelPinned && !isMentionOnly && !explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
           ? activeLiveTaskLine.liveTaskCard.leadBotId
           : contextualCapsuleBotId),
       replyToId: body.replyToId,

@@ -67,7 +67,13 @@ import {
 } from "./ComposerControls.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
-import { buildLiveModelOptions, formatModelLabel, resolveAutoMatchedBot } from "./modelHelpers.ts";
+import {
+  buildLiveModelOptions,
+  formatModelLabel,
+  GROUP_ROUTING_CHANGED_EVENT,
+  resolveAutoMatchedBot,
+  resolveEffectiveGroupRouting,
+} from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
 import type { InlineMemberEntity } from "./StreamingMarkdown.tsx";
 import { TopRoomPill } from "./TopRoomPill.tsx";
@@ -99,7 +105,7 @@ const COLUMN = "mx-auto w-full max-w-[46rem] px-6";
 
 const DEFAULT_DISCUSSION_STATE: DiscussionChannelState = {
   enabled: false,
-  style: "auto",
+  style: "free",
 };
 
 interface SlashSuggestion {
@@ -108,6 +114,7 @@ interface SlashSuggestion {
   label: string;
   description: string;
   showAvatar: boolean;
+  isSkill?: boolean;
   apply: () => string;
 }
 
@@ -831,11 +838,23 @@ export function ChatStream({
     [currentThreadId, group, updateGroup, refreshSnapshot],
   );
 
+  const [groupRoutingTick, setGroupRoutingTick] = useState(0);
+
+  useEffect(() => {
+    const onRoutingChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ groupId?: string }>).detail;
+      if (!group || !detail?.groupId || detail.groupId === group.id) {
+        setGroupRoutingTick((t) => t + 1);
+      }
+    };
+    window.addEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+    return () => window.removeEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+  }, [group?.id]);
+
   const effectiveGroupRouting = useMemo<GroupRecipientRouting>(() => {
-    if (!group) return "auto";
-    if (group.recipientRouting) return group.recipientRouting;
-    return group.defaultResponder.kind === "auto" ? "auto" : "by_member";
-  }, [group]);
+    void groupRoutingTick;
+    return resolveEffectiveGroupRouting(group);
+  }, [group, groupRoutingTick]);
 
   const isAssistant = Boolean(dmBot && dmBot.id === snapshot.me.assistantBotId);
 
@@ -915,6 +934,10 @@ export function ChatStream({
     if (replyTo?.senderBotId) {
       const replyBot = memberBots.find((b) => b.id === replyTo.senderBotId);
       if (replyBot) return [replyBot];
+    }
+
+    if (effectiveGroupRouting === "mention_only") {
+      return [];
     }
 
     const isBotIdle = (b: Bot) =>
@@ -1414,10 +1437,11 @@ export function ChatStream({
         })
         .map((sk) => ({
           key: `skill:${sk.id}`,
-          label: `/skill:${sk.slug}`,
+          label: `/${sk.slug}`,
           description: `${sk.name} · ${sk.description}`,
           showAvatar: false,
-          apply: () => `/skill:${sk.slug} `,
+          isSkill: true,
+          apply: () => `/${sk.slug} `,
         }));
 
     const atSlashMatch = draft.match(/^(.*)@([^\s]+)\s+\/([^\s]*)$/);
@@ -2073,13 +2097,10 @@ export function ChatStream({
     const cap = attachedCapsule;
     const rep = replyTo;
     const targetIds = recipientBots.map((b) => b.id);
-    const isMultiHumanGroup = Boolean(group && (group.memberFriendIds?.length ?? 0) > 0);
-    const hasExplicitBotTargetInMultiHuman =
+    const hasExplicitBotTarget =
       explicitMentionBots.length > 0 || Boolean(rep?.senderBotId);
-    const routingToSend =
-      group && (!isMultiHumanGroup || hasExplicitBotTargetInMultiHuman)
-        ? effectiveGroupRouting
-        : undefined;
+    const isMentionOnlyRouting = Boolean(group && effectiveGroupRouting === "mention_only");
+    const routingToSend = group ? effectiveGroupRouting : undefined;
     const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
     const rhythmToSend = armedRhythmId;
     const modeToSend = workflowMode;
@@ -2122,7 +2143,7 @@ export function ChatStream({
       group && explicitMentionBots.length === 0
         ? rep?.senderBotId
           ? rep.senderBotId
-          : !isMultiHumanGroup &&
+          : !isMentionOnlyRouting &&
               (effectiveGroupRouting === "auto" || effectiveGroupRouting.startsWith("model:")) &&
               recipientBots[0]
             ? recipientBots[0].id
@@ -2132,9 +2153,9 @@ export function ChatStream({
     const expectsBotReply =
       thread.kind === "bot_dm" ||
       (thread.kind === "group" &&
-        (!isMultiHumanGroup
-          ? Boolean(singleRoutedBotId || targetIds.length > 0)
-          : hasExplicitBotTargetInMultiHuman));
+        (isMentionOnlyRouting
+          ? hasExplicitBotTarget
+          : Boolean(singleRoutedBotId || targetIds.length > 0)));
     if (expectsBotReply) {
       setAwaitingBotReply({
         threadId: sendThreadId,
@@ -2375,7 +2396,7 @@ export function ChatStream({
   const invokeSkillInComposer = (sk: SkillItem) => {
     setDraft((prev) => {
       const prefix = prev.trimEnd();
-      const token = `/skill:${sk.slug} `;
+      const token = `/${sk.slug} `;
       const next = prefix ? `${prefix} ${token}` : token;
       setCaretIndex(next.length);
       return next;
@@ -2427,8 +2448,11 @@ export function ChatStream({
     if (!isComposing) return null;
 
     if (recipientBots.length === 0) {
-      if (effectiveGroupRouting === "by_member" && group.defaultResponder.kind === "mention_only") {
-        return "当前只在 @ 时回 · 输入 @ 点名成员接单";
+      if (
+        effectiveGroupRouting === "mention_only" ||
+        (effectiveGroupRouting === "by_member" && group.defaultResponder.kind === "mention_only")
+      ) {
+        return "仅 @ 触发 · 不 @ 不会发给 AI";
       }
       return null;
     }
@@ -3104,6 +3128,18 @@ export function ChatStream({
                       >
                         {item.label}
                       </span>
+                      {item.isSkill ? (
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-tertiary)",
+                          }}
+                        >
+                          Skill
+                        </span>
+                      ) : null}
                       <span
                         className="min-w-0 flex-1 truncate"
                         style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
@@ -3421,6 +3457,17 @@ export function ChatStream({
                 onUpdateBot={updateBot}
                 onUpdateGroup={updateGroup}
                 onSelectThinkingPreset={handleSelectThinkingPreset}
+                onInsertText={(token) => {
+                  setDraft((prev) => {
+                    const prefix = prev.trimEnd();
+                    const next = prefix ? `${prefix} ${token}` : token;
+                    setCaretIndex(next.length);
+                    return next;
+                  });
+                  window.requestAnimationFrame(() => {
+                    inputRef.current?.focus();
+                  });
+                }}
                 onRefreshSnapshot={refreshSnapshot}
               />
 

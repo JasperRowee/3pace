@@ -633,6 +633,12 @@ function sanitizeMiniAppForP2p(app: MiniAppItem): Partial<MiniAppItem> {
     readDefaultAllow: app.readDefaultAllow,
     writeRequiresConfirmCard: app.writeRequiresConfirmCard,
     ...(app.permissions ? { permissions: { ...app.permissions } } : {}),
+    ...(app.stateData && typeof app.stateData === "object" && !Array.isArray(app.stateData)
+      ? { stateData: structuredClone(app.stateData) }
+      : {}),
+    ...(typeof app.stateUpdatedAt === "number" && Number.isFinite(app.stateUpdatedAt)
+      ? { stateUpdatedAt: app.stateUpdatedAt }
+      : {}),
     sessionSignedIn: false,
     updatedAt: app.updatedAt,
   };
@@ -846,6 +852,20 @@ function upsertIncomingMiniAppIntoSnapshot(
     if (typeof item.readDefaultAllow === "boolean") existing.readDefaultAllow = item.readDefaultAllow;
     if (typeof item.writeRequiresConfirmCard === "boolean") existing.writeRequiresConfirmCard = item.writeRequiresConfirmCard;
     if (item.permissions) existing.permissions = { ...item.permissions };
+    if (item.stateData && typeof item.stateData === "object" && !Array.isArray(item.stateData)) {
+      const incomingStateTs =
+        typeof item.stateUpdatedAt === "number" && Number.isFinite(item.stateUpdatedAt)
+          ? item.stateUpdatedAt
+          : updatedAt;
+      const existingStateTs =
+        typeof existing.stateUpdatedAt === "number" && Number.isFinite(existing.stateUpdatedAt)
+          ? existing.stateUpdatedAt
+          : 0;
+      if (incomingStateTs >= existingStateTs) {
+        existing.stateData = structuredClone(item.stateData as Record<string, unknown>);
+        existing.stateUpdatedAt = incomingStateTs;
+      }
+    }
     existing.updatedAt = Math.max(existing.updatedAt, updatedAt);
     return existing;
   }
@@ -865,6 +885,15 @@ function upsertIncomingMiniAppIntoSnapshot(
     readDefaultAllow: typeof item.readDefaultAllow === "boolean" ? item.readDefaultAllow : true,
     writeRequiresConfirmCard: typeof item.writeRequiresConfirmCard === "boolean" ? item.writeRequiresConfirmCard : true,
     ...(item.permissions ? { permissions: { ...item.permissions } } : {}),
+    ...(item.stateData && typeof item.stateData === "object" && !Array.isArray(item.stateData)
+      ? {
+          stateData: structuredClone(item.stateData as Record<string, unknown>),
+          stateUpdatedAt:
+            typeof item.stateUpdatedAt === "number" && Number.isFinite(item.stateUpdatedAt)
+              ? item.stateUpdatedAt
+              : updatedAt,
+        }
+      : {}),
     sessionSignedIn: false,
     updatedAt,
   };
@@ -1515,6 +1544,9 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/miniapp") {
         return this.handleIncomingMiniAppSync(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/miniapp-state") {
+        return this.handleIncomingMiniAppStateSync(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/attachment-blob") {
         return this.handleIncomingAttachmentBlobRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -4978,6 +5010,210 @@ export class P2pSyncCoordinator {
       }
       return { ok: true, miniAppId: upserted.id, skippedStale: false };
     });
+  }
+
+  public async pushMiniAppStateUpdate(
+    appId: string,
+    stateData: Record<string, unknown>,
+    stateUpdatedAt: number,
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshot();
+    const miniApp = snap.miniApps.find((a) => a.id === appId);
+    if (!miniApp || !miniApp.projectId) {
+      return { ok: true, attempted: 0, delivered: 0, results: [] };
+    }
+
+    const status = this.p2p?.getStatus();
+    const targetFriendIds = new Set<string>();
+    const proj = snap.projects.find((p) => p.id === miniApp.projectId);
+    if (proj) {
+      for (const fid of proj.memberFriendIds) targetFriendIds.add(fid);
+    }
+    for (const grp of snap.groups) {
+      if (grp.projectId === miniApp.projectId) {
+        for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+      }
+    }
+
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of targetFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const payload = {
+      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
+      fromName: snap.me.name,
+      appId: miniApp.id,
+      projectId: miniApp.projectId,
+      stateData: structuredClone(stateData),
+      stateUpdatedAt,
+    };
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/sync/miniapp-state",
+        payload as unknown as Record<string, unknown>,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 6_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/sync/miniapp-state",
+          dedupeKey: `miniapp-state-sync:${miniApp.id}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "MiniApp state sync delivery failed",
+        });
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingMiniAppStateSync(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    appId?: string;
+    skippedStale?: boolean;
+    stateData?: Record<string, unknown>;
+    stateUpdatedAt?: number;
+    error?: string;
+  } {
+    const appId = typeof body.appId === "string" ? body.appId.trim() : "";
+    const rawState =
+      body.stateData && typeof body.stateData === "object" && !Array.isArray(body.stateData)
+        ? (body.stateData as Record<string, unknown>)
+        : null;
+    if (!appId || !rawState) {
+      return { ok: false, error: "Invalid miniapp state sync payload: missing appId or stateData" };
+    }
+
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+
+    const outcome = this.store.mutate("p2p_miniapp_state_synced", (snap) => {
+      const friend = rawId
+        ? snap.friends.find(
+            (f) =>
+              normalizeRawNodeId(f.irohNodeId) === rawId &&
+              !f.removedByPeer &&
+              f.status !== "pending_in" &&
+              f.status !== "pending_out",
+          )
+        : undefined;
+      if (!friend) {
+        return { ok: false as const, error: "Rejected miniapp state sync from unknown or unaccepted peer" };
+      }
+
+      const existingApp = snap.miniApps.find((a) => a.id === appId);
+      if (!existingApp) {
+        return { ok: false as const, error: `MiniApp not found: ${appId}` };
+      }
+      if (!existingApp.projectId) {
+        return { ok: false as const, error: "Rejected miniapp state sync: MiniApp is not scoped to a shared project" };
+      }
+
+      const project = snap.projects.find((p) => p.id === existingApp.projectId);
+      if (!project) {
+        return { ok: false as const, error: `Project not found for MiniApp: ${existingApp.projectId}` };
+      }
+
+      const senderRole = resolveTeamMemberRole(project, friend.id, snap.me.irohNodeId, snap.friends);
+      const isProjectMember =
+        senderRole === "owner" ||
+        senderRole === "admin" ||
+        project.memberFriendIds.includes(friend.id) ||
+        snap.groups.some((g) => g.projectId === project.id && g.memberFriendIds.includes(friend.id));
+      if (!isProjectMember) {
+        return { ok: false as const, error: "Rejected miniapp state sync: sender is not a member of the project" };
+      }
+
+      const senderCanWrite =
+        senderRole === "owner" ||
+        senderRole === "admin" ||
+        project.contentPolicy?.allowMemberMiniAppWrite !== false;
+      if (!senderCanWrite) {
+        return {
+          ok: false as const,
+          error: "Rejected miniapp state sync: sender lacks MiniApp write permission in project policy",
+        };
+      }
+
+      const now = Date.now();
+      friend.status = "online";
+      friend.lastSeenAt = now;
+      this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
+
+      const incomingUpdatedAt =
+        typeof body.stateUpdatedAt === "number" && Number.isFinite(body.stateUpdatedAt) ? body.stateUpdatedAt : now;
+      const existingUpdatedAt =
+        typeof existingApp.stateUpdatedAt === "number" && Number.isFinite(existingApp.stateUpdatedAt)
+          ? existingApp.stateUpdatedAt
+          : 0;
+      if (incomingUpdatedAt < existingUpdatedAt) {
+        return {
+          ok: true as const,
+          appId: existingApp.id,
+          skippedStale: true,
+          stateData: existingApp.stateData ?? {},
+          stateUpdatedAt: existingUpdatedAt,
+        };
+      }
+
+      const clonedState = structuredClone(rawState);
+      existingApp.stateData = clonedState;
+      existingApp.stateUpdatedAt = incomingUpdatedAt;
+      return {
+        ok: true as const,
+        appId: existingApp.id,
+        skippedStale: false,
+        stateData: clonedState,
+        stateUpdatedAt: incomingUpdatedAt,
+      };
+    });
+
+    if (outcome.ok && !outcome.skippedStale && outcome.stateData) {
+      this.store.broadcast({
+        type: "miniapp_state_updated",
+        appId: outcome.appId,
+        stateData: outcome.stateData,
+        stateUpdatedAt: outcome.stateUpdatedAt,
+        at: Date.now(),
+      } as unknown as import("@3pace/shared").ServerEvent);
+    }
+
+    return outcome;
   }
 
   private findLocalAttachmentFile(att: Partial<ChatAttachment>): string | null {

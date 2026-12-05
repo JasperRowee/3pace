@@ -15,6 +15,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 
 export type ThreadInfoTab = "overview" | "members" | "skills" | "settings";
@@ -517,14 +518,20 @@ export function ThreadInfoModal({
             {group ? (
               <>
                 {/* Default Responder Selector */}
-                <div>
-                  <label className="tp-label">群默认响应机制</label>
-                  <SelectMenu
-                    value={responderValue}
-                    onChange={handleResponderChange}
-                    options={responderOptions}
-                    className="w-full"
-                  />
+                <div className="flex flex-col gap-3">
+                  <div>
+                    <label className="tp-label">群默认响应机制</label>
+                    <SelectMenu
+                      value={responderValue}
+                      onChange={handleResponderChange}
+                      options={responderOptions}
+                      className="w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="tp-label">本机群内发送路由</label>
+                    <GroupRoutingSegmentedControl group={group} />
+                  </div>
                 </div>
 
                 {/* AI Bot Members */}

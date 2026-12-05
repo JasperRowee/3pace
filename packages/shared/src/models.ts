@@ -318,7 +318,8 @@ export interface Bot {
   /** Live surface the bot is currently touching (opens its live screen on click) */
   activeSurface?: "file" | "terminal" | "web" | null;
   /** Thinking effort level for CLI / reasoning models */
-  effortLevel?: "low" | "medium" | "high" | "max";
+  /** Native model thinking/reasoning effort level (model-specific values) */
+  effortLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;
@@ -406,11 +407,12 @@ export interface DiscussionChannelState {
 
 /**
  * Group recipient routing mode in composer:
+ * - "mention_only": only trigger AI when explicitly @mentioned (safe default for multi-human groups)
  * - "auto": automatic model/capability matching among idle group members
  * - "by_member": route by @mention, reply target, or group default lead member
  * - "model:<modelSlug>": route to an idle group member running the chosen model
  */
-export type GroupRecipientRouting = "auto" | "by_member" | `model:${string}`;
+export type GroupRecipientRouting = "mention_only" | "auto" | "by_member" | `model:${string}`;
 
 export type WorkflowExecutionMode = "solo" | "parallel" | "self_claim" | "blind";
 

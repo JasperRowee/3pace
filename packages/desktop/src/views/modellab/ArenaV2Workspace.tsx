@@ -1,6 +1,8 @@
 import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
+  getNativeEffortOptions,
+  mapWorkflowEffortToNative,
   type AiEngineId,
   type ArenaContestantRunState,
   type ArenaContestantSpec,
@@ -400,6 +402,17 @@ function ArenaModelPicker({
     [model, engine],
   );
 
+  const nativeEffortOptions = useMemo(
+    () => getNativeEffortOptions(engine, model),
+    [engine, model],
+  );
+  const effectiveEffort = useMemo(
+    () =>
+      mapWorkflowEffortToNative(effortLevel, engine, model) ??
+      nativeEffortOptions[Math.floor((nativeEffortOptions.length - 1) / 2)]?.value,
+    [effortLevel, engine, model, nativeEffortOptions],
+  );
+
   const groupedByVendor = useMemo(() => {
     const map = new Map<VendorTabId, ArenaV2ModelOption[]>();
     for (const opt of modelOptions) {
@@ -610,51 +623,53 @@ function ArenaModelPicker({
         )}
       </div>
 
-      {/* Bottom Row: Thinking Effort Segmented Pills */}
-      <div
-        className="flex items-center justify-between gap-2 px-1 pt-2"
-        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-      >
-        <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-          思考强度
-        </span>
+      {/* Bottom Row: Model-Native Thinking Effort Segmented Pills (hidden when model has no effort knob) */}
+      {nativeEffortOptions.length > 0 ? (
         <div
-          className="inline-flex items-center gap-0.5 rounded-[8px] p-0.5"
-          style={{
-            background: "var(--bg-canvas)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
+          className="flex items-center justify-between gap-2 px-1 pt-2"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
-          {EFFORT_OPTIONS.map((item) => {
-            const active = effortLevel === item.value;
-            return (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => onSelectEffort(item.value)}
-                className="tp-press h-6 rounded-[6px] border-0 px-2.5 cursor-pointer outline-none transition-colors"
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: active ? 500 : 400,
-                  background: active ? "var(--ink-primary)" : "transparent",
-                  color: active ? "var(--bg-canvas)" : "var(--ink-tertiary)",
-                }}
-              >
-                {item.label}
-              </button>
-            );
-          })}
+          <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+            思考强度
+          </span>
+          <div
+            className="inline-flex items-center gap-0.5 rounded-[8px] p-0.5"
+            style={{
+              background: "var(--bg-canvas)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {nativeEffortOptions.map((item) => {
+              const active = effectiveEffort === item.value;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => onSelectEffort(item.value)}
+                  className="tp-press h-6 rounded-[6px] border-0 px-2 cursor-pointer outline-none transition-colors"
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: active ? 500 : 400,
+                    background: active ? "var(--ink-primary)" : "transparent",
+                    color: active ? "var(--bg-canvas)" : "var(--ink-tertiary)",
+                  }}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }
 
-const EFFORT_OPTIONS: ReadonlyArray<{ value: EffortLevel; label: string }> = [
+const DISPATCH_EFFORT_OPTIONS: ReadonlyArray<{ value: EffortLevel; label: string }> = [
   { value: "low", label: "低" },
   { value: "medium", label: "中" },
   { value: "high", label: "高" },
-  { value: "max", label: "最高" },
+  { value: "max", label: "极高" },
 ];
 
 const WORK_MODE_OPTIONS: ReadonlyArray<{ value: WorkMode; label: string }> = [
@@ -784,16 +799,22 @@ function resolveBrandSlug(model: string, engine?: string | null, vendor?: string
 
 function formatEffortLabel(effort?: Bot["effortLevel"]): string {
   switch (effort) {
+    case "off":
+      return "off";
+    case "minimal":
+      return "minimal";
     case "low":
-      return "低";
+      return "low";
     case "medium":
-      return "中";
+      return "medium";
     case "high":
-      return "高";
+      return "high";
+    case "xhigh":
+      return "xhigh";
     case "max":
-      return "最高";
+      return "max";
     default:
-      return "中";
+      return "medium";
   }
 }
 
@@ -4668,7 +4689,7 @@ export function ArenaV2Workspace({
                       {/* 派单思考强度 */}
                       <ArenaWorkflowSegmentedRow
                         label="派单思考强度"
-                        options={EFFORT_OPTIONS}
+                        options={DISPATCH_EFFORT_OPTIONS}
                         value={targetContestant.workflow.dispatchEffort ?? "medium"}
                         onChange={(dispatchEffort) =>
                           handleUpdateContestantWorkflow(targetContestant.id, { dispatchEffort })

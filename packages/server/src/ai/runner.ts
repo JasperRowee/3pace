@@ -31,6 +31,7 @@ import {
   type WorkflowDefinition,
   type WorkflowExecutionMode,
   compileSkillForModel,
+  mapWorkflowEffortToNative,
 } from "@3pace/shared";
 import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -1614,6 +1615,17 @@ export function buildSplitPromptContext(
     }
   }
 
+  if (!isReadOnlyDiscussion) {
+    parts.push(
+      [
+        "[Team MiniApp Platform — window.ThreePace SDK]",
+        "- When creating a team MiniApp that needs member permissions or multi-user data sync, create a `kind: \"html\"` MiniApp (`htmlContent`) in the project instead of starting a localhost-only `127.0.0.1` server.",
+        "- The rendered page auto-injects `window.ThreePace`: call `ThreePace.getContext()` (identity/role/canWrite), `ThreePace.state.get/set/patch/delete/subscribe` (P2P-synced state), `ThreePace.chat.send(threadId, text)`, and `ThreePace.docs.list/get/create/update`.",
+        "- Respect `ctx.canWrite` before mutating state and subscribe with `ThreePace.state.subscribe(...)` for live multi-user updates.",
+      ].join("\n"),
+    );
+  }
+
   const rawPresetId =
     effectiveWf.thinkingPresetId !== undefined
       ? effectiveWf.thinkingPresetId
@@ -2862,7 +2874,9 @@ export async function runSinglePrompt(
               onDelta,
               opts.onActivity,
               {
-                effortLevel: effectiveBot.effortLevel,
+                effortLevel:
+                  mapWorkflowEffortToNative(effectiveBot.effortLevel, compatEngine, primaryModel) ??
+                  effectiveBot.effortLevel,
                 engine: compatEngine,
                 maxTokens: guardMaxSingleTurnTokens,
                 ...toolOptions,
@@ -2883,7 +2897,9 @@ export async function runSinglePrompt(
                   onDelta,
                   opts.onActivity,
                   {
-                    effortLevel: effectiveBot.effortLevel,
+                    effortLevel:
+                      mapWorkflowEffortToNative(effectiveBot.effortLevel, compatEngine, fallbackSpec.model) ??
+                      effectiveBot.effortLevel,
                     engine: compatEngine,
                     maxTokens: guardMaxSingleTurnTokens,
                     ...toolOptions,
@@ -3012,7 +3028,9 @@ export async function runSinglePrompt(
           try {
             const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
               model: primaryModelForEng,
-              effortLevel: opts.bot.effortLevel,
+              effortLevel:
+                mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, primaryModelForEng) ??
+                opts.bot.effortLevel,
               env: cliEnv,
               cwd: effectiveCwd,
               addDirs: effectiveAddDirs,
@@ -3056,7 +3074,9 @@ export async function runSinglePrompt(
           try {
             const text = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
               model: primaryModelForEng,
-              effortLevel: opts.bot.effortLevel,
+              effortLevel:
+                mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, primaryModelForEng) ??
+                opts.bot.effortLevel,
               env: cliEnv,
               cwd: effectiveCwd,
               addDirs: effectiveAddDirs,
@@ -3100,7 +3120,9 @@ export async function runSinglePrompt(
           try {
             const fbText = await runCliEngine(eng, bin, fullPrompt, run, onDelta, {
               model: fallbackSpec.model,
-              effortLevel: opts.bot.effortLevel,
+              effortLevel:
+                mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, fallbackSpec.model) ??
+                opts.bot.effortLevel,
               env: cliEnv,
               cwd: effectiveCwd,
               addDirs: effectiveAddDirs,
@@ -3167,7 +3189,12 @@ export async function runSinglePrompt(
         run.controller.signal,
         onDelta,
         opts.onActivity,
-        { effortLevel: effectiveBot.effortLevel, maxTokens: guardMaxSingleTurnTokens },
+        {
+          effortLevel:
+            mapWorkflowEffortToNative(effectiveBot.effortLevel, fallbackSpec.engine ?? effectiveBot.engine, apiModel) ??
+            effectiveBot.effortLevel,
+          maxTokens: guardMaxSingleTurnTokens,
+        },
       );
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
@@ -4071,7 +4098,19 @@ export function startThreadAiRun(
               onDelta,
             })
           : runSinglePrompt(store, {
-              bot: effectiveEffort ? { ...params.bot, effortLevel: effectiveEffort } : params.bot,
+              bot: effectiveEffort
+                ? {
+                    ...params.bot,
+                    effortLevel:
+                      mapWorkflowEffortToNative(
+                        effectiveEffort,
+                        params.bot.engine === "antigravity" || params.bot.engine === "antigravity-acp"
+                          ? "agy"
+                          : params.bot.engine,
+                        params.bot.model,
+                      ) ?? effectiveEffort,
+                  }
+                : params.bot,
               systemContext,
               dynamicContext: splitCtx.dynamicContext,
               resumeDynamicContext: splitCtx.resumeDynamicContext,

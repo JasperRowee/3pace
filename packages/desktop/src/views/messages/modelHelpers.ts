@@ -3,6 +3,8 @@ import {
   type AiEngineId,
   type Bot,
   type EngineAccountStatus,
+  type Group,
+  type GroupRecipientRouting,
   type ModelBenchmarkEntry,
   type ModelFamily,
   type ModuleRoutingRule,
@@ -70,10 +72,87 @@ export function formatModelLabel(rawId?: string | null, preferredLabel?: string 
 }
 
 export function formatEffortLabel(effort?: Bot["effortLevel"] | null): string {
-  if (effort === "low") return "低";
-  if (effort === "high") return "高";
-  if (effort === "max") return "最高";
-  return "标准";
+  if (effort === "off") return "off";
+  if (effort === "minimal") return "minimal";
+  if (effort === "low") return "low";
+  if (effort === "medium") return "medium";
+  if (effort === "high") return "high";
+  if (effort === "xhigh") return "xhigh";
+  if (effort === "max") return "max";
+  return "medium";
+}
+
+export const GROUP_ROUTING_CHANGED_EVENT = "3pace:group-routing-changed";
+
+export const GROUP_ROUTING_OPTIONS: ReadonlyArray<{
+  id: "mention_only" | "by_member" | "auto";
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+}> = [
+  {
+    id: "mention_only",
+    label: "仅 @ 触发",
+    shortLabel: "仅 @ 触发",
+    subtitle: "不 @ 就不发给 AI，人跟人放心聊",
+  },
+  {
+    id: "by_member",
+    label: "按成员",
+    shortLabel: "按成员",
+    subtitle: "按 @成员 或群默认主理成员响应",
+  },
+  {
+    id: "auto",
+    label: "按模型匹配",
+    shortLabel: "按模型匹配",
+    subtitle: "自动按话题与空闲成员智能分配响应",
+  },
+];
+
+export function getGroupRoutingStorageKey(groupId: string): string {
+  return `3pace_group_routing_${groupId}`;
+}
+
+export function readLocalGroupRouting(groupId: string): GroupRecipientRouting | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(getGroupRoutingStorageKey(groupId));
+    if (!raw) return null;
+    if (
+      raw === "mention_only" ||
+      raw === "by_member" ||
+      raw === "auto" ||
+      raw.startsWith("model:")
+    ) {
+      return raw as GroupRecipientRouting;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalGroupRouting(groupId: string, routing: GroupRecipientRouting): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(getGroupRoutingStorageKey(groupId), routing);
+    window.dispatchEvent(
+      new CustomEvent(GROUP_ROUTING_CHANGED_EVENT, { detail: { groupId, routing } }),
+    );
+  } catch {
+    // ignore localStorage failures
+  }
+}
+
+export function resolveEffectiveGroupRouting(group?: Group | null): GroupRecipientRouting {
+  if (!group) return "auto";
+  const local = readLocalGroupRouting(group.id);
+  if (local) return local;
+  if ((group.memberFriendIds?.length ?? 0) > 0) {
+    return "mention_only";
+  }
+  return group.recipientRouting ?? "by_member";
 }
 
 const ENGINE_SHORT_LABELS: Record<AiEngineId, string> = {

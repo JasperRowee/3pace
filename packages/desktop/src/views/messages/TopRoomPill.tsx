@@ -1,5 +1,7 @@
 import {
   detectModelFamily,
+  getNativeEffortOptions,
+  mapWorkflowEffortToNative,
   type AiEngineId,
   type AppBootstrapSnapshot,
   type Bot,
@@ -123,16 +125,6 @@ function resolveQuickPlatformId(
   }
   return "openai";
 }
-
-const EFFORT_OPTIONS: ReadonlyArray<{
-  value: NonNullable<Bot["effortLevel"]>;
-  label: string;
-}> = [
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "max", label: "最高" },
-];
 
 const HOVER_CARD_WIDTH = 348;
 const HOVER_OPEN_DELAY_MS = 100;
@@ -620,7 +612,14 @@ export function TopRoomPill({
     return list;
   }, [hoveredBot, hoveredBotPlatform, effectiveHoverPlatform, modelOptions, liveEngines]);
 
-  const hoveredEffort: NonNullable<Bot["effortLevel"]> = hoveredBot?.effortLevel ?? "medium";
+  const hoveredNativeEffortOptions = useMemo(
+    () => (hoveredBot ? getNativeEffortOptions(hoveredBot.engine, hoveredBot.model) : []),
+    [hoveredBot?.engine, hoveredBot?.model],
+  );
+  const hoveredEffort = hoveredBot
+    ? (mapWorkflowEffortToNative(hoveredBot.effortLevel, hoveredBot.engine, hoveredBot.model) ??
+      hoveredNativeEffortOptions[Math.floor((hoveredNativeEffortOptions.length - 1) / 2)]?.value)
+    : undefined;
   const groupFriends = useMemo(
     () => (group ? snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id)) : []),
     [group, snapshot.friends],
@@ -1020,49 +1019,56 @@ export function TopRoomPill({
                     </div>
                   )}
 
-                  <div
-                    className="h-[0.5px] w-full shrink-0"
-                    style={{ background: "var(--edge-hairline)" }}
-                  />
+                  {hoveredNativeEffortOptions.length > 0 ? (
+                    <>
+                      <div
+                        className="h-[0.5px] w-full shrink-0"
+                        style={{ background: "var(--edge-hairline)" }}
+                      />
 
-                  {/* Thinking Effort Segmented Control */}
-                  <div className="flex items-center justify-between gap-2 px-0.5">
-                    <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考深度</span>
-                    <div
-                      role="radiogroup"
-                      aria-label="思考深度"
-                      className="grid flex-1 grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
-                      style={{ background: "var(--bg-subtle)" }}
-                    >
-                      {EFFORT_OPTIONS.map((opt) => {
-                        const active = hoveredEffort === opt.value;
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            role="radio"
-                            aria-checked={active}
-                            onMouseDown={(e) => {
-                              if (composerActive) e.preventDefault();
-                            }}
-                            onClick={() => {
-                              if (hoveredEffort !== opt.value) {
-                                void onUpdateBot(hoveredBot.id, { effortLevel: opt.value }).catch(() => {});
-                              }
-                            }}
-                            className={cn(
-                              "tp-press flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 px-1 text-[11px] outline-none transition-all",
-                              active
-                                ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                                : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                            )}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                      {/* Model-Native Thinking Effort Segmented Control */}
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">思考深度</span>
+                        <div
+                          role="radiogroup"
+                          aria-label="思考深度"
+                          className="grid flex-1 gap-0.5 rounded-[8px] p-0.5"
+                          style={{
+                            gridTemplateColumns: `repeat(${hoveredNativeEffortOptions.length}, minmax(0, 1fr))`,
+                            background: "var(--bg-subtle)",
+                          }}
+                        >
+                          {hoveredNativeEffortOptions.map((opt) => {
+                            const active = hoveredEffort === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                onMouseDown={(e) => {
+                                  if (composerActive) e.preventDefault();
+                                }}
+                                onClick={() => {
+                                  if (hoveredEffort !== opt.value) {
+                                    void onUpdateBot(hoveredBot.id, { effortLevel: opt.value }).catch(() => {});
+                                  }
+                                }}
+                                className={cn(
+                                  "tp-press flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 px-1 text-[11px] outline-none transition-all",
+                                  active
+                                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                                    : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
                 </>
               )}
             </div>,

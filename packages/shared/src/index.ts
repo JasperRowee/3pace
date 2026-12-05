@@ -108,6 +108,9 @@ declare module "./models.ts" {
     cachedIconDataUrl?: string;
     permissions?: MiniAppPermissions;
     automations?: MiniAppAutomation[];
+    /** P2P-synced key-value state store for native team MiniApps */
+    stateData?: Record<string, unknown>;
+    stateUpdatedAt?: number;
   }
 }
 
@@ -165,4 +168,157 @@ export function normalizeMiniAppPermissions(
     isolateSession,
     ...(allowedBotIds && allowedBotIds.length > 0 ? { allowedBotIds } : {}),
   };
+}
+
+export type NativeEffortValue = NonNullable<import("./models.ts").Bot["effortLevel"]>;
+
+export interface NativeEffortOption {
+  value: NativeEffortValue;
+  label: string;
+}
+
+/**
+ * Returns the model-native thinking/reasoning effort options for a known engine + model.
+ * Returns an empty array when the model has no configurable thinking/effort knob.
+ * Workflow panels (where the model is unknown) continue using abstract tiers (auto/low/medium/high/max).
+ */
+export function getNativeEffortOptions(
+  engine?: string | null,
+  model?: string | null,
+): NativeEffortOption[] {
+  const e = (engine ?? "").trim().toLowerCase();
+  const m = (model ?? "").trim().toLowerCase();
+
+  // Codex / OpenAI reasoning models (gpt-5*, o1/o3/o4-mini, codex)
+  if (
+    e === "codex" ||
+    m.includes("codex") ||
+    m.startsWith("gpt-5") ||
+    m.includes("/gpt-5") ||
+    /^o[134](-|$)/.test(m) ||
+    m.includes("/o1") ||
+    m.includes("/o3") ||
+    m.includes("/o4")
+  ) {
+    if (m.includes("gpt-5.4") || m.includes("gpt-5.3") || m.includes("gpt-5.2") || m.includes("codex")) {
+      return [
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+        { value: "xhigh", label: "xhigh" },
+      ];
+    }
+    if (m.startsWith("gpt-5") || m.includes("/gpt-5")) {
+      return [
+        { value: "minimal", label: "minimal" },
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+      ];
+    }
+    return [
+      { value: "low", label: "low" },
+      { value: "medium", label: "medium" },
+      { value: "high", label: "high" },
+    ];
+  }
+
+  // Claude (claude-opus-4-6, claude-sonnet-4-6, claude-opus-4-5, claude-sonnet-4-5, etc.)
+  if (e === "claude" || m.includes("claude")) {
+    if (m.includes("haiku-3") || m.includes("claude-3-haiku") || m.includes("claude-3-5-haiku")) {
+      return [];
+    }
+    if (m.includes("opus-4-6") || m.includes("opus-4.6") || m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) {
+      return [
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+        { value: "max", label: "max" },
+      ];
+    }
+    return [
+      { value: "low", label: "low" },
+      { value: "medium", label: "medium" },
+      { value: "high", label: "high" },
+    ];
+  }
+
+  // Gemini / AGY models
+  if (e === "gemini" || e === "agy" || m.includes("gemini")) {
+    if (m.includes("gemini-3") && m.includes("flash")) {
+      return [
+        { value: "minimal", label: "minimal" },
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+      ];
+    }
+    if (m.includes("gemini-3")) {
+      return [
+        { value: "low", label: "low" },
+        { value: "high", label: "high" },
+      ];
+    }
+    if (m.includes("gemini-2.5-flash")) {
+      return [
+        { value: "off", label: "off" },
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+      ];
+    }
+    if (m.includes("gemini-2.5")) {
+      return [
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+      ];
+    }
+    return [];
+  }
+
+  // DeepSeek R1 / Qwen3 / Grok thinking models
+  if (m.includes("deepseek-r1") || m.includes("qwen3") || m.includes("grok-3-mini") || m.includes("grok-4")) {
+    return [
+      { value: "low", label: "low" },
+      { value: "medium", label: "medium" },
+      { value: "high", label: "high" },
+    ];
+  }
+
+  // Non-thinking or unknown models: no fake effort knob
+  return [];
+}
+
+/**
+ * Maps an abstract workflow effort tier ("low" | "medium" | "high" | "max") or a saved effort value
+ * onto the closest supported native effort value for the given engine + model.
+ */
+export function mapWorkflowEffortToNative(
+  effort: string | undefined | null,
+  engine?: string | null,
+  model?: string | null,
+): NativeEffortValue | undefined {
+  if (!effort || effort === "auto") return undefined;
+  const options = getNativeEffortOptions(engine, model);
+  if (options.length === 0) return undefined;
+  const values = options.map((o) => o.value);
+  if (values.includes(effort as NativeEffortValue)) {
+    return effort as NativeEffortValue;
+  }
+  if (effort === "max" || effort === "xhigh") {
+    return values[values.length - 1];
+  }
+  if (effort === "high") {
+    return values.includes("high") ? "high" : values[values.length - 1];
+  }
+  if (effort === "medium") {
+    if (values.includes("medium")) return "medium";
+    return values[Math.floor((values.length - 1) / 2)];
+  }
+  if (effort === "low" || effort === "minimal" || effort === "off") {
+    if (values.includes("low")) return "low";
+    return values[0];
+  }
+  return values[Math.floor((values.length - 1) / 2)];
 }

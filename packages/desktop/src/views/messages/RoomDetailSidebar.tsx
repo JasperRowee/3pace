@@ -44,6 +44,7 @@ import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isBotAllowedInProject, isExclusiveBot } from "../contacts/botAffiliation.ts";
+import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import type { ThreadInfoTab } from "./ThreadInfoModal.tsx";
 
@@ -1277,6 +1278,12 @@ export function RoomDetailSidebar({
                         className="w-full"
                       />
                     )}
+                    <div className="mt-2 flex flex-col gap-1">
+                      <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                        本机群内发送路由
+                      </span>
+                      <GroupRoutingSegmentedControl group={group} compact />
+                    </div>
                   </div>
 
                   {/* AI Bot Members */}

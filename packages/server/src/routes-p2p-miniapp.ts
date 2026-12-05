@@ -9,6 +9,7 @@ import {
   type MiniAppIconMode,
   type MiniAppItem,
   type MiniAppKind,
+  type ServerEvent,
   type SkillItem,
   type SkillModelRule,
   type SkillSharePayload,
@@ -31,6 +32,7 @@ import {
   type P2pSyncCoordinator,
   getP2pSyncCoordinator,
 } from "./p2p/sync.ts";
+import { resolveTeamMemberRole } from "./permissions.ts";
 import { type ExtRouteResult, buildFilePreviewMeta } from "./routes-ext.ts";
 import {
   type PlanPriority,
@@ -440,6 +442,155 @@ async function fetchRealFaviconDataUrl(rawUrl: string): Promise<{ ok: boolean; d
   }
 
   return { ok: false };
+}
+
+export function buildMiniAppSdkJs(): string {
+  return `(function (global) {
+  "use strict";
+
+  function resolveAppId(explicitAppId) {
+    var id = explicitAppId || global.__THREEPACE_APP_ID__;
+    if (!id || typeof id !== "string") {
+      throw new Error("ThreePace SDK: missing appId (window.__THREEPACE_APP_ID__ is not set)");
+    }
+    return id;
+  }
+
+  function requestJson(url, options) {
+    var opts = Object.assign({ credentials: "same-origin" }, options || {});
+    opts.headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    if (opts.body !== undefined && typeof opts.body !== "string") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.body);
+    }
+    return fetch(url, opts).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          var err = new Error((data && (data.error || data.message)) || ("HTTP " + res.status));
+          err.status = res.status;
+          err.data = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  var ThreePace = {
+    getContext: function (appId) {
+      var id = resolveAppId(appId);
+      return requestJson("/api/mini-apps/" + encodeURIComponent(id) + "/context", { method: "GET" });
+    },
+    state: {
+      get: function (key, appId) {
+        var id = resolveAppId(appId);
+        return requestJson("/api/mini-apps/" + encodeURIComponent(id) + "/state", { method: "GET" }).then(function (res) {
+          var stateData = (res && res.stateData) || {};
+          return key === undefined ? stateData : stateData[key];
+        });
+      },
+      set: function (key, value, appId) {
+        var id = resolveAppId(appId);
+        var patch = {};
+        patch[key] = value;
+        return requestJson("/api/mini-apps/" + encodeURIComponent(id) + "/state", {
+          method: "PATCH",
+          body: { patch: patch },
+        });
+      },
+      patch: function (partial, appId) {
+        var id = resolveAppId(appId);
+        return requestJson("/api/mini-apps/" + encodeURIComponent(id) + "/state", {
+          method: "PATCH",
+          body: { patch: partial || {} },
+        });
+      },
+      delete: function (key, appId) {
+        var id = resolveAppId(appId);
+        return requestJson("/api/mini-apps/" + encodeURIComponent(id) + "/state", {
+          method: "PATCH",
+          body: { deleteKeys: Array.isArray(key) ? key : [key] },
+        });
+      },
+      subscribe: function (cb, appId) {
+        var id = resolveAppId(appId);
+        var es = new EventSource("/api/events");
+        es.onmessage = function (evt) {
+          try {
+            var data = JSON.parse(evt.data);
+            if (data && data.type === "miniapp_state_updated" && data.appId === id) {
+              cb(data.stateData || {}, data);
+            }
+          } catch (_err) {
+            // ignore non-JSON or unrelated SSE frames
+          }
+        };
+        return function unsubscribe() {
+          try {
+            es.close();
+          } catch (_err) {
+            // ignore close error
+          }
+        };
+      },
+    },
+    chat: {
+      send: function (threadId, text, extra) {
+        var payload = Object.assign({ threadId: threadId, text: text }, extra || {});
+        return requestJson("/api/messages", { method: "POST", body: payload });
+      },
+    },
+    docs: {
+      list: function () {
+        return requestJson("/api/bootstrap", { method: "GET" }).then(function (snap) {
+          return (snap && Array.isArray(snap.docs)) ? snap.docs : [];
+        });
+      },
+      get: function (docId) {
+        return requestJson("/api/bootstrap", { method: "GET" }).then(function (snap) {
+          var docs = (snap && Array.isArray(snap.docs)) ? snap.docs : [];
+          for (var i = 0; i < docs.length; i += 1) {
+            if (docs[i] && docs[i].id === docId) return docs[i];
+          }
+          return null;
+        });
+      },
+      create: function (payload) {
+        return requestJson("/api/docs", { method: "POST", body: payload || {} });
+      },
+      update: function (docId, payload) {
+        return requestJson("/api/docs/" + encodeURIComponent(docId), { method: "PATCH", body: payload || {} });
+      },
+    },
+  };
+
+  global.ThreePace = ThreePace;
+})(typeof window !== "undefined" ? window : globalThis);
+`;
+}
+
+export function renderMiniAppHtml(
+  store: ThreePaceStore,
+  appId: string,
+): { found: boolean; status: number; html: string } {
+  const app = store.getSnapshot().miniApps.find((a) => a.id === appId);
+  if (!app || typeof app.htmlContent !== "string") {
+    const safeId = appId.replace(/[<>&"']/g, (ch) =>
+      ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : ch === '"' ? "&quot;" : "&#39;",
+    );
+    return {
+      found: false,
+      status: 404,
+      html: `<!doctype html><html><head><meta charset="utf-8"><title>MiniApp Not Found</title></head><body><h1>404 MiniApp Not Found</h1><p>MiniApp <code>${safeId}</code> was not found or has no HTML content.</p></body></html>`,
+    };
+  }
+  const safeAppIdJson = JSON.stringify(app.id).replace(/<\//g, "<\\/");
+  const sdkSnippet = `<script>window.__THREEPACE_APP_ID__=${safeAppIdJson};</script><script src="/api/mini-apps/sdk.js"></script>`;
+  const rawHtml = app.htmlContent;
+  const html = /<\/head>/i.test(rawHtml)
+    ? rawHtml.replace(/<\/head>/i, `${sdkSnippet}</head>`)
+    : `${sdkSnippet}${rawHtml}`;
+  return { found: true, status: 200, html };
 }
 
 export function registerP2pAndMiniAppRoutes(
@@ -1350,6 +1501,203 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status, payload: out };
   };
 
+  const onSyncMiniAppState = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const out = sync.handleIncomingMiniAppStateSync(body);
+    const status = out.ok
+      ? 200
+      : out.error?.includes("Rejected")
+        ? 403
+        : out.error?.includes("not found")
+          ? 404
+          : 400;
+    return { handled: true, status, payload: out };
+  };
+
+  const onGetMiniAppContext = async (appId: string): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const project = appItem.projectId
+      ? snap.projects.find((p) => p.id === appItem.projectId) ?? null
+      : null;
+    const role = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
+    const canWrite =
+      !project ||
+      role === "owner" ||
+      role === "admin" ||
+      project.contentPolicy?.allowMemberMiniAppWrite !== false;
+
+    const members: Array<{
+      id: string;
+      name: string;
+      irohNodeId: string;
+      role: ReturnType<typeof resolveTeamMemberRole>;
+      isMe?: boolean;
+    }> = [
+      {
+        id: snap.me.id,
+        name: snap.me.name,
+        irohNodeId: snap.me.irohNodeId,
+        role,
+        isMe: true,
+      },
+    ];
+    if (project) {
+      const seenFriendIds = new Set<string>();
+      for (const fid of project.memberFriendIds) {
+        if (seenFriendIds.has(fid)) continue;
+        seenFriendIds.add(fid);
+        const friend = snap.friends.find((f) => f.id === fid);
+        if (!friend || friend.removedByPeer) continue;
+        members.push({
+          id: friend.id,
+          name: friend.name,
+          irohNodeId: friend.irohNodeId,
+          role: resolveTeamMemberRole(project, friend.id, snap.me.irohNodeId, snap.friends),
+        });
+      }
+    }
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        app: {
+          id: appItem.id,
+          name: appItem.name,
+          description: appItem.description,
+          projectId: appItem.projectId ?? null,
+          permissions: appItem.permissions ?? normalizeMiniAppPermissions(appItem),
+        },
+        me: {
+          id: snap.me.id,
+          name: snap.me.name,
+          irohNodeId: snap.me.irohNodeId,
+        },
+        role,
+        canWrite,
+        project: project
+          ? {
+              id: project.id,
+              name: project.name,
+              description: project.description,
+              ownerNodeId: project.ownerNodeId ?? null,
+              contentPolicy: project.contentPolicy ?? null,
+            }
+          : null,
+        members,
+      },
+    };
+  };
+
+  const onGetMiniAppState = async (appId: string): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        appId: appItem.id,
+        stateData: appItem.stateData ?? {},
+        stateUpdatedAt: appItem.stateUpdatedAt ?? 0,
+      },
+    };
+  };
+
+  const onPatchMiniAppState = async (
+    appId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const existing = snap.miniApps.find((a) => a.id === appId);
+    if (!existing) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const project = existing.projectId
+      ? snap.projects.find((p) => p.id === existing.projectId) ?? null
+      : null;
+    const role = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
+    const canWrite =
+      !project ||
+      role === "owner" ||
+      role === "admin" ||
+      project.contentPolicy?.allowMemberMiniAppWrite !== false;
+    if (!canWrite) {
+      return {
+        handled: true,
+        status: 403,
+        payload: { ok: false, error: "Forbidden: MiniApp state write is disallowed by project content policy" },
+      };
+    }
+
+    const updated = ctx.store.mutate("miniapp_state_updated", (draft) => {
+      const target = draft.miniApps.find((a) => a.id === appId);
+      if (!target) return null;
+      let nextState: Record<string, unknown>;
+      if (body.replace && typeof body.replace === "object" && !Array.isArray(body.replace)) {
+        nextState = structuredClone(body.replace as Record<string, unknown>);
+      } else {
+        nextState = structuredClone(target.stateData ?? {});
+      }
+      if (body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)) {
+        for (const [k, v] of Object.entries(body.patch as Record<string, unknown>)) {
+          if (v === undefined) {
+            delete nextState[k];
+          } else {
+            nextState[k] = structuredClone(v);
+          }
+        }
+      }
+      if (Array.isArray(body.deleteKeys)) {
+        for (const rawKey of body.deleteKeys) {
+          if (typeof rawKey === "string") {
+            delete nextState[rawKey];
+          }
+        }
+      }
+      const now = Date.now();
+      target.stateData = nextState;
+      target.stateUpdatedAt = now;
+      return {
+        appId: target.id,
+        stateData: structuredClone(nextState),
+        stateUpdatedAt: now,
+      };
+    });
+
+    if (!updated) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+
+    ctx.store.broadcast({
+      type: "miniapp_state_updated",
+      appId: updated.appId,
+      stateData: updated.stateData,
+      stateUpdatedAt: updated.stateUpdatedAt,
+      at: updated.stateUpdatedAt,
+    } as unknown as ServerEvent);
+
+    void sync.pushMiniAppStateUpdate(updated.appId, updated.stateData, updated.stateUpdatedAt).catch(() => {});
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        appId: updated.appId,
+        stateData: updated.stateData,
+        stateUpdatedAt: updated.stateUpdatedAt,
+      },
+    };
+  };
+
   const onShareSkillToThread = async (
     skillId: string,
     body: Record<string, unknown>,
@@ -2226,6 +2574,8 @@ export function registerP2pAndMiniAppRoutes(
       onRemoteControlPeerScreen(req.params?.friendId ?? "", req.searchParams),
     );
     app.get("/api/mini-apps/:id/favicon", (req) => onGetMiniAppFavicon(req.params?.id ?? "", req.searchParams));
+    app.get("/api/mini-apps/:id/context", (req) => onGetMiniAppContext(req.params?.id ?? ""));
+    app.get("/api/mini-apps/:id/state", (req) => onGetMiniAppState(req.params?.id ?? ""));
     app.get("/api/plans", () => onListPlans());
   }
   if (app?.post) {
@@ -2234,6 +2584,7 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/sync/read-receipt", (req) => onSyncReadReceipt(req.body ?? {}));
     app.post("/api/p2p/sync/reconcile", (req) => onSyncReconcile(req.body ?? {}));
     app.post("/api/p2p/sync/miniapp", (req) => onSyncMiniApp(req.body ?? {}));
+    app.post("/api/p2p/sync/miniapp-state", (req) => onSyncMiniAppState(req.body ?? {}));
     app.post("/api/p2p/attachment-blob", (req) => onAttachmentBlobPost(req.body ?? {}));
     app.post("/api/p2p/attachments/:attId/sync", (req) => onAttachmentSync(req.params?.attId ?? "", req.body ?? {}));
     app.post("/api/p2p/friends/lookup", (req) => onFriendsLookup(req.body ?? {}));
@@ -2276,6 +2627,7 @@ export function registerP2pAndMiniAppRoutes(
     app.patch("/api/friends/:friendId/remote-control-policy", (req) =>
       onPatchFriendRemoteControlPolicy(req.params?.friendId ?? "", req.body ?? {}),
     );
+    app.patch("/api/mini-apps/:id/state", (req) => onPatchMiniAppState(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/mini-apps/:id", (req) => onPatchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/plans/:id", (req) => onPatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -2303,6 +2655,10 @@ export function registerP2pAndMiniAppRoutes(
     if (peerScreenParams?.friendId) return onRemoteControlPeerScreen(peerScreenParams.friendId, searchParams);
     const faviconParams = defaultMatchPath(pathname, "/api/mini-apps/:id/favicon");
     if (faviconParams?.id) return onGetMiniAppFavicon(faviconParams.id, searchParams);
+    const contextParams = defaultMatchPath(pathname, "/api/mini-apps/:id/context");
+    if (contextParams?.id) return onGetMiniAppContext(contextParams.id);
+    const stateParams = defaultMatchPath(pathname, "/api/mini-apps/:id/state");
+    if (stateParams?.id) return onGetMiniAppState(stateParams.id);
     return { handled: false };
   };
 
@@ -2338,6 +2694,8 @@ export function registerP2pAndMiniAppRoutes(
       if (patchFriendRcParams?.friendId) {
         return onPatchFriendRemoteControlPolicy(patchFriendRcParams.friendId, body);
       }
+      const patchAppStateParams = matchPathFn(pathname, "/api/mini-apps/:id/state");
+      if (patchAppStateParams?.id) return onPatchMiniAppState(patchAppStateParams.id, body);
       const patchAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (patchAppParams?.id) return onPatchMiniApp(patchAppParams.id, body);
       const patchPlanParams = matchPathFn(pathname, "/api/plans/:id");
@@ -2374,6 +2732,7 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/sync/read-receipt") return onSyncReadReceipt(body);
     if (pathname === "/api/p2p/sync/reconcile") return onSyncReconcile(body);
     if (pathname === "/api/p2p/sync/miniapp") return onSyncMiniApp(body);
+    if (pathname === "/api/p2p/sync/miniapp-state") return onSyncMiniAppState(body);
     if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobPost(body);
     if (pathname === "/api/p2p/friends/lookup") return onFriendsLookup(body);
     if (pathname === "/api/p2p/friends/request") return onFriendsRequest(body);

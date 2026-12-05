@@ -83,6 +83,7 @@ interface MiniAppSurfaceProps {
   kind: "url" | "html";
   url: string;
   htmlContent: string;
+  updatedAt?: number;
   partition: string;
   isElectron: boolean;
   onNavStateChange?: (state: { url: string; loading: boolean }) => void;
@@ -221,7 +222,7 @@ async function executeWebviewDomCommand(
 
 const SingleMiniAppSurface = memo(
   forwardRef<MiniAppSurfaceHandle, MiniAppSurfaceProps>(function SingleMiniAppSurface(
-    { appId, appName, kind, url, htmlContent, partition, isElectron, onNavStateChange },
+    { appId, appName, kind, url, htmlContent, updatedAt, partition, isElectron, onNavStateChange },
     ref,
   ) {
     const webviewRef = useRef<ElectronWebviewElement | null>(null);
@@ -380,6 +381,20 @@ const SingleMiniAppSurface = memo(
     }
 
     if (kind === "html") {
+      if (appId) {
+        const renderUrl = `${API_ORIGIN}/api/mini-apps/${encodeURIComponent(appId)}/render?v=${encodeURIComponent(String(updatedAt || 0))}`;
+        return (
+          <iframe
+            key={`${appId}:html:${iframeNonce}:${updatedAt || 0}`}
+            ref={iframeRef}
+            title={appName}
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+            src={renderUrl}
+            className="h-full w-full flex-1 border-0"
+            style={{ background: "#ffffff" }}
+          />
+        );
+      }
       return (
         <iframe
           key={`${appId}:html:${iframeNonce}`}
@@ -412,6 +427,7 @@ const SingleMiniAppSurface = memo(
     prev.appId === next.appId &&
     prev.url === next.url &&
     prev.htmlContent === next.htmlContent &&
+    prev.updatedAt === next.updatedAt &&
     prev.partition === next.partition &&
     prev.kind === next.kind &&
     prev.isElectron === next.isElectron,
@@ -2464,6 +2480,7 @@ export function MiniAppsView() {
               kind={activeApp.kind}
               url={effectiveAppUrl}
               htmlContent={activeApp.htmlContent ?? ""}
+              updatedAt={activeApp.updatedAt}
               partition={partition}
               isElectron={isElectron}
               onNavStateChange={handleNavStateChange}
